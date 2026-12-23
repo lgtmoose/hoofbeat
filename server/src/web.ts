@@ -6,14 +6,14 @@ import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { duration, isBroken, pause, resume, type JobConfig, type Status } from "./rules.ts";
-import { stackOf } from "./grouping.ts";
+import { agentToken } from "./mcp.ts";
 import {
   STATUS_DAYS,
-  type Event,
   type Filter,
   type Issue,
   type IssueStatus,
   type Job,
+  type Run,
   type Store,
 } from "./store.ts";
 
@@ -350,13 +350,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
     const { config, state } = job;
-    const runs = (await store.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
-         TRY_CAST(data->>'count' AS DOUBLE) AS count
-       FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
-         AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT 60`,
-      [job.project, job.name, job.env],
-    )) as unknown as Run[];
+    const runs = await store.runs(job, 60);
     const field = (name: string, words: string, value: string | number, extra = html``) =>
       html`<label>${words} <input name="${name}" value="${value}" ${extra} /></label>`;
     const whole = html`type="number" min="1" required`;
@@ -527,12 +521,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   async function errorPage(issue: Issue, user: string): Promise<Page> {
     const now = clock();
     const since = Math.floor(now / DAY) * DAY - 29 * DAY;
-    const [events, counts] = await Promise.all([
-      store.query(
-        `SELECT epoch_ms(time)::DOUBLE AS time, message, release, service, data
-         FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT 20`,
-        [issue.id],
-      ),
+    const [samples, counts] = await Promise.all([
+      store.samples(issue.id, 20),
       store.query(
         `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
          FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
@@ -547,10 +537,6 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       return { look: n ? "fail" : "none", height: n / most, words: `${date}: ${times(n)}` };
     });
     const releases = JSON.parse(issue.releases) as string[];
-    const samples = events.map((row) => {
-      const data: unknown = JSON.parse(row["data"] as string);
-      return { ...(row as unknown as Event), data, stack: stackOf({ data } as Event) };
-    });
     const [newest] = samples;
     const button = (status: IssueStatus, words: string, look: string) =>
       html`<button name="status" value="${status}" class="${look}">${words}</button>`;
@@ -649,7 +635,19 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       <form method="post" class="fields">
         <label>Name <input name="name" required maxlength="60" /></label>
         ${button("add", "Add", "")}
-      </form>`;
+      </form>
+      <h2>Coding agents</h2>
+      <p>
+        An agent connects to <code>${base.origin}/mcp</code> with one of these bearer tokens.
+        Neither can sign in or change projects. Keep both secret.
+      </p>
+      <details>
+        <summary>Show the tokens</summary>
+        <p>Reads problems, acknowledges alerts and marks issues as fixed:</p>
+        <pre>${agentToken(token, "write")}</pre>
+        <p>Only reads:</p>
+        <pre>${agentToken(token, "read")}</pre>
+      </details>`;
     return page({ heading: "Projects", body, user, at: "/projects", status: problem ? 400 : 200 });
   }
 
@@ -815,14 +813,6 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       status: 404,
     });
   };
-}
-
-interface Run {
-  time: number;
-  level: "ok" | "fail";
-  message: string | null;
-  seconds: number | null;
-  count: number | null;
 }
 
 const took = (seconds: number | null) => {

@@ -154,7 +154,12 @@ export class Alerts {
     ) as unknown as Alert[];
     for (const { id, opened } of waiting) {
       const note = `Still broken after ${duration(Math.round((now - opened) / 60_000) * 60)}`;
-      store.run("UPDATE alerts SET remind = ? WHERE id = ?", remind, id);
+      // A snooze is over now, so somebody has to answer again.
+      store.run(
+        "UPDATE alerts SET acked = NULL, acked_by = NULL, remind = ? WHERE id = ?",
+        remind,
+        id,
+      );
       this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
     }
   }
@@ -352,10 +357,14 @@ export class Alerts {
     return (changes.length ? changes : issues()) as unknown as Change[];
   }
 
-  open(): (Alert & { jobs: Change[] })[] {
+  /** Open alerts, newest first. With no limit, all of them. */
+  open({ env, limit = -1 }: { env?: string; limit?: number } = {}): (Alert & { jobs: Change[] })[] {
     return (
       this.#store.rows(
-        "SELECT * FROM alerts WHERE closed IS NULL ORDER BY id DESC",
+        `SELECT * FROM alerts WHERE closed IS NULL AND (?1 IS NULL OR env = ?1)
+         ORDER BY id DESC LIMIT ?2`,
+        env ?? null,
+        limit,
       ) as unknown as Alert[]
     ).map((alert) => ({ ...alert, jobs: this.changes(alert.id, true) }));
   }
