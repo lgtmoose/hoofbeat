@@ -137,11 +137,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           NEWEST: ${{ needs.tag.outputs.newest }}
         run: |
-          options=(--verify-tag --generate-notes "--latest=$NEWEST")
-          if [[ $TAG == *-* ]]; then options+=(--prerelease); fi
+          options=("--latest=$NEWEST" --prerelease=false)
+          if [[ $TAG == *-* ]]; then options=(--latest=false --prerelease); fi
           # It is already there when somebody made the tag on GitHub's website, or runs this job again.
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" "${options[@]}"
-          gh release upload "$TAG" files/* --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" files/* --clobber
+            gh release edit "$TAG" "${options[@]}"
+          else
+            gh release create "$TAG" files/* --verify-tag --generate-notes "${options[@]}"
+          fi
 
   # No other job waits for this one. npm trusts this file by its name, so there is no token.
   npm:
