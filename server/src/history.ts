@@ -43,10 +43,9 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
       return html`<ul>
         ${sent.map((one) => html`<li>${fate(one)}<br /><small>${EVENTS[one.event]}</small></li>`)}
       </ul>`;
-    const quiet = html`<strong>${alert.env}</strong> is a quiet environment, so nobody was told.`;
-    return html`<p>
-      ${alerts.isQuiet(alert.env) ? quiet : "Nobody was told: no channel was set up at that time."}
-    </p>`;
+    // Why is not kept: no channel was set up, the environment was quiet, or its jobs are gone.
+    const quiet = html` <strong>${alert.env}</strong> is a quiet environment.`;
+    return html`<p>No message was sent.${alerts.isQuiet(alert.env) && quiet}</p>`;
   }
 
   function list(user: string, params: URLSearchParams): Page {
@@ -68,7 +67,7 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
           <small>${tags(alert)} ${ago(opened)}${lasted && `, over after ${lasted}`}</small>
         </div>
         ${!closed && reason && html`<p class="short">${reason}</p>`}
-        ${answered(alert) || html`<p class="muted">Nobody ${closed ? "answered" : "has answered yet"}.</p>`}
+        ${answered(alert) || (!closed && html`<p class="muted">Nobody has answered yet.</p>`)}
         ${lost[0] && html`<p>${fate(lost[0])}</p>`}
         ${
           deliveries.length

@@ -457,7 +457,24 @@ test("an alert whose job was deleted is not shown as sent", async (t) => {
   await ping("a", "fail");
   await act("/jobs/1", { action: "delete" });
   await alerts.deliver(time.now);
-  assert.doesNotMatch(await see("/alerts/1"), /one: sent/);
+  const alert = await see("/alerts/1");
+  assert.doesNotMatch(alert, /one: sent/);
+  assert.match(alert, /No message was sent\./);
+});
+
+test("with no jobs, home still names a channel that fails", async (t) => {
+  const refuse = async () => {
+    throw new Error("token revoked");
+  };
+  const { store, alerts, time, see, act } = await start(t, [{ name: "one", send: refuse }]);
+  const event = { time: time.now, kind: "error", env: "production", type: "E", message: "x" };
+  await store.write(() => store.addEvents(1, [event as never]));
+  await store.write(() => alerts.group(time.now));
+  await alerts.deliver(time.now);
+  await act("/errors/1", { status: "fixed" });
+  assert.match(await see("/"), /<strong>one<\/strong> refuses alerts[^]*Send the first ping/);
+  // Sam handled it, by marking the error.
+  assert.doesNotMatch(await see("/alerts"), /Nobody/);
 });
 
 test("past alerts are listed page by page", async (t) => {

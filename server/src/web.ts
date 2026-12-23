@@ -307,7 +307,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       .filter((alert) => fits(alert) && (alert.kind === "job" || !alert.acked));
     if (!all.length && !open.length) {
       const { key } = store.projects()[0]?.keys[0] ?? { key: "<key>" };
-      const body = html`<p>Send the first ping. This page shows it within 10 seconds.</p>
+      const body = html`${await ownProblems()}
+        <p>Send the first ping. This page shows it within 10 seconds.</p>
         <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
