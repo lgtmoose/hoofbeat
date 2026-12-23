@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call: # by release.yml
 
 permissions:
   contents: read
@@ -33,3 +34,19 @@ jobs:
       - uses: actions/checkout@v7
       - run: docker build -t hoofbeat .
       - run: scripts/smoke.sh hoofbeat
+
+  # The instance on AWS is an Arm one.
+  image-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t hoofbeat .
+      - run: scripts/smoke.sh hoofbeat
+
+  template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run cfn-lint==1.64.0 deploy/aws/hoofbeat.yaml
