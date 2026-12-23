@@ -49,12 +49,16 @@ const number = (value: unknown): number | undefined =>
 const plausible = (time: number, now: number) =>
   time > now - 7 * DAY && time < now + 3_600_000 ? Math.round(time) : now;
 
-/** Refuses JSON that would fill the memory once it is parsed. Each value follows one of `,[{`. */
-function checkSize(body: Buffer) {
+/** Each value in JSON follows one of `,[{`. */
+function countValues(json: Buffer): number {
   let values = 0;
-  if (body.length <= MAX_JSON)
-    for (const byte of body) if (byte === 44 || byte === 91 || byte === 123) values++;
-  if (body.length > MAX_JSON || values > MAX_VALUES)
+  for (const byte of json) if (byte === 44 || byte === 91 || byte === 123) values++;
+  return values;
+}
+
+/** Refuses JSON that would fill the memory once it is parsed. */
+function checkSize(body: Buffer) {
+  if (body.length > MAX_JSON || countValues(body) > MAX_VALUES)
     throw new BadInput("There is too much in one request.", 413);
 }
 
@@ -150,7 +154,7 @@ export function parsePing(job: string, input: Fields, metricList: string[] = [])
   const run = text(input["run"] ?? input["series"] ?? input["rid"] ?? input["check_in_id"]);
   // Sentry's "the latest check-in" is an ID of zeros.
   if (run && !/^[0-]+$/.test(run)) ping.run = run;
-  const message = text(input["message"] ?? input["msg"], MAX_MESSAGE);
+  const message = text(input["message"], MAX_MESSAGE) ?? text(input["msg"], MAX_MESSAGE);
   if (message) ping.message = message;
   else if (exit) ping.message = `Exit code ${exit}`;
 
@@ -287,7 +291,7 @@ const attributes = (input: unknown): Fields =>
 
 /** OpenTelemetry logs (OTLP/HTTP JSON). A record with an exception is an error. */
 export function parseOtlpLogs(input: Fields, now: number): Event[] {
-  let [count, size] = [0, 0];
+  let [count, size, values] = [0, 0, 0];
   return list(input["resourceLogs"])
     .map(fields)
     .flatMap((group) => {
@@ -297,8 +301,10 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
       );
       // Each event keeps its own copy of the resource, so a small request could fill the disk.
       count += records.length;
-      size += records.length * JSON.stringify(resource).length;
-      if (count > MAX_EVENTS || size > MAX_BODY) throw tooMany();
+      const json = Buffer.from(JSON.stringify(resource));
+      size += records.length * json.length;
+      values += records.length * countValues(json);
+      if (count > MAX_EVENTS || size > MAX_BODY || values > MAX_VALUES) throw tooMany();
       return records.map((record): Event => {
         const own = attributes(record["attributes"]);
         const type = text(own["exception.type"]);

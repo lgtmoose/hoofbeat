@@ -15,8 +15,8 @@ const PING_PATHS = [
   /^\/(?:p|ping)\/(?<key>\w+)\/(?<job>[^/]+)\/?$/,
   // Sentry
   /^\/api\/\d+\/cron\/(?<job>[^/]+)\/(?<key>\w+)\/?$/,
-  // Healthchecks
-  /^\/(?<key>[0-9a-f]{32})\/(?<job>[^/]+)(?:\/(?<state>start|fail|log|\d{1,3}))?\/?$/,
+  // Healthchecks, hosted by itself under /ping
+  /^(?:\/ping)?\/(?<key>[0-9a-f]{32})\/(?<job>[^/]+)(?:\/(?<state>start|fail|log|\d{1,3}))?\/?$/,
 ];
 
 async function read(request: IncomingMessage, limit: number): Promise<Buffer> {

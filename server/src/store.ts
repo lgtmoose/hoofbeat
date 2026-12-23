@@ -96,7 +96,7 @@ export interface Job {
 
 const MAX_JOBS = 1000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
-const MAX_ISSUES = 5000;
+const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
 const MAX_ENVS = 50;
 const BATCH = 5000;
@@ -207,6 +207,7 @@ const MIGRATIONS = [
      FROM deliveries;
    DROP TABLE deliveries;
    ALTER TABLE new_deliveries RENAME TO deliveries;
+   ALTER TABLE issues ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
    CREATE INDEX deliveries_open ON deliveries (channel, alert) WHERE done IS NULL;`,
 ];
 
@@ -402,13 +403,16 @@ export class Store {
       // Anyone can send with a public key, and each environment has alerts of its own.
       counts.issues ??= new Map(
         this.rows(
-          "SELECT env, count(*) AS n FROM issues WHERE project = ? GROUP BY env",
+          "SELECT env, sum(created > ?) AS n FROM issues WHERE project = ? GROUP BY env",
+          Date.now() - 86_400_000,
           project,
         ).map((row) => [String(row["env"]), Number(row["n"])]),
       );
       const total = [...counts.issues.values()].reduce((sum, n) => sum + n, 0);
       if (total >= MAX_ISSUES) {
-        [hash, title, place] = ["other", `More than ${MAX_ISSUES} different errors`, ""];
+        // A new one each day, so the next day's flood is told again.
+        const day = new Date().toISOString().slice(0, 10);
+        [hash, title, place] = [`other ${day}`, `More than ${MAX_ISSUES} new errors in a day`, ""];
         env = "production";
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
@@ -417,8 +421,8 @@ export class Store {
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -429,6 +433,7 @@ export class Store {
         time,
         time,
         JSON.stringify(release ? [release] : []),
+        Date.now(),
       );
       return Number(added.lastInsertRowid);
     }

@@ -94,6 +94,10 @@ test("one problem is one group, in every language", () => {
         },
       },
     ],
+    "another place in Promise.all": [
+      traced("E", "a", `E: a\n    at async Promise.all (index 0)\n${js(1)}`),
+      traced("E", "a", `E: a\n    at async Promise.all (index 7)\n${js(1)}`),
+    ],
     "a chosen fingerprint": [
       sentry("A", "a", [], ["payment-provider"]),
       sentry("B", "b", [], ["payment-provider"]),
@@ -145,6 +149,7 @@ test("a hostile stack doesn't hold up the server", () => {
   for (let index = 0; index < 20; index++) describe(traced("E", "x", slow));
   for (const data of [
     { exception: { values: [{ stacktrace: { frames: [{ filename, function: filename }] } }] } },
+    { exception: [{ stacktrace: { frames: [{ lineno: { toString: 1 }, filename: {} }] } }] },
     { exception: { values: [null] } },
     { exception: { values: [{ stacktrace: { frames: [null, 3] } }] } },
     null,
@@ -248,6 +253,9 @@ test("a flood of invented errors stops at one shared issue", async (t) => {
   const [row] = store.rows("SELECT count(*) AS n FROM issues");
   assert.equal(row?.["n"], 5001);
   assert.equal(store.issues("open")[0]?.project, 1);
+  // A day later there is room again.
+  store.run("UPDATE issues SET created = created - 86400001");
+  assert.deepEqual(await step(["a real one"]), ["New error: E: a real one"]);
 });
 
 test("a flood of invented environments ends in one shared environment", async (t) => {

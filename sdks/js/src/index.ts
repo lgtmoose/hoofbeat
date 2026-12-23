@@ -37,6 +37,8 @@ let settings: Options = {};
 let ready = false;
 let warned = false;
 const sending = new Set<Promise<void>>();
+/** Errors that were reported, so one that nothing catches after that is not reported again. */
+const reported = new WeakSet<object>();
 
 function warn(problem: unknown) {
   if (!warned) console.warn(`Hoofbeat: ${String(problem)} (shown once)`);
@@ -141,6 +143,7 @@ export async function capture(
   attributes: Record<string, string | number | boolean> = {},
 ): Promise<void> {
   if (!ready) init();
+  if (error instanceof Error) reported.add(error);
   const { type, message, stack } = describe(error);
   const pairs = (values: Record<string, unknown>) =>
     Object.entries(values)
@@ -171,7 +174,8 @@ export async function capture(
 function onUncaught(error: unknown): void {
   const onlyUs = node?.listenerCount("uncaughtException") === 1;
   if (onlyUs) console.error(error);
-  void capture(error, { "hoofbeat.uncaught": true })
+  const known = error instanceof Error && reported.has(error);
+  void (known ? Promise.resolve() : capture(error, { "hoofbeat.uncaught": true }))
     .then(flush)
     .then(() => {
       if (onlyUs) node?.exit(1);

@@ -225,6 +225,7 @@ test("bad input is refused and changes nothing", async (t) => {
       ),
     ],
     [413, await post("/v1/logs", otlp(10_001, "a"), auth)],
+    [413, await post("/v1/logs", otlp(9000, ",".repeat(100)), auth)],
     [413, await post("/v1/logs", otlp(3000, "a".repeat(10_000)), auth)],
     [
       413,
@@ -467,4 +468,14 @@ test("nothing that was accepted is lost or doubled when the server is killed", a
     [],
   );
   console.log(`${accepted.length} accepted, ${stored.length} stored`);
+});
+
+test("a failure counts in the form of a self-hosted Healthchecks, and Cronitor's msg is kept", async (t) => {
+  const { store, key, origin } = await start(t);
+  await fetch(`${origin}/ping/${key}/a`);
+  await fetch(`${origin}/ping/${key}/a/fail`);
+  await fetch(`${origin}/ping/${key}/b?state=fail&msg=Disk+full`);
+  const reasons = store.jobs().map(({ state }) => state.reason);
+  assert.match(String(reasons[0]), /^The run reported a failure\./);
+  assert.equal(reasons[1], "The run reported a failure: Disk full.");
 });

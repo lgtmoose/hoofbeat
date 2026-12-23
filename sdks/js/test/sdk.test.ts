@@ -79,8 +79,8 @@ test("odd values never throw", async () => {
 });
 
 test("an error that nothing catches is sent before the process exits", async () => {
-  const code = `import { init } from ${JSON.stringify(import.meta.resolve("../src/index.ts"))};
-    init(); Promise.reject(new RangeError("lost"));`;
+  const code = `import { beat, init } from ${JSON.stringify(import.meta.resolve("../src/index.ts"))};
+    init(); await beat("job", () => Promise.reject(new RangeError("lost")));`;
   const { status, stderr } = await new Promise<{ status: unknown; stderr: string }>((resolve) =>
     execFile(
       process.execPath,
@@ -91,7 +91,9 @@ test("an error that nothing catches is sent before the process exits", async () 
   );
   assert.equal(status, 1);
   assert.match(stderr, /RangeError: lost/);
-  assert.match(JSON.stringify(requests), /RangeError/);
+  const reports = requests.filter(({ url }) => url === "/v1/logs");
+  assert.equal(reports.length, 1, "once, though beat() has reported it too");
+  assert.match(JSON.stringify(reports), /RangeError/);
 });
 
 test("an error with an odd message is passed on unchanged", async () => {

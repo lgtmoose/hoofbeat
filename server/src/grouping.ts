@@ -46,6 +46,8 @@ function parse(stack: string): Frame[] {
     const found = LINES.map((format) => format.exec(line)?.groups).find(Boolean);
     if (!found) return [];
     const { file = "", line: number } = found;
+    // at async Promise.all (index 3)
+    if (/^index \d+$/.test(file)) return [];
     // Go names the function on the line before: shop.(*Cart).Total(0xc000012345)
     const before = () =>
       (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)\)/, "$1");
@@ -58,7 +60,8 @@ function parse(stack: string): Frame[] {
 }
 
 /** Some of the patterns here take far longer on a long name. */
-const short = (value?: string | null) => String(value ?? "").slice(0, 500);
+const short = (value: unknown) =>
+  typeof value === "string" || typeof value === "number" ? String(value).slice(0, 500) : "";
 
 /** Where an error happened, innermost first. */
 function framesOf(event: Event): Frame[] {
@@ -76,7 +79,12 @@ function framesOf(event: Event): Frame[] {
       const file = short(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"]);
       const name = short(input?.["function"]);
       const own = input?.["in_app"] ?? !(LIBRARY.test(file) || LIBRARY_FUNCTION.test(name));
-      return { function: name, file, line: input?.["lineno"], own: own === true };
+      return {
+        function: name,
+        file,
+        line: short(input?.["lineno"]) || undefined,
+        own: own === true,
+      };
     });
 }
 

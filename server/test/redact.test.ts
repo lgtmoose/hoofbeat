@@ -65,6 +65,8 @@ test("ordinary text is left alone", () => {
     "PWD=/home/app OLDPWD=/tmp",
     "bypass: enabled",
     "SecretManager: not found",
+    "#0 App\\AccessToken::create() at Cookie::get()",
+    `Expected "pin" to be set`,
     "TypeError: token.split is not a function",
     "at Token.parse (/app/token.js:1:2)",
     "tests pass: 12",
@@ -236,6 +238,20 @@ test("a secret is removed in every common way of printing it", () => {
     `sessionid=${secret}`,
     `session_id: '${secret}'`,
   ];
+  lines.push(
+    `{"password"=>"x", "password_confirmation"=>"${secret}"}`,
+    `password1=${secret}&password2=${secret}`,
+    `DB_PASSWORD_PROD: ${secret}`,
+    `{"auth":"${secret}","jwt": "${secret}"}`,
+    `CREATE USER app WITH PASSWORD '${secret}'`,
+    `ALTER USER app IDENTIFIED BY '${secret}'`,
+    `[{"name": "DB_PASSWORD", "value": "${secret}"}]`,
+    `[{ name: 'DB_PASSWORD', value: '${secret}' }]`,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(clean({ env: [{ name: "DB_PASSWORD", value: secret }] })),
+    /Hunter2Secret/,
+  );
   for (const line of lines) assert.doesNotMatch(text(line), /Hunter2Secret/);
   const names = [
     "password",

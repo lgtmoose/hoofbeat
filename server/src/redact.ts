@@ -14,10 +14,14 @@ const PASS = /(?:^|[_.-])pass$|[a-z0-9]Pass$|^PASS$/;
 const isSecret = (name: string) =>
   SECRET_NAME.test(plain(name)) || PASS.test(name) || /[_-]PASS$/.test(name);
 
-const NAME = String.raw`(?:passw(?:or)?d(?:hash)?|passphrase|passcode|(?:api|access|secret|private|encryption|signing)[_-]?key(?:[_-]?base)?|secret|credentials?|token|sess(?:ion)?[_-]?id|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
-/** Everything that stands between a name and its value: "a": 1, a=1, [a] => 1 */
-const IS = String.raw`(?:\\?["'])?\]?[ \t]{0,20}(?:=>|[=:])[ \t]{0,20}`;
+const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
+/** Names that are also common words, so they count only in quotes. */
+const WORD = String.raw`(?<=["'])(?:auth|session|jwt|otp|pin|cvv|cvc|ssn|sid|bearer|tokens|connect\.sid)(?=\\?["'])`;
+/** Everything that stands between a name and its value: "a": 1, a=1, [a] => 1. Not a::b, which is code. */
+const IS = String.raw`(?:\\?["'])?\]?[ \t]{0,20}(?:=>|=|:(?!:))[ \t]{0,20}`;
 const VALUE = String.raw`(?!\[[\w ]{1,30} removed)[^\s"'&;]{4,}`;
+/** Up to the closing quote, which the pattern's second group has opened. In JSON inside a string, that is \". */
+const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){4,}`;
 
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
@@ -39,16 +43,26 @@ const PATTERNS: [string, RegExp][] = [
   ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?=@)/g],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
-  // "token": "...", up to the closing quote. In JSON inside a string, that is \".
+  // "token": "..."
   [
     "secret",
     new RegExp(
-      String.raw`((?:${NAME}|pwd|cookie|authorization)${IS}\[?\s?b?(\\?["']))(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){4,}`,
+      `((?:${NAME}|${WORD}|pwd|cookie|authorization)${IS}\\[?\\s?b?(\\\\?["']))${QUOTED}`,
       "gi",
     ),
   ],
+  // {"name": "DB_PASSWORD", "value": "..."}
+  [
+    "secret",
+    new RegExp(
+      `((?:name|key)${IS}\\\\?["'][\\w.-]{0,100}${NAME}\\\\?["'],\\s?\\\\?["']?value${IS}(\\\\?["']))${QUOTED}`,
+      "gi",
+    ),
+  ],
+  // SQL: PASSWORD '...', IDENTIFIED BY '...'
+  ["secret", new RegExp(`(\\b(?:password|identified by)[ \\t]{1,20}(["']))${QUOTED}`, "gi")],
   // The rest of a header's line
-  ["header", /(\b(?:cookie|authorization)\s?[=:](?!\s?\\?["'])\s?)[^\r\n]{4,}/gi],
+  ["header", /(\b(?:cookie|authorization)\s?(?:=|:(?!:))(?!\s?\\?["'])\s?)[^\r\n]{4,}/gi],
   // PASSWORD=... on its own line, as env prints it: whatever it holds
   ["secret", new RegExp(`(^[ \\t]{0,20}(?:export )?[\\w.-]{0,100}${NAME}=)(?!["'])\\S+`, "gim")],
   // DB_PWD=..., but not the PWD=/folder of a shell
@@ -141,9 +155,12 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
         return clean(item, isName(before) ? before : name, depth + 1);
       }) as T;
     }
+    // So do settings of containers, as {name, value}.
+    const { name: given, key: other } = value as Record<string, unknown>;
+    const label = given ?? other;
     const entries = Object.entries(value).map(([key, item]) => [
       text(key),
-      clean(item, key, depth + 1),
+      clean(item, key === "value" && typeof label === "string" ? label : key, depth + 1),
     ]);
     return Object.fromEntries(entries) as T;
   }
