@@ -57,6 +57,14 @@ jobs:
         with:
           go-version: "1.27"
           cache: false
+      - name: Pack the npm package
+        working-directory: sdks/js
+        run: |
+          pnpm install --frozen-lockfile
+          npm version "${TAG#v}" --no-git-tag-version
+          pnpm build
+          mkdir ../../npm
+          npm pack --pack-destination ../../npm
       - name: Build the command-line tool
         working-directory: cli
         run: |
@@ -70,17 +78,9 @@ jobs:
                 -o "../files/hoofbeat-$os-$arch$suffix" ./hoofbeat
             done
           done
-          cp ../deploy/aws/hoofbeat.yaml ../deploy/compose.yaml ../files/
+          cp ../npm/*.tgz ../deploy/aws/hoofbeat.yaml ../deploy/compose.yaml ../files/
           cd ../files
           sha256sum -- * >checksums.txt
-      - name: Pack the npm package
-        working-directory: sdks/js
-        run: |
-          pnpm install --frozen-lockfile
-          npm version "${TAG#v}" --no-git-tag-version
-          pnpm build
-          mkdir ../../npm
-          npm pack --pack-destination ../../npm
       - uses: actions/upload-artifact@v7
         with:
           name: files
@@ -137,9 +137,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           NEWEST: ${{ needs.tag.outputs.newest }}
         run: |
-          options=(--verify-tag --generate-notes "--latest=$NEWEST")
-          if [[ $TAG == *-* ]]; then options+=(--prerelease); fi
-          gh release create "$TAG" files/* "${options[@]}"
+          options=("--latest=$NEWEST" --prerelease=false)
+          if [[ $TAG == *-* ]]; then options=(--latest=false --prerelease); fi
+          # It is already there when somebody made the tag on GitHub's website, or runs this job again.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" files/* --clobber
+            gh release edit "$TAG" --draft=false "${options[@]}"
+          else
+            gh release create "$TAG" files/* --verify-tag --generate-notes "${options[@]}"
+          fi
 
   # No other job waits for this one. npm trusts this file by its name, so there is no token.
   npm:
