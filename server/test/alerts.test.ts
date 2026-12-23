@@ -397,3 +397,43 @@ test("half a setup stops the start and names what is missing", () => {
     ["webhook"],
   );
 });
+
+test("what is still broken comes first, however much of it there is", async (t) => {
+  const { sent, channel } = recorder();
+  const { store, alerts, step, now } = await setup(t, [channel]);
+  const count = 1100;
+  // Letters, because errors that differ only in a number are one issue.
+  const name = (n: number) =>
+    String.fromCharCode(97 + (n % 26), 97 + ((n / 26) % 26), 97 + n / 676);
+  await store.write(() =>
+    store.addEvents(
+      1,
+      Array.from({ length: count }, (_, n) => ({
+        time: now(),
+        kind: "error" as const,
+        env: "production",
+        type: `Error${name(n)}`,
+        message: "x",
+      })),
+    ),
+  );
+  await step({});
+  await store.write(() => {
+    for (let id = 1; id < count; id++) store.resolve(id, "fixed", "Sam", now());
+    alerts.acknowledge(1, "Sam", undefined, now());
+  });
+  await step({});
+  assert.equal(alerts.changes(1, true)[0]?.issue, count);
+  assert.deepEqual(sent.at(-1)?.[2], [store.issue(count)?.title]);
+  assert.match(String(sent.at(-1)?.[0]), /1 of 1000 or more errors still open/);
+
+  await step({ a: "fail", b: "fail" });
+  await step({ a: "ok" });
+  assert.deepEqual(
+    alerts
+      .open()
+      .find(({ kind }) => kind === "job")
+      ?.jobs.map(({ job }) => job),
+    ["b", "a"],
+  );
+});
