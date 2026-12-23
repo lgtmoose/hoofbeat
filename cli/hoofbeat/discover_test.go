@@ -405,6 +405,11 @@ func TestLinesThatAreLeftAloneKeepTheirNames(t *testing.T) {
 		"x; hoofbeat ping backup; y",
 		"x && hoofbeat ping --env qa backup fail",
 		"x && curl https://h.example/p/0123456789abcdef/backup?state=ok",
+		"x && curl https://h.example/p/0123456789abcdef/backup>/dev/null",
+		"x; curl https://h.example/p/0123456789abcdef/backup;echo ok",
+		"x && curl $URL/p/$KEY/backup",
+		"x; hoofbeat ping backup>/dev/null",
+		"x; hoofbeat ping a; y; hoofbeat ping backup",
 		"x && curl 'https://hoofbeat.example/ping/0123456789abcdef/backup'",
 	} {
 		// The other job comes first, to see that the order doesn't matter.
@@ -412,4 +417,10 @@ func TestLinesThatAreLeftAloneKeepTheirNames(t *testing.T) {
 		equal(t, line, jobs[0].name, "backup-2")
 		contains(t, line+": "+jobs[1].left, "is left alone")
 	}
+}
+
+func TestAFolderCalledPIsNoPing(t *testing.T) {
+	jobs, _ := parseCrontab("0 1 * * * /srv/p/app/run.sh", false, namer{})
+	equal(t, "left", jobs[0].left, "")
+	equal(t, "name", jobs[0].name, "run")
 }
