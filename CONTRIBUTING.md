@@ -16,6 +16,8 @@ Push a tag from `main`:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
+Or [publish a release](https://github.com/lgtmoose/hoofbeat/releases/new) on GitHub with a new tag, from `main`. The files follow within about 15 minutes.
+
 When the release is out, push the same version for `go install`, which looks for a tag of its own. Not earlier: Go keeps what it once saw under a version, even if the tag moves.
 
 ```bash

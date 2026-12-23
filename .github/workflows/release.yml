@@ -139,7 +139,9 @@ jobs:
         run: |
           options=(--verify-tag --generate-notes "--latest=$NEWEST")
           if [[ $TAG == *-* ]]; then options+=(--prerelease); fi
-          gh release create "$TAG" files/* "${options[@]}"
+          # It is already there when somebody made the tag on GitHub's website, or runs this job again.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" "${options[@]}"
+          gh release upload "$TAG" files/* --clobber
 
   # No other job waits for this one. npm trusts this file by its name, so there is no token.
   npm:
