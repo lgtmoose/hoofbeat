@@ -506,7 +506,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       if (!fresh) return;
       const { config, state } = fresh;
       if (action === "pause") store.update(fresh, config, pause(state, user, now), now);
-      if (action === "resume") store.update(fresh, config, resume(config, state, now), now);
+      if (action === "resume") {
+        const resumed = resume(config, state, now);
+        store.update(fresh, config, fresh.site ? { ...resumed, due: now } : resumed, now);
+      }
       if (action === "publish")
         store.publish(fresh, form.get("public")?.trim().slice(0, 100) || null);
       if (action === "settings") {

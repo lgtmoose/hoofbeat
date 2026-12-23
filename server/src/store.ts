@@ -12,7 +12,6 @@ import { MAX_MESSAGE } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
-  dueAfterPing,
   OUTAGE_MS,
   isBroken,
   matchRun,
@@ -854,11 +853,11 @@ export class Store {
     for (const job of this.jobs()) {
       try {
         let { state } = job;
-        const next = isBack ? dueAfterPing(job.config, now) : null;
-        if (next && state.due && state.due > next) state = { ...state, due: job.site ? now : next };
+        const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
-        if (outage && !job.site) state = onOutage(job.config, state, alive, now);
-        if (!job.site) state = onTick(job.config, state, now);
+        if (job.site) state = isFar ? { ...state, due: now } : state;
+        else
+          state = onTick(job.config, outage ? onOutage(job.config, state, alive, now) : state, now);
         if (state !== job.state) this.#save(job, job.config, state, now);
       } catch (error) {
         // One broken job must not stop the checks of the others.
