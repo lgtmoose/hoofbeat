@@ -408,6 +408,8 @@ func TestLinesThatAreLeftAloneKeepTheirNames(t *testing.T) {
 		"x && curl https://h.example/p/0123456789abcdef/backup>/dev/null",
 		"x; curl https://h.example/p/0123456789abcdef/backup;echo ok",
 		"x && curl $URL/p/$KEY/backup",
+		"x && curl -fsS localhost:4417/p/0123456789abcdef/backup",
+		"x; hoofbeat ping --message 'done (nightly)' backup",
 		"x; hoofbeat ping backup>/dev/null",
 		"x; hoofbeat ping a; y; hoofbeat ping backup",
 		"x && curl 'https://hoofbeat.example/ping/0123456789abcdef/backup'",

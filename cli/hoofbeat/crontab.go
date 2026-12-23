@@ -38,9 +38,10 @@ var (
 
 	// Lines that this program can read. Any other line that seems to use Hoofbeat is left alone.
 	wrapped = regexp.MustCompile(`^(?:\w+=\S*\s+)*(?:'(?:[^']*/)?hoofbeat[\w.-]*'|(?:[^\s'"]*/)?hoofbeat[\w.-]*)\s+exec\s+(.*?)\s--\s`)
-	seems   = regexp.MustCompile(`hoofbeat.*\b(?:exec|ping)\b|(?:://|\$)\S*/p/[^/\s]+/`)
+	// An address ends in /p/<key>/NAME. A word that starts with a / is a path.
+	seems = regexp.MustCompile(`hoofbeat.*\b(?:exec|ping)\b|(?:^|[\s'"])[^\s'"/.~<>]\S*?/p/[^/\s]+/`)
 	// The job in such a line: exec … NAME --, ping NAME, or /p/<key>/NAME.
-	usedName = regexp.MustCompile(`hoofbeat.*?\bexec\s+(.*?)\s--|hoofbeat.*?\bping\s+([^;&|<>()]*)|(?:://|\$)\S*?/(?:p|ping)/[^/\s]+/([^/\s"'?;&|<>()]+)`)
+	usedName = regexp.MustCompile(`hoofbeat.*?\bexec\s+(.*?)\s--|hoofbeat.*?\bping\s+((?:'[^']*'|"[^"]*"|[^;&|<>()])*)|(?:^|[\s'"])[^\s'"/.~<>]\S*?/(?:p|ping)/[^/\s]+/([^/\s"'?;&|<>()]+)`)
 	option   = regexp.MustCompile(`(?:^|\s)--?(?:no-output|\w+(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+))`)
 
 	cronWords = map[string]string{
