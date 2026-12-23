@@ -70,13 +70,17 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
         ${!closed && reason && html`<p class="short">${reason}</p>`}
         ${answered(alert) || html`<p class="muted">Nobody ${closed ? "answered" : "has answered yet"}.</p>`}
         ${lost[0] && html`<p>${fate(lost[0])}</p>`}
-        <details>
-          <summary>
-            Messages: ${deliveries.length - lost.length}
-            sent${lost.length > 0 && `, ${lost.length} not sent`}
-          </summary>
-          ${messages(alert)}
-        </details>
+        ${
+          deliveries.length
+            ? html`<details>
+                <summary>
+                  Messages: ${deliveries.length - lost.length}
+                  sent${lost.length > 0 && `, ${lost.length} not sent`}
+                </summary>
+                ${messages(alert)}
+              </details>`
+            : messages(alert)
+        }
       </li>`;
     };
     const body = html`${

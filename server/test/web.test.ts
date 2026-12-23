@@ -448,6 +448,7 @@ test("the pages say what became of each message, and home names a channel that f
   assert.match(past, /Nothing is open[^]*over after[^]*<strong>Sam<\/strong>\s+is on it/);
 
   await ping("b", "fail", "laptop");
+  assert.match(await see("/alerts"), /<strong>laptop<\/strong> is a quiet environment/);
   assert.match(await see("/alerts/2"), /<strong>laptop<\/strong> is a quiet environment/);
 });
 
