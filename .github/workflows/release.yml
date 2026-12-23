@@ -4,13 +4,14 @@ name: Release
 
 on:
   push:
-    tags: ["v[0-9]*"]
+    tags: ["v[0-9]*"] # Not cli/v1.2.3, which is only for `go install`.
 
 permissions: {}
 
+# One at a time, and none that waits is dropped.
 concurrency:
   group: release
-  cancel-in-progress: false
+  queue: max
 
 env:
   TAG: ${{ github.ref_name }}
@@ -139,18 +140,6 @@ jobs:
           options=(--verify-tag --generate-notes "--latest=$NEWEST")
           if [[ $TAG == *-* ]]; then options+=(--prerelease); fi
           gh release create "$TAG" files/* "${options[@]}"
-
-  # `go install …/cli/hoofbeat@latest` looks for tags that start with the folder.
-  cli-tag:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/cli/$TAG" -f "sha=$GITHUB_SHA"
 
   # No other job waits for this one. npm trusts this file by its name, so there is no token.
   npm:

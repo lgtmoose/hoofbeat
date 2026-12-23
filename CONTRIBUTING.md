@@ -10,9 +10,14 @@
 
 ## Release a version
 
-Push a tag such as `v0.1.0` from `main`. A tag such as `v0.2.0-beta.1` is a test version. Only the highest version that isn't one becomes `latest`, so a fix to an older version doesn't. Any other form of tag is refused. [`release.yml`](.github/workflows/release.yml) runs the checks and publishes the image, the command-line tool and the templates in `deploy/`. The tag sets the version everywhere, so no file needs to change. Nothing is published before all of it is built. If a job fails after that, run only the failed jobs again, before the next release.
+Push two tags from `main`:
+
+```bash
+git tag v0.1.0 && git tag cli/v0.1.0 && git push origin v0.1.0 cli/v0.1.0
+```
+
+The first one starts the release. The second one is only there because `go install` looks for it. A tag such as `v0.2.0-beta.1` is a test version. Only the highest version that isn't one becomes `latest`, so a fix to an older version doesn't. Any other form of tag is refused. [`release.yml`](.github/workflows/release.yml) runs the checks and publishes the image, the command-line tool and the templates in `deploy/`. The tag sets the version everywhere, so no file needs to change. Nothing is published before all of it is built. If a job fails after that, run only the failed jobs again, before the next release.
 
 - **The first time,** make the `hoofbeat` package on GitHub public, or nobody can download the image.
 - **npm** is off until the repository variable `PUBLISH_NPM` is `true`. First, the package must exist: publish a test version by hand, such as `0.0.1-beta.1`. Then, in its settings on npmjs.com, add this repository and `release.yml` as a [trusted publisher](https://docs.npmjs.com/trusted-publishers), and under **Allowed actions** also allow `npm publish`. Without that npm only takes `npm stage publish`, and the job fails. The trust ends if nothing is published within 2 days, so set it up just before a release.
-- **The command-line tool** gets a tag of its own, such as `cli/v0.1.0`, because `go install` looks for that. The release makes it.
 - **Changes to the tables** need a new step in `MIGRATIONS`. Never edit one that was released. People can't go back past it without their backup, so say so in the release notes.
