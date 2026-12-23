@@ -75,10 +75,11 @@ class Failed extends Error {}
 
 export type Lookup = (host: string) => Promise<string[]>;
 
-// Not dns.lookup(): it has four places for the whole process, and alerts need them too.
-const dns = new Resolver({ timeout: 2000, tries: 2 });
+/** Not dns.lookup(): it has four places for the whole process, and alerts need them too.
+ * A new resolver each time, because one keeps the name servers it started with. */
+const dns = () => new Resolver({ timeout: 2000, tries: 2 });
 /** `from` is another resolver in tests. */
-export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "resolve6"> = dns) {
+export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "resolve6"> = dns()) {
   const found: string[] = [];
   const add = async (answer: Promise<string[]>) => void found.push(...(await answer));
   const four = add(from.resolve4(host));

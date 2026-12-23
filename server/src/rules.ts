@@ -71,7 +71,7 @@ export function nextDue(config: JobConfig, from: number): number | null {
 }
 
 /** A run that starts just before its slot (clock skew) counts for that slot, not the one before. */
-export function dueAfterPing(config: JobConfig, now: number): number | null {
+function dueAfterPing(config: JobConfig, now: number): number | null {
   const due = nextDue(config, now);
   if (due === null || intervalSeconds(config.schedule ?? "")) return due;
   const following = nextDue(config, due);
