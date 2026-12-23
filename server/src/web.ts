@@ -4,6 +4,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
+import { aboutCheck, checksPage, SHORTEST } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
@@ -68,7 +69,7 @@ const HEADERS = {
   "x-content-type-options": "nosniff",
 };
 
-const redirect = (to: string, headers = {}): Page => ({
+export const redirect = (to: string, headers = {}): Page => ({
   status: 303,
   headers: { ...HEADERS, location: to, ...headers },
   body: "",
@@ -88,8 +89,9 @@ export function page({ heading, body, refresh, user, at, status = 200 }: Layout)
   const link = (to: string, name: string) =>
     html`<a href="${to}" ${at === to && html`aria-current="page"`}>${name}</a>`;
   const menu = html`<nav>
-    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/alerts", "Alerts")}
-    ${link("/events", "Events")} ${link("/projects", "Projects")} ${link("/status", "Status page")}
+    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
+    ${link("/alerts", "Alerts")} ${link("/events", "Events")} ${link("/projects", "Projects")}
+    ${link("/status", "Status page")}
     <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
   </nav>`;
   const text = html`<!doctype html>
@@ -118,7 +120,7 @@ export function page({ heading, body, refresh, user, at, status = 200 }: Layout)
   };
 }
 
-const LOOK: Record<Status, string> = {
+export const LOOK: Record<Status, string> = {
   ok: "good",
   late: "bad",
   failing: "bad",
@@ -416,7 +418,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <p>${state.reason}</p>
         ${open && html`<p><a href="/alerts/${Number(open["id"])}">See the alert, and who is on it</a></p>`}
       </section>
-      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      ${aboutCheck(job)} ${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <p class="muted">
         ${state.due ? html`Next run ${ago(state.due, config.timezone)}. ` : "No schedule. "}
         ${state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
@@ -455,7 +457,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       }
       <h2>Settings</h2>
       <p class="muted">
-        A schedule sent with a ping, such as by beat(), replaces what you set here.
+        ${
+          job.site
+            ? "The two times in seconds below don't matter for a website check."
+            : "A schedule sent with a ping, such as by beat(), replaces what you set here."
+        }
       </p>
       <form method="post" class="fields">
         ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes"`)}
@@ -476,7 +482,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${state.status === "paused" ? button("resume", "Resume") : button("pause", "Pause")}
         <details>
           <summary>Delete this job</summary>
-          <p>It comes back if it sends another ping.</p>
+          ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
           ${button("delete", "Delete", "danger")}
         </details>
       </form>`;
@@ -491,7 +497,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       await store.write(() => store.remove(job, now));
       return redirect("/");
     }
-    const { config: wanted, warning } = parseConfig(Object.fromEntries(form));
+    const shortest = job.site ? SHORTEST : undefined;
+    const { config: wanted, warning } = parseConfig(Object.fromEntries(form), shortest);
     if (action === "settings" && warning) return jobPage(job, user, warning);
     await store.write(() => {
       // Read again: a ping may have changed it since the page was opened.
@@ -499,12 +506,15 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       if (!fresh) return;
       const { config, state } = fresh;
       if (action === "pause") store.update(fresh, config, pause(state, user, now), now);
-      if (action === "resume") store.update(fresh, config, resume(config, state, now), now);
+      if (action === "resume") {
+        const resumed = resume(config, state, now);
+        store.update(fresh, config, fresh.site ? { ...resumed, due: now } : resumed, now);
+      }
       if (action === "publish")
         store.publish(fresh, form.get("public")?.trim().slice(0, 100) || null);
       if (action === "settings") {
         const next: JobConfig = { ...config, ...wanted };
-        if (!form.get("schedule")?.trim()) delete next.schedule;
+        if (!form.get("schedule")?.trim() && !job.site) delete next.schedule;
         store.update(fresh, next, state, now);
       }
     });
@@ -843,12 +853,20 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!post && request.method !== "GET" && request.method !== "HEAD") return undefined;
     if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
     if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
-    const [, kind, id] = /^\/(jobs|alerts|errors|events)\/(\d{1,15})$/.exec(pathname) ?? [];
+    const [, kind, id] = /^\/(jobs|alerts|errors|events|checks)\/(\d{1,15})$/.exec(pathname) ?? [];
     if (
       !kind &&
-      !["/", "/login", "/logout", "/errors", "/alerts", "/events", "/projects", "/status"].includes(
-        pathname,
-      )
+      ![
+        "/",
+        "/login",
+        "/logout",
+        "/errors",
+        "/checks",
+        "/alerts",
+        "/events",
+        "/projects",
+        "/status",
+      ].includes(pathname)
     )
       return undefined;
 
@@ -886,6 +904,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/") return home(user, searchParams);
     if (pathname === "/projects") return post ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors") return errors(user, searchParams);
+    if (kind === "checks" || pathname === "/checks") {
+      const found = await checksPage(store, user, Number(id), post ? form : undefined, clock());
+      if (found) return found;
+    }
     if (pathname === "/alerts") return history.list(user, searchParams);
     if (pathname === "/events") return events.list(user, searchParams);
     const event = kind === "events" && (await events.one(user, Number(id)));
