@@ -100,7 +100,7 @@ Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses 
 
 ## Secrets and personal data
 
-Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private keys, card numbers and common API keys, shortens IP addresses, and turns each email address into a code. The code is the same every time, so affected people can still be counted. This covers secrets that programs print in normal ways, not ones disguised to get through. Names of jobs, services, environments and releases are kept as sent.
+Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private keys, card numbers and common API keys, shortens IP addresses, and turns each email address into a code. The code is the same every time, so affected people can still be counted. It finds secrets by their usual names and forms. It can miss one that has neither, such as a password on a line of its own, so don't print those. Names of jobs, services, environments and releases are kept as sent.
 
 `HOOFBEAT_REMOVE_FIELDS` removes more fields by name, and `HOOFBEAT_KEEP_FIELDS` keeps fields that were removed by mistake. Both are lists with commas.
 

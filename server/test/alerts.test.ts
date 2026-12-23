@@ -322,6 +322,21 @@ test("a full disk doesn't repeat a message or hold up the next one", async (t) =
   assert.ok(alerts.list(2).every(({ deliveries }) => deliveries[0]?.["done"]));
 });
 
+test("the number of a deleted alert or message is never used again", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, store, alerts } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  await store.write(() => store.addProject("next"));
+  await store.removeProject(1);
+  await store.write(() => {
+    store.ping(2, { job: "b", env: "production", state: "fail" }, Date.now());
+    alerts.group(Date.now());
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(alerts.open()[0]?.id, 2);
+  assert.equal(store.rows("SELECT id FROM deliveries")[0]?.["id"], 2);
+});
+
 test("a channel that was removed doesn't make Hoofbeat unwell", async (t) => {
   t.mock.method(console, "error", () => undefined);
   const { channel } = recorder();

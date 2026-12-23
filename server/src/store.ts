@@ -188,6 +188,26 @@ const MIGRATIONS = [
    INSERT INTO new_projects SELECT id, name FROM projects;
    DROP TABLE projects;
    ALTER TABLE new_projects RENAME TO projects;`,
+  // AUTOINCREMENT: a receiver drops a message whose ID it has seen, and a link names its alert.
+  `CREATE TABLE new_alerts (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     opened INTEGER NOT NULL, closed INTEGER, env TEXT NOT NULL DEFAULT 'production',
+     acked INTEGER, acked_by TEXT, remind INTEGER, kind TEXT NOT NULL DEFAULT 'job');
+   INSERT INTO new_alerts
+     SELECT id, project, opened, closed, env, acked, acked_by, remind, kind FROM alerts;
+   DROP TABLE alerts;
+   ALTER TABLE new_alerts RENAME TO alerts;
+   CREATE TABLE new_deliveries (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, alert INTEGER NOT NULL REFERENCES alerts,
+     channel TEXT NOT NULL, event TEXT NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
+     created INTEGER NOT NULL, next INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+     done INTEGER, error TEXT, note TEXT);
+   INSERT INTO new_deliveries
+     SELECT id, alert, channel, event, first, last, created, next, attempts, done, error, note
+     FROM deliveries;
+   DROP TABLE deliveries;
+   ALTER TABLE new_deliveries RENAME TO deliveries;
+   CREATE INDEX deliveries_open ON deliveries (channel, alert) WHERE done IS NULL;`,
 ];
 
 function migrate(db: DatabaseSync) {

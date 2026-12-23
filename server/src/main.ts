@@ -8,7 +8,12 @@ import { Store } from "./store.ts";
 
 /** An empty setting is one that isn't set: compose files pass those on. */
 const setting = (name: string) => process.env[name]?.trim() || undefined;
-const port = Number(setting("PORT") ?? 4417);
+const atLeast = (least: number, name: string, usual: number) => {
+  const value = Number(setting(name) ?? usual);
+  if (!(value >= least)) throw new Error(`${name} must be a number, ${least} or more.`);
+  return value;
+};
+const port = atLeast(0, "PORT", 4417);
 const url = new URL(setting("HOOFBEAT_URL") ?? `http://localhost:${port}`);
 const names = (name: string) => setting(name)?.split(",") ?? [];
 const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default"), {
@@ -16,8 +21,7 @@ const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default
   keep: names("HOOFBEAT_KEEP_FIELDS"),
 });
 
-const keepDays = Number(setting("HOOFBEAT_KEEP_DAYS") ?? 90);
-if (!(keepDays >= 1)) throw new Error("HOOFBEAT_KEEP_DAYS must be a number of days, 1 or more.");
+const keepDays = atLeast(1, "HOOFBEAT_KEEP_DAYS", 90);
 
 const token = await store.write(() => {
   const saved = setting("HOOFBEAT_TOKEN") ?? store.meta("token");
@@ -34,7 +38,7 @@ const alerts = new Alerts(store, channelsFrom(process.env), {
   quiet: (process.env["HOOFBEAT_QUIET_ENVS"] ?? "development,test")
     .split(",")
     .map((env) => env.trim()),
-  remindMs: Number(setting("HOOFBEAT_REMIND_HOURS") ?? 4) * 3_600_000,
+  remindMs: atLeast(0, "HOOFBEAT_REMIND_HOURS", 4) * 3_600_000,
 });
 const report = (error: unknown) => console.error("The job check failed:", error);
 // Before the first ping: it notices that Hoofbeat was down, and which runs that makes unsure.

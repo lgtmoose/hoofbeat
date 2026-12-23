@@ -83,6 +83,17 @@ test("one problem is one group, in every language", () => {
         { filename: "/lib/y.js", function: "two", lineno: 1, in_app: false },
       ]),
     ],
+    "Sentry, a plain list of exceptions": [
+      sentry("E", "a", [{ filename: "/app/a.js", function: "run", lineno: 1 }]),
+      {
+        ...sentry("E", "b", []),
+        data: {
+          exception: [
+            { stacktrace: { frames: [{ filename: "/app/a.js", function: "run", lineno: 3 }] } },
+          ],
+        },
+      },
+    ],
     "a chosen fingerprint": [
       sentry("A", "a", [], ["payment-provider"]),
       sentry("B", "b", [], ["payment-provider"]),
@@ -130,6 +141,8 @@ test("a hostile stack doesn't hold up the server", () => {
   for (const part of ["at ", "at a (", "\n  at a", "(", ":", 'File "', "'", "a@", "0", "\n#1 a"])
     describe(traced("E", part.repeat(10_000), part.repeat(300_000)));
   const filename = "-".repeat(900_000);
+  const slow = `  at f (${"0-----".repeat(70)}1.x.js:1:1)\n`.repeat(400);
+  for (let index = 0; index < 20; index++) describe(traced("E", "x", slow));
   for (const data of [
     { exception: { values: [{ stacktrace: { frames: [{ filename, function: filename }] } }] } },
     { exception: { values: [null] } },

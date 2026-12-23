@@ -241,3 +241,17 @@ test("a second run with the same ID counts", () => {
   assert.equal(state.status, "failing");
   assert.deepEqual(state.runs, []);
 });
+
+test("results count when a script sends only those, all with one ID", () => {
+  const { state } = play(
+    { failures: 3 },
+    "2026-01-05T00:00Z",
+    [
+      ["2026-01-05T01:00Z", "fail", { run: "monday" }],
+      ["2026-01-05T02:00Z", "fail", { run: "monday" }],
+      ["2026-01-05T03:00Z", "fail", { run: "monday" }],
+    ],
+    "2026-01-05T03:01Z",
+  );
+  assert.equal(state.status, "failing");
+});

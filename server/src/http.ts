@@ -8,6 +8,7 @@ import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
 const MAX_FORM = 100 * 1024;
+const MAX_ANSWER = 20_000_000;
 
 const PING_PATHS = [
   // Hoofbeat and Cronitor
@@ -122,9 +123,17 @@ export function serve(
     if (url.pathname === "/api/v1/issues") return { issues: store.issues("open", {}, limit) };
     if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
     if (url.pathname === "/api/v1/events") {
-      const sql = "SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2";
+      const sql = `SELECT * EXCLUDE size FROM (
+          SELECT *, sum(length(data::VARCHAR)) OVER (ORDER BY seq DESC) AS size
+          FROM (SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2))
+        WHERE size IS NULL OR size < ${MAX_ANSWER} ORDER BY seq DESC`;
       const rows = await store.query(sql, [kind, limit]);
-      return { events: rows.map((row) => ({ ...row, data: JSON.parse(row["data"] as string) })) };
+      return {
+        events: rows.map((row) => ({
+          ...row,
+          data: JSON.parse((row["data"] as string | null) ?? "null") as unknown,
+        })),
+      };
     }
     throw new BadInput("Not found.", 404);
   }
@@ -168,7 +177,7 @@ export function serve(
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify(body));
     };
-    route(request, response).then(send, (error: unknown) => {
+    const refuse = (error: unknown) => {
       const known = error instanceof BadInput || error instanceof StoreError;
       if (!known) console.error(error);
       response.statusCode = error instanceof BadInput ? error.status : 500;
@@ -177,6 +186,7 @@ export function serve(
       // The rest of a refused body is never read, so the connection can't be used again.
       if (!request.complete) response.setHeader("connection", "close");
       send({ error: known ? error.message : "Hoofbeat could not handle this request." });
-    });
+    };
+    route(request, response).then(send).catch(refuse);
   });
 }

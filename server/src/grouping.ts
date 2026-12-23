@@ -63,9 +63,10 @@ const short = (value?: string | null) => String(value ?? "").slice(0, 500);
 /** Where an error happened, innermost first. */
 function framesOf(event: Event): Frame[] {
   const data = event.data as Fields | undefined;
+  const sent = data?.["exception"];
   const stack = data?.["attributes"]?.["exception.stacktrace"];
   if (typeof stack === "string") return parse(stack);
-  const last = [data?.["exception"]?.["values"] ?? data?.["exception"]].flat().at(-1);
+  const last = [Array.isArray(sent) ? sent : sent?.["values"]].flat().at(-1);
   const frames: unknown = last?.["stacktrace"]?.["frames"];
   if (!Array.isArray(frames)) return [];
   return frames
@@ -91,6 +92,7 @@ export function stackOf(event: Event): string {
 const fileName = (file: string) =>
   (file.split(/[?#]/)[0] ?? "")
     .replace(/^.*[/\\]/, "")
+    .slice(-100)
     // main.3f2a9c1b.js, index-Bk9_x2Aq.js
     .replace(/[.-](?=[\w-]*\d)[\w-]{6,}(?=\.\w+$)/, "");
 const functionName = (name: string) =>

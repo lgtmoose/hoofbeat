@@ -52,8 +52,8 @@ export const DEFAULTS: JobConfig = {
 /** A longer gap in Hoofbeat's own clock is an outage: pings sent during it may be lost. */
 export const OUTAGE_MS = 60_000;
 const MAX_OPEN_RUNS = 100;
-/** A start that arrives this soon after the end of its run was overtaken by it. */
-const OVERTAKEN_MS = 10_000;
+/** A ping of a run that ended this recently was sent twice, or arrived late. */
+const REPEAT_MS = 30_000;
 const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
 
 export function intervalSeconds(schedule: string): number | undefined {
@@ -152,7 +152,8 @@ export function onPing(config: JobConfig, before: JobState, ping: PingInput, now
   const repeated =
     ping.run !== undefined &&
     ping.run === done?.id &&
-    (ping.state === "run" ? now - done.at < OVERTAKEN_MS : !open && ping.state === done.state);
+    now - done.at < REPEAT_MS &&
+    (ping.state === "run" || (!open && ping.state === done.state));
   if (ping.state === "log" || repeated) return state;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
