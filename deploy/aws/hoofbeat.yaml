@@ -249,6 +249,8 @@ Resources:
               has_copy() { [[ -s $saved/version && -e $saved/default ]]; }
 
               start() {
+                # The volume may have been made bigger because it was full.
+                xfs_growfs /data >/dev/null
                 # A power cut or a full disk leaves the old version or the new one, never an empty file.
                 if ! { echo "$1" >/data/version.new && sync /data/version.new && mv /data/version.new /data/version; }; then
                   echo "Can't write to /data. Is it full? Nothing was changed."
