@@ -90,12 +90,16 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     // An alert that nobody answered has this too, for its next reminder.
     snoozed_until: alert.acked ? iso(alert.remind) : null,
     about_total: alert.jobs.length,
-    about: alert.jobs.slice(0, MAX_ABOUT).map(({ job, status, reason, issue }) => ({
-      name: job,
-      status,
-      reason,
-      ...(issue && { issue }),
-    })),
+    // Those still broken come first.
+    about: alert.jobs
+      .toSorted((a, b) => Number(isBroken(b.status)) - Number(isBroken(a.status)))
+      .slice(0, MAX_ABOUT)
+      .map(({ job, status, reason, issue }) => ({
+        name: job,
+        status,
+        reason,
+        ...(issue && { issue }),
+      })),
     link: link("alerts", alert.id),
   });
   const alertOf = (id: number) => {

@@ -154,7 +154,12 @@ export class Alerts {
     ) as unknown as Alert[];
     for (const { id, opened } of waiting) {
       const note = `Still broken after ${duration(Math.round((now - opened) / 60_000) * 60)}`;
-      store.run("UPDATE alerts SET remind = ? WHERE id = ?", remind, id);
+      // A snooze is over now, so somebody has to answer again.
+      store.run(
+        "UPDATE alerts SET acked = NULL, acked_by = NULL, remind = ? WHERE id = ?",
+        remind,
+        id,
+      );
       this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
     }
   }

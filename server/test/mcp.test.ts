@@ -136,6 +136,17 @@ test("a flood of errors still fits in one answer", async (t) => {
   assert.equal(found.issues.length, 50);
   assert.equal(found.more, true);
   assert.ok(JSON.stringify(found).length < 60_000);
+  const first = store
+    .issues("open", { env }, 1000)
+    .filter((issue) => alerts.changes(1).some((change) => change.issue === issue.id))
+    .toSorted((a, b) => b.id - a.id);
+  assert.ok(first.length > 10);
+  await store.write(() =>
+    first.slice(1).forEach(({ id }) => store.resolve(id, "fixed", "Sam", Date.now())),
+  );
+  const left = (await call("list_problems", { env })).alerts.at(-1);
+  assert.equal(left.about[0].issue, first[0]?.id);
+  assert.equal(left.about[0].status, "failing");
   const { stack } = (await call("get_issue", { id: found.issues[0].id })).latest[0];
   assert.match(stack, /^Traceback[^]*\[cut\][^]*the cause$/);
 });

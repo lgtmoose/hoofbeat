@@ -142,6 +142,7 @@ test("reminders repeat until somebody answers, and stop when it recovers", async
   assert.deepEqual(titles(), ["Kim snoozed this for 1 day: a is failing"]);
   await step({}, SECOND);
   assert.match(String(titles()), /^Still broken after/);
+  assert.equal(alerts.get(1)?.acked_by, null);
   await step({ a: "ok" }, 20 * hour);
   await step({});
   assert.deepEqual(titles(), ["a recovered"]);
