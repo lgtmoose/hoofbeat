@@ -124,7 +124,7 @@ const network = (address: string) =>
 
 /** Any `name=value`, for names that can only mean a secret. */
 const ASSIGNED =
-  /(?<![\w.-])(([\w.-]{1,100})=(?:\\?["'])?)(?!\[[\w ]{1,30} removed)(?:[^\s"'&;,|\\):]|:(?!\d+:\d)|,(?![\w.-]{1,50}=))+/g;
+  /(?<![\w.-])(([\w.-]{1,100})=(?:\\?["'])?)(?!\[[\w ]{1,50}\])(?:[^\s"'&;,|\\):]|:(?!\d+:\d)|,(?![\w.-]{1,50}=))+/g;
 /** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
 const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
 
