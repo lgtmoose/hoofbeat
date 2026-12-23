@@ -589,8 +589,8 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
         throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${to}".`);
       channels.push(email(smtp, from, to));
     }
-    // The parser leaves out what follows an address, up to the next comma.
-    if (list.split("@").length - 1 !== people.length)
+    // The parser leaves out what follows a <...>, up to the next comma.
+    if (/>\s*[^\s,;]/.test(list.replace(/"[^"]*"/g, "x")))
       throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");

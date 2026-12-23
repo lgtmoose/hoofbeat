@@ -512,22 +512,39 @@ test("a state comes from the address or a field called state, and never from a g
       "failing",
       '{"sshKey":"[sshKey removed]"',
     ],
+    [
+      "p",
+      json,
+      `{"state":"fail","log":"${"x".repeat(20_000)}","message":"boom"}`,
+      202,
+      "failing",
+      "boom",
+    ],
+    ["p", form, "state=fail&error=first&error=second", 202, "failing", '["first","second"]'],
+    ["fail&output=json", "text/plain", "disk full", 202, "failing", `${failed}: disk full.`],
+    ["fail", form, "stripe_key=abc&room=1", 202, "failing", '{"stripe_key":"[stripe_key removed]"'],
+    ["fail", form, "disk = full", 202, "failing", "disk = full"],
     ["hc", json, '{"state":"fail"}', 202, "ok"],
+    ["sentry?status=error", json, '{"cut off', 202, "failing", "cut off"],
     ["sentry", json, '{"status":"error"}', 202, "failing", failed],
   ];
   for (const [index, [path, type, body, answer, status, reason = ""]] of cases.entries()) {
     const job = `j${index}`;
+    const [kind = "", query = ""] = path.split(/[?&]/);
     const paths: Record<string, string> = {
       p: `/p/${key}/${job}`,
       fail: `/p/${key}/${job}?state=fail`,
       hc: `/${key}/${job}`,
       sentry: `/api/1/cron/${job}/${key}/`,
     };
-    const sent = await fetch(origin + paths[path], {
-      method: "POST",
-      body,
-      headers: { "content-type": type },
-    });
+    const sent = await fetch(
+      `${origin}${paths[kind]}${query && (kind === "fail" ? "&" : "?")}${query}`,
+      {
+        method: "POST",
+        body,
+        headers: { "content-type": type },
+      },
+    );
     assert.equal(sent.status, answer, body);
     const found = store.jobs().find(({ name }) => name === job);
     assert.equal(found?.state.status, status, body);

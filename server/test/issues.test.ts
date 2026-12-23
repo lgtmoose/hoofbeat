@@ -295,3 +295,9 @@ test("a flood of invented environments ends in one shared environment", async (t
   await assert.rejects(ping("env-50"), /50 environments/);
   await ping("env-49");
 });
+
+test("a hostile template doesn't take long", () => {
+  const begin = Date.now();
+  for (const character of ["{", "%", "%0"]) describe(logged("x", character.repeat(300_000)));
+  assert.ok(Date.now() - begin < 1000);
+});

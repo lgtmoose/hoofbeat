@@ -127,8 +127,9 @@ export function serve(
     let field = known ? undefined : "state";
     if (url.pathname.startsWith("/api/")) field = "status";
     const type = request.headers["content-type"] ?? "";
+    const { sent, output } = await ingest.parseBody(body, type, field, known);
     const input = {
-      ...(await ingest.parseBody(body, type, field)),
+      ...sent,
       ...Object.fromEntries(query),
       ...(match["state"] && { state: match["state"] === "start" ? "run" : match["state"] }),
     };
@@ -138,7 +139,7 @@ export function serve(
     } catch {
       throw new BadInput("The job name is not valid.");
     }
-    const parsed = ingest.parsePing(job, input, query.getAll("metric"));
+    const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
     return record(owner, { pings: [parsed], events: [], ignored: [] });
   }
 

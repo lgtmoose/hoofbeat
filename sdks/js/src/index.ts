@@ -94,7 +94,8 @@ export async function flush(): Promise<void> {
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
 export async function ping(job: string, options: PingOptions = {}): Promise<void> {
   if (!ready) init();
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, { env: settings.env, ...options });
+  const body = { env: settings.env, ...options, state: options.state ?? "ok" };
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */

@@ -107,3 +107,9 @@ test("an error with an odd message is passed on unchanged", async () => {
   );
   assert.equal(requests.length, 3);
 });
+
+test("a ping always says its state", async () => {
+  await ping("job", { schedule: "every 1 day" });
+  assert.equal(requests[0]?.body.state, "ok");
+  assert.equal(requests[0]?.body.schedule, "every 1 day");
+});

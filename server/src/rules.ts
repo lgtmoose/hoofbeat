@@ -66,12 +66,7 @@ export function nextDue(config: JobConfig, from: number): number | null {
   if (!config.schedule) return null;
   const seconds = intervalSeconds(config.schedule);
   if (seconds) return from + seconds * 1000;
-  // No seconds: checking a job every second would keep the server busy.
-  const cron = new Cron(config.schedule, {
-    timezone: config.timezone,
-    paused: true,
-    mode: "5-part",
-  });
+  const cron = new Cron(config.schedule, { timezone: config.timezone, paused: true });
   return cron.nextRun(new Date(from))?.getTime() ?? null;
 }
 

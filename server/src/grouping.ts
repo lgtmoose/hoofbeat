@@ -141,9 +141,9 @@ export function describe(event: Event): Problem {
   const message = event.message ?? "";
   const data = event.data as Fields | undefined;
   // "payment failed %s", as Sentry's SDKs send what was logged.
-  const template = String(data?.["logentry"]?.["message"] ?? "");
+  const template = short(data?.["logentry"]?.["message"]);
   // "Error: %s" says too little: the error itself is in the message.
-  const words = template.replace(/%[^a-z\s]*[a-z]|\{[^}]*\}/gi, "").match(/[a-z]{2,}/gi);
+  const words = template.replace(/%[^a-z\s]{0,20}[a-z]|\{[^}]{0,50}\}/gi, "").match(/[a-z]{2,}/gi);
   const usual = [event.type, ...names.slice(0, FRAMES)];
   // A function without a name says too little: a file can hold many of them. So does a library:
   // every refused connection fails at the same place in Node.

@@ -16,6 +16,9 @@ const DAY = 86_400_000;
 /** The most JSON in one request, and the most values in it. Parsed, `[{},{}]` takes 60 times the memory. */
 const MAX_JSON = 5 * 1024 * 1024;
 const MAX_VALUES = 500_000;
+/** The same for the body of one ping. */
+const MAX_PING_BODY = 1024 * 1024;
+const MAX_PING_VALUES = 50_000;
 /** Each check-in may have a schedule, which takes long to work out. */
 const MAX_PINGS = 100;
 /** The most events in one request. SDKs send a few hundred. */
@@ -120,53 +123,82 @@ const PING_FIELDS = new Set(
   ).split(" "),
 );
 
+/** A name that comes back holds a list, so nothing is lost. */
+function collect(entries: Iterable<readonly [string, string]>): Fields {
+  const found = new Map<string, string[]>();
+  for (const [name, value] of entries) {
+    const values = found.get(name);
+    if (values) values.push(value);
+    else found.set(name, [value]);
+  }
+  return Object.fromEntries([...found].map(([name, all]) => [name, all.length > 1 ? all : all[0]]));
+}
+
 async function readForm(body: Buffer, type: string): Promise<Fields> {
-  if (body.length > MAX_JSON) throw new BadInput("There is too much in one request.", 413);
   try {
     const form = await new Response(new Uint8Array(body), {
       headers: { "content-type": type },
     }).formData();
     const read = async ([name, value]: [string, string | Blob]) =>
       [name, typeof value === "string" ? value : await value.text()] as const;
-    return Object.fromEntries(await Promise.all([...form].map(read)));
+    return collect(await Promise.all([...form].map(read)));
   } catch {
     throw new BadInput("The body is not a valid form.");
   }
 }
 
+interface PingBody {
+  sent: Fields;
+  /** What the job printed: text, or fields. */
+  output?: unknown;
+}
+
 /**
  * What a ping's body says. It holds the fields of a ping only when it is an object or a form with
- * the field `stateField`, or Sentry's settings. Everything else is what the job printed. Without a `stateField`, the
- * address has the state, and the body is always what the job printed.
+ * the field `stateField`, or Sentry's settings. Everything else is what the job printed.
+ * `stateKnown` when the address has the state: then a body that can't be read is kept as text.
  */
-export async function parseBody(body: Buffer, type: string, stateField?: string): Promise<Fields> {
-  if (!body.length) return {};
+export async function parseBody(
+  body: Buffer,
+  type: string,
+  stateField: string | undefined,
+  stateKnown: boolean,
+): Promise<PingBody> {
+  if (!body.length) return { sent: {} };
+  const printed = body.toString();
   const isJson = type.includes("json");
-  let output: unknown = body.toString();
-  let sent: unknown;
+  // curl -d calls everything a form, so JSON is also known by its first character.
+  const looksJson = isJson || body[0] === 123 || body[0] === 91;
+  const isForm = !looksJson && type.includes("form-urlencoded");
+  const isMultipart = !looksJson && type.includes("multipart/form-data");
+  if (!looksJson && !isForm && !isMultipart) return { sent: {}, output: printed };
+  let output: unknown = printed;
+  let parsed: unknown;
   try {
-    // curl -d calls everything a form, so JSON is also known by its first character.
-    if (isJson || body[0] === 123 || body[0] === 91) {
-      checkSize(body);
-      output = sent = JSON.parse(body.toString());
-    } else if (type.includes("multipart/form-data")) output = sent = await readForm(body, type);
-    else if (type.includes("form-urlencoded") && stateField) {
-      const commas = body.filter((byte) => byte === 38).length;
-      if (commas > MAX_VALUES) throw new BadInput("There is too much in one request.", 413);
-      sent = Object.fromEntries(new URLSearchParams(body.toString()));
-    }
+    // Cleaning many fields takes long, and only the start of them is kept.
+    const parts = () => countValues(body) + (isForm ? printed.split("&").length : 0);
+    if (body.length > MAX_PING_BODY || parts() > MAX_PING_VALUES)
+      throw new BadInput("There is too much in the body. Put the state in the address.", 413);
+    if (isMultipart) output = parsed = await readForm(body, type);
+    else if (isForm) {
+      parsed = collect(new URLSearchParams(printed));
+      // Text that somebody sends with curl -d has spaces, or no names.
+      if (printed.split("&").every((pair) => /^[^\s=]+=\S*$/.test(pair))) output = parsed;
+    } else output = parsed = JSON.parse(printed);
   } catch (error) {
     // Without a state in the address, this could be a failure that would count as a success.
-    const refused = error instanceof BadInput ? error : new BadInput("The body is not valid JSON.");
-    if (stateField && (isJson || error instanceof BadInput)) throw refused;
+    if (!stateKnown && error instanceof BadInput) throw error;
+    if (!stateKnown && isJson) throw new BadInput("The body is not valid JSON.");
+    return { sent: {}, output: printed };
   }
-  const ping = fields(sent);
-  const isPing = [stateField, "monitor_config"].some((name) => name && Object.hasOwn(ping, name));
-  if (!stateField || !isPing) return { output };
-  const isText = [ping["message"], ping["msg"]].every((m) => m === undefined || text(m, 1));
-  const all = isText && Object.keys(ping).every((name) => PING_FIELDS.has(name));
-  // It says more than a ping can, so all of it is kept.
-  return all ? ping : { ...ping, message: undefined, msg: undefined, output: ping };
+  const sent = fields(parsed);
+  const isPing = [stateField, "monitor_config"].some((name) => name && Object.hasOwn(sent, name));
+  if (!stateField || !isPing) return { sent: {}, output };
+  // It may say more than a ping can.
+  const isRest = ([name, value]: [string, unknown]) =>
+    !PING_FIELDS.has(name) || (/^(?:message|msg)$/.test(name) && value && !text(value, 1));
+  const rest = Object.entries(sent).filter(isRest);
+  return { sent, ...(rest.length && { output: Object.fromEntries(rest) }) };
 }
 
 export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
@@ -186,6 +218,8 @@ export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warni
     new Intl.DateTimeFormat("en", { timeZone: timezone });
     const due = nextDue({ ...DEFAULTS, ...picked }, Date.now());
     if (schedule && due === null) throw new Error("this schedule never happens");
+    if (schedule && !schedule.startsWith("every ") && schedule.trim().split(/\s+/).length > 5)
+      throw new Error("a cron expression has five fields, without seconds");
     const interval = intervalSeconds(schedule ?? "") ?? 60;
     if (interval < 60) throw new Error("the shortest schedule is every 1 minute");
     const longest = Math.max(
@@ -205,7 +239,12 @@ export interface ParsedPing {
 }
 
 /** Pings from plain HTTP, in Hoofbeat's, Cronitor's, Healthchecks' and Sentry's spelling. */
-export function parsePing(job: string, input: Fields, metricList: string[] = []): ParsedPing {
+export function parsePing(
+  job: string,
+  input: Fields,
+  metricList: string[] = [],
+  output?: unknown,
+): ParsedPing {
   const name = text(job);
   if (!name) throw new BadInput("The job has no name.");
   const field = ["state", "status"].find((name) => Object.hasOwn(input, name));
@@ -224,7 +263,7 @@ export function parsePing(job: string, input: Fields, metricList: string[] = [])
   // Sentry's "the latest check-in" is an ID of zeros.
   if (run && !/^[0-]+$/.test(run)) ping.run = run;
   const message = text(input["message"], MAX_MESSAGE) ?? text(input["msg"], MAX_MESSAGE);
-  if (input["output"] !== undefined) ping.output = input["output"];
+  if (output !== undefined) ping.output = output;
   if (message) ping.message = message;
   else if (exit && ping.output === undefined) ping.message = `Exit code ${exit}`;
 
