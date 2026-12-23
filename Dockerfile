@@ -12,6 +12,8 @@ WORKDIR /app
 COPY --from=build /src/node_modules node_modules
 COPY --from=build /src/server server
 COPY LICENSE ./
+ARG VERSION=development
+ENV HOOFBEAT_VERSION=$VERSION
 RUN mkdir /data && chown node:node /data
 USER node
 VOLUME /data

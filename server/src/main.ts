@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { Alerts, channelsFrom } from "./alerts.ts";
-import { heartbeat } from "./health.ts";
+import { heartbeat, VERSION } from "./health.ts";
 import { serve } from "./http.ts";
 import { alertKey } from "./web.ts";
 import { Store } from "./store.ts";
@@ -46,7 +46,7 @@ const report = (error: unknown) => console.error("The job check failed:", error)
 // Before the first ping: it notices that Hoofbeat was down, and which runs that makes unsure.
 await store.write(() => store.tick(Date.now())).catch(report);
 const server = serve(store, alerts, token, url).listen(port, () => {
-  console.log(`Hoofbeat is ready: ${url.origin}`);
+  console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
   for (const { id, name, keys } of store.projects())
     for (const { key } of keys)
       console.log(`HOOFBEAT_DSN=${url.protocol}//${key}@${url.host}/${id}  (project: ${name})`);

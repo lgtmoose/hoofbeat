@@ -3,7 +3,10 @@ import { statfs } from "node:fs/promises";
 import type { Alerts } from "./alerts.ts";
 import type { Store } from "./store.ts";
 
-const MIN_FREE = 200 * 1024 * 1024;
+/** Set when the image is built. */
+export const VERSION = process.env["HOOFBEAT_VERSION"] || "development";
+/** Below this many bytes the disk counts as nearly full. */
+export const MIN_FREE = 200 * 1024 * 1024;
 
 export async function problems(store: Store, alerts: Alerts) {
   const stuck = Date.now() - store.ticked > 30_000;
