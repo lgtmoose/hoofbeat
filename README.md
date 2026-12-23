@@ -33,6 +33,32 @@ await beat("payout-report", sendPayouts, { schedule: "0 2 * * *", timezone: "Ame
 
 If Hoofbeat is down, your job still runs.
 
+## Command line
+
+`hoofbeat` watches any command, in any language. It is one file without dependencies, for Linux, macOS and Windows:
+
+```bash
+go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+export HOOFBEAT_DSN=...
+
+hoofbeat exec --schedule "0 2 * * *" --timezone America/New_York backup -- ./backup.sh --full
+hoofbeat ping backup fail --message "The disk is full"
+hoofbeat discover
+```
+
+- **`exec`** reports the start, the end, the time it took and the last 9,900 bytes of output. The command always runs, and its exit code is passed on. If Hoofbeat can't be reached, that adds 8 seconds at most. `--no-output` sends no output.
+- **`discover`** lists the jobs in crontabs, systemd timers and Kubernetes CronJobs, with the line that would watch each. `hoofbeat discover --apply` changes your own crontab, or only the jobs you name, and `--undo` puts the old one back. It writes your `HOOFBEAT_DSN` into the crontab, because cron doesn't read your shell's settings.
+- **Wrong options** exit with 2, before the command runs. So run a changed line once by hand.
+
+Good to know:
+
+- If a command leaves a process behind, the run is reported at once, but `exec` stays until that process closes its output. `--no-output` avoids that.
+- Programs notice that they don't write to a terminal, and may print without colors or later. `--no-output` avoids that too.
+- `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
+- `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
+
+Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library and an API that can change jobs. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+
 ## What it accepts
 
 | Sender                     | What to change                                                                              |
