@@ -345,17 +345,34 @@ test("names that look the same afterwards keep their values", () => {
 });
 
 test("a name that is secret in structured data is secret in name=value too", () => {
-  const { text } = redactor("salt", { remove: ["room"], keep: ["otp"] });
+  const { text } = redactor("salt", { remove: ["room"], keep: ["hmac_key"] });
   assert.equal(
-    text(`db_pw=abc ssh_key="abc" room=12 otp=123 page=2 a.basic_auth=x`),
-    `db_pw=[secret removed] ssh_key="[secret removed]" room=[secret removed] otp=123 page=2 a.basic_auth=[secret removed]`,
+    text(`auth_code=abc ssh_key="abc" room=12 hmac_key=123 page=2 a.stripe_key=x`),
+    `auth_code=[secret removed] ssh_key="[secret removed]" room=[secret removed] hmac_key=123 page=2 a.stripe_key=[secret removed]`,
   );
-  for (const line of ["auth=timeout session=abc,error=timeout", "exit=1 pass=12 fail=3 pin=4"])
+  for (const line of [
+    "auth=timeout session=abc,error=timeout",
+    "exit=1 pass=12 fail=3 pin=4",
+    "done unit_pass=12 db_auth=timeout",
+    "failed pwd=/srv/app INIT_PWD=/app",
+  ])
     assert.equal(text(line), line);
-  assert.equal(text("db_pw=abc,error=timeout"), "db_pw=[secret removed],error=timeout");
+  assert.equal(text("ssh_key=abc,error=timeout"), "ssh_key=[secret removed],error=timeout");
+  assert.equal(
+    text(String.raw`ssh_key=abc\nerror: disk full`),
+    String.raw`ssh_key=[secret removed]\nerror: disk full`,
+  );
+  assert.equal(
+    text(String.raw`{"log":"ssh_key=\"abc\" failed"}`),
+    String.raw`{"log":"ssh_key=\"[secret removed]\" failed"}`,
+  );
+  assert.equal(
+    text("at total (https://shop.example/cart?csrf=abc123:12:7)"),
+    "at total (https://shop.example/cart?csrf=[secret removed]:12:7)",
+  );
   assert.equal(text("room=4111 1111 1111 1111 no"), "room=[card number removed] no");
   const begin = Date.now();
-  for (const part of ["a", "a=", "pin", "db_pw=x ", "=", "a.-", 'pin="'])
+  for (const part of ["a", "a=", "pin", "ssh_key=x ", "ssh_key=1:1", "=", "a.-", 'pin="'])
     text(part.repeat(300_000));
   assert.ok(Date.now() - begin < 5000);
 });

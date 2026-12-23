@@ -590,8 +590,8 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
       channels.push(email(smtp, from, to));
     }
     // Without a comma, the parser leaves out what follows a <...>, or takes an address for a name.
-    // Quotes and brackets can hold anything.
-    const bare = list.toLowerCase().replace(/"[^"]*"|\([^)]*\)/g, "x");
+    // A name in quotes and a comment in brackets can hold anything.
+    const bare = list.toLowerCase().replace(/"[^"]*"(?=\s*<)|\([^)]*\)/g, "x");
     const isOther = ({ address, name }: { address: string; name: string }) =>
       ![undefined, address].includes(/[^\s@]+@[^\s@]+\.[^\s@]+/.exec(name)?.[0]);
     if (/>\s*[^\s,;]/.test(bare) || addressparser(bare, { flatten: true }).some(isOther))

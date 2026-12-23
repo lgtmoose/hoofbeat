@@ -122,11 +122,11 @@ const plainSet = (names: string[]) => new Set(names.map(plain).filter(Boolean));
 const network = (address: string) =>
   `${address.split("::")[0]?.split(":").slice(0, 3).join(":")}::`;
 
-/** Any `name=value`, for the names that count as secret in structured data. A shell's PWD is a folder. */
+/** Any `name=value`, for names that can only mean a secret. */
 const ASSIGNED =
-  /(?<![\w.-])(?!(?:OLD)?PWD=)(([\w.-]{1,100})=["']?)(?!\[[\w ]{1,30} removed)(?:[^\s"'&;,]|,(?![\w.-]{1,50}=))+/g;
-/** Too common in text: "auth=timeout" and "pass=12" aren't secrets. */
-const COMMON = /^(?:auth|session|bearer|otp|pin|pass|sid)$/;
+  /(?<![\w.-])(([\w.-]{1,100})=(?:\\?["'])?)(?!\[[\w ]{1,30} removed)(?:[^\s"'&;,|\\):]|:(?!\d+:\d)|,(?![\w.-]{1,50}=))+/g;
+/** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
+const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
 
 /** `salt` makes the codes that stand for email addresses differ between installations. */
 export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions = {}) {
@@ -150,7 +150,8 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
       .replace(ASSIGNED, (all, before: string, name: string) => {
         const short = plain(name);
         const isGone =
-          removed.has(short) || (isSecret(name) && !COMMON.test(short) && !kept.has(short));
+          removed.has(short) ||
+          (SECRET_NAME.test(short) && !COMMON.test(short) && !kept.has(short));
         return isGone ? `${before}[secret removed]` : all;
       })
       .replace(IPV4, "$1.0")
