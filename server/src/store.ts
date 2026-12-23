@@ -65,6 +65,8 @@ export interface Job {
 
 const MAX_JOBS = 1000;
 const BATCH = 5000;
+/** The status page shows this many days, so that much history of the jobs is always kept. */
+export const STATUS_DAYS = 90;
 const COLUMNS = {
   seq: "BIGINT",
   time: "BIGINT",
@@ -368,6 +370,30 @@ export class Store {
       );
       await this.write(() => this.run("DELETE FROM pending WHERE seq <= ?", this.#last));
     }
+  }
+
+  /** Deletes what is older than `days`. What is still broken or unanswered stays. */
+  async prune(days: number, now: number) {
+    const before = now - days * 86_400_000;
+    const history = now - Math.max(days, STATUS_DAYS) * 86_400_000;
+    await this.write(() => {
+      const old = "(SELECT id FROM alerts WHERE closed < ?)";
+      this.run(`DELETE FROM deliveries WHERE alert IN ${old}`, before);
+      this.run(`DELETE FROM threads WHERE alert IN ${old}`, before);
+      this.run(`UPDATE changes SET alert = NULL WHERE alert IN ${old}`, before);
+      this.run("DELETE FROM alerts WHERE closed < ?", before);
+      // The last change before that day says how the job was when the history starts.
+      this.run(
+        `DELETE FROM changes WHERE grouped = 1 AND alert IS NULL AND id < (
+           SELECT max(id) FROM changes AS later WHERE later.job = changes.job AND later.time < ?)`,
+        history,
+      );
+    });
+    // Not while events are being moved: an event that is in both places must stay in both.
+    await this.flush();
+    await this.#duck.run("DELETE FROM events WHERE time < epoch_ms($1::BIGINT)", [before]);
+    // Makes the space free for new events. The file itself doesn't shrink.
+    await this.#duck.run("CHECKPOINT");
   }
 
   /** One event that DuckDB refuses must not hold up the rest, so a refused batch is split. */

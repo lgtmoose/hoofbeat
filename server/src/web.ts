@@ -6,11 +6,10 @@ import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { duration, isBroken, pause, resume, type JobConfig, type Status } from "./rules.ts";
-import type { Job, Store } from "./store.ts";
+import { STATUS_DAYS, type Job, type Store } from "./store.ts";
 
 const DAY = 86_400_000;
 const SESSION = 30 * DAY;
-const STATUS_DAYS = 90;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
 const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b0d10"/><path d="M4 17h6l3-9 6 16 3-7h6" fill="none" stroke="#c6f432" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
