@@ -6,7 +6,15 @@ import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { duration, isBroken, pause, resume, type JobConfig, type Status } from "./rules.ts";
-import { STATUS_DAYS, type Job, type Store } from "./store.ts";
+import { stackOf } from "./grouping.ts";
+import {
+  STATUS_DAYS,
+  type Event,
+  type Issue,
+  type IssueStatus,
+  type Job,
+  type Store,
+} from "./store.ts";
 
 const DAY = 86_400_000;
 const SESSION = 30 * DAY;
@@ -108,6 +116,9 @@ const LOOK: Record<Status, string> = {
   paused: "idle",
 };
 
+const STATUSES: IssueStatus[] = ["open", "fixed", "ignored"];
+const times = (count: number) => (count === 1 ? "once" : `${count.toLocaleString("en")} times`);
+
 const PUBLIC: Record<Status, string> = {
   ok: "Working",
   late: "Having problems",
@@ -203,8 +214,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         /></label>`
       }
       <button name="hours" value="0">I'm on it</button>
-      <button name="hours" value="4" class="quiet">Snooze 4 hours</button>
-      <button name="hours" value="24" class="quiet">Snooze 1 day</button>
+      ${
+        // Errors are told once, so there is nothing to put off.
+        alert.kind === "job" &&
+        html`<button name="hours" value="4" class="quiet">Snooze 4 hours</button>
+          <button name="hours" value="24" class="quiet">Snooze 1 day</button>`
+      }
     </form>`;
   };
 
@@ -221,13 +236,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const names = [...new Set(all.map((job) => job.env))].sort();
     const jobs = all.filter((job) => !env || job.env === env);
     const broken = jobs.filter((job) => isBroken(job.state.status));
-    const open = alerts.open().filter((alert) => !env || alert.env === env);
-    if (!all.length) {
+    // An answered error waits on the errors page, or this page would fill up.
+    const open = alerts
+      .open()
+      .filter((alert) => (!env || alert.env === env) && (alert.kind === "job" || !alert.acked));
+    if (!all.length && !open.length) {
       const { key } = store.projects()[0] ?? { key: "" };
       const body = html`<p>Send the first ping. This page shows it within 10 seconds.</p>
         <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
+    const none = html`<p>No jobs yet. Errors are on <a href="/errors">their own page</a>.</p>`;
     const heading = broken.length
       ? `${broken.length} of ${jobs.length} jobs ${broken.length === 1 ? "needs" : "need"} attention`
       : `${jobs.length === 1 ? "Your job is" : `All ${jobs.length} jobs are`} fine`;
@@ -269,6 +288,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           </section>`,
       )}
       <h2>Jobs</h2>
+      ${!jobs.length && none}
       <ul>
         ${[...broken, ...jobs.filter((job) => !broken.includes(job))].map(line)}
       </ul>
@@ -285,7 +305,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             )}
           </ul>`
       }`;
-    return page({ heading, body, user, at: "/", refresh: 30 });
+    return page({
+      heading: all.length ? heading : "Errors need attention",
+      body,
+      user,
+      at: "/",
+      refresh: 30,
+    });
   }
 
   async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
@@ -411,46 +437,132 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           .map(
             (change) =>
               html`<li>
-                <span class="${LOOK[change.status]}">${label(change)}</span>
+                <span class="${LOOK[change.status]}"
+                  >${
+                    user && change.issue
+                      ? html`<a href="/errors/${change.issue}">${label(change)}</a>`
+                      : label(change)
+                  }</span
+                >
                 <small>${ago(change.time)}</small><br />${change.reason}
               </li>`,
           )}
       </ul>`;
-    return page({ heading: jobs.length ? title(jobs) : "These jobs were deleted", body, user });
+    return page({
+      heading: jobs.length ? title(jobs) : "What this was about was deleted",
+      body,
+      user,
+    });
   }
 
-  async function errors(user: string, env: string | undefined): Promise<Page> {
-    const names = await store.query(
-      "SELECT DISTINCT env FROM events WHERE kind = 'error' ORDER BY 1",
-    );
-    const rows = (await store.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, env, service, type, message,
-         data->'attributes'->>'exception.stacktrace' AS stack
-       FROM events WHERE kind = 'error' ${env ? "AND env = $1" : ""} ORDER BY seq DESC LIMIT 100`,
-      env ? [env] : [],
-    )) as unknown as (Record<string, string | null> & { time: number })[];
-    const list = names.map((row) => row["env"] as string).filter(Boolean);
-    const body = html`${environments("/errors", list, env)}
-      ${!rows.length && html`<p>No errors yet. Report one with capture(error).</p>`}
+  function errors(user: string, params: URLSearchParams): Page {
+    const env = params.get("env") ?? undefined;
+    const status = STATUSES.find((name) => name === params.get("status")) ?? "open";
+    const issues = store.issues(status, env);
+    const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
+    const link = (name: IssueStatus) => {
+      const query = new URLSearchParams({ status: name, ...(env && { env }) });
+      return html`<a
+        href="/errors?${query.toString()}"
+        ${name === status && html`aria-current="page"`}
+        >${name}</a
+      > `;
+    };
+    const body = html`${environments(
+        "/errors",
+        names.map((row) => String(row["env"])),
+        env,
+      )}
+      <nav aria-label="Status">${STATUSES.map(link)}</nav>
+      ${!issues.length && html`<p>Nothing here. Report an error with capture(error).</p>`}
       <ul>
-        ${rows.map(
-          (row) =>
+        ${issues.map(
+          (issue) =>
             html`<li>
-              <strong>${row["type"] ?? "Error"}</strong> ${row["message"]}<br />
-              <small
-                >${ago(row.time)} <span class="tag">${row["env"]}</span> ${row["service"]}</small
-              >
-              ${
-                row["stack"] &&
-                html`<details>
-                  <summary>Stack trace</summary>
-                  <pre>${row["stack"]}</pre>
-                </details>`
-              }
+              <div class="row">
+                <a href="/errors/${issue.id}"><strong>${issue.title}</strong></a>
+                <small
+                  >${times(issue.count)}, last ${ago(issue.last)}
+                  <span class="tag">${issue.env}</span></small
+                >
+              </div>
+              <small>${issue.place} ${issue.service && `from ${issue.service}`}</small>
             </li>`,
         )}
       </ul>`;
-    return page({ heading: "Latest errors", body, user, at: "/errors" });
+    return page({ heading: "Errors", body, user, at: "/errors" });
+  }
+
+  async function errorPage(issue: Issue, user: string): Promise<Page> {
+    const now = clock();
+    const since = Math.floor(now / DAY) * DAY - 29 * DAY;
+    const [events, counts] = await Promise.all([
+      store.query(
+        `SELECT epoch_ms(time)::DOUBLE AS time, message, release, service, data
+         FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT 20`,
+        [issue.id],
+      ),
+      store.query(
+        `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
+         FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
+        [issue.id, since],
+      ),
+    ]);
+    const perDay = new Map(counts.map((row) => [Number(row["day"]), Number(row["n"])]));
+    const most = Math.max(1, ...perDay.values());
+    const days = Array.from({ length: 30 }, (_, index) => {
+      const n = perDay.get(since / DAY + index) ?? 0;
+      const date = new Date(since + index * DAY).toISOString().slice(0, 10);
+      return { look: n ? "fail" : "none", height: n / most, words: `${date}: ${times(n)}` };
+    });
+    const releases = JSON.parse(issue.releases) as string[];
+    const samples = events.map((row) => {
+      const data: unknown = JSON.parse(row["data"] as string);
+      return { ...(row as unknown as Event), data, stack: stackOf({ data } as Event) };
+    });
+    const [newest] = samples;
+    const button = (status: IssueStatus, words: string, look: string) =>
+      html`<button name="status" value="${status}" class="${look}">${words}</button>`;
+    const body = html`<p>
+        <span class="${issue.status === "open" ? "bad" : "idle"}">${issue.status}</span>
+        <span class="tag">${issue.env}</span>
+        ${issue.status === "open" ? `${issue.reason}.` : html`by ${issue.changed_by} ${issue.changed && ago(issue.changed)}`}
+      </p>
+      <form method="post" class="actions">
+        ${
+          issue.status === "open"
+            ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignore", "quiet")}`
+            : button("open", "Open again", "quiet")
+        }
+      </form>
+      <p class="muted">
+        ${times(issue.count)}. First ${ago(issue.first)}, last ${ago(issue.last)}.
+        ${releases.length > 0 && `Seen in ${releases.slice(-5).join(", ")}.`}
+      </p>
+      <h2>Last 30 days</h2>
+      ${strip("Errors for each of the last 30 days", days)}
+      <h2>Latest</h2>
+      ${
+        newest &&
+        html`<p>${newest.message}</p>
+          ${newest.stack && html`<pre>${newest.stack}</pre>`}
+          <details>
+            <summary>Everything that was sent</summary>
+            <pre>${JSON.stringify(newest.data, null, 2)}</pre>
+          </details>`
+      }
+      <h2>Before that</h2>
+      <ul>
+        ${samples
+          .slice(1)
+          .map(
+            (row) =>
+              html`<li>
+                <small>${ago(row.time)} ${row.service} ${row.release}</small><br />${row.message}
+              </li>`,
+          )}
+      </ul>`;
+    return page({ heading: issue.title, body, user });
   }
 
   /** Public. It shows only the names chosen for it: no reasons, errors or environments. */
@@ -532,7 +644,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!post && request.method !== "GET" && request.method !== "HEAD") return undefined;
     if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
     if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
-    const [, kind, id] = /^\/(jobs|alerts)\/(\d{1,15})$/.exec(pathname) ?? [];
+    const [, kind, id] = /^\/(jobs|alerts|errors)\/(\d{1,15})$/.exec(pathname) ?? [];
     if (!kind && !["/", "/login", "/logout", "/errors", "/status"].includes(pathname))
       return undefined;
 
@@ -567,7 +679,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
     const env = searchParams.get("env") ?? undefined;
     if (pathname === "/") return home(user, env);
-    if (pathname === "/errors") return errors(user, env);
+    if (pathname === "/errors") return errors(user, searchParams);
+    const issue = kind === "errors" ? store.issue(Number(id)) : undefined;
+    if (issue && post) {
+      const status = STATUSES.find((name) => name === form.get("status"));
+      if (status) await store.write(() => store.resolve(issue.id, status, user, clock()));
+      return redirect(pathname);
+    }
+    if (issue) return errorPage(issue, user);
     const job = kind === "jobs" ? store.job(Number(id)) : undefined;
     if (job) return post ? changeJob(job, form, user) : jobPage(job, user);
     return page({

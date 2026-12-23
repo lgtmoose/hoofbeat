@@ -1,0 +1,138 @@
+// Decides which errors are the same problem: the same type, thrown at the same place in the app's
+// own code. Line numbers, IDs and build hashes change all the time, so they don't count.
+import { createHash } from "node:crypto";
+import type { Event } from "./store.ts";
+
+type Fields = Record<string, any>;
+interface Frame {
+  function: string;
+  file: string;
+  line?: string | undefined;
+  /** The app's own code, not a library. */
+  own: boolean;
+}
+
+/** How many of the innermost frames count. More would split one bug by who called it. */
+const FRAMES = 3;
+const MAX_LINES = 200;
+
+/** One line of a stack trace, in the format of each language. */
+const LINES = [
+  // C#: at Shop.Cart.Total(Int32 id) in /src/Cart.cs:line 12
+  /^\s*at (?<function>[^(]+)\(.*\) in (?<file>.+):line (?<line>\d+)$/,
+  // JavaScript and Java: at total (/app/cart.js:12:7), at shop.Cart.total(Cart.java:12)
+  /^\s*at (?:async )?(?<function>[^(]+?) ?\((?<file>[^()]+?)(?::(?<line>\d+))?(?::\d+)?\)$/,
+  /^\s*at (?:async )?(?<file>\S+?):(?<line>\d+):\d+$/,
+  // Python: File "/app/cart.py", line 12, in total
+  /^\s*File "(?<file>[^"]+)", line (?<line>\d+)(?:, in (?<function>.+))?$/,
+  // PHP: #0 /app/cart.php(12): Cart->total()
+  /^#\d+ (?<file>[^(]+)\((?<line>\d+)\): (?<function>[^(]+)/,
+  // Ruby: app/cart.rb:12:in 'total'
+  /^\s*(?:from )?(?<file>[^:]+):(?<line>\d+):in [`'](?<function>[^']+)'/,
+  // Go: /app/cart.go:12 +0x1d
+  /^\s+(?<file>\/\S+\.go):(?<line>\d+)/,
+  // Firefox and Safari: total@https://shop.example/cart.js:12:7
+  /^(?<function>[^@\s]*)@(?<file>\S+?):(?<line>\d+):\d+$/,
+];
+const LIBRARY =
+  /node_modules|^node:|^internal\/|(?:site|dist)-packages|\/lib\/python\d|\/gems\/|\/vendor\/|\/go\/(?:src|pkg)\/|^<|\[native/;
+const LIBRARY_FUNCTION =
+  /^(?:[\w.]+\/)?(?:java|javax|jakarta|jdk|sun|kotlin|scala|org\.(?:springframework|apache|hibernate|junit)|io\.netty|System|Microsoft)\./;
+
+function parse(stack: string): Frame[] {
+  const lines = stack.split("\n").map((line) => line.trimEnd().slice(0, 500));
+  const some = [...lines.slice(0, MAX_LINES), ...lines.slice(MAX_LINES).slice(-MAX_LINES)];
+  const frames = some.flatMap((line, index): Frame[] => {
+    const found = LINES.map((format) => format.exec(line)?.groups).find(Boolean);
+    if (!found) return [];
+    const { file = "", line: number } = found;
+    // Go names the function on the line before: shop.(*Cart).Total(0xc000012345)
+    const before = () =>
+      (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)\)/, "$1");
+    const name = found["function"] ?? (file.endsWith(".go") ? before() : "");
+    const own = !LIBRARY.test(file) && !LIBRARY_FUNCTION.test(name);
+    return [{ function: name, file, line: number, own }];
+  });
+  // Python ends with the line that failed. The others start with it.
+  return /^Traceback \(most recent/m.test(stack) ? frames.reverse() : frames;
+}
+
+/** Where an error happened, innermost first. */
+function framesOf(event: Event): Frame[] {
+  const data = event.data as Fields | undefined;
+  const stack = data?.["attributes"]?.["exception.stacktrace"];
+  if (typeof stack === "string") return parse(stack);
+  const last = [data?.["exception"]?.["values"] ?? data?.["exception"]].flat().at(-1);
+  const frames: unknown = last?.["stacktrace"]?.["frames"];
+  if (!Array.isArray(frames)) return [];
+  return frames
+    .slice(-MAX_LINES)
+    .reverse()
+    .map((input: Fields | null): Frame => {
+      const file = String(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"] ?? "");
+      const name = String(input?.["function"] ?? "");
+      const own = input?.["in_app"] ?? !(LIBRARY.test(file) || LIBRARY_FUNCTION.test(name));
+      return { function: name, file, line: input?.["lineno"], own: own === true };
+    });
+}
+
+/** The stack trace as text, with the line that failed first. */
+export function stackOf(event: Event): string {
+  const raw = (event.data as Fields | undefined)?.["attributes"]?.["exception.stacktrace"];
+  if (typeof raw === "string") return raw;
+  return framesOf(event)
+    .map((frame) => `at ${frame.function || "?"} (${frame.file}:${frame.line ?? "?"})`)
+    .join("\n");
+}
+
+const fileName = (file: string) =>
+  (file.split(/[?#]/)[0] ?? "")
+    .replace(/^.*[/\\]/, "")
+    // main.3f2a9c1b.js, index-Bk9_x2Aq.js
+    .replace(/[.-](?=[\w-]*\d)[\w-]{6,}(?=\.\w+$)/, "");
+const functionName = (name: string) =>
+  name
+    .replace(/^(?:async |new |Object\.|Module\.)+/, "")
+    .replace(/\(.*$/, "")
+    .replace(/\d+/g, "");
+
+/** A message without the parts that differ each time. */
+const shape = (message: string) =>
+  message
+    .replace(
+      /\[email \w+\]|\b[0-9a-f]{8}-[0-9a-f-]{27}\b|\b(?:0x)?(?=[a-f]*\d)[0-9a-f]{6,}\b/gi,
+      "*",
+    )
+    .replace(/(["'`]).{0,200}?\1/g, "*")
+    .replace(/\d+/g, "*")
+    .slice(0, 300);
+
+export interface Problem {
+  hash: string;
+  title: string;
+  /** The place in the app's own code: "priceOrder in order.ts". */
+  place: string;
+}
+
+export function describe(event: Event): Problem {
+  const frames = framesOf(event);
+  const own = frames.filter((frame) => frame.own);
+  const names = (own.length ? own : frames)
+    .map((frame) => `${functionName(frame.function)} in ${fileName(frame.file)}`)
+    // A function that calls itself counts once, however deep it went.
+    .filter((name, index, all) => name !== all[index - 1]);
+  const message = event.message ?? "";
+  const usual = [event.type, ...(names.length ? names.slice(0, FRAMES) : [shape(message)])];
+  // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
+  const chosen = (event.data as Fields | undefined)?.["fingerprint"];
+  const parts: unknown[] =
+    Array.isArray(chosen) && chosen.length
+      ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(String(part)) ? usual : [part]))
+      : usual;
+  const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
+  return {
+    hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),
+    title: title.slice(0, 200),
+    place: names[0]?.replace(/^ in /, "").slice(0, 200) ?? "",
+  };
+}
