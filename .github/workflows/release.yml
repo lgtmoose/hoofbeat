@@ -4,7 +4,7 @@ name: Release
 
 on:
   push:
-    tags: ["v[0-9]*"] # Not cli/v1.2.3, which is only for `go install`.
+    tags: ["v[0-9]*"] # Not cli/v1.2.3, which comes after it.
 
 permissions: {}
 
