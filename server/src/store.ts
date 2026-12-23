@@ -36,6 +36,20 @@ export interface Filter {
   project?: number | undefined;
 }
 
+/** What to look for among the events, from one time to another. */
+export interface Search extends Filter {
+  from: number;
+  to: number;
+  kind?: Event["kind"] | undefined;
+  service?: string | undefined;
+  /** How the level starts, so "warn" also finds "warning". */
+  level?: string | undefined;
+  /** In the message, the type of the error or the name of the job. */
+  text?: string | undefined;
+  /** Only events that arrived before this one. */
+  before?: number | undefined;
+}
+
 export interface Ping extends PingInput {
   job: string;
   env: string;
@@ -65,8 +79,12 @@ export interface Event {
   issue?: number;
 }
 
+/** An event as it is listed: its message is cut, and what is missing is null. */
+export type Found = Event & { seq: number; project: number };
+
 /** A finished run of a job. */
 export interface Run {
+  seq: number;
   time: number;
   level: "ok" | "fail";
   message: string | null;
@@ -116,6 +134,10 @@ const MAX_JOBS = 1000;
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
 const MAX_ENVS = 50;
+/** The most searches that run or wait for their turn. */
+const MAX_SEARCHES = 5;
+const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
+  level, type, left(message, 500) AS message, issue`;
 const BATCH = 5000;
 /** The most of a batch that is in memory at once, and of what one event may hold, in characters. */
 const BATCH_SIZE = 20_000_000;
@@ -255,8 +277,14 @@ export class Store {
   ticked = Date.now();
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
+  /** How long one search may take. */
+  searchMs = 5000;
   #db: DatabaseSync;
   #duck: DuckDBConnection;
+  /** Searches have their own connection, so a slow one holds up nothing else. */
+  #reader: DuckDBConnection;
+  #searches = 0;
+  #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
@@ -270,12 +298,14 @@ export class Store {
     db: DatabaseSync,
     instance: DuckDBInstance,
     duck: DuckDBConnection,
+    reader: DuckDBConnection,
     options: RedactOptions,
   ) {
     this.folder = folder;
     this.#db = db;
     this.#instance = instance;
     this.#duck = duck;
+    this.#reader = reader;
     const salt = this.meta("salt") ?? randomBytes(16).toString("hex");
     this.meta("salt", salt);
     this.#redact = redactor(salt, options);
@@ -297,7 +327,7 @@ export class Store {
     const columns = Object.entries({ ...COLUMNS, time: "TIMESTAMP" }).map((c) => c.join(" "));
     await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
     await duck.run("ALTER TABLE events ADD COLUMN IF NOT EXISTS issue INTEGER");
-    const store = new Store(folder, db, instance, duck, options);
+    const store = new Store(folder, db, instance, duck, await instance.connect(), options);
     const [row] = await store.query("SELECT coalesce(max(seq), 0) AS last FROM events");
     store.#last = Number(row?.["last"]);
     store.run("DELETE FROM pending WHERE seq <= ?", store.#last);
@@ -487,15 +517,21 @@ export class Store {
     return found.id;
   }
 
-  issues(status: IssueStatus, { env, project }: Filter = {}, limit = 200): Issue[] {
+  issues(
+    status: IssueStatus,
+    { env, project, text = "" }: Filter & { text?: string | undefined } = {},
+    limit = 200,
+  ): Issue[] {
     return this.rows(
       `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR env = ?2)
          AND (?3 IS NULL OR project = ?3)
+         AND instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
        ORDER BY last DESC LIMIT ?4`,
       status,
       env ?? null,
       project ?? null,
       limit,
+      text,
     ) as unknown as Issue[];
   }
 
@@ -506,26 +542,106 @@ export class Store {
   /** The latest errors of an issue, newest first. */
   async samples(issue: number, limit: number) {
     const rows = await this.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, message, release, service, data
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, message, release, service, data
        FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT $2`,
       [issue, limit],
     );
     return rows.map((row) => {
       const data: unknown = JSON.parse(row["data"] as string);
-      return { ...(row as unknown as Event), data, stack: stackOf({ data } as Event) };
+      return {
+        ...(row as unknown as Event & { seq: number }),
+        data,
+        stack: stackOf({ data } as Event),
+      };
     });
   }
 
   /** The latest finished runs of a job, newest first. */
   async runs(job: Job, limit: number): Promise<Run[]> {
     const rows = await this.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message,
+         TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
          TRY_CAST(data->>'count' AS DOUBLE) AS count
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
          AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT $4`,
       [job.project, job.name, job.env, limit],
     );
     return rows as unknown as Run[];
+  }
+
+  /** Searches what was sent, the last to arrive first. */
+  search(wanted: Search, limit: number): Promise<Found[]> {
+    const { from, to, before, project, kind, env, service, level, text } = wanted;
+    const where = ["time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)"];
+    const values: (string | number)[] = [from, to];
+    const add = (value: string | number | undefined, test: (name: string) => string) => {
+      // DuckDB refuses NUL and half an emoji.
+      const clean = typeof value === "string" ? value.replaceAll("\0", "").toWellFormed() : value;
+      if (!clean) return;
+      values.push(clean);
+      where.push(test(`$${values.length}`));
+    };
+    add(before, (value) => `seq < ${value}::BIGINT`);
+    add(project, (value) => `project = ${value}::BIGINT`);
+    add(kind, (value) => `kind = ${value}`);
+    add(env, (value) => `env = ${value}`);
+    add(service, (value) => `service = ${value}`);
+    add(level, (value) => `starts_with(lower(level), lower(${value}))`);
+    add(text, (value) =>
+      ["message", "type"].map((name) => `contains(lower(${name}), lower(${value}))`).join(" OR "),
+    );
+    return this.#read(
+      `SELECT ${LISTED} FROM events WHERE (${where.join(") AND (")})
+       ORDER BY events.seq DESC LIMIT ${limit}`,
+      values,
+    );
+  }
+
+  /** The events closest in time to this one, newest first: of its service, with the job runs. */
+  async around({ seq, time, project, env, service }: Found, span: number): Promise<Found[]> {
+    const found = await this.#read(
+      `SELECT ${LISTED} FROM events
+       WHERE time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT) AND project = $3
+         AND env IS NOT DISTINCT FROM $4 AND ($5 IS NULL OR service = $5 OR kind = 'ping')
+       ORDER BY abs(epoch_ms(events.time) - $6::BIGINT), abs(events.seq - $7::BIGINT) LIMIT 41`,
+      [time - span, time + span, project, env ?? null, service ?? null, time, seq],
+    );
+    return found.sort((a, b) => b.time - a.time || b.seq - a.seq);
+  }
+
+  /** One event, with everything that was sent. */
+  async event(seq: number): Promise<Found | undefined> {
+    const [row] = await this.query(
+      `SELECT * REPLACE (seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time) FROM events
+       WHERE events.seq = $1::BIGINT`,
+      [seq],
+    );
+    if (!row) return undefined;
+    const data: unknown = JSON.parse((row["data"] as string | null) ?? "null");
+    return { ...(row as unknown as Found), data };
+  }
+
+  /** Reads one after the other. One that takes too long is stopped. */
+  async #read(sql: string, values: (string | number | null)[]): Promise<Found[]> {
+    if (this.#searches >= MAX_SEARCHES)
+      throw new StoreError("Too many searches are waiting. Try again soon.");
+    this.#searches++;
+    const result = this.#turn.then(async () => {
+      // Again and again: one that arrives before the query has started does nothing.
+      const timer = setInterval(() => this.#reader.interrupt(), this.searchMs);
+      try {
+        const found = await this.#reader.runAndReadAll(sql, values);
+        return found.getRowObjectsJson() as unknown as Found[];
+      } catch (error) {
+        if (!String(error).includes("INTERRUPT")) throw error;
+        throw new StoreError("This search took too long. Choose a shorter time or fewer events.");
+      } finally {
+        clearInterval(timer);
+        this.#searches--;
+      }
+    });
+    this.#turn = result.catch(() => undefined);
+    return result;
   }
 
   /** Marks an issue by hand. An alert is over when none of its issues is open. */
@@ -714,6 +830,19 @@ export class Store {
     );
   }
 
+  /** Issues that are new since then, came back or were marked by somebody, latest first. */
+  movedIssues(since: number, limit: number, env?: string): (Issue & { moved: number })[] {
+    return this.rows(
+      // One that comes back gets a new alert.
+      `SELECT issues.*, max(issues.created, coalesce(changed, 0), coalesce(opened, 0)) AS moved
+       FROM issues LEFT JOIN alerts ON alerts.id = alert
+       WHERE moved > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY moved DESC LIMIT ?3`,
+      since,
+      env ?? null,
+      limit,
+    ) as unknown as (Issue & { moved: number })[];
+  }
+
   /** Checks every job against the clock. */
   tick(now: number) {
     this.ticked = Date.now();
@@ -833,7 +962,9 @@ export class Store {
   }
 
   async close() {
+    await this.#turn;
     await this.flush();
+    this.#reader.closeSync();
     this.#duck.closeSync();
     this.#instance.closeSync();
     this.#db.close();

@@ -72,10 +72,70 @@ header .home {
   color: var(--ink);
   text-decoration: none;
 }
+header nav {
+  gap: 4px 16px;
+}
+header nav a {
+  color: var(--muted);
+  padding: 4px 0;
+  text-decoration: none;
+}
+header nav a:hover {
+  text-decoration: underline;
+}
 nav a[aria-current] {
   color: var(--ink);
   font-weight: 600;
   text-decoration: none;
+}
+header nav a[aria-current] {
+  box-shadow: 0 2px var(--ink);
+}
+header nav button.quiet {
+  min-height: 32px;
+  padding: 0 10px;
+  font-weight: 500;
+}
+/* The choices of a filter: the one that is on is filled. */
+main nav {
+  gap: 4px 6px;
+  margin: 8px 0;
+}
+main nav a {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 20px;
+  padding: 3px 12px;
+  text-decoration: none;
+}
+main nav a:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+main nav a[aria-current] {
+  border-color: var(--line-strong);
+  background: var(--raised);
+}
+.skip {
+  position: absolute;
+  left: -9999px;
+}
+.skip:focus {
+  position: static;
+}
+/* Text from outside can be long. All of it is on the page that it links to. */
+.short {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.tally {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
 }
 h1 {
   font: 600 24px/32px var(--mono);
@@ -104,6 +164,10 @@ li {
 .row {
   justify-content: space-between;
 }
+/* A long name shrinks before what stands next to it is pushed to its own line. */
+.row > .short {
+  flex: 1 1 320px;
+}
 .card {
   border: 1px solid var(--line);
   border-left: 4px solid var(--bad);
@@ -114,6 +178,54 @@ li {
 }
 .card.answered {
   border-left-color: var(--line-strong);
+}
+li.card {
+  border-top: 1px solid var(--line);
+}
+li[aria-current] {
+  background: var(--raised);
+  box-shadow:
+    -8px 0 var(--raised),
+    8px 0 var(--raised),
+    -12px 0 var(--link);
+}
+.event {
+  display: grid;
+  grid-template-columns: 130px 90px 1fr;
+  gap: 0 12px;
+  padding: 7px 0;
+}
+.event > time {
+  color: var(--muted);
+  font: 13px/24px var(--mono);
+}
+.event a.short {
+  color: var(--ink);
+  text-decoration: none;
+}
+.event a.short:hover {
+  text-decoration: underline;
+}
+@media (max-width: 640px) {
+  /* The choices of a filter stay in one line, which can be moved. */
+  main nav {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 3px;
+  }
+  main nav a {
+    white-space: nowrap;
+  }
+  h1 {
+    font-size: 20px;
+    line-height: 28px;
+  }
+  .event {
+    grid-template-columns: auto 1fr;
+  }
+  .event > div {
+    grid-column: 1 / -1;
+  }
 }
 .good::before,
 .bad::before,
@@ -151,8 +263,22 @@ form.fields {
   gap: 12px;
   align-items: end;
 }
+/* Two in a row on a phone too, so the results are in sight. */
+form[role="search"] {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
 form.fields button {
   justify-self: start;
+}
+form .all {
+  grid-column: 1 / -1;
+}
+div.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  align-items: end;
+  margin-top: 12px;
 }
 .row h2 {
   margin: 0;

@@ -59,6 +59,20 @@ interface Delivery {
   note: string | null;
 }
 
+/** What became of a message to one channel. */
+export interface Sent {
+  channel: string;
+  event: Message["event"];
+  created: number;
+  /** How often it was refused. */
+  attempts: number;
+  /** When it was sent, or given up if there is an `error`. */
+  done: number | null;
+  error: string | null;
+  /** When it is tried again. */
+  next: number;
+}
+
 export interface Alert {
   id: number;
   kind: "job" | "error";
@@ -127,7 +141,7 @@ export class Alerts {
               project,
               env,
               now,
-              this.#options.quiet.includes(env) ? null : remind,
+              this.isQuiet(env) ? null : remind,
             ).lastInsertRowid,
           );
       store.run("UPDATE changes SET grouped = 1, alert = ? WHERE id = ?", alert ?? null, id);
@@ -205,7 +219,7 @@ export class Alerts {
     now: number,
     note: string | null = null,
   ) {
-    if (this.#options.quiet.includes(this.get(alert)?.env ?? "")) return;
+    if (this.isQuiet(this.get(alert)?.env ?? "")) return;
     for (const { name } of this.channels)
       this.#store.run(
         `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note)
@@ -277,10 +291,8 @@ export class Alerts {
     const { id, alert, event, first, last, note } = delivery;
     const jobs = this.#changes(alert, 0, last, true);
     if (!jobs.length) {
-      // Its jobs were deleted while it waited.
-      await store.write(() =>
-        store.run("UPDATE deliveries SET done = ? WHERE id = ?", Date.now(), id),
-      );
+      // Its jobs were deleted while it waited. It must not look as if it was sent.
+      await store.write(() => store.run("DELETE FROM deliveries WHERE id = ?", id));
       return;
     }
     const thread = store.rows(
@@ -328,14 +340,15 @@ export class Alerts {
           "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
           now + wait,
           giveUp ? now : null,
-          String(error).slice(0, 500),
+          (error instanceof Error ? error.message : String(error)).slice(0, 500),
           id,
         );
       await save(work, false);
     }
   }
 
-  /** The changes of an alert from `first` to `last`, or only the latest one of each job. */
+  /** The changes of an alert from `first` to `last`, or only the latest one of each job. What is
+   * still broken comes first in the latest ones, because most readers see only the start. */
   #changes(alert: number, first: number, last: number, latest = false): Change[] {
     const named = `(SELECT name FROM projects
       WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
@@ -343,7 +356,8 @@ export class Alerts {
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
       `SELECT jobs.name AS job, env, status, reason, time, ${named} FROM changes JOIN jobs ON jobs.id = job
-       WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""} ORDER BY changes.id`,
+       WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
+       ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
       alert,
       first,
       last,
@@ -351,7 +365,8 @@ export class Alerts {
     const issues = () =>
       this.#store.rows(
         `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-           last AS time, id AS issue, ${named} FROM issues WHERE alert = ? ORDER BY id LIMIT ${MAX_SHOWN}`,
+           last AS time, id AS issue, ${named} FROM issues WHERE alert = ?
+         ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
         alert,
       );
     return (changes.length ? changes : issues()) as unknown as Change[];
@@ -370,19 +385,47 @@ export class Alerts {
   }
 
   /** The newest alerts, and how each message fared. */
-  list(limit: number) {
+  list(limit: number, { open, before }: { open?: boolean; before?: number | undefined } = {}) {
     return this.#store
-      .rows("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", limit)
+      .rows(
+        `SELECT * FROM alerts WHERE (?1 IS NULL OR (closed IS NULL) = ?1) AND (?2 IS NULL OR id < ?2)
+         ORDER BY id DESC LIMIT ?3`,
+        open === undefined ? null : Number(open),
+        before ?? null,
+        limit,
+      )
       .map((alert) => ({
         ...(alert as unknown as Alert),
         jobs: this.changes(Number(alert["id"]), true),
-        deliveries: this.#store.rows(
-          `SELECT channel, event, created, attempts, done, error FROM deliveries
-           WHERE alert = ? ORDER BY id`,
-          Number(alert["id"]),
-        ),
+        deliveries: this.deliveries(Number(alert["id"])),
       }));
   }
+
+  /** What became of each message of an alert, oldest first. */
+  deliveries(alert: number) {
+    return this.#store.rows(
+      `SELECT channel, event, created, attempts, done, error, next FROM deliveries
+       WHERE alert = ? ORDER BY id`,
+      alert,
+    ) as unknown as Sent[];
+  }
+
+  /** Channels that refuse messages: since when, why, and how many wait. */
+  failing(): { channel: string; since: number; error: string; waiting: number }[] {
+    return this.channels.flatMap(({ name }) => {
+      // With min(), SQLite takes `error` from the same row: the message that waits longest.
+      const [row] = this.#store.rows(
+        `SELECT channel, min(created) AS since, error,
+           (SELECT count(*) FROM deliveries WHERE channel = ?1 AND done IS NULL) AS waiting
+         FROM deliveries WHERE channel = ?1 AND error IS NOT NULL AND (done IS NULL OR done > (
+           SELECT coalesce(max(done), 0) FROM deliveries WHERE channel = ?1 AND error IS NULL))`,
+        name,
+      );
+      return row?.["since"] ? [row as never] : [];
+    });
+  }
+
+  isQuiet = (env: string) => this.#options.quiet.includes(env);
 
   /** Has a message been refused at least four times (over a minute)? */
   overdue(): boolean {
@@ -428,6 +471,8 @@ export function label({ job, env, project }: Change): string {
 }
 
 export function title(jobs: Change[]): string {
+  // An error that comes back after it was fixed belongs to its new alert only.
+  if (!jobs.length) return "What this was about is in a newer alert, or was deleted";
   const broken = jobs.filter((job) => isBroken(job.status));
   const [only] = jobs;
   if (only?.issue) {
