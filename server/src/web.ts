@@ -10,6 +10,7 @@ import { stackOf } from "./grouping.ts";
 import {
   STATUS_DAYS,
   type Event,
+  type Filter,
   type Issue,
   type IssueStatus,
   type Job,
@@ -80,7 +81,8 @@ function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page 
   const link = (to: string, name: string) =>
     html`<a href="${to}" ${at === to && html`aria-current="page"`}>${name}</a>`;
   const menu = html`<nav>
-    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/status", "Status page")}
+    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/projects", "Projects")}
+    ${link("/status", "Status page")}
     <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
   </nav>`;
   const text = html`<!doctype html>
@@ -191,18 +193,37 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     >`;
   };
 
-  const environments = (path: string, names: string[], current: string | undefined) =>
-    names.length > 1 &&
-    html`<nav aria-label="Environment">
-      ${[undefined, ...names].map(
-        (name) =>
-          html`<a
-            href="${name ? `${path}?env=${encodeURIComponent(name)}` : path}"
-            ${name === current && html`aria-current="page"`}
-            >${name ?? "All environments"}</a
-          > `,
-      )}
-    </nav>`;
+  /** Links that narrow a page to one project or environment. Hidden while there is only one. */
+  const filters = (path: string, params: URLSearchParams, envs: string[]) => {
+    const choose = (name: string, words: string, options: [string, string][]) => {
+      const link = (value: string, text: string) => {
+        const query = new URLSearchParams(params);
+        if (value) query.set(name, value);
+        else query.delete(name);
+        const here = (params.get(name) ?? "") === value;
+        return html`<a href="${path}?${query.toString()}" ${here && html`aria-current="page"`}
+          >${text}</a
+        > `;
+      };
+      return (
+        options.length > 1 &&
+        html`<nav aria-label="${words}">
+          ${link("", `All ${words}`)} ${options.map(([value, text]) => link(value, text))}
+        </nav>`
+      );
+    };
+    const projects = store.projects().map(({ id, name }): [string, string] => [String(id), name]);
+    return html`${choose("project", "projects", projects)}
+    ${choose(
+      "env",
+      "environments",
+      envs.map((env) => [env, env]),
+    )}`;
+  };
+  const filterOf = (params: URLSearchParams): Filter => ({
+    env: params.get("env") ?? undefined,
+    project: Number(params.get("project")) || undefined,
+  });
 
   const answer = (alert: Alert, user: string | undefined, key: string | null) => {
     const action = `/alerts/${alert.id}${key ? `?key=${key}` : ""}`;
@@ -231,17 +252,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${alert.remind && !alert.closed && html`The next reminder is ${ago(alert.remind)}.`}
     </p>`;
 
-  function home(user: string, env: string | undefined): Page {
+  function home(user: string, params: URLSearchParams): Page {
+    const filter = filterOf(params);
+    const fits = (item: { env: string; project: number }) =>
+      (!filter.env || item.env === filter.env) &&
+      (!filter.project || item.project === filter.project);
     const all = store.jobs();
     const names = [...new Set(all.map((job) => job.env))].sort();
-    const jobs = all.filter((job) => !env || job.env === env);
+    const jobs = all.filter(fits);
     const broken = jobs.filter((job) => isBroken(job.state.status));
     // An answered error waits on the errors page, or this page would fill up.
     const open = alerts
       .open()
-      .filter((alert) => (!env || alert.env === env) && (alert.kind === "job" || !alert.acked));
+      .filter((alert) => fits(alert) && (alert.kind === "job" || !alert.acked));
     if (!all.length && !open.length) {
-      const { key } = store.projects()[0] ?? { key: "" };
+      const { key } = store.projects()[0]?.keys[0] ?? { key: "<key>" };
       const body = html`<p>Send the first ping. This page shows it within 10 seconds.</p>
         <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
@@ -264,11 +289,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </div>
         ${LOOK[job.state.status] === "idle" && html`<small>${job.state.reason}</small>`}
       </li>`;
-    const changes = store.changes(10, env) as unknown as (Record<string, string> & {
+    const changes = store.changes(10, filter) as unknown as (Record<string, string> & {
       time: number;
       status: Status;
     })[];
-    const body = html`${environments("/", names, env)}
+    const body = html`${filters("/", params, names)}
       ${open.map(
         (alert) =>
           html`<section class="card ${alert.acked !== null && "answered"}">
@@ -456,22 +481,22 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   function errors(user: string, params: URLSearchParams): Page {
-    const env = params.get("env") ?? undefined;
     const status = STATUSES.find((name) => name === params.get("status")) ?? "open";
-    const issues = store.issues(status, env);
+    const issues = store.issues(status, filterOf(params));
     const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
     const link = (name: IssueStatus) => {
-      const query = new URLSearchParams({ status: name, ...(env && { env }) });
+      const query = new URLSearchParams(params);
+      query.set("status", name);
       return html`<a
         href="/errors?${query.toString()}"
         ${name === status && html`aria-current="page"`}
         >${name}</a
       > `;
     };
-    const body = html`${environments(
+    const body = html`${filters(
         "/errors",
+        params,
         names.map((row) => String(row["env"])),
-        env,
       )}
       <nav aria-label="Status">${STATUSES.map(link)}</nav>
       ${!issues.length && html`<p>Nothing here. Report an error with capture(error).</p>`}
@@ -565,6 +590,92 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: issue.title, body, user });
   }
 
+  function projectsPage(user: string, problem?: string): Page {
+    const projects = store.projects();
+    const button = (action: string, words: string, look = "quiet") =>
+      html`<button name="action" value="${action}" class="${look}">${words}</button>`;
+    const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      <p>
+        A key only sends data, so it may be public. To replace one, add a second key, change your
+        apps, and delete the old one when it is no longer used.
+      </p>
+      ${projects.map(
+        ({ id, name, keys }) =>
+          html`<section>
+            <h2>${name}</h2>
+            <ul>
+              ${keys.map(
+                ({ key, created, used }) =>
+                  html`<li>
+                    <pre>HOOFBEAT_DSN=${base.protocol}//${key}@${base.host}/${id}</pre>
+                    <form method="post" class="row">
+                      <input type="hidden" name="id" value="${id}" />
+                      <input type="hidden" name="key" value="${key}" />
+                      <small
+                        >Added ${ago(created)},
+                        ${used ? html`last used ${ago(used)}` : "never used"}</small
+                      >
+                      ${button("delete-key", "Delete key", "danger")}
+                    </form>
+                  </li>`,
+              )}
+            </ul>
+            ${!keys.length && html`<p>This project has no key, so nothing can send to it.</p>`}
+            <form method="post" class="fields">
+              <input type="hidden" name="id" value="${id}" />
+              <label>Name <input name="name" value="${name}" maxlength="60" /></label>
+              ${button("rename", "Rename")} ${button("add-key", "Add a key")}
+            </form>
+            <details>
+              <summary>Delete this project</summary>
+              <form method="post" class="fields">
+                <input type="hidden" name="id" value="${id}" />
+                <label
+                  >Type ${name} to delete it and all of its data
+                  <input name="name" autocomplete="off"
+                /></label>
+                ${button("delete", "Delete", "danger")}
+              </form>
+            </details>
+          </section>`,
+      )}
+      <h2>New project</h2>
+      <form method="post" class="fields">
+        <label>Name <input name="name" required maxlength="60" /></label>
+        ${button("add", "Add", "")}
+      </form>`;
+    return page({ heading: "Projects", body, user, at: "/projects", status: problem ? 400 : 200 });
+  }
+
+  async function changeProject(form: URLSearchParams, user: string): Promise<Page> {
+    const action = form.get("action");
+    const name = form.get("name")?.trim().slice(0, 60) ?? "";
+    const projects = store.projects();
+    const project = projects.find(({ id }) => id === Number(form.get("id")));
+    if (action === "add" || action === "rename") {
+      if (!name) return projectsPage(user, "A project needs a name.");
+      if (projects.some((other) => other.name === name && other !== project))
+        return projectsPage(user, "Another project already has this name.");
+      if (action === "add") await store.write(() => store.addProject(name));
+      else if (project)
+        await store.write(() =>
+          store.run("UPDATE projects SET name = ? WHERE id = ?", name, project.id),
+        );
+    }
+    if (project && action === "add-key") await store.write(() => store.addKey(project.id));
+    if (project && action === "delete-key") {
+      const key = form.get("key") ?? "";
+      await store.write(() =>
+        store.run("DELETE FROM keys WHERE key = ? AND project = ?", key, project.id),
+      );
+    }
+    if (project && action === "delete") {
+      if (name !== project.name) return projectsPage(user, "The name you typed is different.");
+      await store.removeProject(project.id);
+    }
+    return redirect("/projects");
+  }
+
   /** Public. It shows only the names chosen for it: no reasons, errors or environments. */
   function status(user: string | undefined): Page {
     const now = clock();
@@ -645,7 +756,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
     if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
     const [, kind, id] = /^\/(jobs|alerts|errors)\/(\d{1,15})$/.exec(pathname) ?? [];
-    if (!kind && !["/", "/login", "/logout", "/errors", "/status"].includes(pathname))
+    if (!kind && !["/", "/login", "/logout", "/errors", "/projects", "/status"].includes(pathname))
       return undefined;
 
     const from = request.headers["sec-fetch-site"];
@@ -677,8 +788,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       if (alert) return alertPage(alert, user, user ? null : key);
     }
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
-    const env = searchParams.get("env") ?? undefined;
-    if (pathname === "/") return home(user, env);
+    if (pathname === "/") return home(user, searchParams);
+    if (pathname === "/projects") return post ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors") return errors(user, searchParams);
     const issue = kind === "errors" ? store.issue(Number(id)) : undefined;
     if (issue && post) {

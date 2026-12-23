@@ -26,7 +26,12 @@ import {
 export interface Project {
   id: number;
   name: string;
-  key: string;
+  keys: { key: string; created: number; used: number | null }[];
+}
+
+export interface Filter {
+  env?: string | undefined;
+  project?: number | undefined;
 }
 
 export interface Ping extends PingInput {
@@ -163,6 +168,15 @@ const MIGRATIONS = [
    CREATE INDEX issues_alert ON issues (alert);
    CREATE INDEX issues_last ON issues (status, last);
    ALTER TABLE alerts ADD COLUMN kind TEXT NOT NULL DEFAULT 'job';`,
+  // AUTOINCREMENT: a new project must never get the number, and so the events, of a deleted one.
+  `CREATE TABLE keys (
+     key TEXT PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects,
+     created INTEGER NOT NULL, used INTEGER);
+   INSERT INTO keys SELECT key, id, unixepoch() * 1000, NULL FROM projects;
+   CREATE TABLE new_projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+   INSERT INTO new_projects SELECT id, name FROM projects;
+   DROP TABLE projects;
+   ALTER TABLE new_projects RENAME TO projects;`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -210,8 +224,10 @@ export class Store {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(join(folder, "state.db"));
     // FULL: a commit returns only after the log is on disk.
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+    // References are checked again only after the migrations, which may replace a table.
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;");
     migrate(db);
+    db.exec("PRAGMA foreign_keys = ON;");
     const instance = await DuckDBInstance.create(join(folder, "events.duckdb"), {
       memory_limit: "512MB",
       threads: "2",
@@ -266,12 +282,47 @@ export class Store {
   }
 
   projects(): Project[] {
-    return this.rows("SELECT id, name, key FROM projects ORDER BY id") as unknown as Project[];
+    return this.rows("SELECT id, name FROM projects ORDER BY id").map((row) => ({
+      ...(row as unknown as Project),
+      keys: this.rows(
+        "SELECT key, created, used FROM keys WHERE project = ? ORDER BY created, rowid",
+        Number(row["id"]),
+      ) as unknown as Project["keys"],
+    }));
   }
 
   addProject(name: string) {
+    this.addKey(Number(this.run("INSERT INTO projects (name) VALUES (?)", name).lastInsertRowid));
+  }
+
+  addKey(project: number) {
     const key = randomBytes(16).toString("hex");
-    this.run("INSERT INTO projects (name, key) VALUES (?, ?)", name, key);
+    this.run("INSERT INTO keys (key, project, created) VALUES (?, ?, ?)", key, project, Date.now());
+  }
+
+  /** The project that a key belongs to. Asked every time, so a deleted key stops at once. */
+  owner(key: string, now: number): number | undefined {
+    const [found] = this.rows("SELECT project, used FROM keys WHERE key = ?", key);
+    if (found && Number(found["used"]) < now - 60_000)
+      this.write(() => this.run("UPDATE keys SET used = ? WHERE key = ?", now, key)).catch(
+        (error: unknown) => console.error("Can't record the use of a key:", error),
+      );
+    return found && Number(found["project"]);
+  }
+
+  /** Deletes a project and everything that it ever sent. */
+  async removeProject(id: number) {
+    await this.write(() => {
+      const alerts = "(SELECT id FROM alerts WHERE project = ?)";
+      this.run("DELETE FROM changes WHERE job IN (SELECT id FROM jobs WHERE project = ?)", id);
+      this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, id);
+      this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, id);
+      for (const table of ["alerts", "issues", "jobs", "keys"])
+        this.run(`DELETE FROM ${table} WHERE project = ?`, id);
+      this.run("DELETE FROM projects WHERE id = ?", id);
+    });
+    await this.flush();
+    await this.#duck.run("DELETE FROM events WHERE project = $1", [id]);
   }
 
   addEvents(project: number, events: Event[]) {
@@ -340,12 +391,14 @@ export class Store {
     return found.id;
   }
 
-  issues(status: IssueStatus, env?: string, limit = 200): Issue[] {
+  issues(status: IssueStatus, { env, project }: Filter = {}, limit = 200): Issue[] {
     return this.rows(
       `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR env = ?2)
-       ORDER BY last DESC LIMIT ?3`,
+         AND (?3 IS NULL OR project = ?3)
+       ORDER BY last DESC LIMIT ?4`,
       status,
       env ?? null,
+      project ?? null,
       limit,
     ) as unknown as Issue[];
   }
@@ -468,12 +521,14 @@ export class Store {
     return outages;
   }
 
-  changes(limit = 100, env?: string) {
+  changes(limit = 100, { env, project }: Filter = {}) {
     return this.rows(
       `SELECT changes.id, jobs.name AS job, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job
-       WHERE ?1 IS NULL OR env = ?1 ORDER BY changes.id DESC LIMIT ?2`,
+       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+       ORDER BY changes.id DESC LIMIT ?3`,
       env ?? null,
+      project ?? null,
       limit,
     );
   }

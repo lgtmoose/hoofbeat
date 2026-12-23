@@ -59,6 +59,7 @@ interface Delivery {
 export interface Alert {
   id: number;
   kind: "job" | "error";
+  project: number;
   env: string;
   opened: number;
   closed: number | null;

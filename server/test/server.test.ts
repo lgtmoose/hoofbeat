@@ -21,7 +21,7 @@ after(() => folders.forEach((path) => rmSync(path, { recursive: true, force: tru
 async function start(t: TestContext) {
   const store = await Store.open(folder());
   await store.write(() => store.addProject("test"));
-  const key = store.projects()[0]?.key as string;
+  const key = store.projects()[0]?.keys[0]?.key as string;
   const server = serve(store, new Alerts(store, []), "admin", new URL("http://localhost")).listen(
     0,
     "127.0.0.1",

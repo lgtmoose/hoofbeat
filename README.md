@@ -84,6 +84,12 @@ Errors with the same type, thrown at the same place in your own code, are one is
 
 Minified code can't be grouped well yet, because its names change with every build.
 
+## Projects and keys
+
+Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
+
+To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out and ends the links in old alerts.
+
 ## Environments
 
 Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses `NODE_ENV`. The same job in two environments is checked separately and gets its own alerts, and the dashboard filters by environment. `development` and `test` are shown but send no alerts, so a laptop wakes nobody.
