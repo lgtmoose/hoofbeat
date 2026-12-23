@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -187,7 +188,7 @@ func TestExecKeepsTheOrderOfOneOutput(t *testing.T) {
 }
 
 func TestExecPassesOnSignals(t *testing.T) {
-	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT} {
+	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2} {
 		received := newServer(t)
 		child := hoofbeat([]string{"HOOFBEAT_DSN=" + received.dsn()}, "exec", "job", "--", "sh", "-c", "echo ready; exec sleep 20")
 		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // No terminal
@@ -200,7 +201,11 @@ func TestExecPassesOnSignals(t *testing.T) {
 		}
 		_ = child.Process.Signal(s)
 		_ = child.Wait()
-		equal(t, "code", child.ProcessState.ExitCode(), 128+int(s))
+		equal(t, "code", shellCode(child), 128+int(s))
+		// Then a shell also stops the script around it.
+		if s == syscall.SIGINT || s == syscall.SIGTERM || s == syscall.SIGHUP {
+			equal(t, "ended by the signal", child.ProcessState.Sys().(syscall.WaitStatus).Signaled(), true)
+		}
 		contains(t, received.all()[1].query.Get("message"), "Stopped by signal "+strconv.Itoa(int(s)))
 	}
 }
@@ -218,7 +223,7 @@ func TestExecRespectsNohup(t *testing.T) {
 	_ = child.Process.Signal(syscall.SIGHUP)
 	rest, _ := io.ReadAll(reader)
 	_ = child.Wait()
-	equal(t, "code", child.ProcessState.ExitCode(), 0)
+	equal(t, "code", shellCode(child), 0)
 	equal(t, "output", string(rest), "survived\n")
 }
 
@@ -257,15 +262,66 @@ func TestExecWithAClosedOutput(t *testing.T) {
 	equal(t, "state", s.all()[1].query.Get("state"), "fail")
 }
 
-func TestExecLeavesCtrlCToTheTerminal(t *testing.T) {
+func TestExecWithAFullDisk(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skip("there is no /dev/full")
+	}
+	defer full.Close()
+	for _, test := range []struct {
+		command string
+		code    int
+		message string
+	}{
+		{"yes", 128 + int(syscall.SIGPIPE), "Stopped by signal 13 (broken pipe). The output can't be written: no space left on device"},
+		{"trap '' PIPE; yes 2>/dev/null || exit 9", 9, "Exit code 9. The output can't be written: no space left on device"},
+		{"echo short", 1, "The output can't be written: no space left on device"},
+	} {
+		s := newServer(t)
+		child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()}, "exec", "job", "--", "sh", "-c", test.command)
+		if test.command == "yes" {
+			child.Args = append(child.Args[:len(child.Args)-3], "yes")
+		}
+		child.Stdout = full
+		equal(t, "code", finish(t, child).code, test.code)
+		equal(t, "state", s.all()[1].query.Get("state"), "fail")
+		equal(t, "message", s.all()[1].query.Get("message"), test.message)
+	}
+}
+
+func TestExecReportsTheLastLinesToASlowReader(t *testing.T) {
+	s := newServer(t)
+	// More than our output takes while nobody reads it, but the command can still end.
+	child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()}, "exec", "job", "--", "sh", "-c", "seq 1 27000; echo the reason; exit 1")
+	stdout, _ := child.StdoutPipe()
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); len(s.all()) < 2 && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pings := s.all(); len(pings) != 2 || !strings.HasSuffix(pings[1].body, "\n27000\nthe reason\n") {
+		t.Errorf("the last lines are missing in %d pings", len(pings))
+	}
+	text, _ := io.ReadAll(stdout)
+	_ = child.Wait()
+	equal(t, "bytes passed on", len(text), 150894+len("the reason\n"))
+}
+
+// onATerminal prepares a shell command on a new terminal, where $0 is this program.
+func onATerminal(t *testing.T, s *server, command string) *exec.Cmd {
 	if runtime.GOOS != "linux" {
 		t.Skip("script has other options here")
 	}
-	s := newServer(t)
-	// script gives it a terminal, which sends the signal to the command as well.
 	child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()})
 	child.Path = "/usr/bin/script"
-	child.Args = []string{"script", "-qec", os.Args[0] + " exec job -- env COUNT_SIGNALS=1 " + os.Args[0], "/dev/null"}
+	child.Args = []string{"script", "-qec", "exec bash -c " + alwaysQuote(command) + " " + os.Args[0], "/dev/null"}
+	return child
+}
+
+func TestExecLeavesCtrlCToTheTerminal(t *testing.T) {
+	s := newServer(t)
+	child := onATerminal(t, s, `exec "$0" exec job -- env COUNT_SIGNALS=1 "$0"`)
 	stdin, _ := child.StdinPipe()
 	stdout, _ := child.StdoutPipe()
 	if err := child.Start(); err != nil {
@@ -276,7 +332,32 @@ func TestExecLeavesCtrlCToTheTerminal(t *testing.T) {
 	_, _ = stdin.Write([]byte{3})
 	rest, _ := io.ReadAll(reader)
 	_ = child.Wait()
-	equal(t, "code", child.ProcessState.ExitCode(), 5)
+	equal(t, "code", shellCode(child), 5)
 	equal(t, "signals", strings.Count(string(rest), "signal"), 1)
 	equal(t, "message", s.all()[1].query.Get("message"), "Exit code 5")
+}
+
+func TestExecPassesOnASignalInTheBackgroundOfATerminal(t *testing.T) {
+	s := newServer(t)
+	child := onATerminal(t, s, `set -m; "$0" exec job -- env COUNT_SIGNALS=1 "$0" & sleep .5; kill -INT $!; wait $!`)
+	got := finish(t, child)
+	equal(t, "code", got.code, 5)
+	equal(t, "signals", strings.Count(got.stdout, "signal"), 1)
+}
+
+func TestCtrlCStopsTheScriptAroundIt(t *testing.T) {
+	s := newServer(t)
+	child := onATerminal(t, s, `for i in 1 2 3; do "$0" exec job -- sh -c "echo round; exec sleep 1"; done`)
+	stdin, _ := child.StdinPipe()
+	stdout, _ := child.StdoutPipe()
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(stdout)
+	_, _ = reader.ReadString('\n')
+	_, _ = stdin.Write([]byte{3})
+	rest, _ := io.ReadAll(reader)
+	_ = child.Wait()
+	equal(t, "more rounds", strings.Count(string(rest), "round"), 0)
+	equal(t, "pings", len(s.all()), 2)
 }

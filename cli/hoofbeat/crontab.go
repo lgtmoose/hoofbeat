@@ -31,7 +31,13 @@ var (
 	cronOptions = `(?:-[a-z]+[ \t]+)*`
 	userLine    = regexp.MustCompile(`^(\s*` + cronFields + cronOptions + `)(\S.*)$`)
 	systemLine  = regexp.MustCompile(`^(\s*` + cronFields + `\S+[ \t]+` + cronOptions + `)(\S.*)$`)
-	wrapped     = regexp.MustCompile(`hoofbeat[\w.-]*["']?\s+exec\s(?:.*?(\S+)\s+--\s)?`)
+
+	// hoofbeat where a command starts: at the front, after ; or &&, in sh -c '…', or after a
+	// program such as sudo and its options.
+	starts  = `(?:^|[;&|({]|\s--\s|\s-\w*c\s+["'])\s*(?:(?:sudo|env|nice|ionice|nohup|timeout|flock|chronic|setsid|exec|time|-u\s+\S+|-\S+|\w+=\S*|[\d.]+[smhd]?)\s+)*`
+	program = `(?:'(?:[^']*/)?hoofbeat[\w.-]*'|"(?:[^"]*/)?hoofbeat[\w.-]*"|(?:[^\s'"]*/)?hoofbeat[\w.-]*)`
+	wrapped = regexp.MustCompile(starts + program + `\s+exec\s+(.*?)\s--\s`)
+	option  = regexp.MustCompile(`(?:^|\s)--?(?:no-output|\w+(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+))`)
 
 	cronWords = map[string]string{
 		"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
@@ -77,8 +83,8 @@ func parseCrontab(text string, hasUser bool, names namer) (jobs []cronJob, unkno
 		if strings.Contains(job.cron, "~") { // A random time
 			job.cron = ""
 		}
-		if match := wrapped.FindStringSubmatch(job.command); match != nil {
-			job.watched, job.name = true, unquote(match[1])
+		if job.name = watchedAs(job.command); job.name != "" {
+			job.watched = true
 			names[job.name] = true
 		}
 		jobs = append(jobs, job)
@@ -89,6 +95,22 @@ func parseCrontab(text string, hasUser bool, names namer) (jobs []cronJob, unkno
 		}
 	}
 	return jobs, unknown
+}
+
+// watchedAs returns the job's name when the command runs under hoofbeat exec already.
+func watchedAs(command string) string {
+	match := wrapped.FindStringSubmatch(command)
+	if match == nil {
+		return ""
+	}
+	name := strings.TrimSpace(option.ReplaceAllString(match[1], ""))
+	if bare := unquote(name); bare != name {
+		return bare
+	}
+	if strings.ContainsAny(name, " \t") {
+		return ""
+	}
+	return name
 }
 
 func unquote(text string) string {
@@ -120,6 +142,10 @@ func (j cronJob) wrap(program, zone string) string {
 		zone = own
 	}
 	words := append([]string{program, "exec"}, scheduleFlags(j.cron, zone)...)
+	// On this line only: a variable above it would move other jobs to this environment.
+	if env := strings.TrimSpace(os.Getenv("HOOFBEAT_ENV")); env != "" && j.vars["HOOFBEAT_ENV"] == "" {
+		words = append(words, "--env", env)
+	}
 	words = append(words, j.name, "--", shell, "-c")
 	for i, word := range words {
 		words[i] = strings.ReplaceAll(quote(word), "%", `\%`)

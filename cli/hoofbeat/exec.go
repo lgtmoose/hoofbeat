@@ -25,6 +25,8 @@ const (
 	keep = 9_900
 	// How long to wait for the last output once the command has ended.
 	drain = 500 * time.Millisecond
+	// How much output may wait for a slow reader before the command has to.
+	room = 64 << 10
 )
 
 func runExec(args []string) int {
@@ -78,6 +80,7 @@ func runExec(args []string) int {
 		go forward(signals, child.Process, &ended, stop)
 		_ = child.Wait() // The state below says more than the error.
 		ended.Store(true)
+		out.ended()
 		code, message = result(child.ProcessState)
 	}
 	seconds := time.Since(begin).Seconds()
@@ -86,6 +89,13 @@ func runExec(args []string) int {
 	select {
 	case <-out.done:
 	case <-time.After(drain):
+	}
+	if lost := out.lost(); lost != nil {
+		// A backup that doesn't fit on the disk is no success, even if the command didn't notice.
+		if code == 0 {
+			code, message = 1, ""
+		}
+		message = strings.TrimPrefix(message+". The output can't be written: "+reason(lost), ". ")
 	}
 	fields := url.Values{"state": {"ok"}, "run": {id}}
 	fields.Set("duration", strconv.FormatFloat(seconds, 'f', 3, 64))
@@ -100,6 +110,9 @@ func runExec(args []string) int {
 	select {
 	case <-out.done:
 	case <-stop:
+	}
+	if err == nil {
+		dieLike(child.ProcessState)
 	}
 	return code
 }
@@ -145,7 +158,7 @@ func result(state *os.ProcessState) (int, string) {
 // caught lists the signals to handle. Those that nohup or a shell's & turned off stay off, for the
 // command too. SIGPIPE is only caught so that a closed output doesn't end this process.
 func caught() []os.Signal {
-	all := []os.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGPIPE}
+	all := append([]os.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGPIPE}, moreSignals...)
 	return slices.DeleteFunc(all, signal.Ignored)
 }
 
@@ -158,26 +171,17 @@ func forward(signals chan os.Signal, child *os.Process, ended *atomic.Bool, stop
 			case stop <- struct{}{}:
 			default:
 			}
-		case (s == syscall.SIGINT || s == syscall.SIGQUIT) && hasTerminal():
-			// Ctrl+C reached the command already.
+		case (s == syscall.SIGINT || s == syscall.SIGQUIT) && inForeground():
+			// Ctrl+C on the terminal reached the command already.
 		default:
 			_ = child.Signal(s)
 		}
 	}
 }
 
-func hasTerminal() bool {
-	terminal, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return false
-	}
-	terminal.Close()
-	return true
-}
-
 // output passes on what the command prints and keeps the end of it.
 type output struct {
-	relays  sync.WaitGroup
+	relays  []*relay
 	writers []*os.File
 	done    chan struct{}
 
@@ -204,7 +208,10 @@ func (o *output) pipe(to *os.File) *os.File {
 		return to // Too many open files: the command matters more than its output.
 	}
 	o.writers = append(o.writers, writer)
-	o.relays.Go(func() { o.relay(reader, to) })
+	r := &relay{from: reader, to: to, room: room}
+	r.change = sync.NewCond(&r.mutex)
+	o.relays = append(o.relays, r)
+	go r.read(o.keep)
 	return writer
 }
 
@@ -214,29 +221,92 @@ func (o *output) started() {
 		writer.Close()
 	}
 	o.done = make(chan struct{})
+	var all sync.WaitGroup
+	for _, r := range o.relays {
+		all.Go(r.write)
+	}
 	go func() {
-		o.relays.Wait()
+		all.Wait()
 		close(o.done)
 	}()
 }
 
-func (o *output) relay(from, to *os.File) {
-	defer from.Close()
+// ended makes room for all that the command left in its pipes, however slowly it is taken from us.
+func (o *output) ended() {
+	for _, r := range o.relays {
+		r.mutex.Lock()
+		r.room += 1 << 20 // The most that a pipe holds
+		r.change.Broadcast()
+		r.mutex.Unlock()
+	}
+}
+
+// lost is why standard output could not be written, unless its reader just had enough.
+func (o *output) lost() error {
+	if len(o.relays) == 0 || runtime.GOOS == "windows" {
+		return nil
+	}
+	r := o.relays[0]
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if errors.Is(r.failed, syscall.EPIPE) {
+		return nil
+	}
+	return r.failed
+}
+
+// relay passes on one pipe. It reads ahead of what is written, up to room, so that the last lines
+// are known in time even if our reader is slow.
+type relay struct {
+	from, to *os.File
+	mutex    sync.Mutex
+	change   *sync.Cond
+	waiting  []byte
+	room     int
+	over     bool
+	failed   error
+}
+
+func (r *relay) read(keep func([]byte)) {
 	buffer := make([]byte, 32<<10)
 	for {
-		n, err := from.Read(buffer)
-		o.keep(buffer[:n])
-		if n > 0 {
-			_, failed := to.Write(buffer[:n])
-			// Nobody reads our output: the command finds its own closed too. On any other problem,
-			// such as a full disk, it goes on.
-			if failed != nil && (errors.Is(failed, syscall.EPIPE) || runtime.GOOS == "windows") {
-				return
-			}
+		n, err := r.from.Read(buffer)
+		keep(buffer[:n])
+		r.mutex.Lock()
+		r.waiting = append(r.waiting, buffer[:n]...)
+		r.over = err != nil
+		r.change.Broadcast()
+		for len(r.waiting) >= r.room && r.failed == nil {
+			r.change.Wait()
 		}
-		if err != nil {
+		stop := r.over || r.failed != nil
+		r.mutex.Unlock()
+		if stop {
 			return
 		}
+	}
+}
+
+func (r *relay) write() {
+	// After a failure the command can't write either, as if it had our output itself.
+	defer r.from.Close()
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	for r.failed == nil {
+		for len(r.waiting) == 0 && !r.over {
+			r.change.Wait()
+		}
+		next := r.waiting
+		if len(next) == 0 {
+			return
+		}
+		r.waiting = nil
+		r.change.Broadcast()
+		r.mutex.Unlock()
+		_, err := r.to.Write(next)
+		r.mutex.Lock()
+		r.failed = err
+		r.change.Broadcast()
 	}
 }
 

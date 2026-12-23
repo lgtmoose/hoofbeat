@@ -41,7 +41,7 @@ Only ping:
   The state is run, ok (when left out), fail, log, or an exit code: hoofbeat ping backup $?
 
 Discover changes nothing by itself. With --apply it wraps the lines of your own crontab, or only
-the jobs you name, and saves a copy that --undo puts back.
+the jobs you name, and saves a copy. --undo takes back the last change, and then the one before.
 
 Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page. If it is missing or Hoofbeat is
 down, exec still runs the command and exits with its code, and ping exits with 0. Both print a

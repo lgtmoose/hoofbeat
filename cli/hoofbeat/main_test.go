@@ -110,7 +110,13 @@ func finish(t *testing.T, child *exec.Cmd) outcome {
 	if err != nil && !errors.As(err, &exit) {
 		t.Fatal(err)
 	}
-	return outcome{stdout.String(), stderr.String(), child.ProcessState.ExitCode(), time.Since(begin)}
+	return outcome{stdout.String(), stderr.String(), shellCode(child), time.Since(begin)}
+}
+
+// shellCode is what $? would be: a process that ended by a signal has no exit code.
+func shellCode(child *exec.Cmd) int {
+	code, _ := result(child.ProcessState)
+	return code
 }
 
 func equal[T comparable](t *testing.T, what string, got, want T) {

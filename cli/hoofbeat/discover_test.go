@@ -55,6 +55,26 @@ func TestParseCrontab(t *testing.T) {
 	}
 }
 
+func TestWatchedAs(t *testing.T) {
+	for command, name := range map[string]string{
+		"hoofbeat exec a -- x":                                                            "a",
+		"/usr/bin/hoofbeat-linux-amd64 exec a --limit 5 -- x":                             "a",
+		"cd /app && FOO=1 nice -n 5 hoofbeat exec a -- x -- y":                            "a",
+		"sudo -u www 'hoofbeat' exec --schedule '0 2 * * *' --no-output 'two words' -- x": "two words",
+		`/bin/bash -lc "hoofbeat exec a -- x"`:                                            "a",
+		"docker compose -p hoofbeat exec db pg_dump":                                      "",
+		"docker compose -p hoofbeat exec db pg_dump -- x":                                 "",
+		"docker exec hoofbeat exec a -- x":                                                "",
+		"echo hoofbeat exec a -- x":                                                       "",
+		"/opt/hoofbeat/run exec a -- x":                                                   "",
+		"hoofbeat exec a x":                                                               "",
+		"hoofbeat exec -- x -- y":                                                         "",
+		"hoofbeat ping a":                                                                 "",
+	} {
+		equal(t, command, watchedAs(command), name)
+	}
+}
+
 func TestParseSystemCrontab(t *testing.T) {
 	jobs, _ := parseCrontab("17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n@daily www-data test -x /a || /b/c.php\n", true, namer{})
 	equal(t, "line", jobs[0].wrap("/my tools/100%/hoofbeat", ""),
@@ -163,9 +183,85 @@ func TestApplyAndUndo(t *testing.T) {
 	equal(t, "wrapped lines", strings.Count(m.read(), " exec "), 9)
 	contains(t, m.discover("--apply").stdout, "Nothing to change.")
 
+	between := m.read()
 	equal(t, "code", m.discover("--undo").code, 0)
+	equal(t, "wrapped lines", strings.Count(m.read(), "exec --schedule"), 1)
+	undone := m.discover("--undo")
+	contains(t, undone.stdout, "as it was before the change of 20")
 	equal(t, "after both changes are undone", m.read(), fixture)
-	equal(t, "a second undo", m.discover("--undo").code, 1)
+	equal(t, "a third undo", m.discover("--undo").code, 1)
+
+	// Every state is still there.
+	copies := m.copies("before") + m.copies("after")
+	contains(t, copies, fixture)
+	contains(t, copies, between)
+}
+
+// copies joins the backups with this ending.
+func (m machine) copies(ending string) string {
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(m.crontab), ".config/hoofbeat/*."+ending))
+	all := ""
+	for _, file := range files {
+		text, _ := os.ReadFile(file)
+		all += string(text)
+	}
+	return all
+}
+
+func TestARefusedChangeKeepsTheUndo(t *testing.T) {
+	original := "0 2 * * * backup\n0 3 * * * report\n"
+	m := newMachine(t, original)
+	works, _ := os.ReadFile(filepath.Join(filepath.Dir(m.crontab), "bin/crontab"))
+	equal(t, "code", m.discover("--apply", "backup").code, 0)
+	m.program("crontab", `[ "$1" = -l ] && exec cat "$FAKE_CRONTAB"; echo "too long" >&2; exit 1`)
+	equal(t, "refused undo", m.discover("--undo").code, 1)
+	// A refused change of an edited crontab, and then the edit is taken back.
+	changed := m.read()
+	m.write("tab", changed+"0 4 * * * new\n")
+	equal(t, "refused change", m.discover("--apply").code, 1)
+	m.write("tab", changed)
+	m.write("bin/crontab", string(works))
+	equal(t, "undo", m.discover("--undo").code, 0)
+	equal(t, "crontab", m.read(), original)
+}
+
+func TestAnEditBetweenChangesLosesNoCopy(t *testing.T) {
+	m := newMachine(t, "0 2 * * * backup\n")
+	m.discover("--apply")
+	m.write("tab", m.read()+"0 3 * * * new\n")
+	m.discover("--apply")
+	contains(t, m.copies("before"), "0 2 * * * backup\n")
+	equal(t, "code", m.discover("--undo").code, 0)
+	contains(t, m.read(), "\n0 3 * * * new\n")
+}
+
+func TestTheEnvironmentGoesOnTheChangedLine(t *testing.T) {
+	watched := "0 1 * * * hoofbeat exec old -- old\n"
+	m := newMachine(t, watched+"0 2 * * * backup\nHOOFBEAT_ENV=qa\n0 3 * * * report\n")
+	m.settings = append(m.settings, "HOOFBEAT_ENV=staging")
+	contains(t, m.discover().stdout, "--env staging backup --")
+	m.discover("--apply")
+	contains(t, m.read(), "/1\n"+watched)
+	contains(t, m.read(), "--env staging backup --")
+	equal(t, "environments", strings.Count(m.read(), "staging"), 1)
+	equal(t, "variables", strings.Count(m.read(), "HOOFBEAT_ENV="), 1)
+}
+
+func TestDiscoverShowsNoKeys(t *testing.T) {
+	m := newMachine(t, "0 2 * * * a && curl https://h.example/p/otherkey/a?state=ok\n"+
+		"0 3 * * * b; curl https://hc.example/ping/pingkey/b http://name:word@h.example/x; echo secretkey\n"+
+		"0 4 * * * c; curl https://hc.example/ping/0b5b7c1e-6b1f-4c1b-9d59-3b1f5a0c7a11\n")
+	m.write("etc/crontab", "0 2 * * * root HOOFBEAT_DSN=https://dsnkey@h.example/1 d\n")
+	m.program("systemctl", "echo 'https://errorkey@h.example' >&2; exit 1")
+	looked, changed := m.discover(), m.discover("--apply")
+	shown := looked.stdout + looked.stderr + changed.stdout + changed.stderr
+	for _, key := range []string{"otherkey", "pingkey", "name:word", "secretkey", "0b5b7c1e", "dsnkey", "errorkey"} {
+		if strings.Contains(shown, key) {
+			t.Errorf("%s is shown:\n%s", key, shown)
+		}
+	}
+	contains(t, shown, "https://h.example/p/<key>/a?state=ok")
+	contains(t, m.read(), "https://h.example/p/otherkey/a?state=ok")
 }
 
 func TestUndoLeavesLaterChangesAlone(t *testing.T) {
@@ -175,7 +271,7 @@ func TestUndoLeavesLaterChangesAlone(t *testing.T) {
 	m.write("tab", edited)
 	got := m.discover("--undo")
 	equal(t, "code", got.code, 1)
-	contains(t, got.stderr, "crontab.before")
+	contains(t, got.stderr, "/.config/hoofbeat")
 	equal(t, "crontab", m.read(), edited)
 }
 

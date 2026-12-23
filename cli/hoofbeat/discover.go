@@ -48,9 +48,24 @@ func runDiscover(args []string) int {
 	return 0
 }
 
-func say(format string, values ...any) { fmt.Print(printable(fmt.Sprintf(format, values...))) }
+func say(format string, values ...any) {
+	fmt.Print(printable(mask(fmt.Sprintf(format, values...))))
+}
 
-func note(problem string) { fmt.Fprintln(os.Stderr, "hoofbeat: "+short(problem)) }
+func note(problem string) { fmt.Fprintln(os.Stderr, "hoofbeat: "+short(mask(problem))) }
+
+var (
+	pingKey = regexp.MustCompile(`(/(?:p|ping)/)(?:[^/\s'"?#]+(/)|[\w-]{16,})`)
+	urlUser = regexp.MustCompile(`(\w://)[^/\s'"]+@`)
+)
+
+// mask hides the keys of Hoofbeat and similar services, and what is in front of the @ in addresses.
+func mask(text string) string {
+	if _, key, err := parseDSN(os.Getenv("HOOFBEAT_DSN")); err == nil {
+		text = strings.ReplaceAll(text, key, "<key>")
+	}
+	return pingKey.ReplaceAllString(urlUser.ReplaceAllString(text, "$1<key>@"), "$1<key>$2")
+}
 
 // ask runs another program and returns what it prints, or the first line of its complaint.
 func ask(input string, command ...string) (string, error) {
@@ -158,7 +173,7 @@ func list() {
 		}
 		for _, job := range jobs {
 			say("  %s  %s\n    - %s\n", job.where, job.schedule, job.command)
-			if wrapped.MatchString(job.command) {
+			if watchedAs(job.command) != "" {
 				say("    is watched already\n")
 				continue
 			}
@@ -271,15 +286,15 @@ func cronJobs() (jobs []outside, err error) {
 	return jobs, nil
 }
 
-// backups are the crontab before the first change, and as the last change left it.
-func backups() (before, after string, err error) {
+// backups is the folder of the copies that each change leaves: crontab-<date>.before, and .after
+// once the change is made. They are never overwritten.
+func backups() (string, error) {
 	folder, err := os.UserConfigDir()
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	folder = filepath.Join(folder, "hoofbeat")
-	return filepath.Join(folder, "crontab.before"), filepath.Join(folder, "crontab.after"),
-		os.MkdirAll(folder, 0o700)
+	return folder, os.MkdirAll(folder, 0o700)
 }
 
 func applyCrontab(only []string) error {
@@ -293,14 +308,14 @@ func applyCrontab(only []string) error {
 			return fmt.Errorf("your crontab has no job %q", name)
 		}
 	}
-	lines, settings, zone := strings.Split(text, "\n"), []string{}, localZone(etc)
-	changed := 0
+	lines, zone := strings.Split(text, "\n"), localZone(etc)
+	changed, dsn := 0, ""
 	for _, job := range jobs {
 		if job.watched || len(only) > 0 && !slices.Contains(only, job.name) {
 			continue
 		}
 		if changed == 0 {
-			if settings, err = missing(job.vars); err != nil {
+			if dsn, err = missingDSN(job.vars); err != nil {
 				return err
 			}
 		}
@@ -314,69 +329,76 @@ func applyCrontab(only []string) error {
 		return nil
 	}
 
-	before, after, err := backups()
+	folder, err := backups()
 	if err != nil {
 		return err
 	}
-	// After a second change, --undo still goes back to the start.
-	if last, err := os.ReadFile(after); err != nil || string(last) != text {
-		if err := os.WriteFile(before, []byte(text), 0o600); err != nil {
-			return err
-		}
+	file, err := os.CreateTemp(folder, "crontab-"+time.Now().Format("2006-01-02T15-04-05.000")+"-*.before")
+	if err != nil {
+		return err
 	}
-	if _, err := ask(strings.Join(append(settings, lines...), "\n"), "crontab", "-"); err != nil {
+	_, err = file.WriteString(text)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	text = dsn + strings.Join(lines, "\n")
+	if _, err := ask(text, "crontab", "-"); err != nil {
 		return err
 	}
 	// Some versions add lines of their own.
-	if text, err = readCrontab(); err == nil {
-		err = os.WriteFile(after, []byte(text), 0o600)
+	if installed, err := readCrontab(); err == nil {
+		text = installed
 	}
-	say("Your crontab is changed. The old one is in %s. To go back: hoofbeat discover --undo\n", before)
-	return err
+	say("Your crontab is changed. The old one is in %s. To go back: hoofbeat discover --undo\n", file.Name())
+	return os.WriteFile(strings.TrimSuffix(file.Name(), ".before")+".after", []byte(text), 0o600)
 }
 
-// missing returns the lines that a crontab needs above its first job, and prints them.
-func missing(vars map[string]string) ([]string, error) {
-	var lines []string
-	if vars["HOOFBEAT_DSN"] == "" {
-		dsn := strings.TrimSpace(os.Getenv("HOOFBEAT_DSN"))
-		if dsn == "" {
-			return nil, errors.New("first set HOOFBEAT_DSN: cron doesn't read your shell's settings, so --apply writes it into the crontab")
-		}
-		_, key, err := parseDSN(dsn)
-		if err != nil {
-			return nil, err
-		}
-		lines = append(lines, "HOOFBEAT_DSN="+dsn)
-		say("+ HOOFBEAT_DSN=%s\n", strings.ReplaceAll(dsn, key, "<key>"))
+// missingDSN returns the line that a crontab needs above its first job, and prints it.
+func missingDSN(vars map[string]string) (string, error) {
+	if vars["HOOFBEAT_DSN"] != "" {
+		return "", nil
 	}
-	if env := strings.Join(strings.Fields(os.Getenv("HOOFBEAT_ENV")), " "); env != "" && vars["HOOFBEAT_ENV"] == "" {
-		lines = append(lines, "HOOFBEAT_ENV="+env)
-		say("+ HOOFBEAT_ENV=%s\n", env)
+	dsn := strings.TrimSpace(os.Getenv("HOOFBEAT_DSN"))
+	if dsn == "" {
+		return "", errors.New("first set HOOFBEAT_DSN: cron doesn't read your shell's settings, so --apply writes it into the crontab")
 	}
-	return lines, nil
+	_, _, err := parseDSN(dsn)
+	if err == nil {
+		say("+ HOOFBEAT_DSN=%s\n", dsn)
+	}
+	return "HOOFBEAT_DSN=" + dsn + "\n", err
 }
 
+// undoCrontab takes back the change that led to the crontab as it is now. Used again, it takes
+// back the change before that.
 func undoCrontab() error {
-	before, after, err := backups()
+	folder, err := backups()
 	if err != nil {
 		return err
-	}
-	old, err := os.ReadFile(before)
-	last, err2 := os.ReadFile(after)
-	if err != nil || err2 != nil {
-		return errors.New("there is no change to undo")
 	}
 	text, err := readCrontab()
 	if err != nil {
 		return err
 	}
-	if text != string(last) {
-		return fmt.Errorf("your crontab has changed since then, so it is left alone. The old one is in %s", before)
+	changes, _ := filepath.Glob(filepath.Join(folder, "crontab-*.after"))
+	for _, after := range slices.Backward(changes) {
+		if left, err := os.ReadFile(after); err != nil || string(left) != text {
+			continue
+		}
+		before := strings.TrimSuffix(after, ".after") + ".before"
+		old, err := os.ReadFile(before)
+		if err != nil {
+			return err
+		}
+		if _, err := ask(string(old), "crontab", "-"); err != nil {
+			return err
+		}
+		say("Your crontab is again as it was before the change of %s. That is %s\n",
+			strings.TrimPrefix(filepath.Base(after), "crontab-")[:len("2006-01-02T15-04-05")], before)
+		return nil
 	}
-	if _, err := ask(string(old), "crontab", "-"); err != nil {
-		return err
+	if len(changes) == 0 {
+		return errors.New("there is no change to undo")
 	}
-	say("Your crontab is as it was before.\n")
-	return os.Remove(after)
+	return fmt.Errorf("your crontab isn't as the last change left it, so it is left alone. Older ones are in %s", folder)
 }
