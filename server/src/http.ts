@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Alerts } from "./alerts.ts";
 import { problems } from "./health.ts";
 import * as ingest from "./ingest.ts";
+import { agentToken, mcp } from "./mcp.ts";
 import { web, type Page } from "./web.ts";
 import { StoreError, type Store } from "./store.ts";
 
@@ -43,6 +44,7 @@ export function serve(
   clock = Date.now,
 ): Server {
   const pages = web(store, alerts, { token, url, clock });
+  const answer = mcp(store, alerts, url, clock);
   const project = (key: string | null | undefined): number => {
     const found = store.owner(key ?? "", clock());
     if (!found) throw new BadInput("Unknown project key.", 401);
@@ -191,6 +193,17 @@ export function serve(
     throw new BadInput("Not found.", 404);
   }
 
+  async function agent(request: IncomingMessage) {
+    const { origin } = request.headers;
+    if (origin && origin !== url.origin) throw new BadInput("Another site sent this.", 403);
+    const given = bearer(request);
+    const write = same(given, agentToken(token, "write"));
+    if (!write && !same(given, agentToken(token, "read")))
+      throw new BadInput("Send an agent token. The Projects page shows them.", 401);
+    if (request.method !== "POST") throw new BadInput("Only POST is supported.", 405);
+    return read(request, MAX_FORM, (body) => answer({ headers: request.headers, body, write }));
+  }
+
   async function route(request: IncomingMessage, response: ServerResponse): Promise<unknown> {
     const url = new URL(request.url ?? "/", "http://localhost");
     const { pathname } = url;
@@ -202,6 +215,7 @@ export function serve(
       return { ok: !found.length, problems: found };
     }
     if (pathname.startsWith("/api/v1/")) return api(request, url);
+    if (pathname === "/mcp") return agent(request);
 
     // Pages never get the open CORS header below.
     const page = await pages(request, url, async () => {

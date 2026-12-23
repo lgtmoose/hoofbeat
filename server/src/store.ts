@@ -5,7 +5,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
-import { describe } from "./grouping.ts";
+import { describe, stackOf } from "./grouping.ts";
 import { MAX_MESSAGE } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
@@ -60,6 +60,15 @@ export interface Event {
   span?: string | undefined;
   data?: unknown;
   issue?: number;
+}
+
+/** A finished run of a job. */
+export interface Run {
+  time: number;
+  level: "ok" | "fail";
+  message: string | null;
+  seconds: number | null;
+  count: number | null;
 }
 
 /** Errors that are the same problem, in one environment. */
@@ -480,6 +489,31 @@ export class Store {
 
   issue(id: number): Issue | undefined {
     return this.rows("SELECT * FROM issues WHERE id = ?", id)[0] as unknown as Issue | undefined;
+  }
+
+  /** The latest errors of an issue, newest first. */
+  async samples(issue: number, limit: number) {
+    const rows = await this.query(
+      `SELECT epoch_ms(time)::DOUBLE AS time, message, release, service, data
+       FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT $2`,
+      [issue, limit],
+    );
+    return rows.map((row) => {
+      const data: unknown = JSON.parse(row["data"] as string);
+      return { ...(row as unknown as Event), data, stack: stackOf({ data } as Event) };
+    });
+  }
+
+  /** The latest finished runs of a job, newest first. */
+  async runs(job: Job, limit: number): Promise<Run[]> {
+    const rows = await this.query(
+      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
+         TRY_CAST(data->>'count' AS DOUBLE) AS count
+       FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
+         AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT $4`,
+      [job.project, job.name, job.env, limit],
+    );
+    return rows as unknown as Run[];
   }
 
   /** Marks an issue by hand. An alert is over when none of its issues is open. */

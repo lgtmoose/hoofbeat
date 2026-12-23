@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { serve } from "../src/http.ts";
+import { agentToken } from "../src/mcp.ts";
+import { Store } from "../src/store.ts";
+
+const NOW = "2026-07-28";
+const VERSION = "io.modelcontextprotocol/protocolVersion";
+
+async function start(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  await store.write(() => store.addProject("test"));
+  const alerts = new Alerts(store, []);
+  const url = new URL("https://hoof.example");
+  const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+
+  const post = (body: unknown, headers: Record<string, string> = {}, token = "write") =>
+    fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${/^(read|write)$/.test(token) ? agentToken("admin", token as "read") : token}`,
+        ...headers,
+      },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+  /** Calls a tool as a client of the newest version does. */
+  const call = async (name: string, input: object = {}, token = "write") => {
+    const _meta = { [VERSION]: NOW, "io.modelcontextprotocol/clientCapabilities": {} };
+    const response = await post(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input, _meta } },
+      { "mcp-protocol-version": NOW, "mcp-method": "tools/call", "mcp-name": name },
+      token,
+    );
+    const { result, error } = (await response.json()) as Record<string, any>;
+    if (error) return error;
+    const [{ text }] = result.content;
+    return result.isError ? text : JSON.parse(text);
+  };
+  const fail = async (message: string) => {
+    const type = `${message.split(" ")[0]}Error`;
+    const stack = `${type}: ${message}\n    at pay (/app/src/pay.js:4:2)`;
+    const attributes = { "exception.stacktrace": stack };
+    await store.write(() => {
+      store.addEvents(1, [
+        { time: Date.now(), kind: "error", env: "production", type, message, data: { attributes } },
+      ]);
+      store.ping(1, { job: "backup", env: "production", state: "fail", message }, Date.now());
+    });
+    await store.write(() => alerts.group(Date.now()));
+    await store.flush();
+  };
+  return { store, alerts, origin, post, call, fail };
+}
+
+test("an agent finds a problem, says it is on it, and marks it as fixed", async (t) => {
+  const { store, alerts, call, fail } = await start(t);
+  await fail("Payment refused");
+  const found = await call("list_problems");
+  assert.equal(found.broken_jobs[0].name, "backup");
+  assert.equal(found.issues.length, 1);
+  assert.equal(found.alerts.length, 2);
+  assert.equal(found.more, false);
+  assert.deepEqual((await call("list_problems", { env: "staging" })).issues, []);
+
+  const issue = await call("get_issue", { id: found.issues[0].id });
+  assert.match(issue.latest[0].stack, /at pay/);
+  assert.equal(issue.link, `https://hoof.example/errors/${issue.id}`);
+  const job = await call("get_job", {
+    id: (await call("list_jobs", { search: "BACK" })).jobs[0].id,
+  });
+  assert.equal(job.runs[0].output, "Payment refused");
+
+  const { id } = found.alerts.find((alert: any) => alert.about[0].issue);
+  const acknowledged = await call("acknowledge_alert", { id, by: "Claude", hours: 2 });
+  assert.equal(acknowledged.acknowledged_by, "Claude");
+  assert.ok(Date.parse(acknowledged.snoozed_until) > Date.now());
+  assert.equal(alerts.get(id)?.acked_by, "Claude");
+
+  const fixed = await call("set_issue_status", { id: issue.id, status: "fixed", by: "Claude" });
+  assert.equal(fixed.reason, "Marked by Claude");
+  assert.equal(store.issue(issue.id)?.status, "fixed");
+  assert.match(await call("acknowledge_alert", { id, by: "Claude" }), /It may be over/);
+});
+
+test("a tool explains what is wrong with its input, and changes nothing", async (t) => {
+  const { store, call, fail } = await start(t);
+  await fail("Payment refused");
+  const wrong: [string, object, RegExp][] = [
+    ["get_issue", {}, /^id must be a whole number/],
+    ["get_issue", { id: "1" }, /^id must be/],
+    ["get_issue", { id: 99 }, /no issue 99/],
+    ["get_job", { id: 99 }, /no job 99/],
+    ["acknowledge_alert", { id: 1 }, /^by is needed/],
+    ["acknowledge_alert", { id: 1, by: "Claude", hours: 1000 }, /from 1 to 168/],
+    ["set_issue_status", { id: 1, by: "Claude", status: "done" }, /fixed, ignored or open/],
+    ["set_issue_status", { id: 1, by: " ", status: "fixed" }, /^by is needed/],
+  ];
+  for (const [name, input, words] of wrong) assert.match(await call(name, input), words);
+  assert.equal(store.issue(1)?.status, "open");
+});
+
+test("only an agent token gets in, and one that reads can't change anything", async (t) => {
+  const { store, origin, post, call, fail } = await start(t);
+  await fail("Payment refused");
+  const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+  const project = store.projects()[0]?.keys[0]?.key as string;
+  for (const token of ["admin", project, "x"])
+    assert.equal((await post(list, {}, token)).status, 401, token);
+  assert.equal((await post(list, { origin: "https://evil.example" })).status, 403);
+  const jobs = await fetch(`${origin}/api/v1/jobs`, {
+    headers: { authorization: `Bearer ${agentToken("admin", "write")}` },
+  });
+  assert.equal(jobs.status, 401);
+
+  const names = async (token: string) => {
+    const { result } = (await (await post(list, {}, token)).json()) as Record<string, any>;
+    return result.tools.map((tool: { name: string }) => tool.name);
+  };
+  const reads = ["list_problems", "get_issue", "list_jobs", "get_job"];
+  assert.deepEqual(await names("read"), reads);
+  assert.deepEqual(await names("write"), [...reads, "acknowledge_alert", "set_issue_status"]);
+  const input = { id: 1, status: "ignored", by: "Claude" };
+  assert.equal((await call("set_issue_status", input, "read")).code, -32602);
+  assert.equal(store.issue(1)?.status, "open");
+  assert.equal((await call("list_problems", {}, "read")).issues.length, 1);
+});
+
+test("clients of older and newer versions are answered", async (t) => {
+  const { origin, post } = await start(t);
+  const ask = async (
+    method: string,
+    params: object = {},
+    headers = {},
+  ): Promise<Record<string, any>> => {
+    const response = await post({ jsonrpc: "2.0", id: 7, method, params }, headers);
+    return { status: response.status, ...((await response.json()) as object) };
+  };
+  const old = await ask("initialize", { protocolVersion: "2025-06-18" });
+  assert.equal(old["result"].protocolVersion, "2025-06-18");
+  assert.equal(old["id"], 7);
+  const unknown = await ask("initialize", { protocolVersion: "1999-01-01" });
+  assert.equal(unknown["result"].protocolVersion, "2025-11-25");
+  const ready = await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+  assert.equal(ready.status, 202);
+  assert.equal(await ready.text(), "");
+  assert.deepEqual((await ask("ping"))["result"], {});
+  assert.equal((await ask("ping", {}, { "mcp-protocol-version": "1999-01-01" }))["status"], 400);
+  assert.equal((await ask("resources/list"))["error"].code, -32601);
+
+  const params = { _meta: { [VERSION]: NOW } };
+  const headers = { "mcp-protocol-version": NOW, "mcp-method": "server/discover" };
+  const { result } = await ask("server/discover", params, headers);
+  assert.equal(result.resultType, "complete");
+  assert.ok(result.supportedVersions.includes(NOW));
+  const wrong: [string, object, object, number, number][] = [
+    ["tools/list", params, headers, 400, -32020],
+    ["server/discover", params, {}, 400, -32020],
+    ["server/discover", {}, headers, 400, -32020],
+    ["prompts/list", params, { ...headers, "mcp-method": "prompts/list" }, 404, -32601],
+    [
+      "server/discover",
+      { _meta: { [VERSION]: "2099-01-01" } },
+      { ...headers, "mcp-protocol-version": "2099-01-01" },
+      400,
+      -32022,
+    ],
+  ];
+  for (const [method, given, sent, status, code] of wrong) {
+    const response = await ask(method, given, sent);
+    assert.equal(response["status"], status, method);
+    assert.equal(response["error"].code, code, method);
+  }
+
+  for (const body of ["{", "null", "[]", "3", "{}"]) assert.equal((await post(body)).status, 400);
+  const get = await fetch(`${origin}/mcp`, {
+    headers: { authorization: `Bearer ${agentToken("admin", "read")}` },
+  });
+  assert.equal(get.status, 405);
+});

@@ -88,11 +88,23 @@ Errors with the same type, thrown at the same place in your own code, are one is
 
 Minified code can't be grouped well yet, because its names change with every build.
 
+## Coding agents
+
+An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol.io), read the stack trace or a job's output, tell the team it's on it, and mark an issue as fixed. In Claude Code, for example:
+
+```bash
+claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
+```
+
+The Projects page shows two tokens: one that only reads, and one that can also acknowledge alerts and change issues. Neither can sign in or change projects or jobs. The team sees which agent did what, by the name it gives.
+
+Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
+
 ## Projects and keys
 
 Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
 
-To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out and ends the links in old alerts.
+To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out, ends the links in old alerts, and changes the agent tokens.
 
 ## Environments
 
