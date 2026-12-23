@@ -127,7 +127,11 @@ interface Counts {
   issues?: Map<string, number>;
 }
 
-type Stored = Event & { seq: number; project: number };
+/** An event as JSON text. It is moved without being parsed, which could take 60 times the memory. */
+interface Stored {
+  seq: number;
+  json: string;
+}
 
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
@@ -655,7 +659,7 @@ export class Store {
       let size = 0;
       const sql = "SELECT seq, event FROM pending WHERE seq > ? ORDER BY seq LIMIT ?";
       for (const { seq, event } of this.#db.prepare(sql).iterate(this.#last, BATCH)) {
-        batch.push({ ...JSON.parse(String(event)), seq });
+        batch.push({ seq: Number(seq), json: `{"seq":${Number(seq)},${String(event).slice(1)}` });
         size += String(event).length;
         if (size > BATCH_SIZE) break;
       }
@@ -698,14 +702,14 @@ export class Store {
   async #insert(events: Stored[]): Promise<void> {
     const names = Object.keys(COLUMNS);
     const values = names.map((name) => (name === "time" ? "epoch_ms(r.time)" : `r."${name}"`));
-    const insert = (rows: unknown[]) =>
+    const insert = (rows: string[]) =>
       this.#duck.run(
         `INSERT INTO events (${names.join(", ")}) SELECT ${values.join(", ")}
          FROM (SELECT unnest(from_json($1::JSON, '[${JSON.stringify(COLUMNS)}]')) AS r)`,
-        [JSON.stringify(rows)],
+        [`[${rows.join(",")}]`],
       );
     try {
-      await insert(events);
+      await insert(events.map(({ json }) => json));
     } catch (error) {
       const half = events.length >> 1;
       if (half) {
@@ -713,9 +717,12 @@ export class Store {
         return this.#insert(events.slice(half));
       }
       // If this fails too, DuckDB itself is the problem: keep everything and try again later.
-      const data = { refused: String(error), event: JSON.stringify(events[0]) };
-      const time = Date.now();
-      await insert(events.map(({ seq, kind, project }) => ({ seq, kind, project, time, data })));
+      const [only] = events;
+      if (!only) return;
+      const { kind, project } = JSON.parse(only.json) as { kind: string; project: number };
+      const data = { refused: String(error), event: only.json };
+      const row = { seq: only.seq, kind, project, time: Date.now(), data };
+      await insert([JSON.stringify(row)]);
     }
     this.#last = events.at(-1)?.seq ?? this.#last;
   }

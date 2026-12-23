@@ -74,8 +74,9 @@ test("a server that fails, hangs or is gone never breaks the job", async () => {
 test("odd values never throw", async () => {
   await capture(Object.create(null));
   await capture(undefined);
+  await capture(new Error("x"), { query: Object.create(null) });
   await ping("half an emoji \ud83d");
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
 });
 
 test("an error that nothing catches is sent before the process exits", async () => {

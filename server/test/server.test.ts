@@ -215,7 +215,7 @@ test("bad input is refused and changes nothing", async (t) => {
     [401, await fetch(`${origin}/api/v1/jobs`, { headers: auth })],
     [404, await fetch(`${origin}/nothing`)],
     [413, await post(`/p/${key}/job`, "x".repeat(21 * 1024 * 1024))],
-    [413, await post("/login", gzipSync("a&".repeat(100_000)), { "content-encoding": "gzip" })],
+    [415, await post("/login", gzipSync("a&".repeat(100_000)), { "content-encoding": "gzip" })],
     [413, await post("/v1/logs", `{"a":[${"{},".repeat(500_000)}1]}`, auth)],
     [
       413,
@@ -478,4 +478,27 @@ test("a failure counts in the form of a self-hosted Healthchecks, and Cronitor's
   const reasons = store.jobs().map(({ state }) => state.reason);
   assert.match(String(reasons[0]), /^The run reported a failure\./);
   assert.equal(reasons[1], "The run reported a failure: Disk full.");
+});
+
+test("a job's own JSON output is its message, and never hides a failure", async (t) => {
+  const { store, key, origin } = await start(t);
+  const post = (path: string, body: string) =>
+    fetch(origin + path, { method: "POST", body, headers: { "content-type": "application/json" } });
+  const statuses = [
+    await post(`/${key}/a`, '{"status":"error","env":"eu"}'),
+    await post(`/p/${key}/b`, '{"status":"done","files":3}'),
+    await post(`/p/${key}/c?state=fail`, '{"cut off'),
+    await post(`/p/${key}/d`, '{"cut off'),
+    await post(`/p/${key}/e`, '{"status":"failed"}'),
+  ].map(({ status }) => status);
+  assert.deepEqual(statuses, [202, 202, 202, 400, 202]);
+  assert.deepEqual(
+    store.jobs().map(({ name, env, state }) => [name, env, state.status]),
+    [
+      ["a", "production", "ok"],
+      ["b", "production", "ok"],
+      ["c", "production", "failing"],
+      ["e", "production", "failing"],
+    ],
+  );
 });

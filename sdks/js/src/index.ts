@@ -121,6 +121,15 @@ export async function beat<T>(
   }
 }
 
+/** An object without a prototype can't be turned into a string. */
+function print(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return "[unprintable]";
+  }
+}
+
 function describe(error: unknown) {
   let [type, message, stack] = ["Error", "An unprintable value was thrown", ""];
   try {
@@ -148,7 +157,7 @@ export async function capture(
   const pairs = (values: Record<string, unknown>) =>
     Object.entries(values)
       .filter(([, value]) => value !== undefined)
-      .map(([key, value]) => ({ key, value: { stringValue: String(value) } }));
+      .map(([key, value]) => ({ key, value: { stringValue: print(value) } }));
   const record = {
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,

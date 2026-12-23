@@ -8,6 +8,10 @@ import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
 const MAX_FORM = 100 * 1024;
+/** Bigger bodies are handled one at a time, because parsing can take 60 times the memory. */
+const SMALL = 16 * 1024;
+/** The most that waits in memory, in bytes as sent. */
+const MAX_WAITING = 100 * 1024 * 1024;
 const MAX_ANSWER = 20_000_000;
 
 const PING_PATHS = [
@@ -18,17 +22,6 @@ const PING_PATHS = [
   // Healthchecks, hosted by itself under /ping
   /^(?:\/ping)?\/(?<key>[0-9a-f]{32})\/(?<job>[^/]+)(?:\/(?<state>start|fail|log|\d{1,3}))?\/?$/,
 ];
-
-async function read(request: IncomingMessage, limit: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > limit) throw new BadInput("The body is too large.", 413);
-    chunks.push(chunk);
-  }
-  return ingest.decompress(Buffer.concat(chunks), request.headers["content-encoding"], limit);
-}
 
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/i.exec(request.headers.authorization ?? "")?.[1];
@@ -56,6 +49,40 @@ export function serve(
     return found;
   };
 
+  let waiting = 0;
+  async function read(request: IncomingMessage, limit: number): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.once("close", () => (waiting -= size));
+    for await (const chunk of request as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      waiting += chunk.length;
+      if (size > limit) throw new BadInput("The body is too large.", 413);
+      if (waiting > MAX_WAITING) throw new BadInput("Hoofbeat is busy. Try again.", 503);
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  let turn: Promise<unknown> = Promise.resolve();
+  /** Runs `work` on the body, and a large body only when those before it are stored. */
+  async function withBody<T>(request: IncomingMessage, work: (body: Buffer) => Promise<T>) {
+    const sent = await read(request, ingest.MAX_BODY);
+    const unpack = (limit: number) =>
+      ingest.decompress(sent, request.headers["content-encoding"], limit);
+    let small: Buffer | undefined;
+    try {
+      small = unpack(SMALL);
+    } catch (error) {
+      if (!(error instanceof BadInput) || error.status !== 413) throw error;
+    }
+    if (small) return work(small);
+    const result = turn.then(() => work(unpack(ingest.MAX_BODY)));
+    // The clock's checks get their turn in between.
+    turn = result.catch(() => undefined).then(() => new Promise((next) => setTimeout(next)));
+    return result;
+  }
+
   async function record(owner: number, batch: ingest.Batch) {
     const now = clock();
     await store.write(() => {
@@ -70,14 +97,38 @@ export function serve(
     };
   }
 
-  async function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
+  /** What a ping's body says. A job may also post its own output, as JSON that isn't meant for us. */
+  function fieldsOf(body: Buffer, isJson: boolean, stateKnown: boolean): Record<string, unknown> {
+    if (!isJson || !body.length) return { message: body.toString() };
+    try {
+      const sent = ingest.parseJson(body);
+      if (sent["state"] === undefined && !ingest.isState(sent["status"])) delete sent["status"];
+      return sent;
+    } catch (error) {
+      // Without a state, this could be a failure that would count as a success.
+      if (!stateKnown) throw error;
+      return { message: body.toString() };
+    }
+  }
+
+  function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
-    // Only the start of a long output is kept, but a failure must count however much it prints.
-    const body = await read(request, ingest.MAX_BODY);
-    const isJson = request.headers["content-type"]?.includes("json");
+    return withBody(request, async (body) => storePing(owner, request, url, match, body));
+  }
+
+  function storePing(
+    owner: number,
+    request: IncomingMessage,
+    url: URL,
+    match: Record<string, string>,
+    body: Buffer,
+  ) {
+    const query = url.searchParams;
+    // Healthchecks keeps every body as it is. Only its addresses can end in a state.
+    const isJson = !("state" in match) && !!request.headers["content-type"]?.includes("json");
     const input = {
-      ...(isJson && body.length ? ingest.parseJson(body) : { message: body.toString() }),
-      ...Object.fromEntries(url.searchParams),
+      ...fieldsOf(body, isJson, query.has("state") || query.has("status")),
+      ...Object.fromEntries(query),
       ...(match["state"] && { state: match["state"] === "start" ? "run" : match["state"] }),
     };
     let job: string;
@@ -86,7 +137,7 @@ export function serve(
     } catch {
       throw new BadInput("The job name is not valid.");
     }
-    const parsed = ingest.parsePing(job, input, url.searchParams.getAll("metric"));
+    const parsed = ingest.parsePing(job, input, query.getAll("metric"));
     return record(owner, { pings: [parsed], events: [], ignored: [] });
   }
 
@@ -94,22 +145,22 @@ export function serve(
     const header = String(request.headers["x-sentry-auth"] ?? "");
     const given = /sentry_key=(\w+)/.exec(header)?.[1] ?? url.searchParams.get("sentry_key");
     const known = given ? project(given) : undefined;
-    const body = await read(request, ingest.MAX_BODY);
-    // A tunnel sends no key of its own: the envelope's header names the DSN.
-    const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
-    return record(known ?? project(dsn()), ingest.parseEnvelope(body, clock()));
+    return withBody(request, async (body) => {
+      // A tunnel sends no key of its own: the envelope's header names the DSN.
+      const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
+      return record(known ?? project(dsn()), ingest.parseEnvelope(body, clock()));
+    });
   }
 
   async function logs(request: IncomingMessage) {
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
-    const events = ingest.parseOtlpLogs(
-      ingest.parseJson(await read(request, ingest.MAX_BODY)),
-      clock(),
-    );
-    await record(owner, { pings: [], events, ignored: [] });
-    return { partialSuccess: {} };
+    return withBody(request, async (body) => {
+      const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
+      await record(owner, { pings: [], events, ignored: [] });
+      return { partialSuccess: {} };
+    });
   }
 
   async function api(request: IncomingMessage, url: URL) {
@@ -151,7 +202,11 @@ export function serve(
     if (pathname.startsWith("/api/v1/")) return api(request, url);
 
     // Pages never get the open CORS header below.
-    const page = await pages(request, url, () => read(request, MAX_FORM));
+    const page = await pages(request, url, async () => {
+      // A browser never packs a form.
+      if (request.headers["content-encoding"]) throw new BadInput("Send the form unpacked.", 415);
+      return read(request, MAX_FORM);
+    });
     if (page) return page;
 
     // Browsers send from other sites. Sending is all that a project key allows.

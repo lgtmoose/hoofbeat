@@ -43,6 +43,7 @@ test("secrets in text are removed, and the text around them stays", () => {
     ["password:   hunter22", "password:   [secret removed]"],
     ["refused 2001:db8:85a3:1::8a2e:7334: x", "refused 2001:db8:85a3::: x"],
     ["from [2001:db8::9]:443", "from [2001:db8::]:443"],
+    [`{"cvv":"123","pin": 1234}`, `{"cvv":"[secret removed]","pin": [secret removed]}`],
     ["SECRET_KEY=abcdefgh", "SECRET_KEY=[secret removed]"],
     ["378282246310005", "[card number removed]"],
     ["refused by 203.0.113.9.", "refused by 203.0.113.0."],
@@ -247,9 +248,19 @@ test("a secret is removed in every common way of printing it", () => {
     `ALTER USER app IDENTIFIED BY '${secret}'`,
     `[{"name": "DB_PASSWORD", "value": "${secret}"}]`,
     `[{ name: 'DB_PASSWORD', value: '${secret}' }]`,
+    `{"value":"${secret}","name":"DB_PASSWORD"}`,
+    `- name: DB_PASSWORD\n  value: ${secret}`,
+    `<add key="DbPassword" value="${secret}"/>`,
+    `{ SecretString: '${secret}' }`,
+    `secretValue=${secret}`,
+    `AccountName=x;AccountKey=${secret}==;EndpointSuffix=y`,
+    `RAILS_MASTER_KEY=${secret}`,
+    `-----BEGIN PGP PRIVATE KEY BLOCK-----\n${secret}\n-----END PGP PRIVATE KEY BLOCK-----`,
   );
   assert.doesNotMatch(
-    JSON.stringify(clean({ env: [{ name: "DB_PASSWORD", value: secret }] })),
+    JSON.stringify(
+      clean({ env: [{ name: "DB_PASSWORD", value: secret }], x: { Name: "token", Value: secret } }),
+    ),
     /Hunter2Secret/,
   );
   for (const line of lines) assert.doesNotMatch(text(line), /Hunter2Secret/);

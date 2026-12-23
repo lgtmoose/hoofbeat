@@ -99,9 +99,15 @@ const STATES: Record<string, PingState> = {
   complete: "ok",
   success: "ok",
   fail: "fail",
+  failed: "fail",
+  failure: "fail",
   error: "fail",
+  timeout: "fail",
   log: "log",
 };
+
+export const isState = (value: unknown) =>
+  Object.hasOwn(STATES, String(value)) || /^\d{1,3}$/.test(String(value));
 
 export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
   const picked: Partial<JobConfig> = {};

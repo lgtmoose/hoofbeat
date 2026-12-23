@@ -8,26 +8,30 @@ const MAX_DEPTH = 40;
 
 /** Names whose value is a secret, whatever it looks like. Compared in lower case, without - and _. */
 const SECRET_NAME =
-  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api)tokens$/;
+  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api)tokens$/;
 /** "pass" is also a word, so it needs its own start: smtp_pass and smtpPass, but not bypass. */
 const PASS = /(?:^|[_.-])pass$|[a-z0-9]Pass$|^PASS$/;
 const isSecret = (name: string) =>
   SECRET_NAME.test(plain(name)) || PASS.test(name) || /[_-]PASS$/.test(name);
 
-const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
+const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing|account|master)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
 /** Names that are also common words, so they count only in quotes. */
 const WORD = String.raw`(?<=["'])(?:auth|session|jwt|otp|pin|cvv|cvc|ssn|sid|bearer|tokens|connect\.sid)(?=\\?["'])`;
+/** SecretString, passwordValue: only in front of a quote or =, because SecretManager: is prose. */
+const LONG = String.raw`(?:passw(?:or)?d|secret)\w{1,30}`;
 /** Everything that stands between a name and its value: "a": 1, a=1, [a] => 1. Not a::b, which is code. */
 const IS = String.raw`(?:\\?["'])?\]?[ \t]{0,20}(?:=>|=|:(?!:))[ \t]{0,20}`;
 const VALUE = String.raw`(?!\[[\w ]{1,30} removed)[^\s"'&;]{4,}`;
+const LABEL = `(?:name|key)${IS}(?:\\\\?["'])?[\\w.-]{0,100}`;
+const PAIR = `${LABEL}${NAME}(?:\\\\?["'])?[,\\s]\\s{0,20}(?:\\\\?["'])?value${IS}`;
 /** Up to the closing quote, which the pattern's second group has opened. In JSON inside a string, that is \". */
-const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){4,}`;
+const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){3,}`;
 
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
   [
     "private key",
-    /-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,30}-----|$)/g,
+    /-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]{0,30}-----|$)/g,
   ],
   ["token", /(?<![\w-])eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*/g],
   // GitHub, GitLab, Slack, Stripe, OpenAI and Anthropic, Google, AWS, npm, SendGrid
@@ -47,15 +51,19 @@ const PATTERNS: [string, RegExp][] = [
   [
     "secret",
     new RegExp(
-      `((?:${NAME}|${WORD}|pwd|cookie|authorization)${IS}\\[?\\s?b?(\\\\?["']))${QUOTED}`,
+      `((?:${NAME}|${LONG}|${WORD}|pwd|cookie|authorization)${IS}\\[?\\s?b?(\\\\?["']))${QUOTED}`,
       "gi",
     ),
   ],
-  // {"name": "DB_PASSWORD", "value": "..."}
+  // "cvv": 123
+  ["secret", new RegExp(`(${WORD}${IS})\\d{3,}`, "gi")],
+  // {"name": "DB_PASSWORD", "value": "..."}, the same in YAML and XML, and the other way round
+  ["secret", new RegExp(`(${PAIR}(\\\\?["']))${QUOTED}`, "gi")],
+  ["secret", new RegExp(`(${PAIR})${VALUE}`, "gi")],
   [
     "secret",
     new RegExp(
-      `((?:name|key)${IS}\\\\?["'][\\w.-]{0,100}${NAME}\\\\?["'],\\s?\\\\?["']?value${IS}(\\\\?["']))${QUOTED}`,
+      `(value${IS}\\\\?["'])[^"'\\\\\\n]{3,1000}(?=\\\\?["'],?\\s{0,20}\\\\?["']?${LABEL}${NAME})`,
       "gi",
     ),
   ],
@@ -68,7 +76,7 @@ const PATTERNS: [string, RegExp][] = [
   // DB_PWD=..., but not the PWD=/folder of a shell
   ["secret", new RegExp(`((?<!old)pwd${IS})(?![/~.\\\\]|[a-z]:)${VALUE}`, "gi")],
   // password=..., then --api-key ...
-  ["secret", new RegExp(`(${NAME}${IS})${VALUE}`, "gi")],
+  ["secret", new RegExp(`((?:${NAME}${IS}|${LONG}=))${VALUE}`, "gi")],
   ["secret", new RegExp(`((?:^|\\s)--[\\w-]{0,40}${NAME}\\s["']?)${VALUE}`, "gi")],
 ];
 const EMAIL =
@@ -130,7 +138,18 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
       .replace(IPV6, (address) => (isIPv6(address) ? network(address) : address));
   }
 
+  /** The events of one request share their resource, which may be large. */
+  const shared = new WeakMap<object, unknown>();
+
   function clean<T>(value: T, name = "", depth = 0): T {
+    if (depth !== 1 || typeof value !== "object" || value === null)
+      return cleanOne(value, name, depth);
+    const done = shared.get(value) ?? cleanOne(value, name, depth);
+    shared.set(value, done as object);
+    return done as T;
+  }
+
+  function cleanOne<T>(value: T, name: string, depth: number): T {
     const short = plain(name);
     if (value === null || value === undefined || value === "" || kept.has(short)) return value;
     if (removed.has(short) || (isSecret(name) && typeof value !== "boolean"))
@@ -156,11 +175,16 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
       }) as T;
     }
     // So do settings of containers, as {name, value}.
-    const { name: given, key: other } = value as Record<string, unknown>;
-    const label = given ?? other;
-    const entries = Object.entries(value).map(([key, item]) => [
+    const all = Object.entries(value) as [string, unknown][];
+    const label = all.find(
+      ([key, item]) =>
+        /^(?:name|key)$/i.test(key) &&
+        typeof item === "string" &&
+        (isSecret(item) || removed.has(plain(item))),
+    )?.[1] as string | undefined;
+    const entries = all.map(([key, item]) => [
       text(key),
-      clean(item, key === "value" && typeof label === "string" ? label : key, depth + 1),
+      clean(item, label && /^value$/i.test(key) ? label : key, depth + 1),
     ]);
     return Object.fromEntries(entries) as T;
   }
