@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Alerts } from "./alerts.ts";
 import { problems } from "./health.ts";
 import * as ingest from "./ingest.ts";
+import { web, type Page } from "./web.ts";
 import { StoreError, type Project, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
@@ -36,8 +37,18 @@ function same(given: string | undefined, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+const isPage = (body: unknown): body is Page =>
+  typeof body === "object" && body !== null && "headers" in body;
+
 /** `token` reads data. A project's key can only send it. */
-export function serve(store: Store, alerts: Alerts, token: string, clock = Date.now): Server {
+export function serve(
+  store: Store,
+  alerts: Alerts,
+  token: string,
+  url: URL,
+  clock = Date.now,
+): Server {
+  const pages = web(store, alerts, { token, url, clock });
   let projects = store.projects();
   const project = (key: string | null | undefined): Project => {
     const find = () => projects.find((candidate) => candidate.key === key);
@@ -131,6 +142,10 @@ export function serve(store: Store, alerts: Alerts, token: string, clock = Date.
     }
     if (pathname.startsWith("/api/v1/")) return api(request, url);
 
+    // Pages never get the open CORS header below.
+    const page = await pages(request, url, () => read(request, MAX_PING_BODY));
+    if (page) return page;
+
     // Browsers send from other sites. Sending is all that a project key allows.
     response.setHeader("access-control-allow-origin", "*");
     if (method === "OPTIONS") {
@@ -150,6 +165,7 @@ export function serve(store: Store, alerts: Alerts, token: string, clock = Date.
 
   return createServer((request, response) => {
     const send = (body: unknown) => {
+      if (isPage(body)) return response.writeHead(body.status, body.headers).end(body.body);
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify(body));
     };

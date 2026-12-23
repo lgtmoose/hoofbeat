@@ -2,7 +2,7 @@
 // Messages wait in SQLite until a channel takes them, so they survive a restart or an outage.
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
-import { isBroken, type Status } from "./rules.ts";
+import { duration, isBroken, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
@@ -24,9 +24,11 @@ interface Change {
 export interface Message {
   /** The same on every try, so a receiver can drop a repeat. */
   id: string;
-  event: "opened" | "updated" | "recovered" | "test";
+  event: "opened" | "updated" | "recovered" | "acknowledged" | "reminder" | "test";
   alert: number;
   title: string;
+  /** Where to see it and acknowledge it, without signing in. */
+  url: string;
   /** What is new in this message. */
   changes: Change[];
   /** The latest state of every job in the alert. */
@@ -47,15 +49,37 @@ interface Delivery {
   last: number;
   created: number;
   attempts: number;
+  note: string | null;
+}
+
+export interface Alert {
+  id: number;
+  env: string;
+  opened: number;
+  closed: number | null;
+  acked: number | null;
+  acked_by: string | null;
+  /** When to say again that it is still broken. */
+  remind: number | null;
+}
+
+export interface AlertOptions {
+  link?: (alert: number) => string;
+  /** Environments whose problems are shown but not sent. */
+  quiet?: string[];
+  /** How long to wait before repeating an alert that nobody answered. 0 is never. */
+  remindMs?: number;
 }
 
 export class Alerts {
   channels: Channel[];
   #store: Store;
+  #options: Required<AlertOptions>;
   #busy = new Set<string>();
 
-  constructor(store: Store, channels: Channel[]) {
+  constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
     this.#store = store;
+    this.#options = { link: () => "", quiet: [], remindMs: 0, ...options };
     this.channels = channels;
   }
 
@@ -63,12 +87,13 @@ export class Alerts {
   group(now: number) {
     const store = this.#store;
     const changes = store.rows(
-      `SELECT changes.id, job, project, status FROM changes JOIN jobs ON jobs.id = job
+      `SELECT changes.id, job, project, env, status FROM changes JOIN jobs ON jobs.id = job
        WHERE grouped = 0 ORDER BY changes.id`,
-    ) as { id: number; job: number; project: number; status: Status }[];
+    ) as { id: number; job: number; project: number; env: string; status: Status }[];
+    const remind = this.#options.remindMs ? now + this.#options.remindMs : null;
     const touched = new Map<number, { first: number; last: number }>();
-    for (const { id, job, project, status } of changes) {
-      const find = (sql: string, ...values: number[]) =>
+    for (const { id, job, project, env, status } of changes) {
+      const find = (sql: string, ...values: (number | string)[]) =>
         store.rows(sql, ...values)[0]?.["id"] as number | undefined;
       let alert = find(
         `SELECT alerts.id FROM alerts JOIN changes ON alert = alerts.id
@@ -78,13 +103,20 @@ export class Alerts {
       if (!alert && isBroken(status))
         alert =
           find(
-            "SELECT id FROM alerts WHERE closed IS NULL AND project = ? AND opened > ? LIMIT 1",
+            `SELECT id FROM alerts
+             WHERE closed IS NULL AND project = ? AND env = ? AND opened > ? LIMIT 1`,
             project,
+            env,
             now - JOIN_MS,
           ) ??
           Number(
-            store.run("INSERT INTO alerts (project, opened) VALUES (?, ?)", project, now)
-              .lastInsertRowid,
+            store.run(
+              "INSERT INTO alerts (project, env, opened, remind) VALUES (?, ?, ?, ?)",
+              project,
+              env,
+              now,
+              this.#options.quiet.includes(env) ? null : remind,
+            ).lastInsertRowid,
           );
       store.run("UPDATE changes SET grouped = 1, alert = ? WHERE id = ?", alert ?? null, id);
       if (alert) touched.set(alert, { first: touched.get(alert)?.first ?? id, last: id });
@@ -92,21 +124,76 @@ export class Alerts {
     for (const [alert, { first, last }] of touched) {
       const over = !this.#changes(alert, 0, last, true).some((job) => isBroken(job.status));
       if (over) store.run("UPDATE alerts SET closed = ? WHERE id = ?", now, alert);
+      // Whoever answered did so for what was broken then, not for what broke since.
+      else if (this.#changes(alert, first, last).some((job) => isBroken(job.status)))
+        store.run(
+          "UPDATE alerts SET acked = NULL, acked_by = NULL, remind = ? WHERE id = ? AND acked > 0",
+          remind,
+          alert,
+        );
       const isNew = this.#changes(alert, 0, first - 1).length === 0;
       const event = isNew ? "opened" : "updated";
-      for (const { name } of this.channels)
-        store.run(
-          `INSERT INTO deliveries (alert, channel, event, first, last, created, next)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          alert,
-          name,
-          over ? "recovered" : event,
-          first,
-          last,
-          now,
-          now,
-        );
+      this.#queue(alert, over ? "recovered" : event, first, last, now);
     }
+    const waiting = store.rows(
+      "SELECT * FROM alerts WHERE closed IS NULL AND remind <= ?",
+      now,
+    ) as unknown as Alert[];
+    for (const { id, opened } of waiting) {
+      const note = `Still broken after ${duration(Math.round((now - opened) / 60_000) * 60)}`;
+      store.run("UPDATE alerts SET remind = ? WHERE id = ?", remind, id);
+      this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
+    }
+  }
+
+  #queue(
+    alert: number,
+    event: Message["event"],
+    first: number,
+    last: number,
+    now: number,
+    note: string | null = null,
+  ) {
+    if (this.#options.quiet.includes(this.get(alert)?.env ?? "")) return;
+    for (const { name } of this.channels)
+      this.#store.run(
+        `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        alert,
+        name,
+        event,
+        first,
+        last,
+        now,
+        now,
+        note,
+      );
+  }
+
+  get(id: number): Alert | undefined {
+    return this.#store.rows("SELECT * FROM alerts WHERE id = ?", id)[0] as Alert | undefined;
+  }
+
+  /** Somebody is on it: no reminders, or none for some hours. Runs inside `write()`. */
+  acknowledge(id: number, by: string, hours: number | undefined, now: number) {
+    const alert = this.get(id);
+    if (!alert || alert.closed || (alert.acked_by === by && !hours && !alert.remind)) return;
+    const until = hours ? now + hours * 3_600_000 : null;
+    this.#store.run(
+      "UPDATE alerts SET acked = ?, acked_by = ?, remind = ? WHERE id = ?",
+      now,
+      by,
+      until,
+      id,
+    );
+    const snoozed = `${by} snoozed this for ${duration((hours ?? 0) * 3600)}`;
+    const note = hours ? snoozed : `${by} is on it`;
+    this.#queue(id, "acknowledged", 0, Number.MAX_SAFE_INTEGER, now, note);
+  }
+
+  /** Every change of an alert, oldest first, or only the latest one of each job. */
+  changes(alert: number, latest = false): Change[] {
+    return this.#changes(alert, 0, Number.MAX_SAFE_INTEGER, latest);
   }
 
   /** Sends what is due. A slow channel holds up only itself. */
@@ -134,15 +221,31 @@ export class Alerts {
 
   async #send(channel: Channel, delivery: Delivery) {
     const store = this.#store;
-    const { id, alert, event, first, last } = delivery;
+    const { id, alert, event, first, last, note } = delivery;
     const jobs = this.#changes(alert, 0, last, true);
+    if (!jobs.length) {
+      // Its jobs were deleted while it waited.
+      await store.write(() =>
+        store.run("UPDATE deliveries SET done = ? WHERE id = ?", Date.now(), id),
+      );
+      return;
+    }
     const thread = store.rows(
       "SELECT ref FROM threads WHERE alert = ? AND channel = ?",
       alert,
       channel.name,
     )[0]?.["ref"] as string | undefined;
-    const changes = this.#changes(alert, first, last);
-    const message = { id: `${alert}-${last}`, event, alert, title: title(jobs), changes, jobs };
+    const message: Message = {
+      id: String(id),
+      event,
+      alert,
+      title: note ? `${note}: ${title(jobs)}` : title(jobs),
+      url: this.#options.link(alert),
+      changes: note
+        ? jobs.filter((job) => isBroken(job.status))
+        : this.#changes(alert, first, last),
+      jobs,
+    };
     try {
       const ref = await channel.send(message, thread);
       await store.write(() => {
@@ -181,13 +284,21 @@ export class Alerts {
     ) as unknown as Change[];
   }
 
+  open(): (Alert & { jobs: Change[] })[] {
+    return (
+      this.#store.rows(
+        "SELECT * FROM alerts WHERE closed IS NULL ORDER BY id DESC",
+      ) as unknown as Alert[]
+    ).map((alert) => ({ ...alert, jobs: this.changes(alert.id, true) }));
+  }
+
   /** The newest alerts, and how each message fared. */
   list(limit: number) {
     return this.#store
-      .rows("SELECT id, opened, closed FROM alerts ORDER BY id DESC LIMIT ?", limit)
+      .rows("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", limit)
       .map((alert) => ({
-        ...alert,
-        jobs: this.#changes(Number(alert["id"]), 0, Number.MAX_SAFE_INTEGER, true),
+        ...(alert as unknown as Alert),
+        jobs: this.changes(Number(alert["id"]), true),
         deliveries: this.#store.rows(
           `SELECT channel, event, created, attempts, done, error FROM deliveries
            WHERE alert = ? ORDER BY id`,
@@ -214,6 +325,7 @@ export class Alerts {
       event: "test",
       alert: 0,
       title: "Hoofbeat can reach you",
+      url: "",
       changes: [job],
       jobs: [job],
     };
@@ -229,13 +341,19 @@ export class Alerts {
   }
 }
 
-const label = ({ job, env }: Change) => (env === "production" ? job : `${job} (${env})`);
+export const label = ({ job, env }: Change) => (env === "production" ? job : `${job} (${env})`);
 
-function title(jobs: Change[]): string {
+export function title(jobs: Change[]): string {
   const broken = jobs.filter((job) => isBroken(job.status));
   const [only] = jobs;
   if (only && jobs.length === 1) {
-    const words = { late: "is late", failing: "is failing", ok: "recovered", new: "is new" };
+    const words = {
+      late: "is late",
+      failing: "is failing",
+      ok: "recovered",
+      new: "is new",
+      paused: "is paused",
+    };
     return `${label(only)} ${words[only.status]}`;
   }
   if (!broken.length) return `All ${jobs.length} jobs recovered`;
@@ -281,7 +399,11 @@ export function slack(token: string, channel: string, api = "https://slack.com/a
       const icon = message.jobs.some((job) => isBroken(job.status)) ? "🔴" : "✅";
       const plain = { unfurl_links: false, unfurl_media: false };
       const text = (changes: Change[]) =>
-        `${icon} *${escapeSlack(message.title)}*\n${escapeSlack(lines(changes))}`;
+        [
+          `${icon} *${escapeSlack(message.title)}*`,
+          escapeSlack(lines(changes)),
+          ...(message.url ? [`<${message.url}|Open or acknowledge>`] : []),
+        ].join("\n");
       if (!thread) {
         const posted = await call("chat.postMessage", {
           channel,
@@ -344,7 +466,7 @@ export function email(smtp: string, from: string, to: string): Channel {
       const first = thread
         ? (JSON.parse(thread) as { id: string; subject: string })
         : { id: `<${randomUUID()}@hoofbeat>`, subject: message.title };
-      const text = `${message.title}\n\n${lines(message.changes)}\n`;
+      const text = `${message.title}\n\n${lines(message.changes)}\n\n${message.url}\n`;
       const reply = {
         subject: `Re: ${first.subject}`,
         inReplyTo: first.id,

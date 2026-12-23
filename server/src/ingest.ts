@@ -78,7 +78,7 @@ const STATES: Record<string, PingState> = {
   log: "log",
 };
 
-function config(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
+export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
   const picked: Partial<JobConfig> = {};
   const schedule = text(input["schedule"]);
   const timezone = text(input["timezone"]);
@@ -140,7 +140,7 @@ export function parsePing(job: string, input: Fields, metricList: string[] = [])
   metrics.delete("duration");
   if (metrics.size) ping.metrics = Object.fromEntries([...metrics].slice(0, 20));
 
-  const settings = config({ ...input, ...sentryConfig(input["monitor_config"]) });
+  const settings = parseConfig({ ...input, ...sentryConfig(input["monitor_config"]) });
   if (settings.config) ping.config = settings.config;
   return settings.warning ? { ping, warning: settings.warning } : { ping };
 }

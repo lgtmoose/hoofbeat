@@ -1,0 +1,243 @@
+/* LGTMoose's colours and type. Light by default, dark when the system asks for it. */
+:root {
+  --surface: #ffffff;
+  --raised: #f7f8fa;
+  --line: #e4e7ec;
+  --line-strong: #868d9a;
+  --ink: #0b0d10;
+  --muted: #4b5260;
+  --brand: #0b0d10;
+  --on-brand: #ffffff;
+  --link: #2445c8;
+  --good: #1f7a3a;
+  --bad: #b42318;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #0b0d10;
+    --raised: #14171c;
+    --line: #262b33;
+    --line-strong: #6b7380;
+    --ink: #f5f7fa;
+    --muted: #a3abb8;
+    --brand: #c6f432;
+    --on-brand: #0b0d10;
+    --link: #93a9ff;
+    --good: #5fd38a;
+    --bad: #ff8f86;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0 auto;
+  max-width: 960px;
+  padding: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  font:
+    15px/24px system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  overflow-wrap: anywhere;
+}
+a {
+  color: var(--link);
+}
+:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+header,
+nav,
+.row,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+}
+header {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+}
+header .home {
+  font: 600 17px var(--mono);
+  color: var(--ink);
+  text-decoration: none;
+}
+nav a[aria-current] {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+h1 {
+  font: 600 24px/32px var(--mono);
+  margin: 24px 0 8px;
+}
+h2 {
+  font: 600 16px/24px var(--mono);
+  margin: 32px 0 8px;
+}
+small,
+.muted {
+  color: var(--muted);
+}
+p {
+  margin: 8px 0;
+}
+ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+li {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+}
+.row {
+  justify-content: space-between;
+}
+.card {
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--bad);
+  border-radius: 8px;
+  background: var(--raised);
+  padding: 12px 16px;
+  margin: 12px 0;
+}
+.card.answered {
+  border-left-color: var(--line-strong);
+}
+.good::before,
+.bad::before,
+.idle::before {
+  display: inline-block;
+  width: 1.4em;
+  font-weight: 700;
+}
+.good::before {
+  content: "✓";
+  color: var(--good);
+}
+.bad::before {
+  content: "✕";
+  color: var(--bad);
+}
+.idle::before {
+  content: "–";
+  color: var(--muted);
+}
+.tag {
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0 8px;
+}
+form {
+  margin: 0;
+}
+form.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+form.fields button {
+  justify-self: start;
+}
+.row h2 {
+  margin: 0;
+}
+section {
+  margin-top: 24px;
+}
+label {
+  display: grid;
+  gap: 4px;
+  font-size: 14px;
+}
+input {
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  padding: 6px 10px;
+}
+button {
+  min-height: 40px;
+  border: 1px solid var(--brand);
+  border-radius: 8px;
+  background: var(--brand);
+  color: var(--on-brand);
+  cursor: pointer;
+  font:
+    600 14px system-ui,
+    sans-serif;
+  padding: 0 14px;
+}
+button.quiet {
+  border-color: var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+button.danger {
+  border-color: var(--bad);
+  background: var(--surface);
+  color: var(--bad);
+}
+pre {
+  overflow-x: auto;
+  border-radius: 8px;
+  background: var(--raised);
+  font: 13px/20px var(--mono);
+  margin: 8px 0;
+  padding: 12px;
+  white-space: pre-wrap;
+}
+summary {
+  cursor: pointer;
+}
+svg {
+  display: block;
+  width: 100%;
+  height: 56px;
+}
+/* Grey, not green: red and green look alike to many colour-blind people. */
+svg .ok {
+  fill: var(--line-strong);
+}
+svg .fail {
+  fill: var(--bad);
+}
+svg .none {
+  fill: var(--line);
+}
+svg g:hover {
+  opacity: 0.6;
+}
+.wide {
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+th,
+td {
+  border-top: 1px solid var(--line);
+  padding: 8px 12px 8px 0;
+  text-align: left;
+  vertical-align: top;
+}

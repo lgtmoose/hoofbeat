@@ -1,0 +1,639 @@
+// The web pages: plain HTML from the server, with no script in the browser.
+// Job names and errors come from outside, so `html` escapes every value it is given.
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { label, title, type Alert, type Alerts } from "./alerts.ts";
+import { BadInput, parseConfig } from "./ingest.ts";
+import { duration, isBroken, pause, resume, type JobConfig, type Status } from "./rules.ts";
+import type { Job, Store } from "./store.ts";
+
+const DAY = 86_400_000;
+const SESSION = 30 * DAY;
+const STATUS_DAYS = 90;
+const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
+const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b0d10"/><path d="M4 17h6l3-9 6 16 3-7h6" fill="none" stroke="#c6f432" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+/** Text that is already safe to send. */
+class Html {
+  text: string;
+  constructor(text: string) {
+    this.text = text;
+  }
+}
+type Value = string | number | Html | false | null | undefined | Value[];
+
+const ENTITIES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+function render(value: Value): string {
+  if (value instanceof Html) return value.text;
+  if (Array.isArray(value)) return value.map(render).join("");
+  if (value === null || value === undefined || value === false) return "";
+  return String(value).replace(/[&<>"']/g, (character) => ENTITIES[character] as string);
+}
+const html = (parts: TemplateStringsArray, ...values: Value[]) =>
+  new Html(parts.map((part, index) => part + render(values[index])).join(""));
+
+export interface Page {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+const HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  "cache-control": "no-store",
+  "referrer-policy": "same-origin",
+  "x-content-type-options": "nosniff",
+};
+
+const redirect = (to: string, headers = {}): Page => ({
+  status: 303,
+  headers: { ...HEADERS, location: to, ...headers },
+  body: "",
+});
+
+interface Layout {
+  heading: string;
+  body: Html;
+  /** Seconds between automatic reloads. Never on a page where someone types. */
+  refresh?: number;
+  user?: string | undefined;
+  at?: string;
+  status?: number;
+}
+
+function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page {
+  const link = (to: string, name: string) =>
+    html`<a href="${to}" ${at === to && html`aria-current="page"`}>${name}</a>`;
+  const menu = html`<nav>
+    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/status", "Status page")}
+    <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
+  </nav>`;
+  const text = html`<!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        ${refresh && html`<meta http-equiv="refresh" content="${refresh}" />`}
+        <title>${heading}</title>
+        <link rel="icon" href="/icon.svg" />
+        <link rel="stylesheet" href="/style.css" />
+      </head>
+      <body>
+        ${user && html`<header><a class="home" href="/">hoofbeat</a>${menu}</header>`}
+        <main>
+          <h1>${heading}</h1>
+          ${body}
+        </main>
+      </body>
+    </html>`;
+  return {
+    status,
+    headers: { ...HEADERS, "content-type": "text/html; charset=utf-8" },
+    body: text.text,
+  };
+}
+
+const LOOK: Record<Status, string> = {
+  ok: "good",
+  late: "bad",
+  failing: "bad",
+  new: "idle",
+  paused: "idle",
+};
+
+const PUBLIC: Record<Status, string> = {
+  ok: "Working",
+  late: "Having problems",
+  failing: "Having problems",
+  new: "Working",
+  paused: "Paused",
+};
+const dayLook = (down: number, known: boolean) => {
+  if (down) return "fail";
+  return known ? "ok" : "none";
+};
+const dayWords = (down: number, known: boolean) => {
+  if (down) return `problems for ${took(down / 1000)}`;
+  return known ? "no problems" : "no data";
+};
+
+const asset = (type: string, body: string): Page => ({
+  status: 200,
+  headers: { "content-type": type, "x-content-type-options": "nosniff" },
+  body,
+});
+
+export interface WebOptions {
+  token: string;
+  url: URL;
+  clock?: () => number;
+}
+
+/** A link that lets whoever got the alert acknowledge it, and nothing else. */
+export const alertKey = (token: string, alert: number) =>
+  createHmac("sha256", token).update(`alert:${alert}`).digest("hex").slice(0, 32);
+
+function same(given: string, expected: string): boolean {
+  const [a, b] = [Buffer.from(given), Buffer.from(expected)];
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function web(store: Store, alerts: Alerts, options: WebOptions) {
+  const { token, url: base, clock = Date.now } = options;
+
+  const sign = (value: string) =>
+    createHmac("sha256", token).update(`session:${value}`).digest("base64url");
+  const signIn = (name: string) => {
+    const value = `${clock() + SESSION}.${Buffer.from(name).toString("base64url")}`;
+    return cookie(`${value}.${sign(value)}`, SESSION / 1000);
+  };
+  // Lax: a form on another site can't send it, and a link in an alert can.
+  const cookie = (value: string, seconds: number) => ({
+    "set-cookie": `hoofbeat=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${base.protocol === "https:" ? "; Secure" : ""}`,
+  });
+  function session(request: IncomingMessage): string | undefined {
+    const found = /(?:^|; )hoofbeat=(\d+)\.([\w-]+)\.([\w-]+)/.exec(request.headers.cookie ?? "");
+    const [, until = "", name = "", signature = ""] = found ?? [];
+    if (!same(signature, sign(`${until}.${name}`)) || Number(until) < clock()) return undefined;
+    return Buffer.from(name, "base64url").toString();
+  }
+
+  const ago = (time: number, timezone = "UTC") => {
+    const seconds = Math.round((clock() - time) / 1000);
+    const size = [86_400, 3600, 60].find((unit) => Math.abs(seconds) >= unit * 2) ?? 1;
+    const words = duration(Math.floor(Math.abs(seconds) / size) * size);
+    const past = seconds < 5 ? "just now" : `${words} ago`;
+    const exact = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      dateStyle: "medium",
+      timeStyle: "medium",
+    }).format(time);
+    return html`<time datetime="${new Date(time).toISOString()}" title="${exact} ${timezone}"
+      >${seconds < 0 ? `in ${words}` : past}</time
+    >`;
+  };
+
+  const environments = (path: string, names: string[], current: string | undefined) =>
+    names.length > 1 &&
+    html`<nav aria-label="Environment">
+      ${[undefined, ...names].map(
+        (name) =>
+          html`<a
+            href="${name ? `${path}?env=${encodeURIComponent(name)}` : path}"
+            ${name === current && html`aria-current="page"`}
+            >${name ?? "All environments"}</a
+          > `,
+      )}
+    </nav>`;
+
+  const answer = (alert: Alert, user: string | undefined, key: string | null) => {
+    const action = `/alerts/${alert.id}${key ? `?key=${key}` : ""}`;
+    return html`<form method="post" action="${action}" class="actions">
+      ${
+        !user &&
+        html`<label
+          >Your name <input name="by" required maxlength="60" autocomplete="name"
+        /></label>`
+      }
+      <button name="hours" value="0">I'm on it</button>
+      <button name="hours" value="4" class="quiet">Snooze 4 hours</button>
+      <button name="hours" value="24" class="quiet">Snooze 1 day</button>
+    </form>`;
+  };
+
+  const answered = (alert: Alert) =>
+    alert.acked !== null &&
+    html`<p>
+      <strong>${alert.acked_by}</strong> ${alert.remind ? "snoozed this" : "is on it"}
+      (${ago(alert.acked)}).
+      ${alert.remind && !alert.closed && html`The next reminder is ${ago(alert.remind)}.`}
+    </p>`;
+
+  function home(user: string, env: string | undefined): Page {
+    const all = store.jobs();
+    const names = [...new Set(all.map((job) => job.env))].sort();
+    const jobs = all.filter((job) => !env || job.env === env);
+    const broken = jobs.filter((job) => isBroken(job.state.status));
+    const open = alerts.open().filter((alert) => !env || alert.env === env);
+    if (!all.length) {
+      const { key } = store.projects()[0] ?? { key: "" };
+      const body = html`<p>Send the first ping. This page shows it within 10 seconds.</p>
+        <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
+      return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
+    }
+    const heading = broken.length
+      ? `${broken.length} of ${jobs.length} jobs ${broken.length === 1 ? "needs" : "need"} attention`
+      : `${jobs.length === 1 ? "Your job is" : `All ${jobs.length} jobs are`} fine`;
+    const line = (job: Job) =>
+      html`<li>
+        <div class="row">
+          <a class="${LOOK[job.state.status]}" href="/jobs/${job.id}">${job.name}</a>
+          <span class="muted">
+            <span class="tag">${job.env}</span>
+            ${job.state.status}${
+              job.state.lastPing &&
+              html`, heard from ${ago(job.state.lastPing, job.config.timezone)}`
+            }
+          </span>
+        </div>
+        ${LOOK[job.state.status] === "idle" && html`<small>${job.state.reason}</small>`}
+      </li>`;
+    const changes = store.changes(10, env) as unknown as (Record<string, string> & {
+      time: number;
+      status: Status;
+    })[];
+    const body = html`${environments("/", names, env)}
+      ${open.map(
+        (alert) =>
+          html`<section class="card ${alert.acked !== null && "answered"}">
+            <div class="row">
+              <a href="/alerts/${alert.id}"><strong>${title(alert.jobs)}</strong></a>
+              <small><span class="tag">${alert.env}</span> ${ago(alert.opened)}</small>
+            </div>
+            ${alert.jobs
+              .filter((job) => isBroken(job.status))
+              .map(
+                (job) =>
+                  html`<p>
+                    ${alert.jobs.length > 1 && html`<strong>${label(job)}</strong>: `}${job.reason}
+                  </p>`,
+              )}
+            ${answered(alert)} ${alert.acked === null && answer(alert, user, null)}
+          </section>`,
+      )}
+      <h2>Jobs</h2>
+      <ul>
+        ${[...broken, ...jobs.filter((job) => !broken.includes(job))].map(line)}
+      </ul>
+      ${
+        changes.length > 0 &&
+        html`<h2>What changed</h2>
+          <ul>
+            ${changes.map(
+              ({ job, env: where, status, reason, time }) =>
+                html`<li>
+                  <span class="${LOOK[status]}">${job}</span> <span class="tag">${where}</span>
+                  <small>${ago(time)}</small><br /><small>${reason}</small>
+                </li>`,
+            )}
+          </ul>`
+      }`;
+    return page({ heading, body, user, at: "/", refresh: 30 });
+  }
+
+  async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
+    const { config, state } = job;
+    const runs = (await store.query(
+      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, (data->>'seconds')::DOUBLE AS seconds,
+         (data->>'count')::DOUBLE AS count
+       FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
+         AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT 60`,
+      [job.project, job.name, job.env],
+    )) as unknown as Run[];
+    const field = (name: string, words: string, value: string | number, extra = html``) =>
+      html`<label>${words} <input name="${name}" value="${value}" ${extra} /></label>`;
+    const whole = html`type="number" min="1" required`;
+    const button = (action: string, words: string, look = "quiet") =>
+      html`<button name="action" value="${action}" class="${look}">${words}</button>`;
+    const body = html`<p>
+        <span class="${LOOK[state.status]}">${state.status}</span>
+        <span class="tag">${job.env}</span> changed ${ago(state.since, config.timezone)}
+      </p>
+      <p>${state.reason}</p>
+      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      <p class="muted">
+        ${state.due ? html`Next run ${ago(state.due, config.timezone)}. ` : "No schedule. "}
+        ${state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
+      </p>
+      <h2>Last ${runs.length} runs</h2>
+      ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
+      <details>
+        <summary>Show as a table, with output</summary>
+        <div class="wide">
+          <table>
+            <tr>
+              <th>Finished</th>
+              <th>Result</th>
+              <th>Took</th>
+              <th>Count</th>
+              <th>Output</th>
+            </tr>
+            ${runs.map(
+              (run) =>
+                html`<tr>
+                  <td>${ago(run.time, config.timezone)}</td>
+                  <td class="${run.level === "ok" ? "good" : "bad"}">${run.level}</td>
+                  <td>${took(run.seconds)}</td>
+                  <td>${run.count}</td>
+                  <td>${run.message && html`<pre>${run.message}</pre>`}</td>
+                </tr>`,
+            )}
+          </table>
+        </div>
+      </details>
+      <h2>Settings</h2>
+      <p class="muted">
+        A schedule sent with a ping, such as by beat(), replaces what you set here.
+      </p>
+      <form method="post" class="fields">
+        ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes"`)}
+        ${field("timezone", "Time zone", config.timezone, html`required`)}
+        ${field("grace", "May start late by (seconds)", config.grace, html`type="number" min="0" required`)}
+        ${field("limit", "May run for (seconds)", config.limit, whole)}
+        ${field("failures", "Bad runs before an alert", config.failures, whole)}
+        ${field("recoveries", "Good runs to recover", config.recoveries, whole)}
+        ${button("settings", "Save", "")}
+      </form>
+      <h2>Status page</h2>
+      <form method="post" class="fields">
+        ${field("public", "Public name (empty hides the job)", job.public ?? "", html`maxlength="100"`)}
+        ${button("publish", "Save", "")}
+      </form>
+      <h2>Pause or delete</h2>
+      <form method="post" class="actions">
+        ${state.status === "paused" ? button("resume", "Resume") : button("pause", "Pause")}
+        <details>
+          <summary>Delete this job</summary>
+          <p>It comes back if it sends another ping.</p>
+          ${button("delete", "Delete", "danger")}
+        </details>
+      </form>`;
+    return page({ heading: job.name, body, user, status: problem ? 400 : 200 });
+  }
+
+  async function changeJob(job: Job, form: URLSearchParams, user: string): Promise<Page> {
+    const now = clock();
+    const action = form.get("action");
+    const back = redirect(`/jobs/${job.id}`);
+    if (action === "delete") {
+      await store.write(() => store.remove(job, now));
+      return redirect("/");
+    }
+    const { config: wanted, warning } = parseConfig(Object.fromEntries(form));
+    if (action === "settings" && warning) return jobPage(job, user, warning);
+    await store.write(() => {
+      // Read again: a ping may have changed it since the page was opened.
+      const fresh = store.job(job.id);
+      if (!fresh) return;
+      const { config, state } = fresh;
+      if (action === "pause") store.update(fresh, config, pause(state, user, now), now);
+      if (action === "resume") store.update(fresh, config, resume(config, state, now), now);
+      if (action === "publish")
+        store.publish(fresh, form.get("public")?.trim().slice(0, 100) || null);
+      if (action === "settings") {
+        const next: JobConfig = { ...config, ...wanted };
+        if (!form.get("schedule")?.trim()) delete next.schedule;
+        store.update(fresh, next, state, now);
+      }
+    });
+    return back;
+  }
+
+  function alertPage(alert: Alert, user: string | undefined, key: string | null): Page {
+    const jobs = alerts.changes(alert.id, true);
+    const body = html`<p class="muted">
+        <span class="tag">${alert.env}</span> Opened
+        ${ago(alert.opened)}${alert.closed && html`, over ${ago(alert.closed)}`}.
+      </p>
+      ${answered(alert)} ${!alert.closed && answer(alert, user, key)}
+      <h2>What happened</h2>
+      <ul>
+        ${alerts
+          .changes(alert.id)
+          .toReversed()
+          .map(
+            (change) =>
+              html`<li>
+                <span class="${LOOK[change.status]}">${label(change)}</span>
+                <small>${ago(change.time)}</small><br />${change.reason}
+              </li>`,
+          )}
+      </ul>`;
+    return page({ heading: jobs.length ? title(jobs) : "These jobs were deleted", body, user });
+  }
+
+  async function errors(user: string, env: string | undefined): Promise<Page> {
+    const names = await store.query(
+      "SELECT DISTINCT env FROM events WHERE kind = 'error' ORDER BY 1",
+    );
+    const rows = (await store.query(
+      `SELECT epoch_ms(time)::DOUBLE AS time, env, service, type, message,
+         data->'attributes'->>'exception.stacktrace' AS stack
+       FROM events WHERE kind = 'error' ${env ? "AND env = $1" : ""} ORDER BY seq DESC LIMIT 100`,
+      env ? [env] : [],
+    )) as unknown as (Record<string, string | null> & { time: number })[];
+    const list = names.map((row) => row["env"] as string).filter(Boolean);
+    const body = html`${environments("/errors", list, env)}
+      ${!rows.length && html`<p>No errors yet. Report one with capture(error).</p>`}
+      <ul>
+        ${rows.map(
+          (row) =>
+            html`<li>
+              <strong>${row["type"] ?? "Error"}</strong> ${row["message"]}<br />
+              <small
+                >${ago(row.time)} <span class="tag">${row["env"]}</span> ${row["service"]}</small
+              >
+              ${
+                row["stack"] &&
+                html`<details>
+                  <summary>Stack trace</summary>
+                  <pre>${row["stack"]}</pre>
+                </details>`
+              }
+            </li>`,
+        )}
+      </ul>`;
+    return page({ heading: "Latest errors", body, user, at: "/errors" });
+  }
+
+  /** Public. It shows only the names chosen for it: no reasons, errors or environments. */
+  function status(user: string | undefined): Page {
+    const now = clock();
+    const jobs = store.jobs().filter((job) => job.public);
+    const broken = jobs.filter((job) => isBroken(job.state.status)).length;
+    const today = Math.floor(now / DAY) * DAY;
+    const body = html`${
+      !jobs.length &&
+      html`<p>
+        ${user ? "Give a job a public name on its page to show it here." : "Nothing is shown here yet."}
+      </p>`
+    }
+    ${jobs.map((job) => {
+      const outages = store.outages(job, now);
+      const days = Array.from({ length: STATUS_DAYS }, (_, index) => {
+        const start = today - (STATUS_DAYS - 1 - index) * DAY;
+        const down = outages.reduce(
+          (sum, [from, to]) => sum + Math.max(0, Math.min(to, start + DAY) - Math.max(from, start)),
+          0,
+        );
+        return { start, down, known: start + DAY > job.created };
+      });
+      const known = now - Math.max(job.created, today - (STATUS_DAYS - 1) * DAY);
+      const down = days.reduce((sum, day) => sum + day.down, 0);
+      const share = known > 0 ? Math.floor((1 - down / known) * 10_000) / 100 : 100;
+      const span = Math.max(1, Math.min(STATUS_DAYS, Math.ceil(known / DAY)));
+      return html`<section>
+        <div class="row">
+          <h2>${job.public}</h2>
+          <span class="${LOOK[job.state.status]}">${PUBLIC[job.state.status]}</span>
+        </div>
+        ${strip(
+          `${job.public}, last ${STATUS_DAYS} days`,
+          days.map(({ start, down: time, known: seen }) => ({
+            look: dayLook(time, seen),
+            height: 1,
+            words: `${new Date(start).toISOString().slice(0, 10)}: ${dayWords(time, seen)}`,
+          })),
+        )}
+        <small>${share}% without problems in the last ${span === 1 ? "day" : `${span} days`}</small>
+      </section>`;
+    })}`;
+    const heading = broken
+      ? `${broken} of ${jobs.length} having problems`
+      : "Everything is working";
+    return page({
+      heading: jobs.length ? heading : "Status",
+      body,
+      user,
+      at: "/status",
+      refresh: 60,
+    });
+  }
+
+  function login(next: string, problem?: string): Page {
+    const body = html`<p>Use the admin token that Hoofbeat printed when it first started.</p>
+      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      <form method="post" action="/login" class="fields">
+        <input type="hidden" name="next" value="${next}" />
+        <label>Your name <input name="name" required maxlength="60" autocomplete="name" /></label>
+        <label
+          >Admin token <input name="token" type="password" required autocomplete="current-password"
+        /></label>
+        <button>Sign in</button>
+      </form>`;
+    return page({ heading: "Sign in to Hoofbeat", body, status: problem ? 401 : 200 });
+  }
+
+  /** Answers a request for a page. `undefined` means that it is not one. */
+  return async (
+    request: IncomingMessage,
+    url: URL,
+    read: () => Promise<Buffer>,
+  ): Promise<Page | undefined> => {
+    const { pathname, searchParams } = url;
+    const post = request.method === "POST";
+    if (!post && request.method !== "GET" && request.method !== "HEAD") return undefined;
+    if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
+    if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
+    const [, kind, id] = /^\/(jobs|alerts)\/(\d{1,15})$/.exec(pathname) ?? [];
+    if (!kind && !["/", "/login", "/logout", "/errors", "/status"].includes(pathname))
+      return undefined;
+
+    const from = request.headers["sec-fetch-site"];
+    if (post && from && from !== "same-origin")
+      throw new BadInput("This form was sent from another site.", 403);
+    const form = new URLSearchParams(post ? (await read()).toString() : "");
+    const user = session(request);
+    if (pathname === "/status") return status(user);
+    if (pathname === "/login") {
+      const target = new URL(form.get("next") ?? searchParams.get("next") ?? "/", "http://here");
+      const next = target.host === "here" ? target.pathname + target.search : "/";
+      if (!post) return login(next);
+      if (!same(form.get("token")?.trim() ?? "", token))
+        return login(next, "That token is not right.");
+      return redirect(next, signIn(form.get("name")?.trim().slice(0, 60) || "Someone"));
+    }
+    if (pathname === "/logout") return redirect("/login", cookie("", 0));
+
+    if (kind === "alerts") {
+      const key = searchParams.get("key");
+      const allowed = user ?? same(key ?? "", alertKey(token, Number(id)));
+      const alert = allowed ? alerts.get(Number(id)) : undefined;
+      if (alert && post) {
+        const by = user ?? (form.get("by")?.trim().slice(0, 60) || "Someone");
+        const hours = Math.min(Number(form.get("hours")) || 0, 168);
+        await store.write(() => alerts.acknowledge(alert.id, by, Math.max(hours, 0), clock()));
+        return redirect(pathname + (user ? "" : url.search));
+      }
+      if (alert) return alertPage(alert, user, user ? null : key);
+    }
+    if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
+    const env = searchParams.get("env") ?? undefined;
+    if (pathname === "/") return home(user, env);
+    if (pathname === "/errors") return errors(user, env);
+    const job = kind === "jobs" ? store.job(Number(id)) : undefined;
+    if (job) return post ? changeJob(job, form, user) : jobPage(job, user);
+    return page({
+      heading: "Not found",
+      body: html`<p>It may have been deleted.</p>`,
+      user,
+      status: 404,
+    });
+  };
+}
+
+interface Run {
+  time: number;
+  level: "ok" | "fail";
+  message: string | null;
+  seconds: number | null;
+  count: number | null;
+}
+
+const took = (seconds: number | null) => {
+  if (seconds === null) return "";
+  return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : duration(Math.round(seconds));
+};
+
+interface Mark {
+  look: string;
+  /** From 0 to 1. */
+  height: number;
+  words: string;
+}
+
+/** A row of bars. Each has a tooltip. */
+function strip(name: string, marks: Mark[]): Html {
+  const width = 960 / marks.length;
+  return html`<svg viewBox="0 0 960 56" preserveAspectRatio="none" role="img" aria-label="${name}">
+    ${marks.map(({ look, height, words }, index) => {
+      const tall = Math.max(8, height * 56);
+      const x = (index * width + 1).toFixed(1);
+      const size = (width - 2).toFixed(1);
+      return html`<g>
+        <title>${words}</title>
+        <rect
+          x="${x}"
+          y="${(56 - tall).toFixed(1)}"
+          width="${size}"
+          height="${tall.toFixed(1)}"
+          rx="2"
+          class="${look}"
+        />
+      </g>`;
+    })}
+  </svg>`;
+}
+
+function bars(runs: Run[]): Html {
+  const longest = Math.max(...runs.map((run) => run.seconds ?? 0));
+  const empty = Array.from({ length: 60 - runs.length }, () => ({
+    look: "none",
+    height: 0,
+    words: "No run",
+  }));
+  const marks = runs.toReversed().map((run) => ({
+    look: run.level,
+    height: longest ? (run.seconds ?? 0) / longest : 0.5,
+    words: `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.level} ${took(run.seconds)}`,
+  }));
+  return strip(`Last ${runs.length} runs`, [...empty, ...marks]);
+}

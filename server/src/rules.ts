@@ -16,7 +16,7 @@ export interface JobConfig {
   recoveries: number;
 }
 
-export type Status = "new" | "ok" | "late" | "failing";
+export type Status = "new" | "ok" | "late" | "failing" | "paused";
 export type PingState = "run" | "ok" | "fail" | "log";
 
 interface OpenRun {
@@ -91,6 +91,22 @@ export function newJob(config: JobConfig, now: number): JobState {
   };
 }
 
+/** Stops the checks, and closes the job's open alert. */
+export const pause = (state: JobState, by: string, now: number): JobState => ({
+  ...state,
+  status: "paused",
+  reason: `Paused by ${by}.`,
+  since: now,
+  due: null,
+  runs: [],
+});
+
+export const resume = (config: JobConfig, state: JobState, now: number): JobState => ({
+  ...newJob(config, now),
+  lastPing: state.lastPing,
+  lastGood: state.lastGood,
+});
+
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 
 function bad(config: JobConfig, state: JobState, status: Status, reason: string, now: number) {
@@ -127,6 +143,7 @@ export const matchRun = (state: JobState, run: string | undefined) =>
 
 export function onPing(config: JobConfig, before: JobState, ping: PingInput, now: number) {
   let state: JobState = { ...before, lastPing: now };
+  if (state.status === "paused") return { ...state, due: null };
   if (ping.state === "log" || (ping.run && ping.run === before.done)) return state;
   const open = matchRun(before, ping.run);
   // An interval counts from the last sign of life. A cron slot is only met by a start.
@@ -157,6 +174,7 @@ export function onPing(config: JobConfig, before: JobState, ping: PingInput, now
 
 /** Called every second: finds runs that took too long and runs that never started. */
 export function onTick(config: JobConfig, before: JobState, now: number): JobState {
+  if (before.status === "paused") return before;
   let state = before;
   for (const run of before.runs) {
     if (now <= run.at + config.limit * 1000) continue;

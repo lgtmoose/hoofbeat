@@ -18,6 +18,7 @@ import {
   type JobConfig,
   type JobState,
   type PingInput,
+  type Status,
 } from "./rules.ts";
 
 export interface Project {
@@ -57,6 +58,9 @@ export interface Job {
   env: string;
   config: JobConfig;
   state: JobState;
+  created: number;
+  /** Its name on the public status page, if it is shown there. */
+  public: string | null;
 }
 
 const MAX_JOBS = 1000;
@@ -107,6 +111,15 @@ const MIGRATIONS = [
    CREATE TABLE threads (
      alert INTEGER NOT NULL REFERENCES alerts, channel TEXT NOT NULL, ref TEXT NOT NULL,
      PRIMARY KEY (alert, channel));`,
+  `ALTER TABLE jobs ADD COLUMN created INTEGER;
+   UPDATE jobs SET created = unixepoch() * 1000;
+   ALTER TABLE jobs ADD COLUMN public TEXT;
+   CREATE INDEX changes_job ON changes (job);
+   ALTER TABLE alerts ADD COLUMN env TEXT NOT NULL DEFAULT 'production';
+   ALTER TABLE alerts ADD COLUMN acked INTEGER;
+   ALTER TABLE alerts ADD COLUMN acked_by TEXT;
+   ALTER TABLE alerts ADD COLUMN remind INTEGER;
+   ALTER TABLE deliveries ADD COLUMN note TEXT;`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -235,7 +248,7 @@ export class Store {
       before = { ...before, due: nextDue(config, now) };
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
     const state = onPing(config, before, ping, now);
-    const job = found ?? this.#createJob(project, ping, config, before);
+    const job = found ?? this.#createJob(project, ping, config, before, now);
     this.#save(job, config, state, now);
     const seconds = ping.duration ?? (open && ping.state !== "log" ? (now - open.at) / 1000 : null);
     this.addEvents(project, [
@@ -256,10 +269,56 @@ export class Store {
     return this.#jobs("ORDER BY name, env", []);
   }
 
-  changes(limit = 100) {
+  job(id: number): Job | undefined {
+    return this.#jobs("WHERE id = ?", [id])[0];
+  }
+
+  /** Changes a job by hand. */
+  update(job: Job, config: JobConfig, state: JobState, now: number) {
+    const moved =
+      config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
+    const due = state.status === "paused" ? null : nextDue(config, now);
+    this.#save(job, config, moved ? { ...state, due } : state, now);
+  }
+
+  publish(job: Job, name: string | null) {
+    this.run("UPDATE jobs SET public = ? WHERE id = ?", name, job.id);
+  }
+
+  /** Forgets a job. Its past runs stay in the event database. */
+  remove(job: Job, now: number) {
+    this.run("DELETE FROM changes WHERE job = ?", job.id);
+    this.run("DELETE FROM jobs WHERE id = ?", job.id);
+    this.run(
+      `UPDATE alerts SET closed = ? WHERE closed IS NULL AND NOT EXISTS (
+         SELECT 1 FROM changes JOIN jobs ON jobs.id = job
+         WHERE alert = alerts.id AND json_extract(state, '$.status') IN ('late', 'failing'))`,
+      now,
+    );
+  }
+
+  /** When a job was broken: pairs of times, oldest first. An open one ends at `now`. */
+  outages(job: Job, now: number): [number, number][] {
+    const outages: [number, number][] = [];
+    let from: number | undefined;
+    const changes = this.rows("SELECT time, status FROM changes WHERE job = ? ORDER BY id", job.id);
+    for (const { time, status } of changes as unknown as { time: number; status: Status }[]) {
+      if (isBroken(status)) from ??= time;
+      else if (from !== undefined) {
+        outages.push([from, time]);
+        from = undefined;
+      }
+    }
+    if (from !== undefined) outages.push([from, now]);
+    return outages;
+  }
+
+  changes(limit = 100, env?: string) {
     return this.rows(
       `SELECT changes.id, jobs.name AS job, env, time, previous, status, reason
-       FROM changes JOIN jobs ON jobs.id = job ORDER BY changes.id DESC LIMIT ?`,
+       FROM changes JOIN jobs ON jobs.id = job
+       WHERE ?1 IS NULL OR env = ?1 ORDER BY changes.id DESC LIMIT ?2`,
+      env ?? null,
       limit,
     );
   }
@@ -367,16 +426,19 @@ export class Store {
     }));
   }
 
-  #createJob(project: number, ping: Ping, config: JobConfig, state: JobState): Job {
+  #createJob(project: number, ping: Ping, config: JobConfig, state: JobState, now: number): Job {
     const { lastInsertRowid } = this.run(
-      "INSERT INTO jobs (project, name, env, config, state) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO jobs (project, name, env, config, state, created) VALUES (?, ?, ?, ?, ?, ?)",
       project,
       ping.job,
       ping.env,
       JSON.stringify(config),
       JSON.stringify(state),
+      now,
     );
-    return { id: Number(lastInsertRowid), project, name: ping.job, env: ping.env, config, state };
+    const id = Number(lastInsertRowid);
+    const { job: name, env } = ping;
+    return { id, project, name, env, config, state, created: now, public: null };
   }
 
   #save(job: Job, config: JobConfig, state: JobState, now: number) {

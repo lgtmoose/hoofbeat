@@ -22,7 +22,10 @@ async function start(t: TestContext) {
   const store = await Store.open(folder());
   await store.write(() => store.addProject("test"));
   const key = store.projects()[0]?.key as string;
-  const server = serve(store, new Alerts(store, []), "admin").listen(0, "127.0.0.1");
+  const server = serve(store, new Alerts(store, []), "admin", new URL("http://localhost")).listen(
+    0,
+    "127.0.0.1",
+  );
   await new Promise((resolve) => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -170,7 +173,7 @@ test("bad input is refused and changes nothing", async (t) => {
     [400, await fetch(`${origin}/p/${key}/job?state=odd`)],
     [400, await fetch(`${origin}/p/${key}/%E0%A4%A`)],
     [401, await fetch(`${origin}/api/v1/jobs`, { headers: auth })],
-    [404, await fetch(`${origin}/`)],
+    [404, await fetch(`${origin}/nothing`)],
     [413, await post(`/p/${key}/job`, "x".repeat(200_000))],
     [413, await post("/v1/logs", bomb, { ...auth, "content-encoding": "gzip" })],
     [415, await post("/v1/logs", "x", { ...auth, "content-type": "application/x-protobuf" })],

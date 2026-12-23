@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Alerts, channelsFrom } from "./alerts.ts";
 import { heartbeat } from "./health.ts";
 import { serve } from "./http.ts";
+import { alertKey } from "./web.ts";
 import { Store } from "./store.ts";
 
 const port = Number(process.env["PORT"] ?? 4417);
@@ -19,9 +20,15 @@ const token = await store.write(() => {
   return created;
 });
 
-const alerts = new Alerts(store, channelsFrom(process.env));
-const server = serve(store, alerts, token).listen(port, () => {
-  console.log(`Hoofbeat is listening on ${url.origin}`);
+const alerts = new Alerts(store, channelsFrom(process.env), {
+  link: (id) => `${url.origin}/alerts/${id}?key=${alertKey(token, id)}`,
+  quiet: (process.env["HOOFBEAT_QUIET_ENVS"] ?? "development,test")
+    .split(",")
+    .map((env) => env.trim()),
+  remindMs: Number(process.env["HOOFBEAT_REMIND_HOURS"] ?? 4) * 3_600_000,
+});
+const server = serve(store, alerts, token, url).listen(port, () => {
+  console.log(`Hoofbeat is ready: ${url.origin}`);
   for (const { id, name, key } of store.projects())
     console.log(`HOOFBEAT_DSN=${url.protocol}//${key}@${url.host}/${id}  (project: ${name})`);
 });

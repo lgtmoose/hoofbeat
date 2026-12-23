@@ -12,6 +12,7 @@ import {
   email,
   slack,
   webhook,
+  type AlertOptions,
   type Channel,
   type Message,
 } from "../src/alerts.ts";
@@ -21,10 +22,10 @@ import { Store } from "../src/store.ts";
 const SECOND = 1000;
 const MINUTE = 60_000;
 
-async function setup(t: TestContext, channels: Channel[]) {
+async function setup(t: TestContext, channels: Channel[], options: AlertOptions = {}) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
-  const alerts = new Alerts(store, channels);
+  const alerts = new Alerts(store, channels, options);
   await store.write(() => store.addProject("test"));
   t.after(async () => {
     await store.close();
@@ -32,16 +33,21 @@ async function setup(t: TestContext, channels: Channel[]) {
   });
   let now = Date.now();
   /** Sends pings, then lets some time pass. */
-  const step = async (pings: Record<string, "ok" | "fail">, wait = SECOND, message = "boom") => {
+  const step = async (
+    pings: Record<string, "ok" | "fail">,
+    wait = SECOND,
+    message = "boom",
+    env = "production",
+  ) => {
     await store.write(() => {
       for (const [job, state] of Object.entries(pings))
-        store.ping(1, { job, env: "production", state, message }, now);
+        store.ping(1, { job, env, state, message }, now);
     });
     await store.write(() => alerts.group(now));
     await alerts.deliver(now);
     now += wait;
   };
-  return { store, alerts, step };
+  return { store, alerts, step, now: () => now };
 }
 
 function recorder(name = "fake") {
@@ -112,6 +118,63 @@ test("a channel that is down gets every message later, in order, and holds up no
   assert.equal(alerts.overdue(), false);
 });
 
+test("reminders repeat until somebody answers, and stop when it recovers", async (t) => {
+  const { sent, channel } = recorder();
+  const hour = 60 * MINUTE;
+  const { step, alerts, store, now } = await setup(t, [channel], { remindMs: 4 * hour });
+  const titles = () => sent.splice(0).map(([title]) => title);
+  await step({ a: "fail" }, 4 * hour);
+  await step({}, 4 * hour);
+  await step({}, SECOND);
+  assert.deepEqual(titles(), [
+    "a is failing",
+    "Still broken after 4 hours: a is failing",
+    "Still broken after 8 hours: a is failing",
+  ]);
+  await store.write(() => alerts.acknowledge(1, "Sam", undefined, now()));
+  await store.write(() => alerts.acknowledge(1, "Sam", undefined, now()));
+  await step({}, 20 * hour);
+  await step({}, SECOND);
+  assert.deepEqual(titles(), ["Sam is on it: a is failing"]);
+  await store.write(() => alerts.acknowledge(1, "Kim", 24, now()));
+  await step({}, 23 * hour);
+  await step({}, hour);
+  assert.deepEqual(titles(), ["Kim snoozed this for 1 day: a is failing"]);
+  await step({}, SECOND);
+  assert.match(String(titles()), /^Still broken after/);
+  await step({ a: "ok" }, 20 * hour);
+  await step({});
+  assert.deepEqual(titles(), ["a recovered"]);
+});
+
+test("an answer covers only what was broken at the time", async (t) => {
+  const { channel } = recorder();
+  const { step, alerts, store, now } = await setup(t, [channel], { remindMs: MINUTE * 60 });
+  await step({ a: "fail" });
+  await store.write(() => alerts.acknowledge(1, "Sam", undefined, now()));
+  await step({ b: "fail" });
+  const alert = alerts.get(1);
+  assert.equal(alert?.acked, null);
+  assert.ok(alert?.remind);
+});
+
+test("environments alert apart, and quiet ones send nothing", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, alerts } = await setup(t, [channel], { quiet: ["development"], remindMs: SECOND });
+  await step({ a: "fail" }, 0);
+  await step({ a: "fail" }, 0, "boom", "staging");
+  await step({ a: "fail" }, 0, "boom", "development");
+  assert.deepEqual(
+    sent.map(([title]) => title),
+    ["a is failing", "a (staging) is failing"],
+  );
+  assert.deepEqual(
+    alerts.open().map(({ env }) => env),
+    ["development", "staging", "production"],
+  );
+  assert.equal(alerts.open()[0]?.remind, null);
+});
+
 interface Received {
   url: string;
   headers: IncomingHttpHeaders;
@@ -144,7 +207,9 @@ test("Slack: one thread, a first message that stays current, and no mentions fro
     200,
     { ok: true, ts: "1.2", channel: "C1" },
   ]);
-  const { step } = await setup(t, [slack("xoxb-test", "#alerts", origin)]);
+  const { step } = await setup(t, [slack("xoxb-test", "#alerts", origin)], {
+    link: (id) => `https://hoof.example/alerts/${id}`,
+  });
   await step({ "<!channel>": "fail" }, SECOND, "<!here> & more");
   await step({ "<!channel>": "ok" });
   const calls = received.map(({ url, body }) => ({ url, ...JSON.parse(body) }));
@@ -159,7 +224,8 @@ test("Slack: one thread, a first message that stays current, and no mentions fro
   assert.equal(received[0]?.headers.authorization, "Bearer xoxb-test");
   assert.match(calls[0].text, /^🔴 \*&lt;!channel&gt; is failing\*\n.*&lt;!here&gt; &amp; more/);
   assert.match(calls[2].text, /^✅ /);
-  assert.ok(calls.every(({ text }) => !text.includes("<")));
+  const link = "<https://hoof.example/alerts/1|Open or acknowledge>";
+  assert.ok(calls.every(({ text }) => text.endsWith(link) && text.split("<").length === 2));
 });
 
 test("webhook: signed as LGTMoose expects, and a redirect is not followed", async (t) => {
