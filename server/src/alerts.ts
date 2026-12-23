@@ -7,6 +7,8 @@ import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
+/** The most errors of one alert that are listed. */
+const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
 const TIMEOUT = 10_000;
 const MAX_LINES = 10;
@@ -19,6 +21,8 @@ interface Change {
   status: Status;
   reason: string;
   time: number;
+  /** Set when this is an error, and `job` its title. */
+  issue?: number;
 }
 
 export interface Message {
@@ -54,6 +58,7 @@ interface Delivery {
 
 export interface Alert {
   id: number;
+  kind: "job" | "error";
   env: string;
   opened: number;
   closed: number | null;
@@ -104,7 +109,8 @@ export class Alerts {
         alert =
           find(
             `SELECT id FROM alerts
-             WHERE closed IS NULL AND project = ? AND env = ? AND opened > ? LIMIT 1`,
+             WHERE closed IS NULL AND kind = 'job' AND project = ? AND env = ? AND opened > ?
+             LIMIT 1`,
             project,
             env,
             now - JOIN_MS,
@@ -135,6 +141,7 @@ export class Alerts {
       const event = isNew ? "opened" : "updated";
       this.#queue(alert, over ? "recovered" : event, first, last, now);
     }
+    this.#groupIssues(now);
     const waiting = store.rows(
       "SELECT * FROM alerts WHERE closed IS NULL AND remind <= ?",
       now,
@@ -143,6 +150,39 @@ export class Alerts {
       const note = `Still broken after ${duration(Math.round((now - opened) / 60_000) * 60)}`;
       store.run("UPDATE alerts SET remind = ? WHERE id = ?", remind, id);
       this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
+    }
+  }
+
+  /** The first new error is told at once. More of them wait, to share one message. */
+  #groupIssues(now: number) {
+    const store = this.#store;
+    const places = store.rows(
+      "SELECT DISTINCT project, env FROM issues WHERE told = 0 AND status = 'open'",
+    ) as { project: number; env: string }[];
+    for (const { project, env } of places) {
+      const recent = store.rows(
+        "SELECT 1 FROM alerts WHERE kind = 'error' AND project = ? AND env = ? AND opened > ? LIMIT 1",
+        project,
+        env,
+        now - JOIN_MS,
+      );
+      if (recent.length) continue;
+      const alert = Number(
+        store.run(
+          "INSERT INTO alerts (kind, project, env, opened) VALUES ('error', ?, ?, ?)",
+          project,
+          env,
+          now,
+        ).lastInsertRowid,
+      );
+      store.run(
+        `UPDATE issues SET told = 1, alert = ?
+         WHERE told = 0 AND status = 'open' AND project = ? AND env = ?`,
+        alert,
+        project,
+        env,
+      );
+      this.#queue(alert, "opened", 0, Number.MAX_SAFE_INTEGER, now);
     }
   }
 
@@ -275,13 +315,20 @@ export class Alerts {
   #changes(alert: number, first: number, last: number, latest = false): Change[] {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
-    return this.#store.rows(
+    const changes = this.#store.rows(
       `SELECT name AS job, env, status, reason, time FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""} ORDER BY changes.id`,
       alert,
       first,
       last,
-    ) as unknown as Change[];
+    );
+    const issues = () =>
+      this.#store.rows(
+        `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
+           last AS time, id AS issue FROM issues WHERE alert = ? ORDER BY id LIMIT ${MAX_SHOWN}`,
+        alert,
+      );
+    return (changes.length ? changes : issues()) as unknown as Change[];
   }
 
   open(): (Alert & { jobs: Change[] })[] {
@@ -346,6 +393,17 @@ export const label = ({ job, env }: Change) => (env === "production" ? job : `${
 export function title(jobs: Change[]): string {
   const broken = jobs.filter((job) => isBroken(job.status));
   const [only] = jobs;
+  if (only?.issue) {
+    const count = `${jobs.length}${jobs.length < MAX_SHOWN ? "" : " or more"}`;
+    if (jobs.length > 1) {
+      if (!broken.length) return `${count} errors were fixed or ignored`;
+      return broken.length < jobs.length
+        ? `${broken.length} of ${count} errors still open`
+        : `${count} new errors`;
+    }
+    const word = only.reason.startsWith("Came back") ? "Came back" : "New error";
+    return `${isBroken(only.status) ? word : "No longer open"}: ${label(only)}`;
+  }
   if (only && jobs.length === 1) {
     const words = {
       late: "is late",

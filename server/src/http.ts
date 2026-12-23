@@ -121,6 +121,8 @@ export function serve(
     if (url.pathname === "/api/v1/alerts") return { alerts: alerts.list(limit) };
     if (url.pathname === "/api/v1/alerts/test" && request.method === "POST")
       return { channels: await alerts.test() };
+    if (url.pathname === "/api/v1/issues")
+      return { issues: store.issues("open", undefined, limit) };
     if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
     if (url.pathname === "/api/v1/events") {
       const sql = "SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2";

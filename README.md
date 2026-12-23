@@ -3,7 +3,7 @@
 Open-source production monitoring in one process: know when a job didn't run, ran too long or failed, and why. From the makers of [LGTMoose](https://github.com/lgtmoose/lgtmoose).
 
 > [!WARNING]
-> Early development. Job alerts and the dashboard work, but errors are stored without alerts.
+> Early development. Jobs, errors, alerts and the dashboard work, but nothing has run in production yet.
 
 ## Try it
 
@@ -73,6 +73,16 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 - **No answer** means a reminder every 4 hours until someone answers or it recovers.
 - **Refused messages are tried again** for a day, in order. `GET /api/v1/alerts` shows what happened to each. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
 - **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
+
+## Errors
+
+Errors with the same type, thrown at the same place in your own code, are one issue. Line numbers, IDs and build hashes don't matter, and a `fingerprint` from a Sentry SDK is respected.
+
+- **You hear about an error once,** when it is new. More new errors within 5 minutes share the next message.
+- **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
+- **Ignore it,** and it is still counted, but you never hear about it.
+
+Minified code can't be grouped well yet, because its names change with every build.
 
 ## Environments
 

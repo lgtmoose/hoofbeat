@@ -50,7 +50,7 @@ test("only a signed-in person sees the pages", async (t) => {
   await ping("secret-job", "fail");
   assert.equal(login.headers.get("location"), "/errors");
   assert.match(String(login.headers.get("set-cookie")), /HttpOnly; SameSite=Lax; .*; Secure$/);
-  for (const path of ["/", "/jobs/1", "/errors", "/alerts/1", "/alerts/1?key=wrong"]) {
+  for (const path of ["/", "/jobs/1", "/errors", "/errors/1", "/alerts/1", "/alerts/1?key=wrong"]) {
     const response = await ask(path);
     assert.equal(response.status, 303, path);
     assert.equal(response.headers.get("location"), `/login?next=${encodeURIComponent(path)}`);
@@ -86,7 +86,15 @@ test("text from outside is never markup, and pages allow no script", async (t) =
   );
   await store.flush();
   await act("/jobs/1", { action: "publish", public: attack });
-  const paths = ["/", "/jobs/1", "/alerts/1", "/errors", "/status", `/login?next=/${attack}`];
+  const paths = [
+    "/",
+    "/jobs/1",
+    "/alerts/1",
+    "/errors",
+    "/errors/1",
+    "/status",
+    `/login?next=/${attack}`,
+  ];
   for (const path of paths) {
     const text = await see(path);
     assert.ok(text.includes("&lt;script&gt;") || path.startsWith("/login"), path);
@@ -120,6 +128,22 @@ test("the link in an alert acknowledges it without signing in, and only that ale
   const home = await see("/");
   assert.match(home, /<strong>Kim<\/strong>\s+is on it/);
   assert.match(home, /2 of 2 jobs need attention/);
+});
+
+test("an error can be fixed, ignored and opened again", async (t) => {
+  const { store, act, see, time } = await start(t);
+  const event = { time: time.now, kind: "error" as const, type: "TypeError", message: "no total" };
+  await store.write(() => store.addEvents(1, [event, event]));
+  await store.flush();
+  assert.match(await see("/errors"), /TypeError: no total[\s\S]*2 times/);
+  for (const status of ["fixed", "ignored", "open"]) {
+    await act("/errors/1", { status });
+    assert.match(await see(`/errors?status=${status}`), /TypeError: no total/);
+    assert.equal(store.issue(1)?.status, status);
+  }
+  await act("/errors/1", { status: "nonsense" });
+  assert.equal(store.issue(1)?.status, "open");
+  assert.match(await see("/errors/1"), /2 times\. First/);
 });
 
 test("environments are listed apart", async (t) => {

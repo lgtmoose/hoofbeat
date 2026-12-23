@@ -5,6 +5,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { describe } from "./grouping.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
@@ -50,7 +51,31 @@ export interface Event {
   trace?: string | undefined;
   span?: string | undefined;
   data?: unknown;
+  issue?: number;
 }
+
+/** Errors that are the same problem, in one environment. */
+export interface Issue {
+  id: number;
+  project: number;
+  env: string;
+  title: string;
+  place: string;
+  service: string | null;
+  status: IssueStatus;
+  /** Why it is open: it is new, or it came back. */
+  reason: string;
+  first: number;
+  last: number;
+  count: number;
+  /** Every release that it was seen in, as JSON. */
+  releases: string;
+  /** When somebody last changed the status, and who. */
+  changed: number | null;
+  changed_by: string | null;
+  alert: number | null;
+}
+export type IssueStatus = "open" | "fixed" | "ignored";
 
 export interface Job {
   id: number;
@@ -65,6 +90,9 @@ export interface Job {
 }
 
 const MAX_JOBS = 1000;
+/** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
+const MAX_ISSUES = 5000;
+const MAX_RELEASES = 100;
 const BATCH = 5000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
@@ -82,6 +110,7 @@ const COLUMNS = {
   trace: "VARCHAR",
   span: "VARCHAR",
   data: "JSON",
+  issue: "INTEGER",
 };
 
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
@@ -123,6 +152,17 @@ const MIGRATIONS = [
    ALTER TABLE alerts ADD COLUMN acked_by TEXT;
    ALTER TABLE alerts ADD COLUMN remind INTEGER;
    ALTER TABLE deliveries ADD COLUMN note TEXT;`,
+  `CREATE TABLE issues (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     env TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL, place TEXT NOT NULL,
+     service TEXT, status TEXT NOT NULL DEFAULT 'open', reason TEXT NOT NULL,
+     first INTEGER NOT NULL, last INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 1,
+     releases TEXT NOT NULL, changed INTEGER, changed_by TEXT,
+     told INTEGER NOT NULL DEFAULT 0, alert INTEGER, UNIQUE (project, env, hash));
+   CREATE INDEX issues_new ON issues (id) WHERE told = 0;
+   CREATE INDEX issues_alert ON issues (alert);
+   CREATE INDEX issues_last ON issues (status, last);
+   ALTER TABLE alerts ADD COLUMN kind TEXT NOT NULL DEFAULT 'job';`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -179,6 +219,7 @@ export class Store {
     const duck = await instance.connect();
     const columns = Object.entries({ ...COLUMNS, time: "TIMESTAMP" }).map((c) => c.join(" "));
     await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
+    await duck.run("ALTER TABLE events ADD COLUMN IF NOT EXISTS issue INTEGER");
     const store = new Store(folder, db, instance, duck, options);
     const [row] = await store.query("SELECT coalesce(max(seq), 0)::INTEGER AS last FROM events");
     store.#last = Number(row?.["last"]);
@@ -234,11 +275,107 @@ export class Store {
   }
 
   addEvents(project: number, events: Event[]) {
-    for (const event of events)
-      this.run(
-        "INSERT INTO pending (event) VALUES (?)",
-        eventJson(this.#clean({ project, ...event })),
+    for (const sent of events) {
+      const event = this.#clean(sent);
+      const issue = event.kind === "error" ? this.#issue(project, event) : undefined;
+      this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
+    }
+  }
+
+  /** Counts an error under its issue, and opens the issue if it is new or came back. */
+  #issue(project: number, event: Event): number {
+    const { time, service, release, env = "production" } = event;
+    let { hash, title, place } = describe(event);
+    const find = () =>
+      this.rows(
+        "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?",
+        project,
+        env,
+        hash,
+      )[0] as unknown as Issue | undefined;
+    let found = find();
+    if (!found) {
+      const [row] = this.rows("SELECT count(*) AS n FROM issues WHERE project = ?", project);
+      if (Number(row?.["n"]) >= MAX_ISSUES) {
+        [hash, title, place] = ["other", `More than ${MAX_ISSUES} different errors`, ""];
+        found = find();
+      }
+    }
+    const where = [service, release].filter(Boolean).join(" ");
+    if (!found) {
+      const added = this.run(
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        project,
+        env,
+        hash,
+        title,
+        place,
+        service ?? null,
+        ["New", place && `at ${place}`, where && `from ${where}`].filter(Boolean).join(" "),
+        time,
+        time,
+        JSON.stringify(release ? [release] : []),
       );
+      return Number(added.lastInsertRowid);
+    }
+    const releases = JSON.parse(found.releases) as string[];
+    const known = !release || releases.includes(release);
+    if (!known) releases.push(release);
+    this.run(
+      "UPDATE issues SET count = count + 1, last = max(last, ?), releases = ? WHERE id = ?",
+      time,
+      JSON.stringify(releases.slice(-MAX_RELEASES)),
+      found.id,
+    );
+    // After a fix, the old release keeps failing until it is replaced. That is not a return.
+    const fixed = found.changed ?? 0;
+    const back = release ? !known && time > fixed : time > fixed + 3_600_000;
+    if (found.status === "fixed" && back)
+      this.run(
+        "UPDATE issues SET status = 'open', told = 0, reason = ? WHERE id = ?",
+        `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
+        found.id,
+      );
+    return found.id;
+  }
+
+  issues(status: IssueStatus, env?: string, limit = 200): Issue[] {
+    return this.rows(
+      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR env = ?2)
+       ORDER BY last DESC LIMIT ?3`,
+      status,
+      env ?? null,
+      limit,
+    ) as unknown as Issue[];
+  }
+
+  issue(id: number): Issue | undefined {
+    return this.rows("SELECT * FROM issues WHERE id = ?", id)[0] as unknown as Issue | undefined;
+  }
+
+  /** Marks an issue by hand. An alert is over when none of its issues is open. */
+  resolve(id: number, status: IssueStatus, by: string, now: number) {
+    this.run(
+      "UPDATE issues SET status = ?, changed = ?, changed_by = ? WHERE id = ?",
+      status,
+      now,
+      by,
+      id,
+    );
+    this.#closeAlerts(now);
+  }
+
+  #closeAlerts(now: number) {
+    this.run(
+      `UPDATE alerts SET closed = ? WHERE closed IS NULL AND CASE kind
+         WHEN 'error' THEN NOT EXISTS (
+           SELECT 1 FROM issues WHERE alert = alerts.id AND status = 'open')
+         ELSE NOT EXISTS (
+           SELECT 1 FROM changes JOIN jobs ON jobs.id = job
+           WHERE alert = alerts.id AND json_extract(state, '$.status') IN ('late', 'failing')) END`,
+      now,
+    );
   }
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
@@ -312,12 +449,7 @@ export class Store {
   remove(job: Job, now: number) {
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
-    this.run(
-      `UPDATE alerts SET closed = ? WHERE closed IS NULL AND NOT EXISTS (
-         SELECT 1 FROM changes JOIN jobs ON jobs.id = job
-         WHERE alert = alerts.id AND json_extract(state, '$.status') IN ('late', 'failing'))`,
-      now,
-    );
+    this.#closeAlerts(now);
   }
 
   /** When a job was broken: pairs of times, oldest first. An open one ends at `now`. */
@@ -402,7 +534,11 @@ export class Store {
       this.run(`DELETE FROM deliveries WHERE alert IN ${old}`, before);
       this.run(`DELETE FROM threads WHERE alert IN ${old}`, before);
       this.run(`UPDATE changes SET alert = NULL WHERE alert IN ${old}`, before);
+      this.run(`UPDATE issues SET alert = NULL WHERE alert IN ${old}`, before);
       this.run("DELETE FROM alerts WHERE closed < ?", before);
+      // An ignored issue is kept, or it would come back as a new one.
+      this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
+      this.#closeAlerts(now);
       // The last change before that day says how the job was when the history starts.
       this.run(
         `DELETE FROM changes WHERE grouped = 1 AND alert IS NULL AND id < (
