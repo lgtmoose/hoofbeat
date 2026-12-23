@@ -545,7 +545,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           ${history.messages(alert)}`
       }`;
     return page({
-      heading: jobs.length ? title(jobs) : "What this was about was deleted",
+      heading: title(jobs),
       body,
       user,
     });

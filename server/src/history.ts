@@ -61,9 +61,7 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
       const look = acked ? "card answered" : "card";
       return html`<li class="${closed ? "" : look}">
         <div class="row">
-          <a class="short" href="/alerts/${id}"
-            ><strong>${jobs.length ? title(jobs) : "What this was about was deleted"}</strong></a
-          >
+          <a class="short" href="/alerts/${id}"><strong>${title(jobs)}</strong></a>
           <small>${tags(alert)} ${ago(opened)}${lasted && `, over after ${lasted}`}</small>
         </div>
         ${!closed && reason && html`<p class="short">${reason}</p>`}

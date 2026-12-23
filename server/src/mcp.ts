@@ -279,6 +279,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
             link: link("events", event.seq),
           })),
           next_before: found.length > limit ? shown.at(-1)?.seq : undefined,
+          warning: store.flushError && "The newest events are safe, but can't be searched yet.",
         };
       },
     },

@@ -285,6 +285,9 @@ test("an agent searches events and sees what changed, in short answers", async (
   assert.deepEqual([error.type, error.issue], ["PaymentError", 1]);
   const past = { to: new Date(Date.now() - 3_600_000).toISOString() };
   assert.deepEqual((await call("search_events", past)).events, []);
+  assert.equal(first.warning, undefined);
+  store.flushError = "the disk is full";
+  assert.match((await call("search_events", past)).warning, /can't be searched yet/);
 
   await call("set_issue_status", { id: 1, status: "fixed", by: "Claude" });
   const { jobs, issues, more } = await call("recent_changes", {}, "read");

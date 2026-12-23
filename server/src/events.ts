@@ -26,7 +26,7 @@ export function sentWith(data: unknown): Html {
   const text = JSON.stringify(data, null, 2);
   const isLong = text.length > MAX_SHOWN;
   return html`<pre>${text.slice(0, MAX_SHOWN)}</pre>
-    ${isLong && html`<p>This was cut. The API's /api/v1/events has all of it.</p>`}`;
+    ${isLong && html`<p>This was cut.</p>`}`;
 }
 
 /** The exact time. On this page, seconds matter. */

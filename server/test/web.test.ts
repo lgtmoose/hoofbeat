@@ -475,6 +475,13 @@ test("with no jobs, home still names a channel that fails", async (t) => {
   assert.match(await see("/"), /<strong>one<\/strong> refuses alerts[^]*Send the first ping/);
   // Sam handled it, by marking the error.
   assert.doesNotMatch(await see("/alerts"), /Nobody/);
+
+  time.now += HOUR;
+  await store.write(() =>
+    store.addEvents(1, [{ ...event, time: time.now, release: "2" } as never]),
+  );
+  await store.write(() => alerts.group(time.now));
+  assert.match(await see("/alerts"), /Came back: E: x[^]*Past[^]*is in a newer alert/);
 });
 
 test("past alerts are listed page by page", async (t) => {

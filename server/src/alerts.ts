@@ -471,6 +471,8 @@ export function label({ job, env, project }: Change): string {
 }
 
 export function title(jobs: Change[]): string {
+  // An error that comes back after it was fixed belongs to its new alert only.
+  if (!jobs.length) return "What this was about is in a newer alert, or was deleted";
   const broken = jobs.filter((job) => isBroken(job.status));
   const [only] = jobs;
   if (only?.issue) {
