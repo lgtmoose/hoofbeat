@@ -156,8 +156,9 @@ test("each way to fail has a reason in plain words", async (t) => {
     if (pathname === "/204") return response.writeHead(204).end();
     return response.end("Welcome");
   });
+  // It reads first: closing with unread data can throw the answer away.
   const nonsense = createRaw((socket) =>
-    socket.on("error", () => undefined).end("SSH-2.0\r\n\r\n"),
+    socket.on("error", () => undefined).once("data", () => socket.end("SSH-2.0\r\n\r\n")),
   );
   const raw = await listen(t, nonsense);
   const closed = createRaw();

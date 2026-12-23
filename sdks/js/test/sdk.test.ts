@@ -12,7 +12,7 @@ const server = createServer((request, response) => {
   request.on("data", (chunk) => (body += chunk));
   request.on("end", () => {
     requests.push({ url: request.url ?? "", body: JSON.parse(body) });
-    if (answer) response.writeHead(answer).end("{}");
+    if (answer) response.writeHead(answer, { location: "/moved" }).end("{}");
   });
 }).listen(0);
 const dsn = `http://key@localhost:${(server.address() as AddressInfo).port}/1`;
@@ -69,6 +69,15 @@ test("a server that fails, hangs or is gone never breaks the job", async () => {
   assert.equal(await beat("job", () => 3), 3);
   init({ dsn: "nonsense", uncaught: false });
   assert.equal(await beat("job", () => 4), 4);
+});
+
+test("a redirect is not followed: it would turn a failure into a success", async () => {
+  answer = 301;
+  await ping("job", { state: "fail" });
+  assert.deepEqual(
+    requests.map((r) => [r.url, r.body.state]),
+    [["/p/key/job", "fail"]],
+  );
 });
 
 test("odd values never throw", async () => {

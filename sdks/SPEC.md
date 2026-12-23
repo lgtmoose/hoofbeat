@@ -11,7 +11,7 @@ Every Hoofbeat SDK does the same few things, in its own language's style. `js/` 
 
    `ping(job, options)` and `flush()` cover jobs that can't be wrapped and programs that exit early.
 
-4. **Never break the program.** Nothing throws except the job's own error, unchanged. Each request stops after 2 seconds, is tried once more, then dropped with one warning per process. A 4xx answer is not retried.
+4. **Never break the program.** Nothing throws except the job's own error, unchanged. Each request stops after 2 seconds, is tried once more, then dropped with one warning per process. A 4xx answer is not retried. **Never follow a redirect:** it can turn a POST into a GET without a body, which the server would read as `ok`. Warn instead.
 5. **Send only what was given:** the error's type, message and stack trace, and the caller's attributes. No environment variables, request bodies or host names.
 
 ## Wire format
