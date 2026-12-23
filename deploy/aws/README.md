@@ -76,11 +76,18 @@ Take `hoofbeat.yaml` from the release that you install.
 
 ```bash
 aws cloudformation deploy --stack-name hoofbeat --template-file hoofbeat.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides Domain=hoofbeat.example.com Version=0.1.0 AvailabilityZone=us-east-1b
-aws cloudformation update-termination-protection --stack-name hoofbeat --enable-termination-protection
+  --parameter-overrides Domain=hoofbeat.example.com Version=0.1.0 AvailabilityZone=us-east-1b &&
+  aws cloudformation update-termination-protection --stack-name hoofbeat --enable-termination-protection
 ```
 
-It is done when Hoofbeat runs. If it isn't within 15 minutes, AWS removes everything but the empty volume. To see why, add `--disable-rollback`, [open a shell](#open-a-shell) and read `/var/log/cloud-init-output.log` and `sudo hoofbeat logs`.
+It is done when Hoofbeat runs. If it isn't within 15 minutes, AWS removes everything but the empty volume, and the stack stays behind as `ROLLBACK_COMPLETE`. AWS can't install into such a stack, so delete it before you try again:
+
+```bash
+aws cloudformation delete-stack --stack-name hoofbeat &&
+  aws cloudformation wait stack-delete-complete --stack-name hoofbeat
+```
+
+Delete the empty volume too. To see what went wrong, add `--disable-rollback` to the next try, [open a shell](#open-a-shell) and read `/var/log/cloud-init-output.log` and `sudo hoofbeat logs`. That stack ends as `CREATE_FAILED`, and must be deleted in the same way.
 
 ### 3. Point the domain at it
 
@@ -141,7 +148,7 @@ aws ssm start-session --target "$(aws ec2 describe-instances --output text --que
 | Change                             | Hoofbeat is away for                                  | What is lost                                            |
 | ---------------------------------- | ----------------------------------------------------- | ------------------------------------------------------- |
 | Settings, restart, upgrade         | 3 to 10 seconds. Requests wait                        | Nothing, unless a sender gives up sooner                |
-| An upgrade that doesn't start      | About half a minute                                   | The same                                                |
+| An upgrade that doesn't start      | Half a minute to a minute                             | What is sent more than 30 seconds before it is back     |
 | Rollback                           | 3 to 30 seconds                                       | If the database changed: what came in since the upgrade |
 | Another size, newer template or OS | Expect 3 to 5 minutes                                 | What is sent meanwhile                                  |
 | The machine breaks                 | Expect 5 to 10 minutes, without anyone doing anything | The same                                                |
@@ -152,9 +159,11 @@ The first three were measured, on a small database. The others are estimates. Af
 
 ### Upgrade
 
-Read the release's notes, then run `sudo hoofbeat upgrade 0.2.0`. It downloads the version, stops Hoofbeat, copies the data (at once: the volume shares the unchanged parts), and starts the new version, which changes the database if it has to. If that doesn't work, it puts the old version and the copy back.
+Read the release's notes, then run `sudo hoofbeat upgrade 0.2.0`. It downloads the version, stops Hoofbeat, copies the data (at once: the volume shares the unchanged parts), and starts the new version, which changes the database if it has to. If that doesn't work, it goes back to the old version, and to the copy if the old version can't use the data any more.
 
-If you find a problem later, `sudo hoofbeat rollback` first tries the old version with the data as it is. An old version refuses data from a newer database. Then the copy from before the upgrade comes back, and what came in since is left in `/data/hoofbeat/default.newer`. The next upgrade deletes that folder.
+If you find a problem later, `sudo hoofbeat rollback` starts the old version with the data as it is, and nothing is lost. Only when the old version refuses that data, because the upgrade changed the database, does the copy from before the upgrade come back. If the old version can't be downloaded, or doesn't start for another reason, the data stays as it is and the newer version keeps running.
+
+Data that was replaced by the copy is never deleted. It is in `/data/hoofbeat/default.newer-` and a date. Delete that folder when you don't need it, because it takes space. Only one restart, upgrade or rollback runs at a time.
 
 The version is kept on the volume, so a new instance runs the same one. The template's `Version` only counts for an empty volume.
 
@@ -201,7 +210,7 @@ The old volume stays, so you can go back with `VolumeId=<the old volume>`. Delet
 
 **Why a snapshot of a running volume is enough:** AWS copies the volume as it was [at one moment, without what was only in memory](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateSnapshot.html). For the files that is the same as a power cut. Hoofbeat answers a request only after its data is written to the disk, and starts again from such a state without losing or doubling an event. Both files are on one volume, so they are from the same moment. This was tested: see below.
 
-For a copy outside AWS, use [the backup in the README](../../README.md#back-up-and-restore) as well.
+Snapshots are the way to back up on AWS. The commands in [the main README](../../README.md#back-up-and-restore) are for other servers, and don't work here. For a copy in another region, use `aws ec2 copy-snapshot`.
 
 ### Remove it
 
@@ -222,6 +231,7 @@ Without an AWS account, so with a fake `aws` command, a local disk image as the 
 
 - The template's own setup script, from start to finish, with systemd, Docker, XFS and HTTPS from Caddy's own test authority.
 - Settings, a wrong setting, restarts under load, an upgrade, an upgrade with a database change, a broken upgrade, both kinds of rollback, a version that doesn't exist, and Parameter Store being away.
+- A restart, a rollback and an upgrade at once, and a rollback without the registry, with an old version that is broken, and cut off in the middle.
 - A process that hangs, a session that is cut off during an upgrade, and a bigger volume.
 - The disk copied while Hoofbeat was receiving, without a clean stop, and started on a new "instance": none of 11,220 accepted events was missing or doubled.
 

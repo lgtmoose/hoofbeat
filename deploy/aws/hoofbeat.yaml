@@ -245,8 +245,12 @@ Resources:
               }
 
               start() {
+                systemctl stop hoofbeat
+                # Failures from before must not count against this version.
+                systemctl reset-failed hoofbeat
                 echo "$1" >/data/version
-                systemctl restart hoofbeat
+                began=$(date +%s)
+                systemctl start hoofbeat
                 for _ in {1..60}; do
                   sleep 2
                   if [[ $(curl -fs http://127.0.0.1:4417/health) == *"\"version\":\"$1\""* ]]; then
@@ -261,18 +265,19 @@ Resources:
                 return 1
               }
 
-              # Puts the copy from before the upgrade back. The newer data stays in $data.newer.
+              # Puts the copy from before the upgrade back. It never deletes the newer data.
               put_back() {
                 systemctl stop hoofbeat
-                rm -rf "$data.newer"
-                mv "$data" "$data.newer"
-                mv "$saved/default" "$data"
+                newer="$data.newer-$(date +%Y%m%d-%H%M%S)"
+                mv "$data" "$newer"
+                echo "The data from before the upgrade is back. What was there is now in $newer."
                 start "$(cat "$saved/version")"
-                rm -rf "$saved"
               }
 
-              # Finishes even when the session is cut off, and never leaves Hoofbeat stopped.
+              # One at a time. It finishes even when the session is cut off, and never leaves Hoofbeat stopped.
               protect() {
+                exec 9>/run/hoofbeat.lock
+                flock -n 9 || { echo "Another restart, upgrade or rollback is still running."; exit 1; }
                 trap '' HUP
                 exec > >(tee -a /var/log/hoofbeat-upgrade.log) 2>&1
                 trap 'systemctl start hoofbeat' EXIT
@@ -281,6 +286,8 @@ Resources:
               case "$*" in
                 run)
                   load_settings
+                  # The second half of put_back. It is here so that a power cut in the middle does no harm.
+                  [[ -e $data || ! -e $saved/default ]] || mv "$saved/default" "$data"
                   docker rm -f hoofbeat 2>/dev/null || true
                   xfs_growfs /data >/dev/null
                   exec docker run -q --rm --name hoofbeat --network hoofbeat -p 127.0.0.1:4417:4417 \
@@ -292,24 +299,49 @@ Resources:
                   protect
                   docker pull -q "$image:$2"
                   systemctl stop hoofbeat
-                  rm -rf "$saved" "$data.newer"
-                  mkdir "$saved"
-                  cp -a --reflink=auto "$data" "$saved/default"
-                  cp /data/version "$saved/version"
+                  # The copy from the last upgrade goes only once the new one is complete.
+                  rm -rf "$saved.new"
+                  mkdir "$saved.new"
+                  cp -a --reflink=auto "$data" "$saved.new/default"
+                  cp /data/version "$saved.new/version"
+                  sync -f "$saved.new"
+                  rm -f "$saved/version"
+                  rm -rf "$saved"
+                  mv "$saved.new" "$saved"
+                  old=$(cat "$saved/version")
                   if ! start "$2"; then
-                    echo "Going back to $(cat "$saved/version")."
-                    put_back
+                    echo "Going back to $old."
+                    # The copy is a minute old. It is only needed when the old version can't use the data now.
+                    start "$old" || put_back
                     exit 1
                   fi
-                  docker image prune -af >/dev/null
+                  # The version from before stays, so going back needs no download.
+                  for tag in $(docker images --format '{{.Tag}}' "$image"); do
+                    [[ $tag == "$2" || $tag == "$old" ]] || docker rmi "$image:$tag" >/dev/null || true
+                  done
                   ;;
                 rollback)
-                  [[ -e "$saved/version" ]] || { echo "There is no earlier version to go back to."; exit 1; }
                   protect
-                  # It loses nothing when the older version can read the data as it is now.
-                  start "$(cat "$saved/version")" || put_back
+                  [[ -s $saved/version && -e $saved/default ]] || { echo "There is no earlier version to go back to."; exit 1; }
+                  now=$(cat /data/version)
+                  old=$(cat "$saved/version")
+                  docker image inspect "$image:$old" >/dev/null 2>&1 || docker pull -q "$image:$old"
+                  if ! start "$old"; then
+                    # Only an old version that can't read the newer database needs the old data.
+                    if journalctl -u hoofbeat --since "@$began" --no-pager -o cat |
+                      grep -c '^Error: This data was written by a newer Hoofbeat' >/dev/null; then
+                      put_back
+                    else
+                      echo "That isn't because of the data, so the data stays. Going back to $now."
+                      start "$now"
+                      exit 1
+                    fi
+                  fi
                   ;;
-                restart) start "$(cat /data/version)" ;;
+                restart)
+                  protect
+                  start "$(cat /data/version)"
+                  ;;
                 status) curl -sS http://127.0.0.1:4417/health && echo && df -h /data ;;
                 logs) journalctl -u hoofbeat -u caddy -n 200 --no-pager -o short-iso ;;
                 *) echo "Usage: hoofbeat status | logs | restart | upgrade <version> | rollback"; exit 2 ;;
