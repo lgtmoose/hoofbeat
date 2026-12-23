@@ -389,9 +389,27 @@ func TestDiscoverHidesTheKeysOfOtherDSNs(t *testing.T) {
 	m.program("systemctl", `case "$*" in *timer*) echo 'Id=a.timer
 Unit=a.service' ;; *Environment*) echo 'ExecStart={ argv[]=/a ; ignore_errors=no }
 Environment=A=1 HOOFBEAT_DSN=https://unitunitkey@h/1' ;; esac`)
-	m.program("kubectl", `echo '{"items":[],"x":{"name":"HOOFBEAT_DSN",
-  "value":"https://clusterkey@h/1"}}'`)
+	// As kubectl prints it: 44 spaces
+	indent := strings.Repeat(" ", 44)
+	m.program("kubectl", "echo '{\n    \"items\": [], \"env\": {\n"+indent+"\"name\": \"HOOFBEAT_DSN\",\n"+
+		indent+"\"value\": \"https://clusterkey@h/1\"\n}}'")
 	got := m.discover()
 	contains(t, got.stdout, " a <key> <key> <key> <key>; curl")
 	contains(t, got.stdout, "https://hc-ping.com/<key>\n")
+}
+
+func TestLinesThatAreLeftAloneKeepTheirNames(t *testing.T) {
+	for _, line := range []string{
+		"cd /app && hoofbeat exec --schedule '0 2 * * *' backup -- x",
+		"cd /app && hoofbeat exec 'backup' --limit 5 -- x",
+		"x; hoofbeat ping backup; y",
+		"x && hoofbeat ping --env qa backup fail",
+		"x && curl https://h.example/p/0123456789abcdef/backup?state=ok",
+		"x && curl 'https://hoofbeat.example/ping/0123456789abcdef/backup'",
+	} {
+		// The other job comes first, to see that the order doesn't matter.
+		jobs, _ := parseCrontab("0 1 * * * /srv/backup.sh\n0 2 * * * "+line, false, namer{})
+		equal(t, line, jobs[0].name, "backup-2")
+		contains(t, line+": "+jobs[1].left, "is left alone")
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -417,4 +418,43 @@ func TestExecEndsWithACommandThatWasToldToEnd(t *testing.T) {
 	}
 	equal(t, "code", shellCode(child), 143)
 	equal(t, "pings", len(s.all()), 2)
+}
+
+func TestExecPassesOnAllOutputOfACommandThatWasToldToEnd(t *testing.T) {
+	s := newServer(t)
+	child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()}, "exec", "job", "--", "sh", "-c", "seq 1 27000; echo ready >&2; sleep 8; echo x")
+	stdout, _ := child.StdoutPipe()
+	stderr, _ := child.StderrPipe()
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bufio.NewReader(stderr).ReadString('\n')
+	begin := time.Now()
+	_ = child.Process.Signal(syscall.SIGTERM)
+	time.Sleep(1500 * time.Millisecond)
+	text, _ := io.ReadAll(stdout)
+	_ = child.Wait()
+	equal(t, "bytes", len(text), 150894)
+	equal(t, "code", shellCode(child), 143)
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+func TestAClosedOutputNeverHoldsUpTheReader(t *testing.T) {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGPIPE)
+	defer signal.Stop(signals)
+	theirs, ours, _ := os.Pipe()
+	theirs.Close()
+	out := &output{}
+	writer := out.pipe(ours)
+	_, _ = writer.WriteString("x")
+	out.started()
+	<-out.done
+	out.ended()
+	if out.relays[0].room < 0 {
+		t.Error("the room is negative")
+	}
+	<-out.flushed()
 }

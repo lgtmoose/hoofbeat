@@ -100,6 +100,7 @@ func runExec(args []string) int {
 		message = strings.TrimPrefix(message+". The output can't be written: "+reason(lost), ". ")
 		fmt.Fprintln(os.Stderr, "hoofbeat: the output can't be written: "+reason(lost))
 	}
+	flushed := out.flushed()
 	fields := url.Values{"state": {"ok"}, "run": {id}}
 	fields.Set("duration", strconv.FormatFloat(seconds, 'f', 3, 64))
 	if code != 0 {
@@ -110,12 +111,14 @@ func runExec(args []string) int {
 	c.send(job, fields, out.end())
 
 	// Passing on what such a process prints keeps it alive. Without a reader it would be stopped.
-	// But a command that was told to end takes us with it.
-	if s := received.Load(); s == 0 || code != 128+int(s) {
-		select {
-		case <-out.done:
-		case <-stop:
-		}
+	// But a command that was told to end takes us with it, once what it printed is passed on.
+	last := out.done
+	if s := received.Load(); s != 0 && code == 128+int(s) {
+		last = flushed
+	}
+	select {
+	case <-last:
+	case <-stop:
 	}
 	if lost := out.lost(); lost != nil && code == 0 {
 		fmt.Fprintln(os.Stderr, "hoofbeat: the output can't be written, after the run was reported: "+reason(lost))
@@ -254,6 +257,29 @@ func (o *output) ended() {
 	}
 }
 
+// flushed is closed when everything that has been read by now is passed on.
+func (o *output) flushed() chan struct{} {
+	flushed := make(chan struct{})
+	var all sync.WaitGroup
+	for _, r := range o.relays {
+		r.mutex.Lock()
+		until := r.taken
+		r.mutex.Unlock()
+		all.Go(func() {
+			r.mutex.Lock()
+			defer r.mutex.Unlock()
+			for r.passed < until {
+				r.change.Wait()
+			}
+		})
+	}
+	go func() {
+		all.Wait()
+		close(flushed)
+	}()
+	return flushed
+}
+
 // lost is why standard output could not be written, unless its reader just had enough.
 func (o *output) lost() error {
 	if len(o.relays) == 0 || runtime.GOOS == "windows" {
@@ -278,6 +304,8 @@ type relay struct {
 	room     int
 	over     bool
 	failed   error
+	// How many bytes were read, and written or thrown away
+	taken, passed int64
 }
 
 func (r *relay) read(keep func([]byte)) {
@@ -287,6 +315,7 @@ func (r *relay) read(keep func([]byte)) {
 		keep(buffer[:n])
 		r.mutex.Lock()
 		r.waiting = append(r.waiting, buffer[:n]...)
+		r.taken += int64(n)
 		r.over = err != nil
 		r.change.Broadcast()
 		for len(r.waiting) >= r.room {
@@ -313,6 +342,9 @@ func (r *relay) write() {
 			return
 		}
 		r.waiting = nil
+		if r.failed != nil {
+			r.passed += int64(len(next))
+		}
 		r.change.Broadcast()
 		if r.failed != nil {
 			continue // On a full disk the command goes on, and the run has failed.
@@ -320,10 +352,12 @@ func (r *relay) write() {
 		r.mutex.Unlock()
 		err := writeAll(r.to, next)
 		r.mutex.Lock()
+		r.passed += int64(len(next))
+		r.change.Broadcast()
 		if r.failed = err; errors.Is(err, syscall.EPIPE) || err != nil && runtime.GOOS == "windows" {
 			// Nobody reads our output: the command finds its own closed too.
 			r.from.Close()
-			r.room = math.MaxInt
+			r.room, r.passed = math.MaxInt/2, math.MaxInt64
 			r.change.Broadcast()
 			return
 		}

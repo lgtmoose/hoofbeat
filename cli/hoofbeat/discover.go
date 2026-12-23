@@ -59,7 +59,7 @@ func note(problem string) { fmt.Fprintln(os.Stderr, "hoofbeat: "+short(mask(prob
 
 var (
 	pingKey = regexp.MustCompile(`((?:/(?:p|ping)|hc-ping\.com)/)(?:[^/\s'"?#]+(/)|[\w-]{16,})`)
-	dsnKey  = regexp.MustCompile(`(?s)HOOFBEAT_DSN.{0,50}?://([^/\s"'@:]{8,})[^/\s"'@]*@`)
+	dsnKey  = regexp.MustCompile(`HOOFBEAT_DSN(?:\s+|\S){0,50}?://([^/\s"'@:]{8,})[^/\s"'@]*@`)
 	urlUser = regexp.MustCompile(`(\w://)[^/\s'"]+@`)
 )
 

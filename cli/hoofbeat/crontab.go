@@ -38,8 +38,10 @@ var (
 
 	// Lines that this program can read. Any other line that seems to use Hoofbeat is left alone.
 	wrapped = regexp.MustCompile(`^(?:\w+=\S*\s+)*(?:'(?:[^']*/)?hoofbeat[\w.-]*'|(?:[^\s'"]*/)?hoofbeat[\w.-]*)\s+exec\s+(.*?)\s--\s`)
-	seems   = regexp.MustCompile(`hoofbeat.*\b(?:exec|ping)\b`)
-	option  = regexp.MustCompile(`(?:^|\s)--?(?:no-output|\w+(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+))`)
+	seems   = regexp.MustCompile(`hoofbeat.*\b(?:exec|ping)\b|/p/[^/\s]+/`)
+	// The job in such a line: exec … NAME --, ping NAME, or /p/<key>/NAME.
+	usedName = regexp.MustCompile(`hoofbeat.*?\bexec\s+(.*?)\s--|hoofbeat.*?\bping\s+(.*)|/(?:p|ping)/[^/\s]+/([^/\s"'?]+)`)
+	option   = regexp.MustCompile(`(?:^|\s)--?(?:no-output|\w+(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+))`)
 
 	cronWords = map[string]string{
 		"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
@@ -94,6 +96,10 @@ func parseCrontab(text string, hasUser bool, names namer) (jobs []cronJob, unkno
 			names[job.name] = true
 		} else if seems.MatchString(job.command) {
 			job.left = "is left alone, because it seems to use Hoofbeat already"
+			for _, match := range usedName.FindAllStringSubmatch(job.command, -1) {
+				words := strings.Fields(option.ReplaceAllString(match[1]+match[2]+match[3], ""))
+				names[strings.Trim(append(words, "")[0], `"';`)] = true
+			}
 		}
 		jobs = append(jobs, job)
 	}
