@@ -1,0 +1,23 @@
+{
+  "name": "hoofbeat-monorepo",
+  "private": true,
+  "description": "Hoofbeat: open-source production monitoring in one container.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server/src/main.ts",
+    "format": "prettier --write .",
+    "check": "prettier --check . && oxlint --type-aware --deny-warnings . && pnpm -r typecheck && pnpm -r build && pnpm -r test && node scripts/size.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "prettier": "^3.10.1",
+    "typescript": "7.0.2"
+  }
+}

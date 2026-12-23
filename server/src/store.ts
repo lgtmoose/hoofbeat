@@ -1,0 +1,462 @@
+// Storage for one organisation, in one folder: SQLite holds state, DuckDB holds events.
+// An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
+import { randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import {
+  DEFAULTS,
+  OUTAGE_MS,
+  isBroken,
+  matchRun,
+  newJob,
+  nextDue,
+  onOutage,
+  onPing,
+  onTick,
+  type JobConfig,
+  type JobState,
+  type PingInput,
+  type Status,
+} from "./rules.ts";
+
+export interface Project {
+  id: number;
+  name: string;
+  key: string;
+}
+
+export interface Ping extends PingInput {
+  job: string;
+  env: string;
+  /** Seconds, when the client measured it. */
+  duration?: number;
+  config?: Partial<JobConfig>;
+  metrics?: Record<string, number>;
+}
+
+/** One row of the `events` table. */
+export interface Event {
+  time: number;
+  kind: "error" | "log" | "ping";
+  env?: string | undefined;
+  service?: string | undefined;
+  release?: string | undefined;
+  level?: string | undefined;
+  type?: string | undefined;
+  message?: string | undefined;
+  trace?: string | undefined;
+  span?: string | undefined;
+  data?: unknown;
+}
+
+export interface Job {
+  id: number;
+  project: number;
+  name: string;
+  env: string;
+  config: JobConfig;
+  state: JobState;
+  created: number;
+  /** Its name on the public status page, if it is shown there. */
+  public: string | null;
+}
+
+const MAX_JOBS = 1000;
+const BATCH = 5000;
+const COLUMNS = {
+  seq: "BIGINT",
+  time: "BIGINT",
+  project: "INTEGER",
+  kind: "VARCHAR",
+  env: "VARCHAR",
+  service: "VARCHAR",
+  release: "VARCHAR",
+  level: "VARCHAR",
+  type: "VARCHAR",
+  message: "VARCHAR",
+  trace: "VARCHAR",
+  span: "VARCHAR",
+  data: "JSON",
+};
+
+/** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
+const eventJson = (event: unknown) =>
+  JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
+
+/** One step per release that changes the tables. Never edit a step that has been released. */
+const MIGRATIONS = [
+  `CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+   CREATE TABLE projects (
+     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, key TEXT NOT NULL UNIQUE);
+   CREATE TABLE jobs (
+     id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, name TEXT NOT NULL,
+     env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, UNIQUE (project, name, env));
+   CREATE TABLE pending (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL);
+   CREATE TABLE alerts (
+     id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects,
+     opened INTEGER NOT NULL, closed INTEGER);
+   CREATE TABLE changes (
+     id INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs, time INTEGER NOT NULL,
+     previous TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
+     grouped INTEGER NOT NULL DEFAULT 0, alert INTEGER REFERENCES alerts);
+   CREATE INDEX changes_alert ON changes (alert);
+   CREATE INDEX changes_new ON changes (id) WHERE grouped = 0;
+   CREATE TABLE deliveries (
+     id INTEGER PRIMARY KEY, alert INTEGER NOT NULL REFERENCES alerts, channel TEXT NOT NULL,
+     event TEXT NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, created INTEGER NOT NULL,
+     next INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, done INTEGER, error TEXT);
+   CREATE INDEX deliveries_open ON deliveries (channel, alert) WHERE done IS NULL;
+   CREATE TABLE threads (
+     alert INTEGER NOT NULL REFERENCES alerts, channel TEXT NOT NULL, ref TEXT NOT NULL,
+     PRIMARY KEY (alert, channel));`,
+  `ALTER TABLE jobs ADD COLUMN created INTEGER;
+   UPDATE jobs SET created = unixepoch() * 1000;
+   ALTER TABLE jobs ADD COLUMN public TEXT;
+   CREATE INDEX changes_job ON changes (job);
+   ALTER TABLE alerts ADD COLUMN env TEXT NOT NULL DEFAULT 'production';
+   ALTER TABLE alerts ADD COLUMN acked INTEGER;
+   ALTER TABLE alerts ADD COLUMN acked_by TEXT;
+   ALTER TABLE alerts ADD COLUMN remind INTEGER;
+   ALTER TABLE deliveries ADD COLUMN note TEXT;`,
+];
+
+function migrate(db: DatabaseSync) {
+  const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
+  if (version > MIGRATIONS.length)
+    throw new Error("This data was written by a newer Hoofbeat. Upgrade, or restore a backup.");
+  for (const [index, step] of MIGRATIONS.entries())
+    if (index >= version) db.exec(`BEGIN; ${step} PRAGMA user_version = ${index + 1}; COMMIT;`);
+}
+
+export class StoreError extends Error {}
+
+export class Store {
+  /** Set while events can't reach DuckDB. They stay safe in SQLite and are tried again. */
+  flushError: string | undefined;
+  folder: string;
+  /** When the jobs were last checked. */
+  ticked = Date.now();
+  #db: DatabaseSync;
+  #duck: DuckDBConnection;
+  #instance: DuckDBInstance;
+  #last = 0;
+  #queue: { work: () => unknown; resolve: (value: never) => void; reject: (e: unknown) => void }[] =
+    [];
+  #flushing: Promise<void> | undefined;
+
+  private constructor(
+    folder: string,
+    db: DatabaseSync,
+    instance: DuckDBInstance,
+    duck: DuckDBConnection,
+  ) {
+    this.folder = folder;
+    this.#db = db;
+    this.#instance = instance;
+    this.#duck = duck;
+  }
+
+  static async open(folder: string): Promise<Store> {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(folder, "state.db"));
+    // FULL: a commit returns only after the log is on disk.
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+    migrate(db);
+    const instance = await DuckDBInstance.create(join(folder, "events.duckdb"), {
+      memory_limit: "512MB",
+      threads: "2",
+    });
+    const duck = await instance.connect();
+    const columns = Object.entries({ ...COLUMNS, time: "TIMESTAMP" }).map((c) => c.join(" "));
+    await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
+    const store = new Store(folder, db, instance, duck);
+    const [row] = await store.query("SELECT coalesce(max(seq), 0)::INTEGER AS last FROM events");
+    store.#last = Number(row?.["last"]);
+    store.run("DELETE FROM pending WHERE seq <= ?", store.#last);
+    return store;
+  }
+
+  /** Runs `work` in the next group commit. Resolves once it is on disk. */
+  write<T>(work: () => T): Promise<T> {
+    return new Promise((resolve, reject) => {
+      if (this.#queue.push({ work, resolve, reject }) === 1) setImmediate(() => this.#commit());
+    });
+  }
+
+  #commit() {
+    const queue = this.#queue;
+    this.#queue = [];
+    const done: (() => void)[] = [];
+    try {
+      this.#db.exec("BEGIN IMMEDIATE");
+      for (const { work, resolve, reject } of queue) {
+        this.#db.exec("SAVEPOINT one");
+        try {
+          const value = work() as never;
+          done.push(() => resolve(value));
+        } catch (error) {
+          this.#db.exec("ROLLBACK TO one");
+          done.push(() => reject(error));
+        }
+        this.#db.exec("RELEASE one");
+      }
+      this.#db.exec("COMMIT");
+      for (const settle of done) settle();
+    } catch (error) {
+      if (this.#db.isTransaction) this.#db.exec("ROLLBACK");
+      for (const { reject } of queue) reject(error);
+    }
+  }
+
+  meta(name: string, value?: string): string | undefined {
+    if (value !== undefined)
+      this.run("INSERT OR REPLACE INTO meta (name, value) VALUES (?, ?)", name, value);
+    return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
+  }
+
+  projects(): Project[] {
+    return this.rows("SELECT id, name, key FROM projects ORDER BY id") as unknown as Project[];
+  }
+
+  addProject(name: string) {
+    const key = randomBytes(16).toString("hex");
+    this.run("INSERT INTO projects (name, key) VALUES (?, ?)", name, key);
+  }
+
+  addEvents(project: number, events: Event[]) {
+    for (const event of events)
+      this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event }));
+  }
+
+  /** Records a ping and updates its job, creating the job on its first ping. */
+  ping(project: number, ping: Ping, now: number): Job {
+    const found = this.#jobs("WHERE project = ? AND name = ? AND env = ?", [
+      project,
+      ping.job,
+      ping.env,
+    ])[0];
+    if (!found && this.jobs().filter((job) => job.project === project).length >= MAX_JOBS)
+      throw new StoreError(`This project already has ${MAX_JOBS} jobs. Is an ID in the job name?`);
+    const config = { ...(found?.config ?? DEFAULTS), ...ping.config };
+    let before = found?.state ?? newJob(config, now);
+    if (
+      found &&
+      config.schedule + config.timezone !== found.config.schedule + found.config.timezone
+    )
+      before = { ...before, due: nextDue(config, now) };
+    const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
+    const state = onPing(config, before, ping, now);
+    const job = found ?? this.#createJob(project, ping, config, before, now);
+    this.#save(job, config, state, now);
+    const seconds = ping.duration ?? (open && ping.state !== "log" ? (now - open.at) / 1000 : null);
+    this.addEvents(project, [
+      {
+        time: now,
+        kind: "ping",
+        env: ping.env,
+        level: ping.state,
+        type: ping.job,
+        message: ping.message,
+        data: { run: ping.run ?? open?.id, seconds, ...ping.metrics },
+      },
+    ]);
+    return { ...job, config, state };
+  }
+
+  jobs(): Job[] {
+    return this.#jobs("ORDER BY name, env", []);
+  }
+
+  job(id: number): Job | undefined {
+    return this.#jobs("WHERE id = ?", [id])[0];
+  }
+
+  /** Changes a job by hand. */
+  update(job: Job, config: JobConfig, state: JobState, now: number) {
+    const moved =
+      config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
+    const due = state.status === "paused" ? null : nextDue(config, now);
+    this.#save(job, config, moved ? { ...state, due } : state, now);
+  }
+
+  publish(job: Job, name: string | null) {
+    this.run("UPDATE jobs SET public = ? WHERE id = ?", name, job.id);
+  }
+
+  /** Forgets a job. Its past runs stay in the event database. */
+  remove(job: Job, now: number) {
+    this.run("DELETE FROM changes WHERE job = ?", job.id);
+    this.run("DELETE FROM jobs WHERE id = ?", job.id);
+    this.run(
+      `UPDATE alerts SET closed = ? WHERE closed IS NULL AND NOT EXISTS (
+         SELECT 1 FROM changes JOIN jobs ON jobs.id = job
+         WHERE alert = alerts.id AND json_extract(state, '$.status') IN ('late', 'failing'))`,
+      now,
+    );
+  }
+
+  /** When a job was broken: pairs of times, oldest first. An open one ends at `now`. */
+  outages(job: Job, now: number): [number, number][] {
+    const outages: [number, number][] = [];
+    let from: number | undefined;
+    const changes = this.rows("SELECT time, status FROM changes WHERE job = ? ORDER BY id", job.id);
+    for (const { time, status } of changes as unknown as { time: number; status: Status }[]) {
+      if (isBroken(status)) from ??= time;
+      else if (from !== undefined) {
+        outages.push([from, time]);
+        from = undefined;
+      }
+    }
+    if (from !== undefined) outages.push([from, now]);
+    return outages;
+  }
+
+  changes(limit = 100, env?: string) {
+    return this.rows(
+      `SELECT changes.id, jobs.name AS job, env, time, previous, status, reason
+       FROM changes JOIN jobs ON jobs.id = job
+       WHERE ?1 IS NULL OR env = ?1 ORDER BY changes.id DESC LIMIT ?2`,
+      env ?? null,
+      limit,
+    );
+  }
+
+  /** Checks every job against the clock. */
+  tick(now: number) {
+    this.ticked = Date.now();
+    const alive = Number(this.meta("alive") ?? now);
+    const outage = now - alive > OUTAGE_MS;
+    if (outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
+    for (const job of this.jobs()) {
+      try {
+        const from = outage ? onOutage(job.config, job.state, alive, now) : job.state;
+        const state = onTick(job.config, from, now);
+        if (state !== job.state) this.#save(job, job.config, state, now);
+      } catch (error) {
+        // One broken job must not stop the checks of the others.
+        console.error(`Can't check the job "${job.name}":`, error);
+      }
+    }
+  }
+
+  /** Moves committed events to DuckDB. `seq` makes a repeat after a crash harmless. */
+  flush(): Promise<void> {
+    this.#flushing ??= this.#flush()
+      .then(
+        () => (this.flushError = undefined),
+        (error: unknown) => {
+          this.flushError = String(error);
+          console.error("Events are waiting in SQLite; DuckDB refused them:", error);
+        },
+      )
+      .then(() => (this.#flushing = undefined));
+    return this.#flushing;
+  }
+
+  async #flush() {
+    for (;;) {
+      const rows = this.rows(
+        "SELECT seq, event FROM pending WHERE seq > ? ORDER BY seq LIMIT ?",
+        this.#last,
+        BATCH,
+      );
+      if (!rows.length) return;
+      await this.#insert(
+        rows.map((row) => ({ ...JSON.parse(String(row["event"])), seq: row["seq"] })),
+      );
+      await this.write(() => this.run("DELETE FROM pending WHERE seq <= ?", this.#last));
+    }
+  }
+
+  /** One event that DuckDB refuses must not hold up the rest, so a refused batch is split. */
+  async #insert(events: (Event & { seq: number })[]): Promise<void> {
+    const names = Object.keys(COLUMNS);
+    const values = names.map((name) => (name === "time" ? "epoch_ms(r.time)" : `r."${name}"`));
+    const insert = (rows: unknown[]) =>
+      this.#duck.run(
+        `INSERT INTO events (${names.join(", ")}) SELECT ${values.join(", ")}
+         FROM (SELECT unnest(from_json($1::JSON, '[${JSON.stringify(COLUMNS)}]')) AS r)`,
+        [JSON.stringify(rows)],
+      );
+    try {
+      await insert(events);
+    } catch (error) {
+      const half = events.length >> 1;
+      if (half) {
+        await this.#insert(events.slice(0, half));
+        return this.#insert(events.slice(half));
+      }
+      // If this fails too, DuckDB itself is the problem: keep everything and try again later.
+      const data = { refused: String(error), event: JSON.stringify(events[0]) };
+      await insert(events.map(({ seq, kind }) => ({ seq, kind, time: Date.now(), data })));
+    }
+    this.#last = events.at(-1)?.seq ?? this.#last;
+  }
+
+  async query(sql: string, values: (string | number)[] = []) {
+    return (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+  }
+
+  pending(): number {
+    return Number(this.rows("SELECT count(*) AS n FROM pending")[0]?.["n"]);
+  }
+
+  async close() {
+    await this.flush();
+    this.#duck.closeSync();
+    this.#instance.closeSync();
+    this.#db.close();
+  }
+
+  run(sql: string, ...values: SQLInputValue[]) {
+    return this.#db.prepare(sql).run(...values);
+  }
+
+  rows(sql: string, ...values: SQLInputValue[]) {
+    return this.#db.prepare(sql).all(...values);
+  }
+
+  #jobs(where: string, values: SQLInputValue[]): Job[] {
+    return this.rows(`SELECT * FROM jobs ${where}`, ...values).map((row) => ({
+      ...(row as unknown as Job),
+      config: JSON.parse(String(row["config"])),
+      state: JSON.parse(String(row["state"])),
+    }));
+  }
+
+  #createJob(project: number, ping: Ping, config: JobConfig, state: JobState, now: number): Job {
+    const { lastInsertRowid } = this.run(
+      "INSERT INTO jobs (project, name, env, config, state, created) VALUES (?, ?, ?, ?, ?, ?)",
+      project,
+      ping.job,
+      ping.env,
+      JSON.stringify(config),
+      JSON.stringify(state),
+      now,
+    );
+    const id = Number(lastInsertRowid);
+    const { job: name, env } = ping;
+    return { id, project, name, env, config, state, created: now, public: null };
+  }
+
+  #save(job: Job, config: JobConfig, state: JobState, now: number) {
+    this.run(
+      "UPDATE jobs SET config = ?, state = ? WHERE id = ?",
+      JSON.stringify(config),
+      JSON.stringify(state),
+      job.id,
+    );
+    const { status: previous } = job.state;
+    if (previous === state.status || (previous === "new" && !isBroken(state.status))) return;
+    this.run(
+      "INSERT INTO changes (job, time, previous, status, reason) VALUES (?, ?, ?, ?, ?)",
+      job.id,
+      now,
+      previous,
+      state.status,
+      state.reason,
+    );
+  }
+}

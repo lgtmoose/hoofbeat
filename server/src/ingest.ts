@@ -1,0 +1,288 @@
+// Turns every accepted wire format into pings and events. Everything here is untrusted input.
+import {
+  brotliDecompressSync,
+  gunzipSync,
+  inflateSync,
+  zstdDecompressSync,
+  type InputType,
+} from "node:zlib";
+import { nextDue, DEFAULTS, type JobConfig, type PingState } from "./rules.ts";
+import type { Event, Ping } from "./store.ts";
+
+export const MAX_BODY = 20 * 1024 * 1024;
+const MAX_NAME = 200;
+const MAX_MESSAGE = 10_000;
+const DAY = 86_400_000;
+
+export class BadInput extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+type Fields = Record<string, unknown>;
+const fields = (value: unknown): Fields =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {};
+const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+const text = (value: unknown, max = MAX_NAME): string | undefined => {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  // NUL and broken surrogate pairs are valid in JSON but not in every database.
+  return String(value).replaceAll("\0", "").toWellFormed().slice(0, max) || undefined;
+};
+const number = (value: unknown): number | undefined =>
+  value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : undefined;
+
+/** A client's timestamp when it is plausible, else the time of arrival. */
+const plausible = (time: number, now: number) =>
+  time > now - 7 * DAY && time < now + 3_600_000 ? Math.round(time) : now;
+
+export function parseJson(body: Buffer | string): Fields {
+  try {
+    return fields(JSON.parse(body.toString()));
+  } catch {
+    throw new BadInput("The body is not valid JSON.");
+  }
+}
+
+const DECODERS: Record<string, (body: InputType, options: { maxOutputLength: number }) => Buffer> =
+  {
+    gzip: gunzipSync,
+    deflate: inflateSync,
+    br: brotliDecompressSync,
+    zstd: zstdDecompressSync,
+  };
+
+export function decompress(body: Buffer, encoding: string | undefined): Buffer {
+  if (!encoding || encoding === "identity") return body;
+  const decode = DECODERS[encoding];
+  if (!decode) throw new BadInput(`Unsupported content encoding: ${encoding}`, 415);
+  try {
+    return decode(body, { maxOutputLength: MAX_BODY });
+  } catch (error) {
+    const tooBig = (error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE";
+    throw tooBig ? new BadInput("The body is too large.", 413) : new BadInput("Can't decompress.");
+  }
+}
+
+const STATES: Record<string, PingState> = {
+  run: "run",
+  start: "run",
+  in_progress: "run",
+  ok: "ok",
+  complete: "ok",
+  success: "ok",
+  fail: "fail",
+  error: "fail",
+  log: "log",
+};
+
+export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
+  const picked: Partial<JobConfig> = {};
+  const schedule = text(input["schedule"]);
+  const timezone = text(input["timezone"]);
+  if (schedule) picked.schedule = schedule;
+  if (timezone) picked.timezone = timezone;
+  for (const name of ["grace", "limit", "failures", "recoveries"] as const) {
+    const value = number(input[name]);
+    if (value !== undefined && (value > 0 || (value === 0 && name === "grace")))
+      picked[name] = value;
+  }
+  if (!Object.keys(picked).length) return {};
+  try {
+    // Both throw on a bad schedule or timezone. The ping still counts: it is proof of life.
+    new Intl.DateTimeFormat("en", { timeZone: timezone });
+    nextDue({ ...DEFAULTS, ...picked }, Date.now());
+    return { config: picked };
+  } catch (error) {
+    return { warning: `Ignored the job's settings: ${(error as Error).message}` };
+  }
+}
+
+export interface ParsedPing {
+  ping: Ping;
+  warning?: string;
+}
+
+/** Pings from plain HTTP, in Hoofbeat's, Cronitor's, Healthchecks' and Sentry's spelling. */
+export function parsePing(job: string, input: Fields, metricList: string[] = []): ParsedPing {
+  const name = text(job);
+  if (!name) throw new BadInput("The job has no name.");
+  const given = text(input["state"] ?? input["status"]) ?? "ok";
+  const exit = /^\d{1,3}$/.test(given) ? Number(given) : undefined;
+  const byExit = exit === 0 ? "ok" : "fail";
+  const state = exit === undefined ? STATES[given] : byExit;
+  if (!state) throw new BadInput(`Unknown state "${given}". Use run, ok, fail or log.`);
+
+  const ping: Ping = {
+    job: name,
+    env: text(input["env"] ?? input["environment"]) ?? "production",
+    state,
+  };
+  const run = text(input["run"] ?? input["series"] ?? input["rid"] ?? input["check_in_id"]);
+  // Sentry's "the latest check-in" is an ID of zeros.
+  if (run && !/^[0-]+$/.test(run)) ping.run = run;
+  const message = text(input["message"] ?? input["msg"], MAX_MESSAGE);
+  if (message) ping.message = message;
+  else if (exit) ping.message = `Exit code ${exit}`;
+
+  const metrics = new Map<string, number>();
+  for (const [key, value] of [
+    ...metricList.map((m) => m.split(":", 2)),
+    ["count", input["count"]],
+  ]) {
+    const amount = number(value);
+    if (amount !== undefined && value !== undefined) metrics.set(String(key).slice(0, 50), amount);
+  }
+  const seconds = number(input["duration"] ?? metrics.get("duration"));
+  if (seconds !== undefined) ping.duration = seconds;
+  metrics.delete("duration");
+  if (metrics.size) ping.metrics = Object.fromEntries([...metrics].slice(0, 20));
+
+  const settings = parseConfig({ ...input, ...sentryConfig(input["monitor_config"]) });
+  if (settings.config) ping.config = settings.config;
+  return settings.warning ? { ping, warning: settings.warning } : { ping };
+}
+
+function sentryConfig(value: unknown): Fields {
+  const input = fields(value);
+  const schedule = fields(input["schedule"]);
+  const minutes = (name: string) => {
+    const amount = number(input[name] ?? undefined);
+    return amount === undefined ? undefined : amount * 60;
+  };
+  const months: Record<string, number> = { month: 30, year: 365 };
+  const unit = String(schedule["unit"]);
+  const every = Number(schedule["value"]) * (months[unit] ?? 1);
+  const given = {
+    schedule:
+      schedule["type"] === "interval"
+        ? `every ${every} ${months[unit] ? "day" : unit}`
+        : schedule["value"],
+    timezone: input["timezone"],
+    grace: minutes("checkin_margin"),
+    limit: minutes("max_runtime"),
+    failures: input["failure_issue_threshold"],
+    recoveries: input["recovery_threshold"],
+  };
+  return Object.fromEntries(Object.entries(given).filter(([, v]) => v !== undefined && v !== null));
+}
+
+export interface Batch {
+  id?: string;
+  pings: ParsedPing[];
+  events: Event[];
+  /** Item types that Hoofbeat does not store yet. */
+  ignored: string[];
+}
+
+/** Splits a Sentry envelope: a header line, then an item header and a payload for each item. */
+export function parseEnvelope(body: Buffer, now: number): Batch {
+  let offset = 0;
+  const line = () => {
+    const end = body.indexOf(10, offset);
+    const part = body.subarray(offset, end < 0 ? body.length : end);
+    offset = end < 0 ? body.length : end + 1;
+    return part;
+  };
+  const batch: Batch = { pings: [], events: [], ignored: [] };
+  const id = text(parseJson(line())["event_id"]);
+  if (id) batch.id = id;
+  while (offset < body.length) {
+    const head = line();
+    if (!head.length) continue;
+    const header = parseJson(head);
+    const length = number(header["length"]);
+    let payload: Buffer;
+    if (length === undefined) payload = line();
+    else {
+      if (length < 0 || offset + length > body.length) throw new BadInput("An item is cut short.");
+      payload = body.subarray(offset, offset + length);
+      offset += length + 1;
+    }
+    const type = String(header["type"]).slice(0, 50);
+    if (type === "check_in") {
+      const input = parseJson(payload);
+      batch.pings.push(parsePing(text(input["monitor_slug"]) ?? "", input));
+    } else if (type === "event") batch.events.push(sentryEvent(parseJson(payload), now));
+    else batch.ignored.push(type);
+  }
+  return batch;
+}
+
+function sentryEvent(input: Fields, now: number): Event {
+  const exception = input["exception"];
+  const exceptions = list(fields(exception)["values"] ?? exception).map(fields);
+  const last = exceptions.at(-1);
+  const sent = input["timestamp"];
+  const time = typeof sent === "number" ? sent * 1000 : Date.parse(String(sent));
+  const trace = fields(fields(input["contexts"])["trace"]);
+  const logged = fields(input["logentry"]);
+  return {
+    time: plausible(time, now),
+    kind: last ? "error" : "log",
+    env: text(input["environment"]) ?? "production",
+    service: text(input["server_name"]),
+    release: text(input["release"]),
+    level: text(input["level"]) ?? "error",
+    type: text(last?.["type"]),
+    message: text(
+      last?.["value"] ?? logged["formatted"] ?? logged["message"] ?? input["message"],
+      MAX_MESSAGE,
+    ),
+    trace: text(trace["trace_id"]),
+    span: text(trace["span_id"]),
+    data: { format: "sentry", ...input },
+  };
+}
+
+/** OpenTelemetry's typed value, as plain JSON. */
+function otlpValue(input: unknown): unknown {
+  const value = fields(input);
+  if (value["arrayValue"]) return list(fields(value["arrayValue"])["values"]).map(otlpValue);
+  if (value["kvlistValue"]) return attributes(fields(value["kvlistValue"])["values"]);
+  return Object.values(value)[0] ?? null;
+}
+
+const attributes = (input: unknown): Fields =>
+  Object.fromEntries(
+    list(input)
+      .map(fields)
+      .map((attribute) => [String(attribute["key"]), otlpValue(attribute["value"])]),
+  );
+
+/** OpenTelemetry logs (OTLP/HTTP JSON). A record with an exception is an error. */
+export function parseOtlpLogs(input: Fields, now: number): Event[] {
+  return list(input["resourceLogs"])
+    .map(fields)
+    .flatMap((group) => {
+      const resource = attributes(fields(group["resource"])["attributes"]);
+      return list(group["scopeLogs"])
+        .flatMap((scope) => list(fields(scope)["logRecords"]).map(fields))
+        .map((record): Event => {
+          const own = attributes(record["attributes"]);
+          const type = text(own["exception.type"]);
+          const problem = text(own["exception.message"], MAX_MESSAGE);
+          const body = otlpValue(record["body"]);
+          const time = Number(record["timeUnixNano"] ?? record["observedTimeUnixNano"]) / 1e6;
+          return {
+            time: plausible(time, now),
+            kind: type || problem ? "error" : "log",
+            env:
+              text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
+              "production",
+            service: text(resource["service.name"]),
+            release: text(resource["service.version"]),
+            level: text(record["severityText"])?.toLowerCase(),
+            type,
+            message:
+              problem ??
+              text(body && typeof body === "object" ? JSON.stringify(body) : body, MAX_MESSAGE),
+            trace: text(record["traceId"]),
+            span: text(record["spanId"]),
+            data: { format: "otlp", attributes: own, resource },
+          };
+        });
+    });
+}

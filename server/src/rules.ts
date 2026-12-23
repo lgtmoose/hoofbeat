@@ -1,0 +1,228 @@
+// The rule engine: "expected X, got Y". Pure functions, so every rule is a plain unit test.
+// Times are epoch milliseconds from the server's clock; a client's clock is never used.
+import { Cron } from "croner";
+
+export interface JobConfig {
+  /** A cron expression, or "every 5 minutes". Without one, only failures and overruns count. */
+  schedule?: string;
+  timezone: string;
+  /** Seconds a run may start late. */
+  grace: number;
+  /** Seconds a run may take. */
+  limit: number;
+  /** Bad results in a row before the job counts as broken. */
+  failures: number;
+  /** Good results in a row before it counts as recovered. */
+  recoveries: number;
+}
+
+export type Status = "new" | "ok" | "late" | "failing" | "paused";
+export type PingState = "run" | "ok" | "fail" | "log";
+
+interface OpenRun {
+  id: string;
+  at: number;
+  /** Hoofbeat was down during this run, so its finish may have been lost. */
+  unsure?: true;
+}
+
+export interface JobState {
+  status: Status;
+  reason: string;
+  since: number;
+  /** When the next run should start. */
+  due: number | null;
+  bad: number;
+  good: number;
+  runs: OpenRun[];
+  /** The last finished run ID, so a ping that was sent twice counts once. */
+  done?: string;
+  lastPing: number | null;
+  lastGood: number | null;
+}
+
+export const DEFAULTS: JobConfig = {
+  timezone: "UTC",
+  grace: 300,
+  limit: 86_400,
+  failures: 1,
+  recoveries: 1,
+};
+
+/** A longer gap in Hoofbeat's own clock is an outage: pings sent during it may be lost. */
+export const OUTAGE_MS = 60_000;
+const MAX_OPEN_RUNS = 100;
+const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
+
+export function intervalSeconds(schedule: string): number | undefined {
+  const match = /^every (\d+) (second|minute|hour|day|week)s?$/.exec(schedule.trim());
+  return match ? Number(match[1]) * UNITS[match[2] as keyof typeof UNITS] || undefined : undefined;
+}
+
+/** The first scheduled start after `from`. Throws when the schedule or timezone is invalid. */
+export function nextDue(config: JobConfig, from: number): number | null {
+  if (!config.schedule) return null;
+  const seconds = intervalSeconds(config.schedule);
+  if (seconds) return from + seconds * 1000;
+  const cron = new Cron(config.schedule, { timezone: config.timezone, paused: true });
+  return cron.nextRun(new Date(from))?.getTime() ?? null;
+}
+
+/** A run that starts just before its slot (clock skew) counts for that slot, not the one before. */
+function dueAfterPing(config: JobConfig, now: number): number | null {
+  const due = nextDue(config, now);
+  if (due === null || intervalSeconds(config.schedule ?? "")) return due;
+  const following = nextDue(config, due);
+  if (following === null) return due;
+  return due - now <= Math.min(60_000, (following - due) / 10) ? following : due;
+}
+
+export function newJob(config: JobConfig, now: number): JobState {
+  return {
+    status: "new",
+    reason: "Waiting for the first finished run.",
+    since: now,
+    due: nextDue(config, now),
+    bad: 0,
+    good: 0,
+    runs: [],
+    lastPing: null,
+    lastGood: null,
+  };
+}
+
+/** Stops the checks, and closes the job's open alert. */
+export const pause = (state: JobState, by: string, now: number): JobState => ({
+  ...state,
+  status: "paused",
+  reason: `Paused by ${by}.`,
+  since: now,
+  due: null,
+  runs: [],
+});
+
+export const resume = (config: JobConfig, state: JobState, now: number): JobState => ({
+  ...newJob(config, now),
+  lastPing: state.lastPing,
+  lastGood: state.lastGood,
+});
+
+export const isBroken = (status: Status) => status === "late" || status === "failing";
+
+function bad(config: JobConfig, state: JobState, status: Status, reason: string, now: number) {
+  const next = { ...state, bad: state.bad + 1, good: 0 };
+  if (next.bad < config.failures && !isBroken(state.status)) return next;
+  if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
+  return { ...next, status, reason, since: state.status === status ? state.since : now };
+}
+
+function good(config: JobConfig, state: JobState, now: number): JobState {
+  const next = { ...state, good: state.good + 1, lastGood: now };
+  if (!isBroken(state.status))
+    return {
+      ...next,
+      bad: 0,
+      status: "ok",
+      reason: "The last run finished.",
+      since: state.status === "ok" ? state.since : now,
+    };
+  if (next.good < config.recoveries) return next;
+  const reason = `Recovered after ${duration((now - state.since) / 1000)}.`;
+  return { ...next, bad: 0, status: "ok", reason, since: now };
+}
+
+export interface PingInput {
+  state: PingState;
+  run?: string;
+  message?: string;
+}
+
+/** The open run that a ping finishes. A finish with no run ID belongs to the latest one. */
+export const matchRun = (state: JobState, run: string | undefined) =>
+  run === undefined ? state.runs.at(-1) : state.runs.find((open) => open.id === run);
+
+export function onPing(config: JobConfig, before: JobState, ping: PingInput, now: number) {
+  let state: JobState = { ...before, lastPing: now };
+  if (state.status === "paused") return { ...state, due: null };
+  if (ping.state === "log" || (ping.run && ping.run === before.done)) return state;
+  const open = matchRun(before, ping.run);
+  // An interval counts from the last sign of life. A cron slot is only met by a start.
+  const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
+  if (startsSlot) state.due = dueAfterPing(config, now);
+
+  if (ping.state === "run") {
+    const id = ping.run ?? "";
+    const same = before.runs.find((run) => run.id === id);
+    if (same && id) return state;
+    if (same && !same.unsure) {
+      const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
+      state = bad(config, state, "failing", reason, now);
+    }
+    state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
+    state.runs = state.runs.slice(-MAX_OPEN_RUNS);
+    return state;
+  }
+
+  state.runs = before.runs.filter((run) => run !== open);
+  const finished = ping.run ?? open?.id;
+  if (finished) state.done = finished;
+  if (ping.state === "ok") return good(config, state, now);
+  const message = ping.message?.trim().slice(0, 300);
+  const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
+  return bad(config, state, "failing", `The run reported a failure${detail}`, now);
+}
+
+/** Called every second: finds runs that took too long and runs that never started. */
+export function onTick(config: JobConfig, before: JobState, now: number): JobState {
+  if (before.status === "paused") return before;
+  let state = before;
+  for (const run of before.runs) {
+    if (now <= run.at + config.limit * 1000) continue;
+    state = { ...state, runs: state.runs.filter((other) => other !== run) };
+    const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
+    if (!run.unsure) state = bad(config, state, "failing", reason, now);
+  }
+  if (state.due !== null && now > state.due + config.grace * 1000) {
+    const heard =
+      state.lastPing && state.lastPing !== state.lastGood
+        ? `Last heard from ${clock(config, state.lastPing)}.`
+        : "";
+    const reason = `Expected a run ${clock(config, state.due)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
+    const due = nextDue(config, state.due);
+    state = { ...bad(config, state, "late", reason.trim(), now), due };
+  }
+  return state;
+}
+
+/** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
+export function onOutage(config: JobConfig, state: JobState, from: number, to: number): JobState {
+  const missed = state.due !== null && state.due < to && state.due + config.grace * 1000 > from;
+  return {
+    ...state,
+    due: missed ? nextDue(config, to) : state.due,
+    runs: state.runs.map((run) => ({ ...run, unsure: true })),
+  };
+}
+
+export function duration(seconds: number): string {
+  const [unit, size] = Object.entries(UNITS)
+    .reverse()
+    .find(([, size]) => seconds >= size && (seconds % size === 0 || seconds >= size * 10)) ?? [
+    "second",
+    1,
+  ];
+  const count = Math.round(seconds / size);
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
+function clock(config: JobConfig, at: number): string {
+  const format = new Intl.DateTimeFormat("en-GB", {
+    timeZone: config.timezone,
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZoneName: "short",
+  });
+  return `at ${format.format(at)}`;
+}
