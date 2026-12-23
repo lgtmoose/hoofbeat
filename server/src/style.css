@@ -165,7 +165,8 @@ label {
   gap: 4px;
   font-size: 14px;
 }
-input {
+input,
+select {
   width: 100%;
   min-height: 40px;
   border: 1px solid var(--line-strong);

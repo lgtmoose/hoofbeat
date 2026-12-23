@@ -5,6 +5,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import type { Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MAX_MESSAGE } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
@@ -44,6 +45,8 @@ export interface Ping extends PingInput {
   duration?: number;
   config?: Partial<JobConfig>;
   metrics?: Record<string, number>;
+  /** Hoofbeat itself sends this, as the result of a website check. */
+  isCheck?: true;
 }
 
 /** One row of the `events` table. */
@@ -104,6 +107,8 @@ export interface Job {
   created: number;
   /** Its name on the public status page, if it is shown there. */
   public: string | null;
+  /** What to ask for, when this is a website check. */
+  site: Site | null;
 }
 
 const MAX_JOBS = 1000;
@@ -225,6 +230,7 @@ const MIGRATIONS = [
    ALTER TABLE new_deliveries RENAME TO deliveries;
    ALTER TABLE issues ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
    CREATE INDEX deliveries_open ON deliveries (channel, alert) WHERE done IS NULL;`,
+  `ALTER TABLE jobs ADD COLUMN site TEXT;`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -393,13 +399,15 @@ export class Store {
     return this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
   }
 
-  addEvents(project: number, events: Event[]) {
+  /** Returns the issue of each error. */
+  addEvents(project: number, events: Event[]): (number | undefined)[] {
     const counts: Counts = {};
-    for (const sent of events) {
+    return events.map((sent) => {
       const event = this.#clean(sent);
       const issue = event.kind === "error" ? this.#issue(project, event, counts) : undefined;
       this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
-    }
+      return issue;
+    });
   }
 
   /** Counts an error under its issue, and opens the issue if it is new or came back. */
@@ -562,29 +570,24 @@ export class Store {
     // The message also ends up in the job's reason, and from there in alerts.
     // JSON is cleaned by the names of its fields first.
     const { output } = sent;
+    const why = sent.why && this.#redact.text(sent.why);
     const printed = typeof output === "string" ? output.slice(0, MAX_MESSAGE) : output;
     const cleaned = this.#redact.clean(printed);
     const parts = [
+      why,
       sent.message && this.#redact.text(sent.message),
       typeof cleaned === "string" ? cleaned : JSON.stringify(cleaned),
     ];
     const message = parts.filter(Boolean).join("\n").slice(0, MAX_MESSAGE);
-    const ping = { ...sent, ...(message && { message }) };
+    const ping = { ...sent, ...(message && { message }), ...(why && { why }) };
     const found = this.#jobs("WHERE project = ? AND name = ? AND env = ?", [
       project,
       ping.job,
       ping.env,
     ])[0];
-    if (!found) {
-      const others = this.#jobs("WHERE project = ?", [project]);
-      if (others.length >= MAX_JOBS)
-        throw new StoreError(
-          `This project already has ${MAX_JOBS} jobs. Is an ID in the job name?`,
-        );
-      const envs = new Set(others.map(({ env }) => env));
-      if (envs.size >= MAX_ENVS && !envs.has(ping.env))
-        throw new StoreError(`This project already has ${MAX_ENVS} environments.`);
-    }
+    // The key may be public, and only Hoofbeat knows how its own checks went.
+    if (found?.site && !ping.isCheck)
+      throw new StoreError("A website check has this name. Give the job another one.");
     const config = { ...(found?.config ?? DEFAULTS), ...ping.config };
     let before = found?.state ?? newJob(config, now);
     if (
@@ -626,6 +629,30 @@ export class Store {
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const due = state.status === "paused" ? null : nextDue(config, now);
     this.#save(job, config, moved ? { ...state, due } : state, now);
+  }
+
+  /** Adds a website check, which runs at once. */
+  addCheck(project: number, name: string, env: string, config: JobConfig, site: Site, now: number) {
+    const others = [project, name, env];
+    if (this.#jobs("WHERE project = ? AND name = ? AND env = ?", others).length)
+      throw new StoreError("This project already has a job with this name.");
+    const state = { ...newJob(config, now), due: now };
+    const ping: Ping = { job: name, env, state: "ok" };
+    const { id } = this.#createJob(project, ping, config, state, now);
+    this.setSite(id, site);
+    return id;
+  }
+
+  setSite(job: number, site: Site) {
+    this.run("UPDATE jobs SET site = ? WHERE id = ?", JSON.stringify(site), job);
+  }
+
+  /** The website checks that should run now, the longest overdue first, and how many there are. */
+  dueChecks(now: number): { jobs: Job[]; total: number } {
+    const due = "json_extract(state, '$.due')";
+    const [row] = this.rows(`SELECT count(${due}) AS n FROM jobs WHERE site IS NOT NULL`);
+    const jobs = this.#jobs(`WHERE site IS NOT NULL AND ${due} <= ? ORDER BY ${due}, id`, [now]);
+    return { jobs, total: Number(row?.["n"]) };
   }
 
   publish(job: Job, name: string | null) {
@@ -674,6 +701,8 @@ export class Store {
     const outage = now - alive > OUTAGE_MS;
     if (outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
+      // Hoofbeat starts these itself, so a late one says nothing about the site. See health.ts.
+      if (job.site) continue;
       try {
         const from = outage ? onOutage(job.config, job.state, alive, now) : job.state;
         const state = onTick(job.config, from, now);
@@ -810,10 +839,17 @@ export class Store {
       ...(row as unknown as Job),
       config: JSON.parse(String(row["config"])),
       state: JSON.parse(String(row["state"])),
+      site: JSON.parse(String(row["site"])),
     }));
   }
 
   #createJob(project: number, ping: Ping, config: JobConfig, state: JobState, now: number): Job {
+    const others = this.#jobs("WHERE project = ?", [project]);
+    if (others.length >= MAX_JOBS)
+      throw new StoreError(`This project already has ${MAX_JOBS} jobs. Is an ID in the job name?`);
+    const envs = new Set(others.map(({ env }) => env));
+    if (envs.size >= MAX_ENVS && !envs.has(ping.env))
+      throw new StoreError(`This project already has ${MAX_ENVS} environments.`);
     const { lastInsertRowid } = this.run(
       "INSERT INTO jobs (project, name, env, config, state, created) VALUES (?, ?, ?, ?, ?, ?)",
       project,
@@ -825,7 +861,7 @@ export class Store {
     );
     const id = Number(lastInsertRowid);
     const { job: name, env } = ping;
-    return { id, project, name, env, config, state, created: now, public: null };
+    return { id, project, name, env, config, state, created: now, public: null, site: null };
   }
 
   #save(job: Job, config: JobConfig, state: JobState, now: number) {
