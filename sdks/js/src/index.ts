@@ -76,10 +76,12 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT),
+      redirect: "manual", // Following one can turn a POST into a GET, which would mean "ok".
     });
     const answer = await response.text();
     if (response.status >= 500) throw new Error(`the server answered ${response.status}`);
-    if (!response.ok || answer.includes('"warnings"')) warn(answer);
+    if (!response.ok || answer.includes('"warnings"'))
+      warn(answer || `the server answered ${response.status || "with a redirect"}`);
   };
   const request = attempt().catch(attempt).catch(warn);
   sending.add(request);

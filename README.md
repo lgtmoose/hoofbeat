@@ -33,6 +33,36 @@ await beat("payout-report", sendPayouts, { schedule: "0 2 * * *", timezone: "Ame
 
 If Hoofbeat is down, your job still runs.
 
+## Command line
+
+`hoofbeat` watches any command, in any language. It is one file without dependencies, for Linux, macOS and Windows:
+
+```bash
+go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+export HOOFBEAT_DSN=...
+
+hoofbeat exec --schedule "0 2 * * *" --timezone America/New_York backup -- ./backup.sh --full
+hoofbeat ping backup fail --message "The disk is full"
+hoofbeat discover
+```
+
+- **`exec`** reports the start, the end, the time it took and the last 9,900 bytes of output. The command always runs, and its exit code or signal is passed on. If its output can't be written, such as on a full disk, the run has failed, and an exit code of 0 becomes 1. If Hoofbeat can't be reached, that adds 8 seconds at most. `--no-output` sends no output.
+- **`discover`** lists the jobs in crontabs, systemd timers and Kubernetes CronJobs, with the line that would watch each. `hoofbeat discover --apply` changes your own crontab, or only the jobs you name, and `--undo` takes the last change back. Every old crontab is kept in your settings folder, under `hoofbeat`. It writes your `HOOFBEAT_DSN` into the crontab, because cron doesn't read your shell's settings. Keys are shown as `<key>`, so put yours back in lines that you copy.
+- **Wrong options** exit with 2, before the command runs. So run a changed line once by hand.
+
+Good to know:
+
+- If a command leaves a process behind, the run is reported at once, but `exec` stays until that process closes its output. `--no-output` avoids that.
+- Programs notice that they don't write to a terminal, and may print without colors or later. `--no-output` avoids that too.
+- A signal to the whole group reaches the command twice: once directly, and once from `exec`. systemd and `timeout` do that. If the command minds, set `KillMode=mixed` in the systemd service, or use `timeout --foreground`.
+- Signals that were ignored before `exec` started aren't ignored in the command, other than SIGHUP (`nohup`) and SIGINT. So systemd's `IgnoreSIGPIPE=` has no effect on it. If the command needs that, use `-- sh -c 'trap "" PIPE; exec ./backup.sh'`.
+- Ctrl+C on the terminal reaches the command by itself, so `exec` doesn't pass it on. It can't tell when somebody sends SIGINT or SIGQUIT to `exec` alone, and then the command misses it. Send SIGTERM instead.
+- `discover` leaves a line alone when it seems to use Hoofbeat already but can't be read for sure, or when its command gives no name. It says so.
+- `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
+- `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
+
+Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library and an API that can change jobs. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+
 ## What it accepts
 
 | Sender                     | What to change                                                                              |
