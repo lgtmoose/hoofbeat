@@ -3,7 +3,7 @@
 Open-source production monitoring in one process: know when a job didn't run, ran too long or failed, and why. From the makers of [LGTMoose](https://github.com/lgtmoose/lgtmoose).
 
 > [!WARNING]
-> Early development. Job alerts and the dashboard work, but errors are stored without alerts, and old data is never deleted.
+> Early development. Job alerts and the dashboard work, but errors are stored without alerts.
 
 ## Try it
 
@@ -82,20 +82,25 @@ Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses 
 
 `/status` is public. It starts empty: give a job a public name on its page to show it there, with 90 days of history. It never shows internal names, errors or environments.
 
+## Old data
+
+Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file doesn't shrink.
+
 ## Watch the watcher
 
 Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
 
 ## Settings
 
-| Variable                | Default                 | Meaning                                     |
-| ----------------------- | ----------------------- | ------------------------------------------- |
-| `PORT`                  | `4417`                  | Port to listen on                           |
-| `HOOFBEAT_URL`          | `http://localhost:4417` | Public address, used in the DSN             |
-| `HOOFBEAT_DATA`         | `data`                  | Folder for all data                         |
-| `HOOFBEAT_REMIND_HOURS` | `4`                     | Hours between reminders. `0` turns them off |
-| `HOOFBEAT_QUIET_ENVS`   | `development,test`      | Environments that send no alerts            |
-| `HOOFBEAT_TOKEN`        | made on first start     | Admin token                                 |
+| Variable                | Default                 | Meaning                                           |
+| ----------------------- | ----------------------- | ------------------------------------------------- |
+| `PORT`                  | `4417`                  | Port to listen on                                 |
+| `HOOFBEAT_URL`          | `http://localhost:4417` | Public address, used in the DSN                   |
+| `HOOFBEAT_DATA`         | `data`                  | Folder for all data                               |
+| `HOOFBEAT_KEEP_DAYS`    | `90`                    | Days to keep runs, errors, logs and closed alerts |
+| `HOOFBEAT_REMIND_HOURS` | `4`                     | Hours between reminders. `0` turns them off       |
+| `HOOFBEAT_QUIET_ENVS`   | `development,test`      | Environments that send no alerts                  |
+| `HOOFBEAT_TOKEN`        | made on first start     | Admin token                                       |
 
 Run one process per data folder. Put HTTPS in front of it.
 

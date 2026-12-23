@@ -229,6 +229,51 @@ test("a late job is found by the clock, and an outage of Hoofbeat's is not held 
   await store.close();
 });
 
+test("old data is deleted, but not what is still broken or on the status page", async (t) => {
+  const { store } = await start(t);
+  const day = 86_400_000;
+  const now = Date.now();
+  const alerts = new Alerts(store, [{ name: "none", send: async () => "thread" }]);
+  const step = async (days: number, pings: Record<string, "ok" | "fail">) => {
+    const time = now - days * day;
+    await store.write(() => {
+      for (const [job, state] of Object.entries(pings))
+        store.ping(1, { job, env: "production", state }, time);
+      alerts.group(time);
+    });
+    await alerts.deliver(time);
+  };
+  await step(200, { stuck: "fail" });
+  await step(150, { a: "fail" });
+  await step(149, { a: "ok" });
+  await step(95, { a: "fail" });
+  await step(85, { a: "ok" });
+  await step(20, { a: "fail" });
+  await step(19, { a: "ok" });
+  await store.prune(30, now);
+  await store.prune(30, now);
+
+  const [events] = await store.query("SELECT count(*)::INTEGER AS n FROM events");
+  assert.equal(events?.["n"], 2);
+  const opened = alerts.list(10).map((alert) => Math.round((now - alert.opened) / day));
+  assert.deepEqual(opened, [20, 200]);
+  assert.equal(alerts.open()[0]?.jobs[0]?.job, "stuck");
+  const job = store.jobs().find(({ name }) => name === "a");
+  assert.ok(job);
+  const outages = store.outages(job, now).map((o) => o.map((time) => (now - time) / day));
+  assert.deepEqual(outages, [
+    [95, 85],
+    [20, 19],
+  ]);
+
+  // Everything is gone, and new events are still stored once.
+  await store.prune(1, now + 9 * day);
+  await store.write(() => store.addEvents(1, [{ time: now, kind: "log" }]));
+  await store.flush();
+  const [left] = await store.query("SELECT count(*)::INTEGER AS n FROM events");
+  assert.equal(left?.["n"], 1);
+});
+
 test("nothing that was accepted is lost or doubled when the server is killed", async () => {
   const data = folder();
   const port = 20_000 + (process.pid % 20_000);

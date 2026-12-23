@@ -10,6 +10,9 @@ const port = Number(process.env["PORT"] ?? 4417);
 const url = new URL(process.env["HOOFBEAT_URL"] ?? `http://localhost:${port}`);
 const store = await Store.open(join(process.env["HOOFBEAT_DATA"] ?? "data", "default"));
 
+const keepDays = Number(process.env["HOOFBEAT_KEEP_DAYS"] ?? 90);
+if (!(keepDays >= 1)) throw new Error("HOOFBEAT_KEEP_DAYS must be a number of days, 1 or more.");
+
 const token = await store.write(() => {
   const saved = process.env["HOOFBEAT_TOKEN"] ?? store.meta("token");
   if (!store.projects().length) store.addProject("default");
@@ -40,6 +43,12 @@ const timer = setInterval(() => {
   void store.flush();
   alerts.deliver(Date.now()).catch(report);
 }, 1000);
+const prune = () =>
+  void store
+    .prune(keepDays, Date.now())
+    .catch((error: unknown) => console.error("Old data can't be deleted:", error));
+prune();
+const cleaner = setInterval(prune, 3_600_000);
 const watcher = process.env["HOOFBEAT_HEARTBEAT_URL"];
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
 if (!alerts.channels.length) console.log("No alerts are set up yet. See the README's settings.");
@@ -47,6 +56,7 @@ if (!alerts.channels.length) console.log("No alerts are set up yet. See the READ
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {
     clearInterval(timer);
+    clearInterval(cleaner);
     server.close(() => void store.close().then(() => process.exit(0)));
     server.closeIdleConnections();
   });
