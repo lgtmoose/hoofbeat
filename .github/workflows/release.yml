@@ -142,7 +142,7 @@ jobs:
           # It is already there when somebody made the tag on GitHub's website, or runs this job again.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" files/* --clobber
-            gh release edit "$TAG" "${options[@]}"
+            gh release edit "$TAG" --draft=false "${options[@]}"
           else
             gh release create "$TAG" files/* --verify-tag --generate-notes "${options[@]}"
           fi
