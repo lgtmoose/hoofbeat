@@ -56,6 +56,8 @@ Good to know:
 - Programs notice that they don't write to a terminal, and may print without colors or later. `--no-output` avoids that too.
 - A signal to the whole group reaches the command twice: once directly, and once from `exec`. systemd and `timeout` do that. If the command minds, set `KillMode=mixed` in the systemd service, or use `timeout --foreground`.
 - Signals that were ignored before `exec` started aren't ignored in the command, other than SIGHUP (`nohup`) and SIGINT. So systemd's `IgnoreSIGPIPE=` has no effect on it. If the command needs that, use `-- sh -c 'trap "" PIPE; exec ./backup.sh'`.
+- Ctrl+C on the terminal reaches the command by itself, so `exec` doesn't pass it on. It can't tell when somebody sends SIGINT or SIGQUIT to `exec` alone, and then the command misses it. Send SIGTERM instead.
+- `discover` leaves a line alone when it seems to use Hoofbeat already but can't be read for sure, or when its command gives no name. It says so.
 - `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
 - `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
 

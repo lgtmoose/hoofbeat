@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -69,6 +70,7 @@ func runExec(args []string) int {
 	out.started()
 	stop := make(chan struct{}, 1)
 	message := ""
+	var received atomic.Int32
 	if err != nil {
 		code, message = 126, "Can't run "+command[0]+": "+reason(err)
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
@@ -77,7 +79,7 @@ func runExec(args []string) int {
 		fmt.Fprintln(os.Stderr, "hoofbeat: "+short(message))
 	} else {
 		var ended atomic.Bool
-		go forward(signals, child.Process, &ended, stop)
+		go forward(signals, child.Process, &ended, &received, stop)
 		_ = child.Wait() // The state below says more than the error.
 		ended.Store(true)
 		out.ended()
@@ -96,6 +98,7 @@ func runExec(args []string) int {
 			code, message = 1, ""
 		}
 		message = strings.TrimPrefix(message+". The output can't be written: "+reason(lost), ". ")
+		fmt.Fprintln(os.Stderr, "hoofbeat: the output can't be written: "+reason(lost))
 	}
 	fields := url.Values{"state": {"ok"}, "run": {id}}
 	fields.Set("duration", strconv.FormatFloat(seconds, 'f', 3, 64))
@@ -107,9 +110,16 @@ func runExec(args []string) int {
 	c.send(job, fields, out.end())
 
 	// Passing on what such a process prints keeps it alive. Without a reader it would be stopped.
-	select {
-	case <-out.done:
-	case <-stop:
+	// But a command that was told to end takes us with it.
+	if s := received.Load(); s == 0 || code != 128+int(s) {
+		select {
+		case <-out.done:
+		case <-stop:
+		}
+	}
+	if lost := out.lost(); lost != nil && code == 0 {
+		fmt.Fprintln(os.Stderr, "hoofbeat: the output can't be written, after the run was reported: "+reason(lost))
+		code = 1
 	}
 	if err == nil {
 		dieLike(child.ProcessState)
@@ -162,8 +172,11 @@ func caught() []os.Signal {
 	return slices.DeleteFunc(all, signal.Ignored)
 }
 
-func forward(signals chan os.Signal, child *os.Process, ended *atomic.Bool, stop chan struct{}) {
+func forward(signals chan os.Signal, child *os.Process, ended *atomic.Bool, received *atomic.Int32, stop chan struct{}) {
 	for s := range signals {
+		if number, ok := s.(syscall.Signal); ok && s != syscall.SIGPIPE && !ended.Load() {
+			received.Store(int32(number))
+		}
 		switch {
 		case s == syscall.SIGPIPE:
 		case ended.Load():
@@ -276,10 +289,10 @@ func (r *relay) read(keep func([]byte)) {
 		r.waiting = append(r.waiting, buffer[:n]...)
 		r.over = err != nil
 		r.change.Broadcast()
-		for len(r.waiting) >= r.room && r.failed == nil {
+		for len(r.waiting) >= r.room {
 			r.change.Wait()
 		}
-		stop := r.over || r.failed != nil
+		stop := r.over
 		r.mutex.Unlock()
 		if stop {
 			return
@@ -288,25 +301,43 @@ func (r *relay) read(keep func([]byte)) {
 }
 
 func (r *relay) write() {
-	// After a failure the command can't write either, as if it had our output itself.
-	defer r.from.Close()
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	for r.failed == nil {
+	for {
 		for len(r.waiting) == 0 && !r.over {
 			r.change.Wait()
 		}
 		next := r.waiting
 		if len(next) == 0 {
+			r.from.Close()
 			return
 		}
 		r.waiting = nil
 		r.change.Broadcast()
+		if r.failed != nil {
+			continue // On a full disk the command goes on, and the run has failed.
+		}
 		r.mutex.Unlock()
-		_, err := r.to.Write(next)
+		err := writeAll(r.to, next)
 		r.mutex.Lock()
-		r.failed = err
-		r.change.Broadcast()
+		if r.failed = err; errors.Is(err, syscall.EPIPE) || err != nil && runtime.GOOS == "windows" {
+			// Nobody reads our output: the command finds its own closed too.
+			r.from.Close()
+			r.room = math.MaxInt
+			r.change.Broadcast()
+			return
+		}
+	}
+}
+
+// writeAll also waits for a full pipe that another program has set not to wait, as Node does.
+func writeAll(to *os.File, text []byte) error {
+	for {
+		n, err := to.Write(text)
+		if text = text[n:]; !errors.Is(err, syscall.EAGAIN) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

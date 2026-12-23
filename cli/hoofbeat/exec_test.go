@@ -273,17 +273,17 @@ func TestExecWithAFullDisk(t *testing.T) {
 		code    int
 		message string
 	}{
-		{"yes", 128 + int(syscall.SIGPIPE), "Stopped by signal 13 (broken pipe). The output can't be written: no space left on device"},
-		{"trap '' PIPE; yes 2>/dev/null || exit 9", 9, "Exit code 9. The output can't be written: no space left on device"},
+		{"seq 1 100000 && echo survived >&2", 1, "The output can't be written: no space left on device"},
+		{"seq 1 100000; exit 9", 9, "Exit code 9. The output can't be written: no space left on device"},
 		{"echo short", 1, "The output can't be written: no space left on device"},
 	} {
 		s := newServer(t)
 		child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()}, "exec", "job", "--", "sh", "-c", test.command)
-		if test.command == "yes" {
-			child.Args = append(child.Args[:len(child.Args)-3], "yes")
-		}
 		child.Stdout = full
-		equal(t, "code", finish(t, child).code, test.code)
+		got := finish(t, child)
+		equal(t, "code", got.code, test.code)
+		contains(t, got.stderr, "no space left on device")
+		equal(t, "survived", strings.Contains(got.stderr, "survived"), strings.Contains(test.command, "survived"))
 		equal(t, "state", s.all()[1].query.Get("state"), "fail")
 		equal(t, "message", s.all()[1].query.Get("message"), test.message)
 	}
@@ -359,5 +359,62 @@ func TestCtrlCStopsTheScriptAroundIt(t *testing.T) {
 	rest, _ := io.ReadAll(reader)
 	_ = child.Wait()
 	equal(t, "more rounds", strings.Count(string(rest), "round"), 0)
+	equal(t, "pings", len(s.all()), 2)
+}
+
+func TestExecNoticesLostOutputAfterTheReport(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skip("there is no /dev/full")
+	}
+	defer full.Close()
+	s := newServer(t)
+	child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()}, "exec", "job", "--", "sh", "-c", "(sleep 1.5; echo late) &")
+	child.Stdout = full
+	got := finish(t, child)
+	equal(t, "code", got.code, 1)
+	equal(t, "report", s.all()[1].query.Get("state"), "ok")
+	contains(t, got.stderr, "after the run was reported")
+}
+
+func TestExecWaitsForAFullPipeThatDoesNotWait(t *testing.T) {
+	var pipe [2]int
+	if err := syscall.Pipe(pipe[:]); err != nil {
+		t.Fatal(err)
+	}
+	reader, writer := os.NewFile(uintptr(pipe[0]), "reader"), os.NewFile(uintptr(pipe[1]), "writer")
+	child := hoofbeat([]string{"HOOFBEAT_DSN=" + newServer(t).dsn()}, "exec", "job", "--", "sh", "-c", "echo ready; sleep .3; seq 1 50000")
+	child.Stdout = writer
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = reader.Read(make([]byte, 6))
+	// Go would notice it at the start, so it comes later.
+	if err := syscall.SetNonblock(pipe[1], true); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	time.Sleep(time.Second)
+	text, _ := io.ReadAll(reader)
+	_ = child.Wait()
+	equal(t, "code", shellCode(child), 0)
+	equal(t, "bytes", len(text), 288894)
+}
+
+func TestExecEndsWithACommandThatWasToldToEnd(t *testing.T) {
+	s := newServer(t)
+	child := hoofbeat([]string{"HOOFBEAT_DSN=" + s.dsn()}, "exec", "job", "--", "sh", "-c", "echo ready; sleep 8; echo x")
+	stdout, _ := child.StdoutPipe()
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bufio.NewReader(stdout).ReadString('\n')
+	begin := time.Now()
+	_ = child.Process.Signal(syscall.SIGTERM)
+	_ = child.Wait()
+	if took := time.Since(begin); took > 4*time.Second {
+		t.Errorf("took %v", took)
+	}
+	equal(t, "code", shellCode(child), 143)
 	equal(t, "pings", len(s.all()), 2)
 }

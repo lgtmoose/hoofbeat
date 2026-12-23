@@ -32,6 +32,8 @@ func runDiscover(args []string) int {
 	if *apply && *undo || len(only) > 0 && !*apply {
 		return misuse("Use: hoofbeat discover [--apply [job…] | --undo].")
 	}
+	learnKeys("HOOFBEAT_DSN=" + os.Getenv("HOOFBEAT_DSN"))
+	defer func() { fmt.Print(printable(mask(shown.String()))) }()
 	var err error
 	switch {
 	case *undo:
@@ -48,20 +50,32 @@ func runDiscover(args []string) int {
 	return 0
 }
 
-func say(format string, values ...any) {
-	fmt.Print(printable(mask(fmt.Sprintf(format, values...))))
-}
+// shown is printed at the end, when all keys to hide are known.
+var shown strings.Builder
+
+func say(format string, values ...any) { fmt.Fprintf(&shown, format, values...) }
 
 func note(problem string) { fmt.Fprintln(os.Stderr, "hoofbeat: "+short(mask(problem))) }
 
 var (
-	pingKey = regexp.MustCompile(`(/(?:p|ping)/)(?:[^/\s'"?#]+(/)|[\w-]{16,})`)
+	pingKey = regexp.MustCompile(`((?:/(?:p|ping)|hc-ping\.com)/)(?:[^/\s'"?#]+(/)|[\w-]{16,})`)
+	dsnKey  = regexp.MustCompile(`(?s)HOOFBEAT_DSN.{0,50}?://([^/\s"'@:]{8,})[^/\s"'@]*@`)
 	urlUser = regexp.MustCompile(`(\w://)[^/\s'"]+@`)
 )
 
+// keys are those of each HOOFBEAT_DSN that was read.
+var keys []string
+
+func learnKeys(text string) string {
+	for _, match := range dsnKey.FindAllStringSubmatch(text, -1) {
+		keys = append(keys, match[1])
+	}
+	return text
+}
+
 // mask hides the keys of Hoofbeat and similar services, and what is in front of the @ in addresses.
 func mask(text string) string {
-	if _, key, err := parseDSN(os.Getenv("HOOFBEAT_DSN")); err == nil {
+	for _, key := range keys {
 		text = strings.ReplaceAll(text, key, "<key>")
 	}
 	return pingKey.ReplaceAllString(urlUser.ReplaceAllString(text, "$1<key>@"), "$1<key>$2")
@@ -81,7 +95,7 @@ func ask(input string, command ...string) (string, error) {
 		complaint, _, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n")
 		err = fmt.Errorf("%s: %s (%w)", command[0], complaint, err)
 	}
-	return stdout.String(), err
+	return learnKeys(stdout.String()), err
 }
 
 func has(program string) bool {
@@ -127,7 +141,15 @@ func list() {
 				say("  %s  %s  is watched already\n", job.name, job.schedule)
 				continue
 			}
-			say("  %s  %s\n", job.name, job.schedule)
+			if job.name == "" {
+				say("  Line %d %s\n", job.line+1, job.left)
+			} else {
+				say("  %s  %s\n", job.name, job.schedule)
+			}
+			if seems.MatchString(job.command) {
+				say("    %s%s%s\n", job.before, job.command, job.input)
+				continue
+			}
 			say("    - %s%s%s\n    + %s\n", job.before, job.command, job.input, job.wrap(self(), zone))
 		}
 		for _, line := range unknown {
@@ -151,7 +173,7 @@ func list() {
 		if err != nil {
 			note(err.Error())
 		}
-		show(path+". Change these lines yourself, and set HOOFBEAT_DSN=… above them", string(text), true)
+		show(path+". Change these lines yourself, and set HOOFBEAT_DSN=… above them", learnKeys(string(text)), true)
 	}
 	for _, source := range []struct {
 		program, title string
@@ -177,8 +199,12 @@ func list() {
 				say("    is watched already\n")
 				continue
 			}
+			if seems.MatchString(job.command) {
+				say("    is left alone, because it seems to use Hoofbeat already\n")
+				continue
+			}
 			words := []string{"hoofbeat", "exec"}
-			words = append(append(words, scheduleFlags(job.cron, job.zone)...), names.pick(job.name))
+			words = append(append(words, scheduleFlags(job.cron, job.zone)...), names.unique(job.name))
 			for i, word := range words {
 				words[i] = quote(word)
 			}
@@ -220,7 +246,7 @@ func timers() (jobs []outside, err error) {
 		if unit == "" {
 			continue
 		}
-		run, err := ask("", "systemctl", "show", unit, "-p", "ExecStart")
+		run, err := ask("", "systemctl", "show", unit, "-p", "ExecStart,Environment")
 		if err != nil {
 			return jobs, err
 		}
@@ -312,6 +338,10 @@ func applyCrontab(only []string) error {
 	changed, dsn := 0, ""
 	for _, job := range jobs {
 		if job.watched || len(only) > 0 && !slices.Contains(only, job.name) {
+			continue
+		}
+		if job.left != "" {
+			say("Line %d %s\n", job.line+1, job.left)
 			continue
 		}
 		if changed == 0 {

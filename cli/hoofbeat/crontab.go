@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,8 +19,11 @@ type cronJob struct {
 	before, command, input string
 	// schedule is as written. cron is what to send, or empty when it has no fixed times.
 	schedule, cron string
-	name           string
-	watched        bool
+	// name is empty when the command doesn't give one away.
+	name    string
+	watched bool
+	// left says why the line is never changed, or is empty.
+	left string
 	// vars holds the variables set above the line.
 	vars map[string]string
 }
@@ -32,11 +36,9 @@ var (
 	userLine    = regexp.MustCompile(`^(\s*` + cronFields + cronOptions + `)(\S.*)$`)
 	systemLine  = regexp.MustCompile(`^(\s*` + cronFields + `\S+[ \t]+` + cronOptions + `)(\S.*)$`)
 
-	// hoofbeat where a command starts: at the front, after ; or &&, in sh -c '…', or after a
-	// program such as sudo and its options.
-	starts  = `(?:^|[;&|({]|\s--\s|\s-\w*c\s+["'])\s*(?:(?:sudo|env|nice|ionice|nohup|timeout|flock|chronic|setsid|exec|time|-u\s+\S+|-\S+|\w+=\S*|[\d.]+[smhd]?)\s+)*`
-	program = `(?:'(?:[^']*/)?hoofbeat[\w.-]*'|"(?:[^"]*/)?hoofbeat[\w.-]*"|(?:[^\s'"]*/)?hoofbeat[\w.-]*)`
-	wrapped = regexp.MustCompile(starts + program + `\s+exec\s+(.*?)\s--\s`)
+	// Lines that this program can read. Any other line that seems to use Hoofbeat is left alone.
+	wrapped = regexp.MustCompile(`^(?:\w+=\S*\s+)*(?:'(?:[^']*/)?hoofbeat[\w.-]*'|(?:[^\s'"]*/)?hoofbeat[\w.-]*)\s+exec\s+(.*?)\s--\s`)
+	seems   = regexp.MustCompile(`hoofbeat.*\b(?:exec|ping)\b`)
 	option  = regexp.MustCompile(`(?:^|\s)--?(?:no-output|\w+(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+))`)
 
 	cronWords = map[string]string{
@@ -80,18 +82,27 @@ func parseCrontab(text string, hasUser bool, names namer) (jobs []cronJob, unkno
 		if job.schedule[0] == '@' {
 			job.cron = cronWords[strings.ToLower(job.schedule)]
 		}
-		if strings.Contains(job.cron, "~") { // A random time
+		days := strings.Fields(job.cron + " * * * * *")
+		day, weekday := days[2], days[4]
+		// A random time, or two rules for the day: with a * in front of one, cron needs both to
+		// match, and Hoofbeat either.
+		if strings.Contains(job.cron, "~") || day != "*" && weekday != "*" && (day[0] == '*' || weekday[0] == '*') {
 			job.cron = ""
 		}
 		if job.name = watchedAs(job.command); job.name != "" {
 			job.watched = true
 			names[job.name] = true
+		} else if seems.MatchString(job.command) {
+			job.left = "is left alone, because it seems to use Hoofbeat already"
 		}
 		jobs = append(jobs, job)
 	}
 	for i := range jobs {
-		if !jobs[i].watched {
-			jobs[i].name = names.pick(jobs[i].command)
+		if jobs[i].watched || jobs[i].left != "" {
+			continue
+		}
+		if jobs[i].name = names.unique(pick(jobs[i].command)); jobs[i].name == "" {
+			jobs[i].left = "needs a name. Put it in place of NAME"
 		}
 	}
 	return jobs, unknown
@@ -146,7 +157,7 @@ func (j cronJob) wrap(program, zone string) string {
 	if env := strings.TrimSpace(os.Getenv("HOOFBEAT_ENV")); env != "" && j.vars["HOOFBEAT_ENV"] == "" {
 		words = append(words, "--env", env)
 	}
-	words = append(words, j.name, "--", shell, "-c")
+	words = append(words, cmp.Or(j.name, "NAME"), "--", shell, "-c")
 	for i, word := range words {
 		words[i] = strings.ReplaceAll(quote(word), "%", `\%`)
 	}
@@ -183,23 +194,35 @@ var (
 	// cd /app && …, test -x /usr/sbin/anacron || …
 	leading = regexp.MustCompile(`^(?:[\s({]*(?:\[|test|cd)\s[^&|;]*(?:\|\||&&|;))+`)
 	between = regexp.MustCompile(`[\s"'()<>|&;]+`)
+	// Their options, and the file or time in front of the command
+	limits  = regexp.MustCompile(`\b(?:flock|timeout)(?:\s+-(?:[wEsk]\s+)?\S+)*\s+\S+`)
+	syntax  = regexp.MustCompile(`^(?:if|for|while|until|case|test|set|export|source|eval|cd|true)$`)
 	number  = regexp.MustCompile(`^[\d.]+[smhd]?$`)
 	ending  = regexp.MustCompile(`\.(?:sh|bash|py|js|mjs|ts|rb|pl|php|jar|exe)$`)
 	unnamed = regexp.MustCompile(`[^\w.-]+`)
 	runners = regexp.MustCompile(`^(?:sudo|env|nice|ionice|nohup|timeout|flock|chronic|setsid|exec|time|run-parts|sh|bash|zsh|dash|php|node|ruby|perl|python[\d.]*)$`)
 )
 
-// pick makes a name from the first word of a command that says what it does.
-func (n namer) pick(command string) string {
-	name := "job"
-	for _, word := range between.Split(leading.ReplaceAllString(command, ""), -1) {
+// pick makes a name from the first word of a command that says what it does, if there is one.
+func pick(command string) string {
+	command = limits.ReplaceAllString(leading.ReplaceAllString(command, ""), "")
+	for _, word := range between.Split(command, -1) {
 		base := strings.Trim(unnamed.ReplaceAllString(word[strings.LastIndex(word, "/")+1:], "-"), "-.")
+		if syntax.MatchString(word) {
+			break
+		}
 		if word == "" || word[0] == '-' || strings.Contains(word, "=") || base == "" ||
 			number.MatchString(base) || runners.MatchString(base) {
 			continue
 		}
-		name = ending.ReplaceAllString(base, "")
-		break
+		return ending.ReplaceAllString(base, "")
+	}
+	return ""
+}
+
+func (n namer) unique(name string) string {
+	if name == "" {
+		return ""
 	}
 	unique := name
 	for i := 2; n[unique]; i++ {

@@ -57,19 +57,20 @@ func TestParseCrontab(t *testing.T) {
 
 func TestWatchedAs(t *testing.T) {
 	for command, name := range map[string]string{
-		"hoofbeat exec a -- x":                                                            "a",
-		"/usr/bin/hoofbeat-linux-amd64 exec a --limit 5 -- x":                             "a",
-		"cd /app && FOO=1 nice -n 5 hoofbeat exec a -- x -- y":                            "a",
-		"sudo -u www 'hoofbeat' exec --schedule '0 2 * * *' --no-output 'two words' -- x": "two words",
-		`/bin/bash -lc "hoofbeat exec a -- x"`:                                            "a",
-		"docker compose -p hoofbeat exec db pg_dump":                                      "",
-		"docker compose -p hoofbeat exec db pg_dump -- x":                                 "",
-		"docker exec hoofbeat exec a -- x":                                                "",
-		"echo hoofbeat exec a -- x":                                                       "",
-		"/opt/hoofbeat/run exec a -- x":                                                   "",
-		"hoofbeat exec a x":                                                               "",
-		"hoofbeat exec -- x -- y":                                                         "",
-		"hoofbeat ping a":                                                                 "",
+		"hoofbeat exec a -- x":                                                          "a",
+		"/usr/bin/hoofbeat-linux-amd64 exec a --limit 5 -- x":                           "a",
+		"FOO=1 hoofbeat exec a -- x -- y":                                               "a",
+		"cd /app && nice hoofbeat exec a -- x":                                          "",
+		"'/my tools/hoofbeat' exec --schedule '0 2 * * *' --no-output 'two words' -- x": "two words",
+		`/bin/bash -lc "hoofbeat exec a -- x"`:                                          "",
+		"docker compose -p hoofbeat exec db pg_dump":                                    "",
+		"docker compose -p hoofbeat exec db pg_dump -- x":                               "",
+		"docker exec hoofbeat exec a -- x":                                              "",
+		"echo hoofbeat exec a -- x":                                                     "",
+		"/opt/hoofbeat/run exec a -- x":                                                 "",
+		"hoofbeat exec a x":                                                             "",
+		"hoofbeat exec -- x -- y":                                                       "",
+		"hoofbeat ping a":                                                               "",
 	} {
 		equal(t, command, watchedAs(command), name)
 	}
@@ -341,4 +342,56 @@ func TestLocalZone(t *testing.T) {
 	_ = os.Remove(link)
 	_ = os.Symlink("../usr/share/zoneinfo/America/New_York", link)
 	equal(t, "a link", localZone(folder), "America/New_York")
+}
+
+func TestLinesThatAreLeftAlone(t *testing.T) {
+	text := "HOOFBEAT_DSN=https://k@h/1\n" +
+		"0 1 * * * docker compose -p hoofbeat exec db pg_dump\n" +
+		"0 2 * * * sudo -u www hoofbeat exec a -- x\n" +
+		"0 3 * * * a && curl https://hoofbeat.example/ping/longpingkey/a\n" +
+		"0 4 * * * if [ -d /x ]; then y; fi\n" +
+		"0 5 * * * sudo sh -c\n"
+	m := newMachine(t, text)
+	for _, got := range []outcome{m.discover(), m.discover("--apply")} {
+		equal(t, "code", got.code, 0)
+		equal(t, "left alone", strings.Count(got.stdout, "is left alone, because it seems to use Hoofbeat already"), 3)
+		equal(t, "nameless", strings.Count(got.stdout, "needs a name"), 2)
+	}
+	contains(t, m.discover().stdout, " NAME -- /bin/sh -c 'if [")
+	equal(t, "crontab", m.read(), text)
+	m.program("systemctl", `case "$*" in *timer*) echo 'Id=a.timer
+Unit=a.service' ;; *) echo 'ExecStart={ argv[]=/usr/bin/nice hoofbeat exec a -- b ; ignore_errors=no }' ;; esac`)
+	equal(t, "with systemd", strings.Count(m.discover().stdout, "is left alone"), 4)
+}
+
+func TestDaysThatCronReadsDifferently(t *testing.T) {
+	for schedule, sent := range map[string]bool{
+		"0 0 */2 * 1": false, "0 0 1 * */2": false, "0 0 1 * 1": true, "0 0 */2 * *": true, "0 0 * * */2": true, "@daily": true,
+	} {
+		jobs, _ := parseCrontab(schedule+" x", false, namer{})
+		equal(t, schedule, jobs[0].cron != "", sent)
+	}
+}
+
+func TestPick(t *testing.T) {
+	for command, name := range map[string]string{
+		"flock -n /tmp/lock /srv/backup.sh": "backup", "flock -w 10 /tmp/lock report": "report",
+		"timeout -s KILL 5m sync-all": "sync-all", "timeout -k 5 --foreground 10 sync-all": "sync-all",
+		"for x in a b; do y; done": "", "nice -n 5 sh /srv/if.sh": "if",
+	} {
+		equal(t, command, pick(command), name)
+	}
+}
+
+func TestDiscoverHidesTheKeysOfOtherDSNs(t *testing.T) {
+	m := newMachine(t, "0 1 * * * a cronuserkey etcfilekey unitunitkey clusterkey; curl https://hc-ping.com/shortid\n0 2 * * * b; curl https://hc-ping.com/0b5b7c1e-6b1f-4c1b-9d59-3b1f5a0c7a11\nHOOFBEAT_DSN=https://cronuserkey@h/1\n")
+	m.write("etc/crontab", "HOOFBEAT_DSN='https://etcfilekey@h/1'\n")
+	m.program("systemctl", `case "$*" in *timer*) echo 'Id=a.timer
+Unit=a.service' ;; *Environment*) echo 'ExecStart={ argv[]=/a ; ignore_errors=no }
+Environment=A=1 HOOFBEAT_DSN=https://unitunitkey@h/1' ;; esac`)
+	m.program("kubectl", `echo '{"items":[],"x":{"name":"HOOFBEAT_DSN",
+  "value":"https://clusterkey@h/1"}}'`)
+	got := m.discover()
+	contains(t, got.stdout, " a <key> <key> <key> <key>; curl")
+	contains(t, got.stdout, "https://hc-ping.com/<key>\n")
 }
