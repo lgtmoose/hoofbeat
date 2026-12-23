@@ -137,6 +137,8 @@ export interface PingInput {
   state: PingState;
   run?: string;
   message?: string;
+  /** The whole reason of a failure, in words for people. */
+  why?: string;
 }
 
 /** The open run that a ping finishes. A finish with no run ID belongs to the latest one. */
@@ -176,6 +178,7 @@ export function onPing(config: JobConfig, before: JobState, ping: PingInput, now
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") return good(config, state, now);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
   return bad(config, state, "failing", `The run reported a failure${detail}`, now);

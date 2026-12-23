@@ -90,6 +90,18 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
 
+## Website checks
+
+Hoofbeat can also ask for a web page or an API itself, as often as every 30 seconds. Add one on the Checks page. A check is a job like any other, with the same alerts, history, status page and answers for coding agents.
+
+- **What is right:** any status from 200 to 299 after up to 5 redirects, or the one status that you expect. You can also ask for a text in the page's source, and for an answer within some seconds.
+- **A failure is tried again at once,** and counts only if it fails twice. The reason says what happened, such as "Answered 503, expected 200", and the start of the answer is kept with the run.
+- **Before a certificate expires,** 14 days unless you change it, you hear about it once, as an error on the Errors page. The site still counts as working.
+- **Private addresses are refused,** also when a name or a redirect leads to one, so nobody can use a check to look around your network. `HOOFBEAT_CHECK_PRIVATE=true` allows them, but not the addresses where AWS, Google Cloud, Azure, Oracle, Alibaba, Linode and Scaleway keep a server's own keys. Another cloud may use one that isn't in that list.
+- **50 checks run at the same time,** and slow sites get at most half of the places. If checks fall 5 minutes behind, `/health` says so.
+
+Not covered: checks from more than one place, TCP and DNS checks, steps in a browser, and sending your own headers, so a page behind a sign-in can't be checked. Only the first 1 MB of a page is read. Names come from DNS, so one that is only in `/etc/hosts` isn't found, and proxy settings aren't used.
+
 ## Alerts
 
 Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
@@ -166,19 +178,20 @@ Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEE
 
 ## Watch the watcher
 
-Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
+Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs and websites are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
 
 ## Settings
 
-| Variable                | Default                 | Meaning                                           |
-| ----------------------- | ----------------------- | ------------------------------------------------- |
-| `PORT`                  | `4417`                  | Port to listen on                                 |
-| `HOOFBEAT_URL`          | `http://localhost:4417` | Public address, used in the DSN                   |
-| `HOOFBEAT_DATA`         | `data`                  | Folder for all data                               |
-| `HOOFBEAT_KEEP_DAYS`    | `90`                    | Days to keep runs, errors, logs and closed alerts |
-| `HOOFBEAT_REMIND_HOURS` | `4`                     | Hours between reminders. `0` turns them off       |
-| `HOOFBEAT_QUIET_ENVS`   | `development,test`      | Environments that send no alerts                  |
-| `HOOFBEAT_TOKEN`        | made on first start     | Admin token                                       |
+| Variable                 | Default                 | Meaning                                           |
+| ------------------------ | ----------------------- | ------------------------------------------------- |
+| `PORT`                   | `4417`                  | Port to listen on                                 |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN                   |
+| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                               |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts |
+| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off       |
+| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                  |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token                                       |
+| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses  |
 
 Run one process per data folder. Put HTTPS in front of it.
 
