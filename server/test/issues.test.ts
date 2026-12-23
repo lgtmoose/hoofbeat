@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Message } from "../src/alerts.ts";
 import { describe } from "../src/grouping.ts";
+import { parseEnvelope } from "../src/ingest.ts";
 import { Store, type Event } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -54,6 +55,17 @@ const csharp = (line: number) =>
   `   at System.Collections.Generic.List\`1.get_Item(Int32 index)\n` +
   `   at Shop.Cart.Total(Int32 id) in /src/Cart.cs:line ${line}\n   at Shop.Main() in /src/Main.cs:line 1`;
 
+const node = "Error: x\n    at GetAddrInfoReqWrap.onlookupall [as oncomplete] (node:dns:122:26)";
+const logged = (formatted: string, template = "payment failed %s for %s") => {
+  const event = { level: "error", logentry: { message: template, formatted } };
+  const [found] = parseEnvelope(
+    Buffer.from(`{}\n{"type":"event"}\n${JSON.stringify(event)}`),
+    Date.now(),
+  ).events;
+  assert.equal(found?.kind, "error");
+  return found;
+};
+
 test("one problem is one group, in every language", () => {
   const same: Record<string, [Event, Event]> = {
     "JavaScript, another build and library path": [
@@ -83,6 +95,34 @@ test("one problem is one group, in every language", () => {
         { filename: "/lib/y.js", function: "two", lineno: 1, in_app: false },
       ]),
     ],
+    "Sentry, a plain list of exceptions": [
+      sentry("E", "a", [{ filename: "/app/a.js", function: "run", lineno: 1 }]),
+      {
+        ...sentry("E", "b", []),
+        data: {
+          exception: [
+            { stacktrace: { frames: [{ filename: "/app/a.js", function: "run", lineno: 3 }] } },
+          ],
+        },
+      },
+    ],
+    "an ID or a path in a library's error": [
+      traced("E", "order ord_kXqPzLmN: https://x.com/u/kim failed", node),
+      traced("E", "order ord_abcXYZhh: https://x.com/u/sam failed", node),
+    ],
+    "a logged message": [logged("payment failed 7 for kim"), logged("payment failed 8 for sam")],
+    "a logged message in Russian": [
+      logged("Ошибка платежа Kim", "Ошибка платежа %s"),
+      logged("Ошибка платежа Sam", "Ошибка платежа %s"),
+    ],
+    "a logged message in Japanese": [
+      logged("支払い失敗 Kim", "支払い失敗 %s"),
+      logged("支払い失敗 Sam", "支払い失敗 %s"),
+    ],
+    "another place in Promise.all": [
+      traced("E", "a", `E: a\n    at async Promise.all (index 0)\n${js(1)}`),
+      traced("E", "a", `E: a\n    at async Promise.all (index 7)\n${js(1)}`),
+    ],
     "a chosen fingerprint": [
       sentry("A", "a", [], ["payment-provider"]),
       sentry("B", "b", [], ["payment-provider"]),
@@ -93,6 +133,8 @@ test("one problem is one group, in every language", () => {
 });
 
 test("different problems are different groups", () => {
+  const next = (folder: string, name: string) =>
+    `TypeError: x\n    at ${name} (/app/.next/server/app/${folder}/page.js:1:20)\n    at render (/app/node_modules/next/a.js:1:2)`;
   const events = [
     traced("TypeError", "a", js(12)),
     traced("RangeError", "a", js(12)),
@@ -105,6 +147,16 @@ test("different problems are different groups", () => {
     traced("Range", "a", csharp(4)),
     traced("Error", "disk full", ""),
     traced("Error", "disk missing", ""),
+    traced("Error", "getaddrinfo ENOTFOUND db.internal", node),
+    logged("db down", "%s"),
+    logged("payment lost", "%s"),
+    logged("Error: db down", "Error: %s"),
+    traced("Error", "getaddrinfo ENOTFOUND api.example.com", node),
+    traced("TypeError", "x", next("(shop)/cart", "CartPage")),
+    traced("TypeError", "x", next("(admin)/users", "AdminPage")),
+    traced("Error", "card declined", "Error: x\n    at /app/routes.js:12:5"),
+    traced("Error", "no such user", "Error: x\n    at /app/routes.js:40:5"),
+    traced("Error", "x failed", "Error: x\n    at Object.<anonymous> (/app/routes.js:50:5)"),
     sentry("A", "a", [], ["{{ default }}", "eu"]),
     sentry("A", "a", [], ["{{ default }}", "us"]),
   ];
@@ -126,7 +178,12 @@ test("a hostile stack doesn't hold up the server", () => {
   const started = performance.now();
   for (const part of ["at ", "at a (", "\n  at a", "(", ":", 'File "', "'", "a@", "0", "\n#1 a"])
     describe(traced("E", part.repeat(10_000), part.repeat(300_000)));
+  const filename = "-".repeat(900_000);
+  const slow = `  at f (${"0-----".repeat(70)}1.x.js:1:1)\n`.repeat(400);
+  for (let index = 0; index < 20; index++) describe(traced("E", "x", slow));
   for (const data of [
+    { exception: { values: [{ stacktrace: { frames: [{ filename, function: filename }] } }] } },
+    { exception: [{ stacktrace: { frames: [{ lineno: { toString: 1 }, filename: {} }] } }] },
     { exception: { values: [null] } },
     { exception: { values: [{ stacktrace: { frames: [null, 3] } }] } },
     null,
@@ -194,12 +251,14 @@ test("a fixed error comes back only in a release that didn't have it", async (t)
   assert.equal(alerts.changes(1)[0]?.status, "ok");
   time.now += HOUR;
   assert.deepEqual(await step(["a"], HOUR, { release: "1.0" }), []);
+  // A browser with a slow clock says that it failed before the fix.
+  assert.deepEqual(await step(["a"], HOUR, { release: "1.2", time: time.now - 24 * HOUR }), []);
   assert.deepEqual(await step(["a"], HOUR, { release: "1.2" }), ["Came back: E: a"]);
   assert.match(String(store.issue(1)?.reason), /^Came back in 1\.2 after Sam marked it as fixed$/);
 
   await store.write(() => store.resolve(1, "ignored", "Sam", time.now));
   assert.deepEqual(await step(["a"], HOUR, { release: "2.0" }), []);
-  assert.equal(store.issue(1)?.count, 5);
+  assert.equal(store.issue(1)?.count, 6);
 
   assert.deepEqual(await step(["b"], HOUR), ["New error: E: b"]);
   await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
@@ -228,4 +287,25 @@ test("a flood of invented errors stops at one shared issue", async (t) => {
   const [row] = store.rows("SELECT count(*) AS n FROM issues");
   assert.equal(row?.["n"], 5001);
   assert.equal(store.issues("open")[0]?.project, 1);
+  // A day later there is room again.
+  store.run("UPDATE issues SET created = created - 86400001");
+  assert.deepEqual(await step(["a real one"]), ["New error: E: a real one"]);
+});
+
+test("a flood of invented environments ends in one shared environment", async (t) => {
+  const { store, alerts, step } = await setup(t);
+  for (let index = 0; index < 60; index++) await step(["a"], 1, { env: `env-${index}` });
+  assert.equal(alerts.open().length, 51);
+  assert.equal(store.issues("open").find(({ env }) => env === "other")?.count, 10);
+  const ping = (env: string) =>
+    store.write(() => store.ping(1, { job: "a", env, state: "ok" }, Date.now()));
+  for (let index = 0; index < 50; index++) await ping(`env-${index}`);
+  await assert.rejects(ping("env-50"), /50 environments/);
+  await ping("env-49");
+});
+
+test("a hostile template doesn't take long", () => {
+  const begin = Date.now();
+  for (const character of ["{", "%", "%0"]) describe(logged("x", character.repeat(300_000)));
+  assert.ok(Date.now() - begin < 1000);
 });

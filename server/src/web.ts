@@ -244,6 +244,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     </form>`;
   };
 
+  const tags = ({ project, env }: { project: number; env: string }) => {
+    const name = store.projectName(project);
+    return html`${name && html`<span class="tag">${name}</span> `}<span class="tag">${env}</span>`;
+  };
+
   const answered = (alert: Alert) =>
     alert.acked !== null &&
     html`<p>
@@ -280,7 +285,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <div class="row">
           <a class="${LOOK[job.state.status]}" href="/jobs/${job.id}">${job.name}</a>
           <span class="muted">
-            <span class="tag">${job.env}</span>
+            ${tags(job)}
             ${job.state.status}${
               job.state.lastPing &&
               html`, heard from ${ago(job.state.lastPing, job.config.timezone)}`
@@ -289,17 +294,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </div>
         ${LOOK[job.state.status] === "idle" && html`<small>${job.state.reason}</small>`}
       </li>`;
-    const changes = store.changes(10, filter) as unknown as (Record<string, string> & {
+    const changes = store.changes(10, filter) as unknown as {
+      job: string;
+      reason: string;
+      project: number;
+      env: string;
       time: number;
       status: Status;
-    })[];
+    }[];
     const body = html`${filters("/", params, names)}
       ${open.map(
         (alert) =>
           html`<section class="card ${alert.acked !== null && "answered"}">
             <div class="row">
               <a href="/alerts/${alert.id}"><strong>${title(alert.jobs)}</strong></a>
-              <small><span class="tag">${alert.env}</span> ${ago(alert.opened)}</small>
+              <small>${tags(alert)} ${ago(alert.opened)}</small>
             </div>
             ${alert.jobs
               .filter((job) => isBroken(job.status))
@@ -322,9 +331,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         html`<h2>What changed</h2>
           <ul>
             ${changes.map(
-              ({ job, env: where, status, reason, time }) =>
+              ({ job, status, reason, time, ...where }) =>
                 html`<li>
-                  <span class="${LOOK[status]}">${job}</span> <span class="tag">${where}</span>
+                  <span class="${LOOK[status]}">${job}</span> ${tags(where)}
                   <small>${ago(time)}</small><br /><small>${reason}</small>
                 </li>`,
             )}
@@ -342,8 +351,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
     const { config, state } = job;
     const runs = (await store.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, (data->>'seconds')::DOUBLE AS seconds,
-         (data->>'count')::DOUBLE AS count
+      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
+         TRY_CAST(data->>'count' AS DOUBLE) AS count
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
          AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT 60`,
       [job.project, job.name, job.env],
@@ -355,7 +364,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       html`<button name="action" value="${action}" class="${look}">${words}</button>`;
     const body = html`<p>
         <span class="${LOOK[state.status]}">${state.status}</span>
-        <span class="tag">${job.env}</span> changed ${ago(state.since, config.timezone)}
+        ${tags(job)} changed ${ago(state.since, config.timezone)}
       </p>
       <p>${state.reason}</p>
       ${problem && html`<p role="alert" class="bad">${problem}</p>`}
@@ -450,7 +459,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   function alertPage(alert: Alert, user: string | undefined, key: string | null): Page {
     const jobs = alerts.changes(alert.id, true);
     const body = html`<p class="muted">
-        <span class="tag">${alert.env}</span> Opened
+        ${tags(alert)} Opened
         ${ago(alert.opened)}${alert.closed && html`, over ${ago(alert.closed)}`}.
       </p>
       ${answered(alert)} ${!alert.closed && answer(alert, user, key)}
@@ -506,10 +515,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             html`<li>
               <div class="row">
                 <a href="/errors/${issue.id}"><strong>${issue.title}</strong></a>
-                <small
-                  >${times(issue.count)}, last ${ago(issue.last)}
-                  <span class="tag">${issue.env}</span></small
-                >
+                <small>${times(issue.count)}, last ${ago(issue.last)} ${tags(issue)}</small>
               </div>
               <small>${issue.place} ${issue.service && `from ${issue.service}`}</small>
             </li>`,
@@ -550,7 +556,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       html`<button name="status" value="${status}" class="${look}">${words}</button>`;
     const body = html`<p>
         <span class="${issue.status === "open" ? "bad" : "idle"}">${issue.status}</span>
-        <span class="tag">${issue.env}</span>
+        ${tags(issue)}
         ${issue.status === "open" ? `${issue.reason}.` : html`by ${issue.changed_by} ${issue.changed && ago(issue.changed)}`}
       </p>
       <form method="post" class="actions">
@@ -767,7 +773,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/status") return status(user);
     if (pathname === "/login") {
       const target = new URL(form.get("next") ?? searchParams.get("next") ?? "/", "http://here");
-      const next = target.host === "here" ? target.pathname + target.search : "/";
+      // A path that starts with // is an address on another site.
+      const path = target.pathname.replace(/^\/+/, "/");
+      const next = target.host === "here" ? path + target.search : "/";
       if (!post) return login(next);
       if (!same(form.get("token")?.trim() ?? "", token))
         return login(next, "That token is not right.");

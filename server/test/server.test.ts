@@ -200,6 +200,13 @@ test("bad input is refused and changes nothing", async (t) => {
   const post = (path: string, body: string | Buffer, headers = {}) =>
     fetch(origin + path, { method: "POST", body, headers });
   const auth = { authorization: `Bearer ${key}`, "content-type": "application/json" };
+  const otlp = (count: number, name: string) => {
+    const attributes = [{ key: "service.name", value: { stringValue: name } }];
+    const logRecords = Array.from({ length: count }, () => ({}));
+    return JSON.stringify({
+      resourceLogs: [{ resource: { attributes }, scopeLogs: [{ logRecords }] }],
+    });
+  };
   const bomb = gzipSync(Buffer.alloc(50 * 1024 * 1024));
   for (const [expected, response] of [
     [401, await fetch(`${origin}/p/wrong/job`)],
@@ -207,7 +214,27 @@ test("bad input is refused and changes nothing", async (t) => {
     [400, await fetch(`${origin}/p/${key}/%E0%A4%A`)],
     [401, await fetch(`${origin}/api/v1/jobs`, { headers: auth })],
     [404, await fetch(`${origin}/nothing`)],
-    [413, await post(`/p/${key}/job`, "x".repeat(200_000))],
+    [413, await post(`/p/${key}/job`, "x".repeat(21 * 1024 * 1024))],
+    [415, await post("/login", gzipSync("a&".repeat(100_000)), { "content-encoding": "gzip" })],
+    [413, await post("/v1/logs", `{"a":[${"{},".repeat(500_000)}1]}`, auth)],
+    [
+      413,
+      await post(
+        `/api/1/envelope/?sentry_key=${key}`,
+        "{}" + '\n{"type":"check_in"}\n{}'.repeat(101),
+      ),
+    ],
+    [413, await post("/v1/logs", otlp(10_001, "a"), auth)],
+    [415, await post("/v1/logs", "{}", { ...auth, "content-encoding": "constructor" })],
+    [413, await post("/v1/logs", otlp(9000, ",".repeat(100)), auth)],
+    [413, await post("/v1/logs", otlp(3000, "a".repeat(10_000)), auth)],
+    [
+      413,
+      await post(
+        `/api/1/envelope/?sentry_key=${key}`,
+        "{}" + '\n{"type":"event"}\n{}'.repeat(10_001),
+      ),
+    ],
     [413, await post("/v1/logs", bomb, { ...auth, "content-encoding": "gzip" })],
     [415, await post("/v1/logs", "x", { ...auth, "content-type": "application/x-protobuf" })],
     [400, await post("/v1/logs", "{", auth)],
@@ -216,6 +243,92 @@ test("bad input is refused and changes nothing", async (t) => {
     assert.equal(response.status, expected, `${response.url} ${await response.text()}`);
   assert.deepEqual(store.jobs(), []);
   assert.equal(store.pending(), 0);
+});
+
+test("a failure counts however much it prints", async (t) => {
+  const { store, key, origin } = await start(t);
+  const body = "x".repeat(200_000);
+  const response = await fetch(`${origin}/p/${key}/job?state=fail`, { method: "POST", body });
+  assert.equal(response.status, 202);
+  assert.equal(store.jobs()[0]?.state.status, "failing");
+});
+
+test("a schedule that can't work is ignored", async (t) => {
+  const { store, key, origin } = await start(t);
+  for (const [setting, reason] of [
+    ["schedule=every+99999999999+days", /longer than 10 years/],
+    ["limit=1e300", /longer than 10 years/],
+    ["schedule=0+0+30+2+*", /never happens/],
+  ] as const) {
+    const response = await fetch(`${origin}/p/${key}/job?${setting}`);
+    assert.match(await response.text(), reason);
+  }
+  assert.equal(store.jobs()[0]?.config.schedule, undefined);
+});
+
+test("events sent after a restore are stored", async () => {
+  const path = folder();
+  let store = await Store.open(path);
+  await store.write(() => store.addProject("test"));
+  // The events were copied later than the state, and so hold more.
+  await store.query("INSERT INTO events (seq, project, kind, time) VALUES (9, 1, 'log', now())");
+  await store.close();
+  store = await Store.open(path);
+  await store.write(() => store.addEvents(1, [{ time: Date.now(), kind: "log" }]));
+  await store.flush();
+  const rows = await store.query("SELECT seq::INTEGER AS seq FROM events ORDER BY seq");
+  assert.deepEqual(rows, [{ seq: 9 }, { seq: 10 }]);
+  await store.close();
+});
+
+test("secrets in a structured log are removed by name", async (t) => {
+  const { store, key, origin } = await start(t);
+  const body = {
+    kvlistValue: {
+      values: [
+        { key: "cookie", value: { stringValue: "abcdef" } },
+        { key: "size", value: { intValue: 3 } },
+      ],
+    },
+  };
+  await fetch(`${origin}/v1/logs`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+    body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ body }] }] }] }),
+  });
+  await store.flush();
+  const [event] = await store.query("SELECT message FROM events");
+  assert.equal(event?.["message"], '{"cookie":"[cookie removed]","size":3}');
+});
+
+test("huge events are cut and moved a few at a time", async (t) => {
+  const { store } = await start(t);
+  const event = (length: number) => ({ time: 1, kind: "log" as const, data: "x".repeat(length) });
+  await store.write(() =>
+    store.addEvents(1, [event(2_000_000), ...Array.from({ length: 30 }, () => event(900_000))]),
+  );
+  await store.flush();
+  assert.equal(store.pending(), 0);
+  const [row] = await store.query(
+    "SELECT count(*)::INTEGER AS n, max(length(data::VARCHAR))::INTEGER AS longest FROM events",
+  );
+  assert.deepEqual(row, { n: 31, longest: 900_002 });
+});
+
+test("Hoofbeat starts after billions of events, and finishes deleting a project", async () => {
+  const path = folder();
+  let store = await Store.open(path);
+  await store.write(() => store.addProject("test"));
+  await store.query(
+    "INSERT INTO events (seq, project, kind, time) VALUES (3000000000, 1, 'log', now()), (3000000001, 7, 'log', now())",
+  );
+  await store.close();
+  store = await Store.open(path);
+  await store.write(() => store.addEvents(1, [{ time: Date.now(), kind: "log" }]));
+  await store.prune(90, Date.now());
+  const rows = await store.query("SELECT project FROM events");
+  assert.deepEqual(rows, [{ project: 1 }, { project: 1 }]);
+  await store.close();
 });
 
 test("data from a newer version is refused, not damaged", async () => {
@@ -356,4 +469,159 @@ test("nothing that was accepted is lost or doubled when the server is killed", a
     [],
   );
   console.log(`${accepted.length} accepted, ${stored.length} stored`);
+});
+
+test("a failure counts in the form of a self-hosted Healthchecks, and Cronitor's msg is kept", async (t) => {
+  const { store, key, origin } = await start(t);
+  await fetch(`${origin}/ping/${key}/a`);
+  await fetch(`${origin}/ping/${key}/a/fail`);
+  await fetch(`${origin}/ping/${key}/b?state=fail&msg=Disk+full`);
+  const reasons = store.jobs().map(({ state }) => state.reason);
+  assert.match(String(reasons[0]), /^The run reported a failure\./);
+  assert.equal(reasons[1], "The run reported a failure: Disk full.");
+});
+
+test("a state comes from the address or a field called state, and never from a guess", async (t) => {
+  const { store, key, origin } = await start(t);
+  const json = "application/json";
+  const form = "application/x-www-form-urlencoded";
+  const failed = "The run reported a failure";
+  const cases: [string, string, string, number, string?, string?][] = [
+    // path, type, body, answer, status, reason
+    ["p", form, '{"state":"fail","message":"boom"}', 202, "failing", `${failed}: boom.`],
+    ["p", form, "state=FAILED&message=boom", 202, "failing", `${failed}: boom.`],
+    ["p", form, "state=broken", 400],
+    ["p", form, "a=1&b=2", 202, "ok"],
+    ["p", json, '{"state":"CA"}', 400],
+    ["p", json, '{"state":null}', 400],
+    ["p", json, '{"state":2}', 202, "failing", `${failed}: Exit code 2.`],
+    ["p", json, '{"status":200,"env":"eu","limit":5}', 202, "ok"],
+    ["p", json, '{"cut off', 400],
+    ["p", "text/plain", '{"cut off', 202, "ok"],
+    ["p", json, '{"state":"fail","message":"a","error":"disk full"}', 202, "failing", "disk full"],
+    ["p", json, '{"state":"fail","message":{"code":5}}', 202, "failing", '{"code":5}'],
+    ["fail", json, '{"cut off', 202, "failing", '{"cut off'],
+    ["fail", json, '{"state":"ok","env":"test","limit":5}', 202, "failing", '"state":"ok"'],
+    ["fail", json, '["disk full"]', 202, "failing", '["disk full"]'],
+    ["fail", json, '"disk full"', 202, "failing", `${failed}: disk full.`],
+    [
+      "fail",
+      json,
+      '{"sshKey":"abc","room":"1204"}',
+      202,
+      "failing",
+      '{"sshKey":"[sshKey removed]"',
+    ],
+    [
+      "p",
+      json,
+      `{"state":"fail","log":"${"x".repeat(20_000)}","message":"boom"}`,
+      202,
+      "failing",
+      "boom",
+    ],
+    ["p", form, "state=fail&error=first&error=second", 202, "failing", '["first","second"]'],
+    ["fail&output=json", "text/plain", "disk full", 202, "failing", `${failed}: disk full.`],
+    ["fail", form, "stripe_key=abc&room=1", 202, "failing", '{"stripe_key":"[stripe_key removed]"'],
+    ["fail", form, "disk = full", 202, "failing", "disk = full"],
+    ["fail", form, "stripe_key=abc&note=disk full&", 202, "failing", '{"stripe_key":"[stripe_key'],
+    [
+      "fail",
+      json,
+      `{"stripe_key":"abc","log":"${"x".repeat(1_100_000)}"}`,
+      202,
+      "failing",
+      "too large",
+    ],
+    ["p", json, `{"state":"fail","log":"${"x".repeat(1_100_000)}"}`, 413],
+    ["p", "text/plain", `[INFO] ${"a,".repeat(60_000)}`, 202, "ok"],
+    ["p", form, "state=ok&state=fail", 202, "failing", failed],
+    [
+      "p",
+      json,
+      '{"state":"fail","status":500,"message":"b","msg":"m"}',
+      202,
+      "failing",
+      '"status":500,"msg":"m"',
+    ],
+    ["fail", form, "failures=db1&failures=db2", 202, "failing", '["db1","db2"]'],
+    ["p", form, "state=fail&failures=db1&failures=1", 202, "failing", '["db1","1"]'],
+    [
+      "fail",
+      form,
+      "PGPASSWORD=hunter22 pg_dump: disk full",
+      202,
+      "failing",
+      "removed] pg_dump: disk full",
+    ],
+    [
+      "fail",
+      form,
+      "stripe_key=abc pg_dump: disk full",
+      202,
+      "failing",
+      "stripe_key=[secret removed] pg_dump: disk full",
+    ],
+    ["fail", form, "stripe_key=abc&note=x\n", 202, "failing", '{"stripe_key":"[stripe_key'],
+    ["fail", form, `[{"stripe_key":"abc"}${",1".repeat(50_000)}]`, 202, "failing", "too large"],
+    ["p", form, `[${'{"a":1},'.repeat(60_000)}1]`, 202, "ok"],
+    [
+      "fail",
+      form,
+      `[[build]] disk full\n${"[[build]] ok\n".repeat(90_000)}`,
+      202,
+      "failing",
+      "disk full",
+    ],
+    [
+      "fail",
+      form,
+      `[{"stripe_key":"abc"}${",1".repeat(50_000)}]\nDone`,
+      202,
+      "failing",
+      "too large",
+    ],
+    ["p", json, `[{"a":1}${",1".repeat(50_000)},{"cut`, 413],
+    ["hc", json, '{"state":"fail"}', 202, "ok"],
+    ["sentry?status=error", json, '{"cut off', 202, "failing", "cut off"],
+    ["sentry", json, '{"status":"error"}', 202, "failing", failed],
+  ];
+  for (const [index, [path, type, body, answer, status, reason = ""]] of cases.entries()) {
+    const job = `j${index}`;
+    const [kind = "", query = ""] = path.split(/[?&]/);
+    const paths: Record<string, string> = {
+      p: `/p/${key}/${job}`,
+      fail: `/p/${key}/${job}?state=fail`,
+      hc: `/${key}/${job}`,
+      sentry: `/api/1/cron/${job}/${key}/`,
+    };
+    const sent = await fetch(
+      `${origin}${paths[kind]}${query && (kind === "fail" ? "&" : "?")}${query}`,
+      {
+        method: "POST",
+        body,
+        headers: { "content-type": type },
+      },
+    );
+    assert.equal(sent.status, answer, body);
+    const found = store.jobs().find(({ name }) => name === job);
+    assert.equal(found?.state.status, status, body);
+    if (!found) continue;
+    assert.ok(found.state.reason.includes(reason), found.state.reason);
+    assert.equal(found.env, "production");
+    assert.equal(found.config.limit, 86_400);
+  }
+
+  const body = new FormData();
+  body.set("state", "fail");
+  body.set("message", new Blob(["disk full"]), "log.txt");
+  body.set("csv", new Blob(["1,2,3\n".repeat(30_000)]), "a.csv");
+  assert.equal((await fetch(`${origin}/p/${key}/multi`, { method: "POST", body })).status, 202);
+  const multi = store.jobs().find(({ name }) => name === "multi");
+  assert.match(String(multi?.state.reason), /^The run reported a failure: disk full\n/);
+  assert.equal((await fetch(`${origin}/p/${key}/x?state=constructor`)).status, 400);
+  for (const schedule of ["every 5 seconds", "* * * * * *"]) {
+    const answer = await fetch(`${origin}/p/${key}/x?schedule=${encodeURIComponent(schedule)}`);
+    assert.match(await answer.text(), /Ignored the job's settings/);
+  }
 });

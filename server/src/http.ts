@@ -7,27 +7,21 @@ import { web, type Page } from "./web.ts";
 import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
-const MAX_PING_BODY = 100 * 1024;
+const MAX_FORM = 100 * 1024;
+/** Bigger bodies are handled one at a time, because parsing can take 60 times the memory. */
+const SMALL = 16 * 1024;
+/** The most that waits in memory, in bytes as sent. Small bodies may go over it. */
+const MAX_WAITING = 100 * 1024 * 1024;
+const MAX_ANSWER = 20_000_000;
 
 const PING_PATHS = [
   // Hoofbeat and Cronitor
   /^\/(?:p|ping)\/(?<key>\w+)\/(?<job>[^/]+)\/?$/,
   // Sentry
   /^\/api\/\d+\/cron\/(?<job>[^/]+)\/(?<key>\w+)\/?$/,
-  // Healthchecks
-  /^\/(?<key>[0-9a-f]{32})\/(?<job>[^/]+)(?:\/(?<state>start|fail|log|\d{1,3}))?\/?$/,
+  // Healthchecks, hosted by itself under /ping
+  /^(?:\/ping)?\/(?<key>[0-9a-f]{32})\/(?<job>[^/]+)(?:\/(?<state>start|fail|log|\d{1,3}))?\/?$/,
 ];
-
-async function read(request: IncomingMessage, limit: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > limit) throw new BadInput("The body is too large.", 413);
-    chunks.push(chunk);
-  }
-  return ingest.decompress(Buffer.concat(chunks), request.headers["content-encoding"]);
-}
 
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/i.exec(request.headers.authorization ?? "")?.[1];
@@ -55,6 +49,51 @@ export function serve(
     return found;
   };
 
+  let waiting = 0;
+  /** Runs `work` on the body as it was sent. */
+  async function read<T>(
+    request: IncomingMessage,
+    limit: number,
+    work: (body: Buffer) => T | Promise<T>,
+  ): Promise<T> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    try {
+      for await (const chunk of request as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        waiting += chunk.length;
+        if (size > limit) throw new BadInput("The body is too large.", 413);
+        // A small one always gets through: it may be a failure, or somebody who signs in.
+        if (size > MAX_FORM && waiting > MAX_WAITING)
+          throw new BadInput("Hoofbeat is busy. Try again.", 503);
+        chunks.push(chunk);
+      }
+      return await work(Buffer.concat(chunks));
+    } finally {
+      waiting -= size;
+    }
+  }
+
+  let turn: Promise<unknown> = Promise.resolve();
+  /** Runs `work` on the body, and a large body only when those before it are stored. */
+  async function withBody<T>(request: IncomingMessage, work: (body: Buffer) => Promise<T>) {
+    return read(request, ingest.MAX_BODY, (sent) => {
+      const unpack = (limit: number) =>
+        ingest.decompress(sent, request.headers["content-encoding"], limit);
+      let small: Buffer | undefined;
+      try {
+        small = unpack(SMALL);
+      } catch (error) {
+        if (!(error instanceof BadInput) || error.status !== 413) throw error;
+      }
+      if (small) return work(small);
+      const result = turn.then(() => work(unpack(ingest.MAX_BODY)));
+      // The clock's checks get their turn in between.
+      turn = result.catch(() => undefined).then(() => new Promise((next) => setTimeout(next)));
+      return result;
+    });
+  }
+
   async function record(owner: number, batch: ingest.Batch) {
     const now = clock();
     await store.write(() => {
@@ -65,17 +104,33 @@ export function serve(
     return {
       ...(batch.id && { id: batch.id }),
       ...(warnings.length && { warnings }),
-      ...(batch.ignored.length && { ignored: [...new Set(batch.ignored)] }),
+      ...(batch.ignored.length && { ignored: batch.ignored }),
     };
   }
 
-  async function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
+  function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
-    const body = await read(request, MAX_PING_BODY);
-    const isJson = request.headers["content-type"]?.includes("json");
+    return withBody(request, async (body) => storePing(owner, request, url, match, body));
+  }
+
+  async function storePing(
+    owner: number,
+    request: IncomingMessage,
+    url: URL,
+    match: Record<string, string>,
+    body: Buffer,
+  ) {
+    const query = url.searchParams;
+    // Healthchecks has the state in the path, which is the only one that can end in it.
+    const known = "state" in match || query.has("state") || query.has("status");
+    // Sentry's address takes only what Sentry's API takes, so its body is always fields.
+    let field = known ? undefined : "state";
+    if (url.pathname.startsWith("/api/")) field = "status";
+    const type = request.headers["content-type"] ?? "";
+    const { sent, output } = await ingest.parseBody(body, type, field, known);
     const input = {
-      ...(isJson && body.length ? ingest.parseJson(body) : { message: body.toString() }),
-      ...Object.fromEntries(url.searchParams),
+      ...sent,
+      ...Object.fromEntries(query),
       ...(match["state"] && { state: match["state"] === "start" ? "run" : match["state"] }),
     };
     let job: string;
@@ -84,7 +139,7 @@ export function serve(
     } catch {
       throw new BadInput("The job name is not valid.");
     }
-    const parsed = ingest.parsePing(job, input, url.searchParams.getAll("metric"));
+    const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
     return record(owner, { pings: [parsed], events: [], ignored: [] });
   }
 
@@ -92,22 +147,22 @@ export function serve(
     const header = String(request.headers["x-sentry-auth"] ?? "");
     const given = /sentry_key=(\w+)/.exec(header)?.[1] ?? url.searchParams.get("sentry_key");
     const known = given ? project(given) : undefined;
-    const body = await read(request, ingest.MAX_BODY);
-    // A tunnel sends no key of its own: the envelope's header names the DSN.
-    const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
-    return record(known ?? project(dsn()), ingest.parseEnvelope(body, clock()));
+    return withBody(request, async (body) => {
+      // A tunnel sends no key of its own: the envelope's header names the DSN.
+      const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
+      return record(known ?? project(dsn()), ingest.parseEnvelope(body, clock()));
+    });
   }
 
   async function logs(request: IncomingMessage) {
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
-    const events = ingest.parseOtlpLogs(
-      ingest.parseJson(await read(request, ingest.MAX_BODY)),
-      clock(),
-    );
-    await record(owner, { pings: [], events, ignored: [] });
-    return { partialSuccess: {} };
+    return withBody(request, async (body) => {
+      const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
+      await record(owner, { pings: [], events, ignored: [] });
+      return { partialSuccess: {} };
+    });
   }
 
   async function api(request: IncomingMessage, url: URL) {
@@ -121,9 +176,17 @@ export function serve(
     if (url.pathname === "/api/v1/issues") return { issues: store.issues("open", {}, limit) };
     if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
     if (url.pathname === "/api/v1/events") {
-      const sql = "SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2";
+      const sql = `SELECT * EXCLUDE size FROM (
+          SELECT *, sum(length(data::VARCHAR)) OVER (ORDER BY seq DESC) AS size
+          FROM (SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2))
+        WHERE size IS NULL OR size < ${MAX_ANSWER} ORDER BY seq DESC`;
       const rows = await store.query(sql, [kind, limit]);
-      return { events: rows.map((row) => ({ ...row, data: JSON.parse(row["data"] as string) })) };
+      return {
+        events: rows.map((row) => ({
+          ...row,
+          data: JSON.parse((row["data"] as string | null) ?? "null") as unknown,
+        })),
+      };
     }
     throw new BadInput("Not found.", 404);
   }
@@ -141,7 +204,11 @@ export function serve(
     if (pathname.startsWith("/api/v1/")) return api(request, url);
 
     // Pages never get the open CORS header below.
-    const page = await pages(request, url, () => read(request, MAX_PING_BODY));
+    const page = await pages(request, url, async () => {
+      // A browser never packs a form.
+      if (request.headers["content-encoding"]) throw new BadInput("Send the form unpacked.", 415);
+      return read(request, MAX_FORM, (body) => body);
+    });
     if (page) return page;
 
     // Browsers send from other sites. Sending is all that a project key allows.
@@ -161,20 +228,23 @@ export function serve(
     throw new BadInput("Not found.", 404);
   }
 
-  return createServer((request, response) => {
+  // A body that never ends must not hold its memory for long.
+  return createServer({ requestTimeout: 60_000 }, (request, response) => {
     const send = (body: unknown) => {
       if (isPage(body)) return response.writeHead(body.status, body.headers).end(body.body);
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify(body));
     };
-    route(request, response).then(send, (error: unknown) => {
+    const refuse = (error: unknown) => {
       const known = error instanceof BadInput || error instanceof StoreError;
       if (!known) console.error(error);
       response.statusCode = error instanceof BadInput ? error.status : 500;
-      if (error instanceof StoreError) response.statusCode = 429;
+      // Not 429: Sentry's SDKs would then drop everything else, errors too, for a minute.
+      if (error instanceof StoreError) response.statusCode = 400;
       // The rest of a refused body is never read, so the connection can't be used again.
       if (!request.complete) response.setHeader("connection", "close");
       send({ error: known ? error.message : "Hoofbeat could not handle this request." });
-    });
+    };
+    route(request, response).then(send).catch(refuse);
   });
 }

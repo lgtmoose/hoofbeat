@@ -289,9 +289,107 @@ test("email: replies stay in the first message's thread", async (t) => {
   assert.match(mails[1] ?? "", /a recovered/);
 });
 
+test("a recovery is told even when alerts are tidied up before it is grouped", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, store } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  await store.write(() => store.ping(1, { job: "a", env: "production", state: "ok" }, Date.now()));
+  await store.prune(90, Date.now());
+  await step({});
+  assert.deepEqual(
+    sent.map(([title]) => title),
+    ["a is failing", "a recovered"],
+  );
+});
+
+test("a full disk doesn't repeat a message or hold up the next one", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { sent, channel } = recorder();
+  const { step, store, alerts, now } = await setup(t, []);
+  alerts.channels = [channel];
+  await store.write(() => {
+    store.ping(1, { job: "a", env: "production", state: "fail" }, now());
+    store.ping(1, { job: "b", env: "staging", state: "fail" }, now());
+    alerts.group(now());
+  });
+  const broken = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
+  for (let tries = 0; tries < 3; tries++) await alerts.deliver(Date.now() + 1000);
+  assert.equal(sent.length, 2);
+  broken.mock.restore();
+  await alerts.deliver(Date.now() + 120_000);
+  await step({});
+  assert.equal(sent.length, 2);
+  assert.ok(alerts.list(2).every(({ deliveries }) => deliveries[0]?.["done"]));
+});
+
+test("the number of a deleted alert or message is never used again", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, store, alerts } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  await store.write(() => store.addProject("next"));
+  await store.removeProject(1);
+  await store.write(() => {
+    store.ping(2, { job: "b", env: "production", state: "fail" }, Date.now());
+    alerts.group(Date.now());
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(alerts.open()[0]?.id, 2);
+  assert.equal(store.rows("SELECT id FROM deliveries")[0]?.["id"], 2);
+});
+
+test("a channel that was removed doesn't make Hoofbeat unwell", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { channel } = recorder();
+  channel.down = true;
+  const { step, alerts } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  for (let tries = 0; tries < 5; tries++) await alerts.deliver(Date.now() + 86_400_000);
+  assert.equal(alerts.overdue(), true);
+  alerts.channels = [];
+  assert.equal(alerts.overdue(), false);
+});
+
+test("a message names the project once there are several", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, store } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  await store.write(() => store.addProject("shop"));
+  await step({ a: "ok" });
+  await step({ b: "fail" }, SECOND, "boom", "staging");
+  assert.deepEqual(
+    sent.map(([title]) => title),
+    ["a is failing", "a (test) recovered", "b (test, staging) is failing"],
+  );
+});
+
 test("half a setup stops the start and names what is missing", () => {
   assert.deepEqual(channelsFrom({}), []);
   assert.throws(() => channelsFrom({ HOOFBEAT_SLACK_TOKEN: "x" }), /HOOFBEAT_SLACK_CHANNEL/);
+  const mail = { HOOFBEAT_SMTP_URL: "smtp://x", HOOFBEAT_EMAIL_FROM: "h@example.com" };
+  assert.deepEqual(
+    channelsFrom({ ...mail, HOOFBEAT_EMAIL_TO: "a@example.com, b@example.com" }).map(
+      ({ name }) => name,
+    ),
+    ["email a@example.com", "email b@example.com"],
+  );
+  const to = (list: string) => channelsFrom({ ...mail, HOOFBEAT_EMAIL_TO: list });
+  assert.deepEqual(
+    to('"Ops, Team" <ops@example.com>').map(({ name }) => name),
+    ["email ops@example.com"],
+  );
+  assert.throws(() => to("a@example.com, b"), /no address: "b"/);
+  for (const list of [
+    "ops@example.com <ops@example.com>",
+    '"ops@night" <ops@example.com>',
+    "Ops@Example.com <ops@example.com>",
+    '"a@example.com" <b@example.com>',
+    '"Kim (a@example.com)" <b@example.com>',
+    "b@example.com (Kim)",
+  ])
+    assert.equal(to(list).length, 1);
+  assert.throws(() => to('"a@example.com" b@example.com'), /comma/);
+  assert.throws(() => to("a@example.com B <b@example.com>"), /comma/);
+  assert.throws(() => to("A <a@example.com>\nB <b@example.com>"), /comma/);
   const env = { HOOFBEAT_WEBHOOK_URL: "https://example.com", HOOFBEAT_WEBHOOK_SECRET: "x" };
   assert.deepEqual(
     channelsFrom(env).map(({ name }) => name),

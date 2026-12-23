@@ -21,12 +21,12 @@ const LINES = [
   // C#: at Shop.Cart.Total(Int32 id) in /src/Cart.cs:line 12
   /^\s*at (?<function>[^(]+)\(.*\) in (?<file>.+):line (?<line>\d+)$/,
   // JavaScript and Java: at total (/app/cart.js:12:7), at shop.Cart.total(Cart.java:12)
-  /^\s*at (?:async )?(?<function>[^(]+?) ?\((?<file>[^()]+?)(?::(?<line>\d+))?(?::\d+)?\)$/,
-  /^\s*at (?:async )?(?<file>\S+?):(?<line>\d+):\d+$/,
+  /^\s*at (?:async )?(?<function>[^(]+?) ?\((?<file>.+?)(?::(?<line>\d+))?(?::\d+)?\)$/,
+  /^\s*at (?:async )?(?<file>.+?):(?<line>\d+):\d+$/,
   // Python: File "/app/cart.py", line 12, in total
   /^\s*File "(?<file>[^"]+)", line (?<line>\d+)(?:, in (?<function>.+))?$/,
   // PHP: #0 /app/cart.php(12): Cart->total()
-  /^#\d+ (?<file>[^(]+)\((?<line>\d+)\): (?<function>[^(]+)/,
+  /^#\d+ (?<file>.+?)\((?<line>\d+)\): (?<function>[^(]+)/,
   // Ruby: app/cart.rb:12:in 'total'
   /^\s*(?:from )?(?<file>[^:]+):(?<line>\d+):in [`'](?<function>[^']+)'/,
   // Go: /app/cart.go:12 +0x1d
@@ -46,6 +46,8 @@ function parse(stack: string): Frame[] {
     const found = LINES.map((format) => format.exec(line)?.groups).find(Boolean);
     if (!found) return [];
     const { file = "", line: number } = found;
+    // at async Promise.all (index 3), at eval (eval at run (/app/a.js:1:1), <anonymous>:1:1)
+    if (/^index \d+$|^eval at /.test(file)) return [];
     // Go names the function on the line before: shop.(*Cart).Total(0xc000012345)
     const before = () =>
       (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)\)/, "$1");
@@ -57,22 +59,32 @@ function parse(stack: string): Frame[] {
   return /^Traceback \(most recent/m.test(stack) ? frames.reverse() : frames;
 }
 
+/** Some of the patterns here take far longer on a long name. */
+const short = (value: unknown) =>
+  typeof value === "string" || typeof value === "number" ? String(value).slice(0, 500) : "";
+
 /** Where an error happened, innermost first. */
 function framesOf(event: Event): Frame[] {
   const data = event.data as Fields | undefined;
+  const sent = data?.["exception"];
   const stack = data?.["attributes"]?.["exception.stacktrace"];
   if (typeof stack === "string") return parse(stack);
-  const last = [data?.["exception"]?.["values"] ?? data?.["exception"]].flat().at(-1);
+  const last = [Array.isArray(sent) ? sent : sent?.["values"]].flat().at(-1);
   const frames: unknown = last?.["stacktrace"]?.["frames"];
   if (!Array.isArray(frames)) return [];
   return frames
     .slice(-MAX_LINES)
     .reverse()
     .map((input: Fields | null): Frame => {
-      const file = String(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"] ?? "");
-      const name = String(input?.["function"] ?? "");
+      const file = short(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"]);
+      const name = short(input?.["function"]);
       const own = input?.["in_app"] ?? !(LIBRARY.test(file) || LIBRARY_FUNCTION.test(name));
-      return { function: name, file, line: input?.["lineno"], own: own === true };
+      return {
+        function: name,
+        file,
+        line: short(input?.["lineno"]) || undefined,
+        own: own === true,
+      };
     });
 }
 
@@ -88,17 +100,22 @@ export function stackOf(event: Event): string {
 const fileName = (file: string) =>
   (file.split(/[?#]/)[0] ?? "")
     .replace(/^.*[/\\]/, "")
+    .slice(-100)
     // main.3f2a9c1b.js, index-Bk9_x2Aq.js
     .replace(/[.-](?=[\w-]*\d)[\w-]{6,}(?=\.\w+$)/, "");
 const functionName = (name: string) =>
   name
     .replace(/^(?:async |new |Object\.|Module\.)+/, "")
     .replace(/\(.*$/, "")
+    .replace(/^(?:<?anonymous>?|<lambda>|\?)$/, "")
     .replace(/\d+/g, "");
 
 /** A message without the parts that differ each time. */
 const shape = (message: string) =>
   message
+    .replace(/(https?:\/\/[^\s/]+)\/\S*/g, "$1/*")
+    // ord_kXqPzLmN
+    .replace(/\b[a-z]{2,10}_(?=\w*[a-z])(?=\w*[A-Z])[A-Za-z0-9]{6,}\b/g, "*")
     .replace(
       /\[email \w+\]|\b[0-9a-f]{8}-[0-9a-f-]{27}\b|\b(?:0x)?(?=[a-f]*\d)[0-9a-f]{6,}\b/gi,
       "*",
@@ -122,9 +139,19 @@ export function describe(event: Event): Problem {
     // A function that calls itself counts once, however deep it went.
     .filter((name, index, all) => name !== all[index - 1]);
   const message = event.message ?? "";
-  const usual = [event.type, ...(names.length ? names.slice(0, FRAMES) : [shape(message)])];
+  const data = event.data as Fields | undefined;
+  // "payment failed %s", as Sentry's SDKs send what was logged.
+  const template = short(data?.["logentry"]?.["message"]);
+  // "Error: %s" says too little: the error itself is in the message.
+  const words = template.replace(/%[^a-z\s]{0,20}[a-z]|\{[^}]{0,50}\}/gi, "").match(/\p{L}{2,}/gu);
+  // Some scripts have no spaces between words.
+  const isClear = words && (words.length > 1 || /[^\p{ASCII}]{4}/u.test(template));
+  const usual = [event.type, ...names.slice(0, FRAMES)];
+  // A function without a name says too little: a file can hold many of them. So does a library:
+  // every refused connection fails at the same place in Node.
+  if (!own.length || names[0]?.startsWith(" in ")) usual.push(shape(isClear ? template : message));
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
-  const chosen = (event.data as Fields | undefined)?.["fingerprint"];
+  const chosen = data?.["fingerprint"];
   const parts: unknown[] =
     Array.isArray(chosen) && chosen.length
       ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(String(part)) ? usual : [part]))

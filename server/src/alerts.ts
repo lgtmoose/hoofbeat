@@ -2,6 +2,7 @@
 // Messages wait in SQLite until a channel takes them, so they survive a restart or an outage.
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
+import addressparser from "nodemailer/lib/addressparser/index.js";
 import { duration, isBroken, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
@@ -23,6 +24,8 @@ interface Change {
   time: number;
   /** Set when this is an error, and `job` its title. */
   issue?: number;
+  /** Set when there is more than one project. */
+  project?: string | null;
 }
 
 export interface Message {
@@ -82,6 +85,8 @@ export class Alerts {
   #store: Store;
   #options: Required<AlertOptions>;
   #busy = new Set<string>();
+  /** What a full disk kept from being stored: which messages were sent, or when to try again. */
+  #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
 
   constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
     this.#store = store;
@@ -252,7 +257,9 @@ export class Alerts {
             now,
             channel.name,
           );
-          for (const delivery of due as unknown as Delivery[]) await this.#send(channel, delivery);
+          for (const delivery of due as unknown as Delivery[])
+            if ((this.#unsaved.get(delivery.id)?.next ?? 0) <= now)
+              await this.#send(channel, delivery);
         } finally {
           this.#busy.delete(channel.name);
         }
@@ -287,37 +294,50 @@ export class Alerts {
         : this.#changes(alert, first, last),
       jobs,
     };
+    const save = async (work: () => void, sent: boolean, ref?: string) => {
+      try {
+        await store.write(work);
+        this.#unsaved.delete(id);
+      } catch (error) {
+        this.#unsaved.set(id, { sent, ref, next: Date.now() + 60_000 });
+        console.error(`Can't store what became of an alert to ${channel.name}:`, error);
+      }
+    };
     try {
-      const ref = await channel.send(message, thread);
-      await store.write(() => {
+      const before = this.#unsaved.get(id);
+      const ref = before?.sent ? before.ref : await channel.send(message, thread);
+      const work = () => {
         store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
         if (ref && !thread)
           store.run("INSERT INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
-      });
+      };
+      await save(work, true, ref);
     } catch (error) {
       const now = Date.now();
       const giveUp = now - delivery.created > GIVE_UP_MS;
       const wait = Math.min(10_000 * 2 ** delivery.attempts, 600_000);
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
-      await store.write(() =>
-        store.run(
+      const work = () =>
+        void store.run(
           "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
           now + wait,
           giveUp ? now : null,
           String(error).slice(0, 500),
           id,
-        ),
-      );
+        );
+      await save(work, false);
     }
   }
 
   /** The changes of an alert from `first` to `last`, or only the latest one of each job. */
   #changes(alert: number, first: number, last: number, latest = false): Change[] {
+    const named = `(SELECT name FROM projects
+      WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT name AS job, env, status, reason, time FROM changes JOIN jobs ON jobs.id = job
+      `SELECT jobs.name AS job, env, status, reason, time, ${named} FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""} ORDER BY changes.id`,
       alert,
       first,
@@ -326,7 +346,7 @@ export class Alerts {
     const issues = () =>
       this.#store.rows(
         `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-           last AS time, id AS issue FROM issues WHERE alert = ? ORDER BY id LIMIT ${MAX_SHOWN}`,
+           last AS time, id AS issue, ${named} FROM issues WHERE alert = ? ORDER BY id LIMIT ${MAX_SHOWN}`,
         alert,
       );
     return (changes.length ? changes : issues()) as unknown as Change[];
@@ -358,8 +378,12 @@ export class Alerts {
   /** Has a message been refused at least four times (over a minute)? */
   overdue(): boolean {
     return (
-      this.#store.rows("SELECT 1 FROM deliveries WHERE done IS NULL AND attempts > 3 LIMIT 1")
-        .length > 0
+      this.#store.rows(
+        `SELECT 1 FROM deliveries WHERE done IS NULL AND attempts > 3
+           AND channel IN (SELECT value FROM json_each(?)) LIMIT 1`,
+        // A channel that was removed since can't take its messages any more.
+        JSON.stringify(this.channels.map(({ name }) => name)),
+      ).length > 0
     );
   }
 
@@ -389,7 +413,10 @@ export class Alerts {
   }
 }
 
-export const label = ({ job, env }: Change) => (env === "production" ? job : `${job} (${env})`);
+export function label({ job, env, project }: Change): string {
+  const where = [project, env !== "production" && env].filter(Boolean).join(", ");
+  return where ? `${job} (${where})` : job;
+}
 
 export function title(jobs: Change[]): string {
   const broken = jobs.filter((job) => isBroken(job.status));
@@ -519,7 +546,8 @@ export function email(smtp: string, from: string, to: string): Channel {
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   const transport = nodemailer.createTransport({ url: smtp, ...limits }, { from, to });
   return {
-    name: "email",
+    // By address, so a message that waits still finds its channel when the list changes.
+    name: `email ${to}`,
     async send(message, thread) {
       // Mail clients thread by the first message's ID, and some also by its subject.
       const first = thread
@@ -552,8 +580,23 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   const forSlack = all("HOOFBEAT_SLACK_TOKEN", "HOOFBEAT_SLACK_CHANNEL");
   if (forSlack) channels.push(slack(forSlack[0] as string, forSlack[1] as string));
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", "HOOFBEAT_EMAIL_TO");
-  if (forEmail)
-    channels.push(email(forEmail[0] as string, forEmail[1] as string, forEmail[2] as string));
+  if (forEmail) {
+    const [smtp = "", from = "", list = ""] = forEmail;
+    const people = addressparser(list, { flatten: true }).map((one) => one.address || one.name);
+    // Each on its own, so an address that is refused is tried again and holds up no other.
+    for (const to of new Set(people)) {
+      if (!/^[^\s@]+@[^\s@]+$/.test(to))
+        throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${to}".`);
+      channels.push(email(smtp, from, to));
+    }
+    // Without a comma, the parser leaves out what follows a <...>, or takes an address for a name.
+    // A name in quotes and a comment in brackets can hold anything.
+    const bare = list.toLowerCase().replace(/"[^"]*"(?=\s*<)|\([^)]*\)/g, "x");
+    const isOther = ({ address, name }: { address: string; name: string }) =>
+      ![undefined, address].includes(/[^\s@]+@[^\s@]+\.[^\s@]+/.exec(name)?.[0]);
+    if (/>\s*[^\s,;]/.test(bare) || addressparser(bare, { flatten: true }).some(isOther))
+      throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
+  }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));
   return channels;

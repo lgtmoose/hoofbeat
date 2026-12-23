@@ -49,6 +49,8 @@ test("only a signed-in person sees the pages", async (t) => {
   const { ask, ping, login, cookie, time } = await start(t);
   await ping("secret-job", "fail");
   assert.equal(login.headers.get("location"), "/errors");
+  const elsewhere = await ask("/login", { token: "admin", next: "/.//evil.example/x?a=1" });
+  assert.equal(elsewhere.headers.get("location"), "/evil.example/x?a=1");
   assert.match(String(login.headers.get("set-cookie")), /HttpOnly; SameSite=Lax; .*; Secure$/);
   for (const path of [
     "/",
@@ -251,4 +253,14 @@ test("the status page is public and shows only what was chosen", async (t) => {
   assert.match(text, /Payouts/);
   assert.match(text, /94% without problems in the last 3 days/);
   assert.doesNotMatch(text, /internal-name|hidden|secret|production/);
+});
+
+test("a count that looks like a card number doesn't break its job's page", async (t) => {
+  const { store, see, time } = await start(t);
+  const metrics = { count: 4242424242424242 };
+  await store.write(() =>
+    store.ping(1, { job: "a", env: "production", state: "ok", metrics }, time.now),
+  );
+  await store.flush();
+  assert.match(await see("/jobs/1"), /4242424242424242/);
 });

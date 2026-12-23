@@ -9,6 +9,7 @@ export async function problems(store: Store, alerts: Alerts) {
   const stuck = Date.now() - store.ticked > 30_000;
   const found: string[] = [];
   if (stuck) found.push("Jobs are not being checked.");
+  else if (Date.now() - store.saved > 30_000) found.push("Job checks can't be saved.");
   if (store.flushError) found.push("Events can't be moved to the event database.");
   if (alerts.overdue()) found.push("Alerts can't be delivered.");
   const disk = await statfs(store.folder);

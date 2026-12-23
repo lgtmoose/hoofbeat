@@ -37,6 +37,8 @@ let settings: Options = {};
 let ready = false;
 let warned = false;
 const sending = new Set<Promise<void>>();
+/** Errors that were reported, so one that nothing catches after that is not reported again. */
+const reported = new WeakSet<object>();
 
 function warn(problem: unknown) {
   if (!warned) console.warn(`Hoofbeat: ${String(problem)} (shown once)`);
@@ -92,7 +94,8 @@ export async function flush(): Promise<void> {
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
 export async function ping(job: string, options: PingOptions = {}): Promise<void> {
   if (!ready) init();
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, { env: settings.env, ...options });
+  const body = { env: settings.env, ...options, state: options.state ?? "ok" };
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -119,19 +122,29 @@ export async function beat<T>(
   }
 }
 
-function describe(error: unknown) {
-  if (!(error instanceof Error)) {
-    let message = "An unprintable value was thrown";
-    try {
-      message = String(error);
-    } catch {} // eslint-disable-line no-empty
-    return { type: "Error", message, stack: "" };
+/** An object without a prototype can't be turned into a string. */
+function print(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return "[unprintable]";
   }
-  let stack = error.stack ?? "";
-  let { cause } = error;
-  for (let depth = 0; cause instanceof Error && depth < 5; depth++, cause = cause.cause)
-    stack += `\nCaused by: ${cause.stack}`;
-  return { type: error.name, message: error.message, stack };
+}
+
+function describe(error: unknown) {
+  let [type, message, stack] = ["Error", "An unprintable value was thrown", ""];
+  try {
+    if (error instanceof Error) {
+      type = String(error.name);
+      stack = String(error.stack ?? "");
+      let { cause } = error;
+      for (let depth = 0; cause instanceof Error && depth < 5; depth++, cause = cause.cause)
+        stack += `\nCaused by: ${cause.stack}`;
+    }
+    message = String(error instanceof Error ? error.message : error);
+  } catch {} // eslint-disable-line no-empty
+  // An error may hold a whole query or response. The server keeps this much of a message.
+  return { type, message: message.slice(0, 10_000), stack: stack.slice(0, 100_000) };
 }
 
 /** Reports an error, as an OpenTelemetry log record. */
@@ -140,11 +153,12 @@ export async function capture(
   attributes: Record<string, string | number | boolean> = {},
 ): Promise<void> {
   if (!ready) init();
+  if (error instanceof Error) reported.add(error);
   const { type, message, stack } = describe(error);
   const pairs = (values: Record<string, unknown>) =>
     Object.entries(values)
       .filter(([, value]) => value !== undefined)
-      .map(([key, value]) => ({ key, value: { stringValue: String(value) } }));
+      .map(([key, value]) => ({ key, value: { stringValue: print(value) } }));
   const record = {
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,
@@ -170,7 +184,8 @@ export async function capture(
 function onUncaught(error: unknown): void {
   const onlyUs = node?.listenerCount("uncaughtException") === 1;
   if (onlyUs) console.error(error);
-  void capture(error, { "hoofbeat.uncaught": true })
+  const known = error instanceof Error && reported.has(error);
+  void (known ? Promise.resolve() : capture(error, { "hoofbeat.uncaught": true }))
     .then(flush)
     .then(() => {
       if (onlyUs) node?.exit(1);

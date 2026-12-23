@@ -74,13 +74,14 @@ test("a server that fails, hangs or is gone never breaks the job", async () => {
 test("odd values never throw", async () => {
   await capture(Object.create(null));
   await capture(undefined);
+  await capture(new Error("x"), { query: Object.create(null) });
   await ping("half an emoji \ud83d");
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
 });
 
 test("an error that nothing catches is sent before the process exits", async () => {
-  const code = `import { init } from ${JSON.stringify(import.meta.resolve("../src/index.ts"))};
-    init(); Promise.reject(new RangeError("lost"));`;
+  const code = `import { beat, init } from ${JSON.stringify(import.meta.resolve("../src/index.ts"))};
+    init(); await beat("job", () => Promise.reject(new RangeError("lost")));`;
   const { status, stderr } = await new Promise<{ status: unknown; stderr: string }>((resolve) =>
     execFile(
       process.execPath,
@@ -91,5 +92,24 @@ test("an error that nothing catches is sent before the process exits", async () 
   );
   assert.equal(status, 1);
   assert.match(stderr, /RangeError: lost/);
-  assert.match(JSON.stringify(requests), /RangeError/);
+  const reports = requests.filter(({ url }) => url === "/v1/logs");
+  assert.equal(reports.length, 1, "once, though beat() has reported it too");
+  assert.match(JSON.stringify(reports), /RangeError/);
+});
+
+test("an error with an odd message is passed on unchanged", async () => {
+  const odd = Object.assign(new Error("x"), { message: { code: 1 }, stack: 7 });
+  await assert.rejects(
+    beat("job", () => {
+      throw odd;
+    }),
+    (error) => error === odd,
+  );
+  assert.equal(requests.length, 3);
+});
+
+test("a ping always says its state", async () => {
+  await ping("job", { schedule: "every 1 day" });
+  assert.equal(requests[0]?.body.state, "ok");
+  assert.equal(requests[0]?.body.schedule, "every 1 day");
 });
