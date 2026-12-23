@@ -8,10 +8,10 @@ const MAX_DEPTH = 40;
 
 /** Names whose value is a secret, whatever it looks like. Compared in lower case, without - and _. */
 const SECRET_NAME =
-  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|authkey|sharedkey|licensekey|tokenvalue|totp|pincode|onetimecode|(?:cvv|cvc)2?$|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|(?:db|sql|pg|smtp|mail|user|root|admin)pass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api|session|id|bearer)tokens$/;
+  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|authkey|sharedkey|licensekey|tokenvalue|totp|pincode|onetimecode|pwdhash|tokenhash|authheader|(?:client|stripe|webhook|hmac|servicerole)key$|(?:auth|mfa|verification|recovery|backup)codes?$|(?:cvv|cvc)2?$|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|(?:db|sql|pg|smtp|mail|user|root|admin)pass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api|session|id|bearer)tokens$/;
 /** Short names that are also parts of words, so they count only as a word: card_cvc and userPin, but not spinner. */
 const SECRET_WORD =
-  /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp)(?: |$)|(?:^| )(?:pass|auth|session|jwt|bearer)$/;
+  /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp|pw)(?: |$)|(?:^| )(?:pass|auth|session|jwt|bearer)$/;
 const isSecret = (name: string) =>
   SECRET_NAME.test(plain(name)) ||
   SECRET_WORD.test(
@@ -191,10 +191,17 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
         typeof item === "string" &&
         (isSecret(item) || removed.has(plain(item))),
     )?.[1] as string | undefined;
-    const entries = all.map(([key, item]) => [
-      text(key),
-      clean(item, label && /^value$/i.test(key) ? label : key, depth + 1),
-    ]);
+    // Two names can look the same after this, such as addresses in one network.
+    const seen = new Map<string, number>();
+    const entries = all.map(([key, item]) => {
+      const cleaned = text(key);
+      const count = (seen.get(cleaned) ?? 0) + 1;
+      seen.set(cleaned, count);
+      return [
+        count > 1 ? `${cleaned} (${count})` : cleaned,
+        clean(item, label && /^value$/i.test(key) ? label : key, depth + 1),
+      ];
+    });
     return Object.fromEntries(entries) as T;
   }
   return { text, clean };

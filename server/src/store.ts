@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { describe } from "./grouping.ts";
+import { MAX_MESSAGE } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
@@ -37,6 +38,8 @@ export interface Filter {
 export interface Ping extends PingInput {
   job: string;
   env: string;
+  /** What the job printed: text, or JSON. */
+  output?: unknown;
   /** Seconds, when the client measured it. */
   duration?: number;
   config?: Partial<JobConfig>;
@@ -523,7 +526,16 @@ export class Store {
   /** Records a ping and updates its job, creating the job on its first ping. */
   ping(project: number, sent: Ping, now: number): Job {
     // The message also ends up in the job's reason, and from there in alerts.
-    const ping = { ...sent, ...(sent.message && { message: this.#redact.text(sent.message) }) };
+    // JSON is cleaned by the names of its fields first.
+    const { output } = sent;
+    const printed = typeof output === "string" ? output.slice(0, MAX_MESSAGE) : output;
+    const cleaned = this.#redact.clean(printed);
+    const parts = [
+      sent.message && this.#redact.text(sent.message),
+      typeof cleaned === "string" ? cleaned : JSON.stringify(cleaned),
+    ];
+    const message = parts.filter(Boolean).join("\n").slice(0, MAX_MESSAGE);
+    const ping = { ...sent, ...(message && { message }) };
     const found = this.#jobs("WHERE project = ? AND name = ? AND env = ?", [
       project,
       ping.job,

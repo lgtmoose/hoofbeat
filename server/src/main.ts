@@ -15,6 +15,8 @@ const atLeast = (least: number, name: string, usual: number) => {
 };
 const port = atLeast(0, "PORT", 4417);
 const url = new URL(setting("HOOFBEAT_URL") ?? `http://localhost:${port}`);
+if (!/^https?:$/.test(url.protocol))
+  throw new Error("HOOFBEAT_URL must start with https:// or http://.");
 const names = (name: string) => setting(name)?.split(",") ?? [];
 const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default"), {
   remove: names("HOOFBEAT_REMOVE_FIELDS"),

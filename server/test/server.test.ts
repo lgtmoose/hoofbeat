@@ -481,62 +481,71 @@ test("a failure counts in the form of a self-hosted Healthchecks, and Cronitor's
   assert.equal(reasons[1], "The run reported a failure: Disk full.");
 });
 
-test("a job's own JSON output is its message, and never hides a failure", async (t) => {
-  const { store, key, origin } = await start(t);
-  const post = (path: string, body: string) =>
-    fetch(origin + path, { method: "POST", body, headers: { "content-type": "application/json" } });
-  const statuses = [
-    await post(`/${key}/a`, '{"status":"error","env":"eu"}'),
-    await post(`/p/${key}/b`, '{"status":"done","files":3}'),
-    await post(`/p/${key}/c?state=fail`, '{"cut off'),
-    await post(`/p/${key}/d`, '{"cut off'),
-    await post(`/p/${key}/e`, '{"status":"failed"}'),
-    await post(`/p/${key}/f?status=fail`, '{"state":"ok"}'),
-  ].map(({ status }) => status);
-  assert.deepEqual(statuses, [202, 202, 202, 400, 202, 202]);
-  assert.deepEqual(
-    store.jobs().map(({ name, env, state }) => [name, env, state.status]),
-    [
-      ["a", "production", "ok"],
-      ["b", "production", "ok"],
-      ["c", "production", "failing"],
-      ["e", "production", "failing"],
-      ["f", "production", "failing"],
-    ],
-  );
-});
-
-test("what a job posts is read as fields, or kept as its message", async (t) => {
+test("a state comes from the address or a field called state, and never from a guess", async (t) => {
   const { store, key, origin } = await start(t);
   const json = "application/json";
   const form = "application/x-www-form-urlencoded";
-  const cases: [string, string, string, string][] = [
-    [form, '{"state":"fail","message":"boom"}', "failing", "The run reported a failure: boom."],
-    [form, "state=fail&message=boom", "failing", "The run reported a failure: boom."],
-    [form, "a=1&b=2", "ok", ""],
-    [json, '{"status":200,"rows":5}', "ok", ""],
-    [json, '{"status":"fail","error":"disk full"}', "failing", '"error":"disk full"'],
+  const failed = "The run reported a failure";
+  const cases: [string, string, string, number, string?, string?][] = [
+    // path, type, body, answer, status, reason
+    ["p", form, '{"state":"fail","message":"boom"}', 202, "failing", `${failed}: boom.`],
+    ["p", form, "state=FAILED&message=boom", 202, "failing", `${failed}: boom.`],
+    ["p", form, "state=broken", 400],
+    ["p", form, "a=1&b=2", 202, "ok"],
+    ["p", json, '{"state":"CA"}', 400],
+    ["p", json, '{"state":null}', 400],
+    ["p", json, '{"state":2}', 202, "failing", `${failed}: Exit code 2.`],
+    ["p", json, '{"status":200,"env":"eu","limit":5}', 202, "ok"],
+    ["p", json, '{"cut off', 400],
+    ["p", "text/plain", '{"cut off', 202, "ok"],
+    ["p", json, '{"state":"fail","message":"a","error":"disk full"}', 202, "failing", "disk full"],
+    ["p", json, '{"state":"fail","message":{"code":5}}', 202, "failing", '{"code":5}'],
+    ["fail", json, '{"cut off', 202, "failing", '{"cut off'],
+    ["fail", json, '{"state":"ok","env":"test","limit":5}', 202, "failing", '"state":"ok"'],
+    ["fail", json, '["disk full"]', 202, "failing", '["disk full"]'],
+    ["fail", json, '"disk full"', 202, "failing", `${failed}: disk full.`],
+    [
+      "fail",
+      json,
+      '{"sshKey":"abc","room":"1204"}',
+      202,
+      "failing",
+      '{"sshKey":"[sshKey removed]"',
+    ],
+    ["hc", json, '{"state":"fail"}', 202, "ok"],
+    ["sentry", json, '{"status":"error"}', 202, "failing", failed],
   ];
-  for (const [index, [type, body]] of cases.entries()) {
-    const headers = { "content-type": type };
-    const sent = await fetch(`${origin}/p/${key}/j${index}`, { method: "POST", body, headers });
-    assert.equal(sent.status, 202);
+  for (const [index, [path, type, body, answer, status, reason = ""]] of cases.entries()) {
+    const job = `j${index}`;
+    const paths: Record<string, string> = {
+      p: `/p/${key}/${job}`,
+      fail: `/p/${key}/${job}?state=fail`,
+      hc: `/${key}/${job}`,
+      sentry: `/api/1/cron/${job}/${key}/`,
+    };
+    const sent = await fetch(origin + paths[path], {
+      method: "POST",
+      body,
+      headers: { "content-type": type },
+    });
+    assert.equal(sent.status, answer, body);
+    const found = store.jobs().find(({ name }) => name === job);
+    assert.equal(found?.state.status, status, body);
+    if (!found) continue;
+    assert.ok(found.state.reason.includes(reason), found.state.reason);
+    assert.equal(found.env, "production");
+    assert.equal(found.config.limit, 86_400);
   }
-  const jobs = store.jobs().toSorted((a, b) => a.name.localeCompare(b.name));
-  for (const [index, [, body, status, reason]] of cases.entries()) {
-    assert.equal(jobs[index]?.state.status, status, body);
-    assert.ok(
-      String(jobs[index]?.state.reason).includes(reason),
-      String(jobs[index]?.state.reason),
-    );
+
+  const body = new FormData();
+  body.set("state", "fail");
+  body.set("message", new Blob(["disk full"]), "log.txt");
+  assert.equal((await fetch(`${origin}/p/${key}/multi`, { method: "POST", body })).status, 202);
+  const multi = store.jobs().find(({ name }) => name === "multi");
+  assert.equal(multi?.state.reason, `${failed}: disk full.`);
+  assert.equal((await fetch(`${origin}/p/${key}/x?state=constructor`)).status, 400);
+  for (const schedule of ["every 5 seconds", "* * * * * *"]) {
+    const answer = await fetch(`${origin}/p/${key}/x?schedule=${encodeURIComponent(schedule)}`);
+    assert.match(await answer.text(), /Ignored the job's settings/);
   }
-  const list = await fetch(`${origin}/p/${key}/list?state=fail`, {
-    method: "POST",
-    body: '["disk full"]',
-    headers: { "content-type": json },
-  });
-  assert.equal(list.status, 202);
-  assert.match(String(store.jobs().find(({ name }) => name === "list")?.state.reason), /disk full/);
-  const odd = await fetch(`${origin}/p/${key}/x?state=constructor`);
-  assert.equal(odd.status, 400);
 });

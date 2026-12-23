@@ -582,15 +582,16 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", "HOOFBEAT_EMAIL_TO");
   if (forEmail) {
     const [smtp = "", from = "", list = ""] = forEmail;
-    const people = new Set(
-      addressparser(list, { flatten: true }).map(({ address, name }) => address || name),
-    );
+    const people = addressparser(list, { flatten: true }).map((one) => one.address || one.name);
     // Each on its own, so an address that is refused is tried again and holds up no other.
-    for (const to of people) {
+    for (const to of new Set(people)) {
       if (!/^[^\s@]+@[^\s@]+$/.test(to))
         throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${to}".`);
       channels.push(email(smtp, from, to));
     }
+    // The parser leaves out what follows an address, up to the next comma.
+    if (list.split("@").length - 1 !== people.length)
+      throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));

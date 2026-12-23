@@ -113,7 +113,7 @@ export function serve(
     return withBody(request, async (body) => storePing(owner, request, url, match, body));
   }
 
-  function storePing(
+  async function storePing(
     owner: number,
     request: IncomingMessage,
     url: URL,
@@ -121,11 +121,14 @@ export function serve(
     body: Buffer,
   ) {
     const query = url.searchParams;
-    // Healthchecks keeps every body as it is. Only its addresses can end in a state.
-    const known = query.has("state") || query.has("status");
+    // Healthchecks has the state in the path, which is the only one that can end in it.
+    const known = "state" in match || query.has("state") || query.has("status");
+    // Sentry's address takes only what Sentry's API takes, so its body is always fields.
+    let field = known ? undefined : "state";
+    if (url.pathname.startsWith("/api/")) field = "status";
     const type = request.headers["content-type"] ?? "";
     const input = {
-      ...("state" in match ? { message: body.toString() } : ingest.parseBody(body, type, known)),
+      ...(await ingest.parseBody(body, type, field)),
       ...Object.fromEntries(query),
       ...(match["state"] && { state: match["state"] === "start" ? "run" : match["state"] }),
     };

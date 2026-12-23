@@ -45,6 +45,10 @@ If Hoofbeat is down, your job still runs.
 
 Tested with unmodified clients: Sentry's Node and Python SDKs, and OpenTelemetry's Node SDK. Others should work but haven't been tried. Hoofbeat is not affiliated with these projects.
 
+A run's state comes from the address. If it isn't there, it comes from a field called `state` in a JSON or form body (`status` on Sentry's address). A state that Hoofbeat doesn't know is refused. Any other body is what the job printed, and is kept with the run. With no state at all, a ping means `ok`.
+
+Schedules are cron expressions with five fields, or `every 5 minutes`. The shortest is one minute.
+
 ## How a job is judged
 
 | Status    | Meaning                                                                         |

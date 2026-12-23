@@ -11,7 +11,7 @@ import type { Event, Ping } from "./store.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
-const MAX_MESSAGE = 10_000;
+export const MAX_MESSAGE = 10_000;
 const DAY = 86_400_000;
 /** The most JSON in one request, and the most values in it. Parsed, `[{},{}]` takes 60 times the memory. */
 const MAX_JSON = 5 * 1024 * 1024;
@@ -112,10 +112,7 @@ const STATES = new Map<string, PingState>(
   }),
 );
 
-const isName = (status: unknown) => STATES.has(String(status));
-const isState = (state: unknown) => isName(state) || /^\d{1,3}$/.test(String(state));
-
-/** The fields of a ping. Anything else in its body is the job's own output. */
+/** The other fields of a ping, by the names that each tool uses. */
 const PING_FIELDS = new Set(
   (
     "state status env environment run series rid check_in_id message msg count duration " +
@@ -123,42 +120,53 @@ const PING_FIELDS = new Set(
   ).split(" "),
 );
 
-/** Keeps the whole body as the message when it says more than a ping can. */
-function withOutput(sent: Fields, output: Fields): Fields {
-  const all = Object.keys(sent).every((name) => PING_FIELDS.has(name));
-  const isList = String(output["message"]).trimStart().startsWith("[");
-  return sent["message"] || sent["msg"] || (all && !isList) ? sent : { ...sent, ...output };
+async function readForm(body: Buffer, type: string): Promise<Fields> {
+  if (body.length > MAX_JSON) throw new BadInput("There is too much in one request.", 413);
+  try {
+    const form = await new Response(new Uint8Array(body), {
+      headers: { "content-type": type },
+    }).formData();
+    const read = async ([name, value]: [string, string | Blob]) =>
+      [name, typeof value === "string" ? value : await value.text()] as const;
+    return Object.fromEntries(await Promise.all([...form].map(read)));
+  } catch {
+    throw new BadInput("The body is not a valid form.");
+  }
 }
 
-/** What a ping's body says. `stateKnown` when its address has the state, which then wins. */
-export function parseBody(body: Buffer, type: string, stateKnown: boolean): Fields {
-  const output = { message: body.toString() };
-  if (!body.length) return output;
-  if (!type.includes("json")) {
-    // curl -d calls everything a form, so it is one only when it says how the run went.
-    if (stateKnown) return output;
-    let sent: Fields = {};
-    try {
-      sent = body[0] === 123 ? parseJson(body) : {};
-    } catch {
-      return output;
-    }
-    if (type.includes("form-urlencoded") && body[0] !== 123)
-      sent = Object.fromEntries(new URLSearchParams(output.message));
-    return isState(sent["state"]) || isName(sent["status"]) ? withOutput(sent, output) : output;
-  }
+/**
+ * What a ping's body says. It holds the fields of a ping only when it is an object or a form with
+ * the field `stateField`, or Sentry's settings. Everything else is what the job printed. Without a `stateField`, the
+ * address has the state, and the body is always what the job printed.
+ */
+export async function parseBody(body: Buffer, type: string, stateField?: string): Promise<Fields> {
+  if (!body.length) return {};
+  const isJson = type.includes("json");
+  let output: unknown = body.toString();
+  let sent: unknown;
   try {
-    const sent = parseJson(body);
-    if (stateKnown) delete sent["state"];
-    // "status": 200 is an answer of some API, not an exit code.
-    if (stateKnown || (sent["state"] === undefined && !isName(sent["status"])))
-      delete sent["status"];
-    return withOutput(sent, output);
+    // curl -d calls everything a form, so JSON is also known by its first character.
+    if (isJson || body[0] === 123 || body[0] === 91) {
+      checkSize(body);
+      output = sent = JSON.parse(body.toString());
+    } else if (type.includes("multipart/form-data")) output = sent = await readForm(body, type);
+    else if (type.includes("form-urlencoded") && stateField) {
+      const commas = body.filter((byte) => byte === 38).length;
+      if (commas > MAX_VALUES) throw new BadInput("There is too much in one request.", 413);
+      sent = Object.fromEntries(new URLSearchParams(body.toString()));
+    }
   } catch (error) {
-    // Without a state, this could be a failure that would count as a success.
-    if (!stateKnown) throw error;
-    return output;
+    // Without a state in the address, this could be a failure that would count as a success.
+    const refused = error instanceof BadInput ? error : new BadInput("The body is not valid JSON.");
+    if (stateField && (isJson || error instanceof BadInput)) throw refused;
   }
+  const ping = fields(sent);
+  const isPing = [stateField, "monitor_config"].some((name) => name && Object.hasOwn(ping, name));
+  if (!stateField || !isPing) return { output };
+  const isText = [ping["message"], ping["msg"]].every((m) => m === undefined || text(m, 1));
+  const all = isText && Object.keys(ping).every((name) => PING_FIELDS.has(name));
+  // It says more than a ping can, so all of it is kept.
+  return all ? ping : { ...ping, message: undefined, msg: undefined, output: ping };
 }
 
 export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
@@ -178,8 +186,10 @@ export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warni
     new Intl.DateTimeFormat("en", { timeZone: timezone });
     const due = nextDue({ ...DEFAULTS, ...picked }, Date.now());
     if (schedule && due === null) throw new Error("this schedule never happens");
+    const interval = intervalSeconds(schedule ?? "") ?? 60;
+    if (interval < 60) throw new Error("the shortest schedule is every 1 minute");
     const longest = Math.max(
-      intervalSeconds(schedule ?? "") ?? 0,
+      interval,
       ...Object.values(picked).filter((value) => typeof value === "number"),
     );
     if (longest > MAX_SECONDS) throw new Error("a time is longer than 10 years");
@@ -198,10 +208,11 @@ export interface ParsedPing {
 export function parsePing(job: string, input: Fields, metricList: string[] = []): ParsedPing {
   const name = text(job);
   if (!name) throw new BadInput("The job has no name.");
-  const given = text(input["state"] ?? input["status"]) ?? "ok";
+  const field = ["state", "status"].find((name) => Object.hasOwn(input, name));
+  const given = field ? (text(input[field]) ?? "") : "ok";
   const exit = /^\d{1,3}$/.test(given) ? Number(given) : undefined;
   const byExit = exit === 0 ? "ok" : "fail";
-  const state = exit === undefined ? STATES.get(given) : byExit;
+  const state = exit === undefined ? STATES.get(given.toLowerCase()) : byExit;
   if (!state) throw new BadInput(`Unknown state "${given}". Use run, ok, fail or log.`);
 
   const ping: Ping = {
@@ -213,8 +224,9 @@ export function parsePing(job: string, input: Fields, metricList: string[] = [])
   // Sentry's "the latest check-in" is an ID of zeros.
   if (run && !/^[0-]+$/.test(run)) ping.run = run;
   const message = text(input["message"], MAX_MESSAGE) ?? text(input["msg"], MAX_MESSAGE);
+  if (input["output"] !== undefined) ping.output = input["output"];
   if (message) ping.message = message;
-  else if (exit) ping.message = `Exit code ${exit}`;
+  else if (exit && ping.output === undefined) ping.message = `Exit code ${exit}`;
 
   const metrics = new Map<string, number>();
   for (const [key, value] of [

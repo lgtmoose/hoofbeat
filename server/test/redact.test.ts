@@ -322,7 +322,24 @@ test("a secret is removed in every common way of printing it", () => {
     "session_tokens",
     "mysqlpass",
     "cardcvc",
+    "db_pw",
+    "pwd_hash",
+    "token_hash",
+    "auth_code",
+    "stripe_key",
+    "webhook_key",
+    "service_role_key",
+    "recovery_codes",
+    "auth_header",
   ];
   for (const name of names)
     assert.doesNotMatch(JSON.stringify(clean({ [name]: secret })), /Hunter2Secret/, name);
+});
+
+test("names that look the same afterwards keep their values", () => {
+  const { clean } = redactor("salt");
+  assert.deepEqual(clean({ "10.0.0.1": "ok", "10.0.0.2": "timeout" }), {
+    "10.0.0.0": "ok",
+    "10.0.0.0 (2)": "timeout",
+  });
 });

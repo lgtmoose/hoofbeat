@@ -56,8 +56,8 @@ const csharp = (line: number) =>
   `   at Shop.Cart.Total(Int32 id) in /src/Cart.cs:line ${line}\n   at Shop.Main() in /src/Main.cs:line 1`;
 
 const node = "Error: x\n    at GetAddrInfoReqWrap.onlookupall [as oncomplete] (node:dns:122:26)";
-const logged = (formatted: string) => {
-  const event = { level: "error", logentry: { message: "payment failed %s for %s", formatted } };
+const logged = (formatted: string, template = "payment failed %s for %s") => {
+  const event = { level: "error", logentry: { message: template, formatted } };
   const [found] = parseEnvelope(
     Buffer.from(`{}\n{"type":"event"}\n${JSON.stringify(event)}`),
     Date.now(),
@@ -140,6 +140,9 @@ test("different problems are different groups", () => {
     traced("Error", "disk full", ""),
     traced("Error", "disk missing", ""),
     traced("Error", "getaddrinfo ENOTFOUND db.internal", node),
+    logged("db down", "%s"),
+    logged("payment lost", "%s"),
+    logged("Error: db down", "Error: %s"),
     traced("Error", "getaddrinfo ENOTFOUND api.example.com", node),
     traced("TypeError", "x", next("(shop)/cart", "CartPage")),
     traced("TypeError", "x", next("(admin)/users", "AdminPage")),

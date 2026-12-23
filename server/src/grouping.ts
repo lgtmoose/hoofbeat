@@ -141,12 +141,14 @@ export function describe(event: Event): Problem {
   const message = event.message ?? "";
   const data = event.data as Fields | undefined;
   // "payment failed %s", as Sentry's SDKs send what was logged.
-  const template: unknown = data?.["logentry"]?.["message"];
+  const template = String(data?.["logentry"]?.["message"] ?? "");
+  // "Error: %s" says too little: the error itself is in the message.
+  const words = template.replace(/%[^a-z\s]*[a-z]|\{[^}]*\}/gi, "").match(/[a-z]{2,}/gi);
   const usual = [event.type, ...names.slice(0, FRAMES)];
   // A function without a name says too little: a file can hold many of them. So does a library:
   // every refused connection fails at the same place in Node.
   if (!own.length || names[0]?.startsWith(" in "))
-    usual.push(shape(typeof template === "string" ? template : message));
+    usual.push(shape(words && words.length > 1 ? template : message));
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = data?.["fingerprint"];
   const parts: unknown[] =
