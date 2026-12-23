@@ -21,6 +21,8 @@ try {
 }
 ```
 
+Each [release](https://github.com/lgtmoose/hoofbeat/releases) also has the package as a file, for when you can't use npm: `npm install https://github.com/lgtmoose/hoofbeat/releases/download/v0.1.0/hoofbeat-0.1.0.tgz`.
+
 CommonJS works too, from Node 20.19 and 22.12: `const { beat } = require("hoofbeat");`
 
 - **Your job always runs.** If Hoofbeat is down or not set up, `beat()` runs the job and only prints one warning. A request gets two tries of 2 seconds each.
