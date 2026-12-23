@@ -2,6 +2,7 @@
 // Messages wait in SQLite until a channel takes them, so they survive a restart or an outage.
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
+import addressparser from "nodemailer/lib/addressparser/index.js";
 import { duration, isBroken, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
@@ -541,11 +542,12 @@ export function webhook(url: string, secret: string): Channel {
   };
 }
 
-export function email(smtp: string, from: string, to: string, name = "email"): Channel {
+export function email(smtp: string, from: string, to: string): Channel {
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   const transport = nodemailer.createTransport({ url: smtp, ...limits }, { from, to });
   return {
-    name,
+    // By address, so a message that waits still finds its channel when the list changes.
+    name: `email ${to}`,
     async send(message, thread) {
       // Mail clients thread by the first message's ID, and some also by its subject.
       const first = thread
@@ -580,10 +582,15 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", "HOOFBEAT_EMAIL_TO");
   if (forEmail) {
     const [smtp = "", from = "", list = ""] = forEmail;
-    const people = [...new Set(list.split(",").map((to) => to.trim()))].filter(Boolean);
+    const people = new Set(
+      addressparser(list, { flatten: true }).map(({ address, name }) => address || name),
+    );
     // Each on its own, so an address that is refused is tried again and holds up no other.
-    for (const to of people)
-      channels.push(email(smtp, from, to, people.length > 1 ? `email ${to}` : "email"));
+    for (const to of people) {
+      if (!/^[^\s@]+@[^\s@]+$/.test(to))
+        throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${to}".`);
+      channels.push(email(smtp, from, to));
+    }
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));

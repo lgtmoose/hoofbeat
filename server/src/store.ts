@@ -684,11 +684,13 @@ export class Store {
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);
       // The last change before that day says how the job was when the history starts.
-      this.run(
-        `DELETE FROM changes WHERE grouped = 1 AND alert IS NULL AND id < (
-           SELECT max(id) FROM changes AS later WHERE later.job = changes.job AND later.time < ?)`,
-        history,
-      );
+      const cuts = "SELECT job, max(id) AS cut FROM changes WHERE time < ? GROUP BY job";
+      for (const { job, cut } of this.rows(cuts, history))
+        this.run(
+          "DELETE FROM changes WHERE job = ? AND id < ? AND grouped = 1 AND alert IS NULL",
+          job as number,
+          cut as number,
+        );
     });
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();

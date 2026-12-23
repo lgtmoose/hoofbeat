@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Message } from "../src/alerts.ts";
 import { describe } from "../src/grouping.ts";
+import { parseEnvelope } from "../src/ingest.ts";
 import { Store, type Event } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -54,6 +55,17 @@ const csharp = (line: number) =>
   `   at System.Collections.Generic.List\`1.get_Item(Int32 index)\n` +
   `   at Shop.Cart.Total(Int32 id) in /src/Cart.cs:line ${line}\n   at Shop.Main() in /src/Main.cs:line 1`;
 
+const node = "Error: x\n    at GetAddrInfoReqWrap.onlookupall [as oncomplete] (node:dns:122:26)";
+const logged = (formatted: string) => {
+  const event = { level: "error", logentry: { message: "payment failed %s for %s", formatted } };
+  const [found] = parseEnvelope(
+    Buffer.from(`{}\n{"type":"event"}\n${JSON.stringify(event)}`),
+    Date.now(),
+  ).events;
+  assert.equal(found?.kind, "error");
+  return found;
+};
+
 test("one problem is one group, in every language", () => {
   const same: Record<string, [Event, Event]> = {
     "JavaScript, another build and library path": [
@@ -94,6 +106,11 @@ test("one problem is one group, in every language", () => {
         },
       },
     ],
+    "an ID or a path in a library's error": [
+      traced("E", "order ord_kXqPzLmN: https://x.com/u/kim failed", node),
+      traced("E", "order ord_abcXYZhh: https://x.com/u/sam failed", node),
+    ],
+    "a logged message": [logged("payment failed 7 for kim"), logged("payment failed 8 for sam")],
     "another place in Promise.all": [
       traced("E", "a", `E: a\n    at async Promise.all (index 0)\n${js(1)}`),
       traced("E", "a", `E: a\n    at async Promise.all (index 7)\n${js(1)}`),
@@ -108,7 +125,6 @@ test("one problem is one group, in every language", () => {
 });
 
 test("different problems are different groups", () => {
-  const node = "Error: x\n    at GetAddrInfoReqWrap.onlookupall [as oncomplete] (node:dns:122:26)";
   const next = (folder: string, name: string) =>
     `TypeError: x\n    at ${name} (/app/.next/server/app/${folder}/page.js:1:20)\n    at render (/app/node_modules/next/a.js:1:2)`;
   const events = [

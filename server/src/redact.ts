@@ -8,7 +8,7 @@ const MAX_DEPTH = 40;
 
 /** Names whose value is a secret, whatever it looks like. Compared in lower case, without - and _. */
 const SECRET_NAME =
-  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|dbpass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api)tokens$/;
+  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|authkey|sharedkey|licensekey|tokenvalue|totp|pincode|onetimecode|(?:cvv|cvc)2?$|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|(?:db|sql|pg|smtp|mail|user|root|admin)pass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api|session|id|bearer)tokens$/;
 /** Short names that are also parts of words, so they count only as a word: card_cvc and userPin, but not spinner. */
 const SECRET_WORD =
   /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp)(?: |$)|(?:^| )(?:pass|auth|session|jwt|bearer)$/;

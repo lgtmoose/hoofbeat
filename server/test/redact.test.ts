@@ -312,6 +312,16 @@ test("a secret is removed in every common way of printing it", () => {
     "basic_auth",
     "session_key",
     "ssh_key",
+    "auth_key",
+    "totp",
+    "pincode",
+    "one_time_code",
+    "sharedKey",
+    "licenseKey",
+    "token_value",
+    "session_tokens",
+    "mysqlpass",
+    "cardcvc",
   ];
   for (const name of names)
     assert.doesNotMatch(JSON.stringify(clean({ [name]: secret })), /Hunter2Secret/, name);

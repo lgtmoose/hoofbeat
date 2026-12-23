@@ -10,7 +10,7 @@ const { BadInput } = ingest;
 const MAX_FORM = 100 * 1024;
 /** Bigger bodies are handled one at a time, because parsing can take 60 times the memory. */
 const SMALL = 16 * 1024;
-/** The most that waits in memory, in bytes as sent. */
+/** The most that waits in memory, in bytes as sent. Small bodies may go over it. */
 const MAX_WAITING = 100 * 1024 * 1024;
 const MAX_ANSWER = 20_000_000;
 
@@ -63,7 +63,9 @@ export function serve(
         size += chunk.length;
         waiting += chunk.length;
         if (size > limit) throw new BadInput("The body is too large.", 413);
-        if (waiting > MAX_WAITING) throw new BadInput("Hoofbeat is busy. Try again.", 503);
+        // A small one always gets through: it may be a failure, or somebody who signs in.
+        if (size > MAX_FORM && waiting > MAX_WAITING)
+          throw new BadInput("Hoofbeat is busy. Try again.", 503);
         chunks.push(chunk);
       }
       return await work(Buffer.concat(chunks));
@@ -106,22 +108,6 @@ export function serve(
     };
   }
 
-  /** What a ping's body says. A job may also post its own output, as JSON that isn't meant for us. */
-  function fieldsOf(body: Buffer, isJson: boolean, stateKnown: boolean): Record<string, unknown> {
-    if (!isJson || !body.length) return { message: body.toString() };
-    try {
-      const sent = ingest.parseJson(body);
-      if (stateKnown) delete sent["state"];
-      if (stateKnown || (sent["state"] === undefined && !ingest.isState(sent["status"])))
-        delete sent["status"];
-      return sent;
-    } catch (error) {
-      // Without a state, this could be a failure that would count as a success.
-      if (!stateKnown) throw error;
-      return { message: body.toString() };
-    }
-  }
-
   function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
     return withBody(request, async (body) => storePing(owner, request, url, match, body));
@@ -136,9 +122,10 @@ export function serve(
   ) {
     const query = url.searchParams;
     // Healthchecks keeps every body as it is. Only its addresses can end in a state.
-    const isJson = !("state" in match) && !!request.headers["content-type"]?.includes("json");
+    const known = query.has("state") || query.has("status");
+    const type = request.headers["content-type"] ?? "";
     const input = {
-      ...fieldsOf(body, isJson, query.has("state") || query.has("status")),
+      ...("state" in match ? { message: body.toString() } : ingest.parseBody(body, type, known)),
       ...Object.fromEntries(query),
       ...(match["state"] && { state: match["state"] === "start" ? "run" : match["state"] }),
     };
@@ -237,7 +224,8 @@ export function serve(
     throw new BadInput("Not found.", 404);
   }
 
-  return createServer((request, response) => {
+  // A body that never ends must not hold its memory for long.
+  return createServer({ requestTimeout: 60_000 }, (request, response) => {
     const send = (body: unknown) => {
       if (isPage(body)) return response.writeHead(body.status, body.headers).end(body.body);
       response.setHeader("content-type", "application/json");

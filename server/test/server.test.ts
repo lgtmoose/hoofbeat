@@ -225,6 +225,7 @@ test("bad input is refused and changes nothing", async (t) => {
       ),
     ],
     [413, await post("/v1/logs", otlp(10_001, "a"), auth)],
+    [415, await post("/v1/logs", "{}", { ...auth, "content-encoding": "constructor" })],
     [413, await post("/v1/logs", otlp(9000, ",".repeat(100)), auth)],
     [413, await post("/v1/logs", otlp(3000, "a".repeat(10_000)), auth)],
     [
@@ -503,4 +504,39 @@ test("a job's own JSON output is its message, and never hides a failure", async 
       ["f", "production", "failing"],
     ],
   );
+});
+
+test("what a job posts is read as fields, or kept as its message", async (t) => {
+  const { store, key, origin } = await start(t);
+  const json = "application/json";
+  const form = "application/x-www-form-urlencoded";
+  const cases: [string, string, string, string][] = [
+    [form, '{"state":"fail","message":"boom"}', "failing", "The run reported a failure: boom."],
+    [form, "state=fail&message=boom", "failing", "The run reported a failure: boom."],
+    [form, "a=1&b=2", "ok", ""],
+    [json, '{"status":200,"rows":5}', "ok", ""],
+    [json, '{"status":"fail","error":"disk full"}', "failing", '"error":"disk full"'],
+  ];
+  for (const [index, [type, body]] of cases.entries()) {
+    const headers = { "content-type": type };
+    const sent = await fetch(`${origin}/p/${key}/j${index}`, { method: "POST", body, headers });
+    assert.equal(sent.status, 202);
+  }
+  const jobs = store.jobs().toSorted((a, b) => a.name.localeCompare(b.name));
+  for (const [index, [, body, status, reason]] of cases.entries()) {
+    assert.equal(jobs[index]?.state.status, status, body);
+    assert.ok(
+      String(jobs[index]?.state.reason).includes(reason),
+      String(jobs[index]?.state.reason),
+    );
+  }
+  const list = await fetch(`${origin}/p/${key}/list?state=fail`, {
+    method: "POST",
+    body: '["disk full"]',
+    headers: { "content-type": json },
+  });
+  assert.equal(list.status, 202);
+  assert.match(String(store.jobs().find(({ name }) => name === "list")?.state.reason), /disk full/);
+  const odd = await fetch(`${origin}/p/${key}/x?state=constructor`);
+  assert.equal(odd.status, 400);
 });

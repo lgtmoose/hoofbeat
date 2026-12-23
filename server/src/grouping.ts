@@ -113,6 +113,9 @@ const functionName = (name: string) =>
 /** A message without the parts that differ each time. */
 const shape = (message: string) =>
   message
+    .replace(/(https?:\/\/[^\s/]+)\/\S*/g, "$1/*")
+    // ord_kXqPzLmN
+    .replace(/\b[a-z]{2,10}_(?=\w*[a-z])(?=\w*[A-Z])[A-Za-z0-9]{6,}\b/g, "*")
     .replace(
       /\[email \w+\]|\b[0-9a-f]{8}-[0-9a-f-]{27}\b|\b(?:0x)?(?=[a-f]*\d)[0-9a-f]{6,}\b/gi,
       "*",
@@ -136,12 +139,16 @@ export function describe(event: Event): Problem {
     // A function that calls itself counts once, however deep it went.
     .filter((name, index, all) => name !== all[index - 1]);
   const message = event.message ?? "";
+  const data = event.data as Fields | undefined;
+  // "payment failed %s", as Sentry's SDKs send what was logged.
+  const template: unknown = data?.["logentry"]?.["message"];
   const usual = [event.type, ...names.slice(0, FRAMES)];
   // A function without a name says too little: a file can hold many of them. So does a library:
   // every refused connection fails at the same place in Node.
-  if (!own.length || names[0]?.startsWith(" in ")) usual.push(shape(message));
+  if (!own.length || names[0]?.startsWith(" in "))
+    usual.push(shape(typeof template === "string" ? template : message));
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
-  const chosen = (event.data as Fields | undefined)?.["fingerprint"];
+  const chosen = data?.["fingerprint"];
   const parts: unknown[] =
     Array.isArray(chosen) && chosen.length
       ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(String(part)) ? usual : [part]))

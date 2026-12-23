@@ -372,6 +372,12 @@ test("half a setup stops the start and names what is missing", () => {
     ),
     ["email a@example.com", "email b@example.com"],
   );
+  const to = (list: string) => channelsFrom({ ...mail, HOOFBEAT_EMAIL_TO: list });
+  assert.deepEqual(
+    to('"Ops, Team" <ops@example.com>').map(({ name }) => name),
+    ["email ops@example.com"],
+  );
+  assert.throws(() => to("a@example.com, b"), /no address: "b"/);
   const env = { HOOFBEAT_WEBHOOK_URL: "https://example.com", HOOFBEAT_WEBHOOK_SECRET: "x" };
   assert.deepEqual(
     channelsFrom(env).map(({ name }) => name),

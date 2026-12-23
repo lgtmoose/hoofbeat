@@ -71,13 +71,13 @@ export function parseJson(body: Buffer): Fields {
   }
 }
 
-const DECODERS: Record<string, (body: InputType, options: { maxOutputLength: number }) => Buffer> =
-  {
-    gzip: gunzipSync,
-    deflate: inflateSync,
-    br: brotliDecompressSync,
-    zstd: zstdDecompressSync,
-  };
+type Decoder = (body: InputType, options: { maxOutputLength: number }) => Buffer;
+const DECODERS = new Map<string, Decoder>([
+  ["gzip", gunzipSync],
+  ["deflate", inflateSync],
+  ["br", brotliDecompressSync],
+  ["zstd", zstdDecompressSync],
+]);
 
 export function decompress(body: Buffer, encoding: string | undefined, limit: number): Buffer {
   const tooLarge = () => new BadInput("The body is too large.", 413);
@@ -85,7 +85,7 @@ export function decompress(body: Buffer, encoding: string | undefined, limit: nu
     if (body.length > limit) throw tooLarge();
     return body;
   }
-  const decode = DECODERS[encoding];
+  const decode = DECODERS.get(encoding);
   if (!decode) throw new BadInput(`Unsupported content encoding: ${encoding}`, 415);
   try {
     return decode(body, { maxOutputLength: limit });
@@ -95,23 +95,71 @@ export function decompress(body: Buffer, encoding: string | undefined, limit: nu
   }
 }
 
-const STATES: Record<string, PingState> = {
-  run: "run",
-  start: "run",
-  in_progress: "run",
-  ok: "ok",
-  complete: "ok",
-  success: "ok",
-  fail: "fail",
-  failed: "fail",
-  failure: "fail",
-  error: "fail",
-  timeout: "fail",
-  log: "log",
-};
+const STATES = new Map<string, PingState>(
+  Object.entries({
+    run: "run",
+    start: "run",
+    in_progress: "run",
+    ok: "ok",
+    complete: "ok",
+    success: "ok",
+    fail: "fail",
+    failed: "fail",
+    failure: "fail",
+    error: "fail",
+    timeout: "fail",
+    log: "log",
+  }),
+);
 
-export const isState = (value: unknown) =>
-  Object.hasOwn(STATES, String(value)) || /^\d{1,3}$/.test(String(value));
+const isName = (status: unknown) => STATES.has(String(status));
+const isState = (state: unknown) => isName(state) || /^\d{1,3}$/.test(String(state));
+
+/** The fields of a ping. Anything else in its body is the job's own output. */
+const PING_FIELDS = new Set(
+  (
+    "state status env environment run series rid check_in_id message msg count duration " +
+    "schedule timezone grace limit failures recoveries monitor_config monitor_slug"
+  ).split(" "),
+);
+
+/** Keeps the whole body as the message when it says more than a ping can. */
+function withOutput(sent: Fields, output: Fields): Fields {
+  const all = Object.keys(sent).every((name) => PING_FIELDS.has(name));
+  const isList = String(output["message"]).trimStart().startsWith("[");
+  return sent["message"] || sent["msg"] || (all && !isList) ? sent : { ...sent, ...output };
+}
+
+/** What a ping's body says. `stateKnown` when its address has the state, which then wins. */
+export function parseBody(body: Buffer, type: string, stateKnown: boolean): Fields {
+  const output = { message: body.toString() };
+  if (!body.length) return output;
+  if (!type.includes("json")) {
+    // curl -d calls everything a form, so it is one only when it says how the run went.
+    if (stateKnown) return output;
+    let sent: Fields = {};
+    try {
+      sent = body[0] === 123 ? parseJson(body) : {};
+    } catch {
+      return output;
+    }
+    if (type.includes("form-urlencoded") && body[0] !== 123)
+      sent = Object.fromEntries(new URLSearchParams(output.message));
+    return isState(sent["state"]) || isName(sent["status"]) ? withOutput(sent, output) : output;
+  }
+  try {
+    const sent = parseJson(body);
+    if (stateKnown) delete sent["state"];
+    // "status": 200 is an answer of some API, not an exit code.
+    if (stateKnown || (sent["state"] === undefined && !isName(sent["status"])))
+      delete sent["status"];
+    return withOutput(sent, output);
+  } catch (error) {
+    // Without a state, this could be a failure that would count as a success.
+    if (!stateKnown) throw error;
+    return output;
+  }
+}
 
 export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
   const picked: Partial<JobConfig> = {};
@@ -153,7 +201,7 @@ export function parsePing(job: string, input: Fields, metricList: string[] = [])
   const given = text(input["state"] ?? input["status"]) ?? "ok";
   const exit = /^\d{1,3}$/.test(given) ? Number(given) : undefined;
   const byExit = exit === 0 ? "ok" : "fail";
-  const state = exit === undefined ? STATES[given] : byExit;
+  const state = exit === undefined ? STATES.get(given) : byExit;
   if (!state) throw new BadInput(`Unknown state "${given}". Use run, ok, fail or log.`);
 
   const ping: Ping = {
@@ -266,13 +314,15 @@ function sentryEvent(input: Fields, now: number): Event {
   const time = typeof sent === "number" ? sent * 1000 : Date.parse(String(sent));
   const trace = fields(fields(input["contexts"])["trace"]);
   const logged = fields(input["logentry"]);
+  const level = text(input["level"]) ?? "error";
   return {
     time: plausible(time, now),
-    kind: last ? "error" : "log",
+    // Loggers and captureMessage() send errors without an exception.
+    kind: last || level === "error" || level === "fatal" ? "error" : "log",
     env: text(input["environment"]) ?? "production",
     service: text(input["server_name"]),
     release: text(input["release"]),
-    level: text(input["level"]) ?? "error",
+    level,
     type: text(last?.["type"]),
     message: text(
       last?.["value"] ?? logged["formatted"] ?? logged["message"] ?? input["message"],
