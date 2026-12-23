@@ -111,6 +111,14 @@ test("one problem is one group, in every language", () => {
       traced("E", "order ord_abcXYZhh: https://x.com/u/sam failed", node),
     ],
     "a logged message": [logged("payment failed 7 for kim"), logged("payment failed 8 for sam")],
+    "a logged message in Russian": [
+      logged("Ошибка платежа Kim", "Ошибка платежа %s"),
+      logged("Ошибка платежа Sam", "Ошибка платежа %s"),
+    ],
+    "a logged message in Japanese": [
+      logged("支払い失敗 Kim", "支払い失敗 %s"),
+      logged("支払い失敗 Sam", "支払い失敗 %s"),
+    ],
     "another place in Promise.all": [
       traced("E", "a", `E: a\n    at async Promise.all (index 0)\n${js(1)}`),
       traced("E", "a", `E: a\n    at async Promise.all (index 7)\n${js(1)}`),
