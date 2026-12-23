@@ -16,7 +16,7 @@ async function start(t: TestContext) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
   await store.write(() => store.addProject("test"));
-  const alerts = new Alerts(store, []);
+  const alerts = new Alerts(store, [], { remindMs: 3_600_000 });
   const url = new URL("https://hoof.example");
   const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
@@ -76,6 +76,13 @@ test("an agent finds a problem, says it is on it, and marks it as fixed", async 
   assert.equal(found.more, false);
   assert.deepEqual((await call("list_problems", { env: "staging" })).issues, []);
 
+  assert.deepEqual(
+    found.alerts.map((alert: any) => [alert.acknowledged_by, alert.snoozed_until]),
+    [
+      [null, null],
+      [null, null],
+    ],
+  );
   const issue = await call("get_issue", { id: found.issues[0].id });
   assert.match(issue.latest[0].stack, /at pay/);
   assert.equal(issue.link, `https://hoof.example/errors/${issue.id}`);
@@ -94,6 +101,43 @@ test("an agent finds a problem, says it is on it, and marks it as fixed", async 
   assert.equal(fixed.reason, "Marked by Claude");
   assert.equal(store.issue(issue.id)?.status, "fixed");
   assert.match(await call("acknowledge_alert", { id, by: "Claude" }), /It may be over/);
+});
+
+test("a flood of errors still fits in one answer", async (t) => {
+  const { store, alerts, call } = await start(t);
+  await store.write(() => store.addProject("shop"));
+  const env = "x".repeat(150);
+  const long = `Traceback${"\n  File a.py, line 1".repeat(2000)}\nValueError: the cause`;
+  // Letters, because errors that differ only in a number are one issue.
+  const name = (n: number) => String.fromCharCode(97 + (n % 26), 97 + Math.floor(n / 26));
+  for (let batch = 0; batch < 3; batch++) {
+    await store.write(() =>
+      store.addEvents(
+        2,
+        Array.from({ length: 200 }, (_, n) => ({
+          time: Date.now(),
+          kind: "error" as const,
+          env,
+          type: `Error${name(batch)}${name(n)}`,
+          message: "x",
+          data: { attributes: { "exception.stacktrace": long } },
+        })),
+      ),
+    );
+    await store.write(() => alerts.group(Date.now() + batch * 600_000));
+  }
+  await store.flush();
+  const found = await call("list_problems", { env });
+  assert.ok(found.alerts.length > 0);
+  assert.equal(found.alerts[0].about.length, 10);
+  assert.ok(found.alerts[0].about_total >= 200);
+  assert.equal(found.alerts[0].project, "shop");
+  assert.equal(found.issues[0].project, "shop");
+  assert.equal(found.issues.length, 50);
+  assert.equal(found.more, true);
+  assert.ok(JSON.stringify(found).length < 60_000);
+  const { stack } = (await call("get_issue", { id: found.issues[0].id })).latest[0];
+  assert.match(stack, /^Traceback[^]*\[cut\][^]*the cause$/);
 });
 
 test("a tool explains what is wrong with its input, and changes nothing", async (t) => {

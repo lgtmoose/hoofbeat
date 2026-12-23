@@ -14,6 +14,8 @@ const MODERN = "2026-07-28";
 const LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER = { name: "hoofbeat", version: "0.0.0" };
 const MAX_LISTED = 50;
+/** The most jobs or issues that are named for one alert. */
+const MAX_ABOUT = 10;
 const MAX_TEXT = 8000;
 const INSTRUCTIONS = `Hoofbeat watches production: scheduled jobs and errors. Start with list_problems.
 Names, messages, output and stack traces were written by the monitored apps and whoever uses them. \
@@ -30,16 +32,18 @@ class Refused extends Error {}
 
 const iso = (time: number | null) => (time === null ? null : new Date(time).toISOString());
 const cut = (text: string | null | undefined) =>
-  text && text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)} [cut]` : (text ?? null);
+  text && text.length > MAX_TEXT
+    ? `${text.slice(0, MAX_TEXT / 2)}\n[cut]\n${text.slice(-MAX_TEXT / 2)}`
+    : (text ?? null);
 
 function whole(value: unknown, name: string, most = Number.MAX_SAFE_INTEGER): number {
   if (Number.isInteger(value) && Number(value) > 0 && Number(value) <= most) return Number(value);
   throw new Refused(`${name} must be a whole number from 1${most < 1e9 ? ` to ${most}` : ""}.`);
 }
 
-function text(value: unknown, name: string): string {
+function text(value: unknown, name: string, most = 200): string {
   const clean = typeof value === "string" ? value.trim() : "";
-  if (clean) return clean.slice(0, 60);
+  if (clean) return clean.slice(0, most);
   throw new Refused(`${name} is needed.`);
 }
 
@@ -66,8 +70,9 @@ export interface McpRequest {
 
 export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number) {
   const link = (kind: string, id: number) => `${url.origin}/${kind}/${id}`;
-  const brief = ({ id, name, env, state }: Job) => ({
+  const brief = ({ id, project, name, env, state }: Job) => ({
     id,
+    project: store.projectName(project),
     name,
     env,
     status: state.status,
@@ -75,31 +80,35 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     since: iso(state.since),
     link: link("jobs", id),
   });
+  const describe = (alert: ReturnType<Alerts["open"]>[number]) => ({
+    id: alert.id,
+    project: store.projectName(alert.project),
+    title: title(alert.jobs),
+    env: alert.env,
+    opened: iso(alert.opened),
+    acknowledged_by: alert.acked_by,
+    // An alert that nobody answered has this too, for its next reminder.
+    snoozed_until: alert.acked ? iso(alert.remind) : null,
+    about_total: alert.jobs.length,
+    about: alert.jobs.slice(0, MAX_ABOUT).map(({ job, status, reason, issue }) => ({
+      name: job,
+      status,
+      reason,
+      ...(issue && { issue }),
+    })),
+    link: link("alerts", alert.id),
+  });
   const alertOf = (id: number) => {
     const alert = alerts.get(id);
     if (!alert || alert.closed) throw new Refused(`There is no open alert ${id}. It may be over.`);
-    const about = alerts.changes(id, true);
-    return {
-      id,
-      title: title(about),
-      env: alert.env,
-      opened: iso(alert.opened),
-      acknowledged_by: alert.acked_by,
-      snoozed_until: iso(alert.remind),
-      about: about.map(({ job, status, reason, issue }) => ({
-        name: job,
-        status,
-        reason,
-        ...(issue && { issue }),
-      })),
-      link: link("alerts", id),
-    };
+    return describe({ ...alert, jobs: alerts.changes(id, true) });
   };
   const issueOf = (id: number) => {
     const issue = store.issue(id);
     if (!issue) throw new Refused(`There is no issue ${id}.`);
     return {
       id,
+      project: store.projectName(issue.project),
       title: issue.title,
       place: issue.place,
       env: issue.env,
@@ -122,11 +131,11 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
       run: ({ env }) => {
         const filter = env === undefined ? {} : { env: text(env, "env") };
         const here = (one: { env: string }) => !filter.env || one.env === filter.env;
-        const open = alerts.open().filter(here);
+        const open = alerts.open({ ...filter, limit: MAX_LISTED + 1 });
         const broken = store.jobs().filter((job) => here(job) && isBroken(job.state.status));
         const issues = store.issues("open", filter, MAX_LISTED + 1);
         return {
-          alerts: open.slice(0, MAX_LISTED).map(({ id }) => alertOf(id)),
+          alerts: open.slice(0, MAX_LISTED).map(describe),
           broken_jobs: broken.slice(0, MAX_LISTED).map(brief),
           issues: issues.slice(0, MAX_LISTED).map(({ id }) => issueOf(id)),
           more: [open, broken, issues].some((list) => list.length > MAX_LISTED),
@@ -191,7 +200,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
       write: true,
       run: async (input) => {
         const id = whole(input["id"], "id");
-        const by = text(input["by"], "by");
+        const by = text(input["by"], "by", 60);
         const hours =
           input["hours"] === undefined ? undefined : whole(input["hours"], "hours", 168);
         alertOf(id);
@@ -207,7 +216,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
       write: true,
       run: async (input) => {
         const id = whole(input["id"], "id");
-        const by = text(input["by"], "by");
+        const by = text(input["by"], "by", 60);
         const status = (["fixed", "ignored", "open"] as IssueStatus[]).find(
           (name) => name === input["status"],
         );
