@@ -378,7 +378,14 @@ test("half a setup stops the start and names what is missing", () => {
     ["email ops@example.com"],
   );
   assert.throws(() => to("a@example.com, b"), /no address: "b"/);
-  for (const list of ["ops@example.com <ops@example.com>", '"ops@night" <ops@example.com>'])
+  for (const list of [
+    "ops@example.com <ops@example.com>",
+    '"ops@night" <ops@example.com>',
+    "Ops@Example.com <ops@example.com>",
+    '"a@example.com" <b@example.com>',
+    '"Kim (a@example.com)" <b@example.com>',
+    "b@example.com (Kim)",
+  ])
     assert.equal(to(list).length, 1);
   assert.throws(() => to("a@example.com B <b@example.com>"), /comma/);
   assert.throws(() => to("A <a@example.com>\nB <b@example.com>"), /comma/);

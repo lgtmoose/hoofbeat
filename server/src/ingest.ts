@@ -125,7 +125,7 @@ const PING_FIELDS = new Set(
 
 const isMessage = (name: string) => name === "message" || name === "msg";
 
-/** A name that comes back holds a list, so nothing is lost. For a ping's own, the last one counts. */
+/** A name that comes back holds a list, so nothing is lost. */
 function collect(entries: Iterable<readonly [string, string]>): Fields {
   const found = new Map<string, string[]>();
   for (const [name, value] of entries) {
@@ -133,9 +133,7 @@ function collect(entries: Iterable<readonly [string, string]>): Fields {
     if (values) values.push(value);
     else found.set(name, [value]);
   }
-  const pick = (name: string, all: string[]) =>
-    all.length === 1 || (PING_FIELDS.has(name) && !isMessage(name)) ? all.at(-1) : all;
-  return Object.fromEntries([...found].map(([name, all]) => [name, pick(name, all)]));
+  return Object.fromEntries([...found].map(([name, all]) => [name, all.length > 1 ? all : all[0]]));
 }
 
 async function readForm(body: Buffer, type: string): Promise<Fields> {
@@ -184,8 +182,9 @@ export async function parseBody(
     return isForm ? printed.split("&").length : 0;
   };
   if (body.length > MAX_PING_BODY || count() > MAX_PING_VALUES) {
-    // A log can start with "[".
-    if (looksJson && !isJson && !isObject) return { sent: {}, output: printed };
+    // A log can start with "[INFO]".
+    if (looksJson && !isJson && !isObject && !/^\[\s{0,100}[[{"]/.test(printed))
+      return { sent: {}, output: printed };
     // Without a state in the address, this could be a failure that would count as a success.
     if (!stateKnown)
       throw new BadInput("There is too much in the body. Put the state in the address.", 413);
@@ -200,8 +199,10 @@ export async function parseBody(
     else if (isForm) {
       parsed = collect(new URLSearchParams(printed));
       // Text that somebody sends with curl -d has no names.
-      const pairs = printed.split("&").filter(Boolean);
-      if (pairs.every((pair) => /^[^\s=]+=[^\r\n]*$/.test(pair))) output = parsed;
+      const pairs = printed.trimEnd().split("&").filter(Boolean);
+      const isOne = pairs.length < 2;
+      if (pairs.every((pair) => (isOne ? /^[^\s=]+=\S*$/ : /^[^\s=]+=[^\r\n]*$/).test(pair)))
+        output = parsed;
     } else output = parsed = JSON.parse(printed);
   } catch (error) {
     if (!stateKnown && error instanceof BadInput) throw error;
@@ -211,15 +212,24 @@ export async function parseBody(
   const sent = fields(parsed);
   const has = (name: string) => Object.hasOwn(sent, name);
   if (!stateField || !(has(stateField) || has("monitor_config"))) return { sent: {}, output };
+  // A form can repeat a field. The last one counts, and the others are kept.
+  const repeated = Object.entries(sent).filter(
+    ([name, value]) => !looksJson && Array.isArray(value) && PING_FIELDS.has(name),
+  );
+  const last = repeated
+    .filter(([name]) => !isMessage(name))
+    .map(([n, all]) => [n, list(all).at(-1)]);
   // When it says more than a ping can, all of it is kept, apart from the message that is used.
   const used = ["message", "msg"].find((name) => text(sent[name], 1));
   const isMore =
     Object.entries(sent).some(
       ([name, value]) => !PING_FIELDS.has(name) || (isMessage(name) && name !== used && value),
     ) ||
-    (has("state") && has("status"));
+    (has("state") && has("status")) ||
+    repeated.length > 0;
   const rest = Object.entries(sent).filter(([name]) => name !== used);
-  return { sent, ...(isMore && { output: Object.fromEntries(rest) }) };
+  const fieldsUsed = { ...sent, ...(Object.fromEntries(last) as Fields) };
+  return { sent: fieldsUsed, ...(isMore && { output: Object.fromEntries(rest) }) };
 }
 
 export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
