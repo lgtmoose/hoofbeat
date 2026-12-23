@@ -2,7 +2,7 @@
 // An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import type { Site } from "./checks.ts";
@@ -270,6 +270,8 @@ function migrate(db: DatabaseSync) {
     if (index >= version) db.exec(`BEGIN; ${step} PRAGMA user_version = ${index + 1}; COMMIT;`);
 }
 
+const remove = (path: string) => rmSync(path, { recursive: true, force: true });
+
 export class StoreError extends Error {}
 
 export class Store {
@@ -316,6 +318,7 @@ export class Store {
 
   static async open(folder: string, options: RedactOptions = {}): Promise<Store> {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
+    remove(join(dirname(folder), "backup.part")); // A backup that was cut off.
     const db = new DatabaseSync(join(folder, "state.db"));
     // FULL: a commit returns only after the log is on disk.
     // References are checked again only after the migrations, which may replace a table.
@@ -964,14 +967,13 @@ export class Store {
   async backup(target: string): Promise<void> {
     // Events wait in SQLite meanwhile, so none can be in neither copy.
     while (this.#flushing) await this.#flushing;
-    const copy = this.#copy(target);
+    const copy = this.#copy(target).finally(() => remove(`${target}.part`));
     this.#flushing = copy.catch(() => undefined).then(() => (this.#flushing = undefined));
     return copy;
   }
 
   async #copy(target: string) {
     const part = `${target}.part`;
-    rmSync(part, { recursive: true, force: true });
     const files = readdirSync(this.folder).map((file) => statSync(join(this.folder, file)).size);
     const disk = statfsSync(this.folder);
     // A backup must never fill the disk, or new events would be refused.
@@ -988,15 +990,12 @@ export class Store {
     const duck = await this.#instance.connect();
     try {
       await duck.run(`ATTACH '${join(part, "events.duckdb").replaceAll("'", "''")}' AS saved`);
-      try {
-        await duck.run("COPY FROM DATABASE events TO saved");
-      } finally {
-        await duck.run("DETACH saved");
-      }
+      const copied = duck.run("COPY FROM DATABASE events TO saved");
+      await copied.finally(() => duck.run("DETACH saved"));
     } finally {
       duck.closeSync();
     }
-    rmSync(target, { recursive: true, force: true });
+    remove(target);
     renameSync(part, target);
   }
 

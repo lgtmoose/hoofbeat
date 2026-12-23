@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -19,7 +19,7 @@ const folder = () => {
 after(() => folders.forEach((path) => rmSync(path, { recursive: true, force: true })));
 
 async function start(t: TestContext) {
-  const store = await Store.open(folder());
+  const store = await Store.open(join(folder(), "default"));
   await store.write(() => store.addProject("test"));
   const key = store.projects()[0]?.keys[0]?.key as string;
   const server = serve(store, new Alerts(store, []), "admin", new URL("http://localhost")).listen(
@@ -350,7 +350,6 @@ test("a backup made while events arrive has every one of them, and works when re
   await store.flush();
   await send("still-in-sqlite");
   const target = join(dirname(store.folder), "backup");
-  folders.push(target);
   const make = () =>
     fetch(`${origin}/api/v1/backup`, {
       method: "POST",
@@ -395,10 +394,20 @@ test("a backup that doesn't work leaves the last one, and events keep being stor
   await assert.rejects(store.backup(target), /saved/);
   await store.query("DETACH saved");
   assert.deepEqual(readdirSync(target).sort(), ["events.duckdb", "state.db"]);
+  assert.deepEqual(readdirSync(dirname(target)), ["backup"]);
   await store.write(() => store.addEvents(1, [{ time: 2, kind: "log" }]));
   await store.flush();
   assert.equal(store.pending(), 0);
   await store.backup(target);
+});
+
+test("a backup that was cut off is gone after the next start, and the last one stays", async () => {
+  const data = folder();
+  mkdirSync(join(data, "backup.part"));
+  writeFileSync(join(data, "backup.part", "state.db"), "half");
+  mkdirSync(join(data, "backup"));
+  await (await Store.open(join(data, "default"))).close();
+  assert.deepEqual(readdirSync(data).sort(), ["backup", "default"]);
 });
 
 test("one event that DuckDB refuses does not hold up the others", async (t) => {
