@@ -370,6 +370,17 @@ test("a name that is secret in structured data is secret in name=value too", () 
     text("at total (https://shop.example/cart?csrf=abc123:12:7)"),
     "at total (https://shop.example/cart?csrf=[secret removed]:12:7)",
   );
+  for (const value of [
+    "[abc123]",
+    "1234|5678|9012",
+    "ab:12:34:56:78",
+    "ab)cdefgh",
+    "|abcdef",
+    "a\\bc",
+  ])
+    for (const name of ["ssh_key", "db_pw", "customer_ssn", "otp_code", "user_jwt"])
+      assert.equal(text(`${name}=${value} x`), `${name}=[secret removed] x`);
+  assert.equal(text("ssh_key=abc|error=timeout"), "ssh_key=[secret removed]|error=timeout");
   assert.match(text("ssh_key=me@example.com x"), /^ssh_key=\[email \w{10}\] x$/);
   assert.equal(text("room=4111 1111 1111 1111 no"), "room=[card number removed] no");
   const begin = Date.now();

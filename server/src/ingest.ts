@@ -182,17 +182,17 @@ export async function parseBody(
     return isForm ? printed.split("&").length : 0;
   };
   if (body.length > MAX_PING_BODY || count() > MAX_PING_VALUES) {
-    // A log can start with "[INFO]".
+    // A log can start with "[INFO]" or "[[build]]".
     if (
       looksJson &&
       !isJson &&
       !isObject &&
-      !(/^\[\s{0,100}[[{"]/.test(printed) && printed.trimEnd().endsWith("]"))
+      !/^\[\s{0,100}(?:[{"]|\[\s{0,100}[^\sa-z])/i.test(printed)
     )
       return { sent: {}, output: printed };
     // Without a state in the address, this could be a failure that would count as a success.
-    // A list can't have one.
-    if (!stateKnown && body[0] !== 91)
+    // A list can't have one, but it can be cut off.
+    if (!stateKnown && (isJson || body[0] !== 91))
       throw new BadInput("There is too much in the body. Put the state in the address.", 413);
     // As text, it could keep a secret that only the name of its field gives away.
     const size = (body.length / 1024 / 1024).toFixed(1);
