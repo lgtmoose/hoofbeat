@@ -124,7 +124,9 @@ const network = (address: string) =>
 
 /** Any `name=value`, for the names that count as secret in structured data. A shell's PWD is a folder. */
 const ASSIGNED =
-  /(?<![\w.-])(?!(?:OLD)?PWD=)(([\w.-]{1,100})=["']?)(?!\[[\w ]{1,30} removed)[^\s"'&;]+/g;
+  /(?<![\w.-])(?!(?:OLD)?PWD=)(([\w.-]{1,100})=["']?)(?!\[[\w ]{1,30} removed)(?:[^\s"'&;,]|,(?![\w.-]{1,50}=))+/g;
+/** Too common in text: "auth=timeout" and "pass=12" aren't secrets. */
+const COMMON = /^(?:auth|session|bearer|otp|pin|pass|sid)$/;
 
 /** `salt` makes the codes that stand for email addresses differ between installations. */
 export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions = {}) {
@@ -143,13 +145,14 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
         (_, before: unknown) => `${typeof before === "string" ? before : ""}[${name} removed]`,
       );
     return clean
-      .replace(ASSIGNED, (all, before: string, name: string) => {
-        const short = plain(name);
-        const isGone = removed.has(short) || (isSecret(name) && !kept.has(short));
-        return isGone ? `${before}[secret removed]` : all;
-      })
       .replace(EMAIL, person)
       .replace(CARD, (number) => (isCard(number) ? "[card number removed]" : number))
+      .replace(ASSIGNED, (all, before: string, name: string) => {
+        const short = plain(name);
+        const isGone =
+          removed.has(short) || (isSecret(name) && !COMMON.test(short) && !kept.has(short));
+        return isGone ? `${before}[secret removed]` : all;
+      })
       .replace(IPV4, "$1.0")
       .replace(IPV6, (address) => (isIPv6(address) ? network(address) : address));
   }

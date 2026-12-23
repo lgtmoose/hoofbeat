@@ -350,6 +350,10 @@ test("a name that is secret in structured data is secret in name=value too", () 
     text(`db_pw=abc ssh_key="abc" room=12 otp=123 page=2 a.basic_auth=x`),
     `db_pw=[secret removed] ssh_key="[secret removed]" room=[secret removed] otp=123 page=2 a.basic_auth=[secret removed]`,
   );
+  for (const line of ["auth=timeout session=abc,error=timeout", "exit=1 pass=12 fail=3 pin=4"])
+    assert.equal(text(line), line);
+  assert.equal(text("db_pw=abc,error=timeout"), "db_pw=[secret removed],error=timeout");
+  assert.equal(text("room=4111 1111 1111 1111 no"), "room=[card number removed] no");
   const begin = Date.now();
   for (const part of ["a", "a=", "pin", "db_pw=x ", "=", "a.-", 'pin="'])
     text(part.repeat(300_000));
