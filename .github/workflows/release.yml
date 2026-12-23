@@ -1,0 +1,186 @@
+# A tag such as v1.2.3 releases the image, the command-line tool and, once it is turned on, the
+# npm package. The tag is the only place that names the version. See CONTRIBUTING.md.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"] # Not cli/v1.2.3, which comes after it.
+
+permissions: {}
+
+# One at a time, and none that waits is dropped.
+concurrency:
+  group: release
+  queue: max
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      newest: ${{ steps.tag.outputs.newest }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: tag
+        shell: bash # With this, it also fails when the tags can't be listed.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' |
+            scripts/newest.sh "$TAG" >>"$GITHUB_OUTPUT"
+
+  check:
+    needs: tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # Everything is built here, so the jobs that may publish run no code of others.
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: false
+      - name: Build the command-line tool
+        working-directory: cli
+        run: |
+          mkdir ../files
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              suffix=""
+              if [[ $os == windows ]]; then suffix=.exe; fi
+              GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath \
+                -ldflags "-s -w -X main.version=${TAG#v}" \
+                -o "../files/hoofbeat-$os-$arch$suffix" ./hoofbeat
+            done
+          done
+          cp ../deploy/aws/hoofbeat.yaml ../deploy/compose.yaml ../files/
+          cd ../files
+          sha256sum -- * >checksums.txt
+      - name: Pack the npm package
+        working-directory: sdks/js
+        run: |
+          pnpm install --frozen-lockfile
+          npm version "${TAG#v}" --no-git-tag-version
+          pnpm build
+          mkdir ../../npm
+          npm pack --pack-destination ../../npm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: files
+          path: files
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm
+          path: npm
+          if-no-files-found: error
+
+  # The registry gets nothing until the files are built, and both kinds of processor work.
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: echo "VERSION=${TAG#v}" >>"$GITHUB_ENV"
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ env.VERSION }}
+          labels: org.opencontainers.image.source=https://github.com/lgtmoose/hoofbeat
+          tags: ghcr.io/lgtmoose/hoofbeat:${{ env.VERSION }}
+
+  release:
+    needs: [tag, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: files
+          path: files
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NEWEST: ${{ needs.tag.outputs.newest }}
+        run: |
+          options=(--verify-tag --generate-notes "--latest=$NEWEST")
+          if [[ $TAG == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$TAG" files/* "${options[@]}"
+
+  # No other job waits for this one. npm trusts this file by its name, so there is no token.
+  npm:
+    needs: [tag, release]
+    if: vars.PUBLISH_NPM == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm
+          path: npm
+      - env:
+          NEWEST: ${{ needs.tag.outputs.newest }}
+        run: |
+          # npm gives every version a channel. `older` is a fix to a version before the newest.
+          channel=older
+          if [[ $NEWEST == true ]]; then channel=latest; fi
+          if [[ $TAG == *-* ]]; then channel=next; fi
+          npm publish ./npm/*.tgz --access public --tag "$channel"
+
+  # Last: whoever asks for `latest` gets a version that is complete.
+  latest:
+    needs: [tag, release]
+    if: needs.tag.outputs.newest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          image=ghcr.io/lgtmoose/hoofbeat
+          docker buildx imagetools create --tag "$image:latest" "$image:${TAG#v}"

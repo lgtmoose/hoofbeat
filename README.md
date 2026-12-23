@@ -9,7 +9,7 @@ Open-source production monitoring in one process: know when a job didn't run, ra
 
 ```bash
 docker build -t hoofbeat .
-docker run -p 4417:4417 -v hoofbeat:/data hoofbeat
+docker run --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat
 ```
 
 Or without Docker, with Node 24 and pnpm: `pnpm install && pnpm start`.
@@ -23,7 +23,7 @@ curl "http://localhost:4417/p/<key>/nightly-backup?schedule=every+1+day"
 curl -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/jobs
 ```
 
-Or wrap it in JavaScript or TypeScript. The package has no dependencies ([all options](sdks/js/src/index.ts)):
+Or wrap it in JavaScript or TypeScript. The package has no dependencies ([all options](sdks/js/README.md)):
 
 ```ts
 import { beat, capture } from "hoofbeat"; // reads HOOFBEAT_DSN
@@ -180,6 +180,55 @@ Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEE
 
 Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs and websites are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
 
+## Run it for real
+
+- **On AWS:** [one CloudFormation template](deploy/aws/README.md) with HTTPS, daily snapshots, upgrades and rollbacks, for about $19 a month.
+- **On any server with Docker:** [`deploy/compose.yaml`](deploy/compose.yaml) runs Hoofbeat with automatic HTTPS.
+
+Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. The log and `/health` show the version.
+
+**Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back.
+
+### Back up and restore
+
+**On AWS,** use the daily snapshots, and [restore one of those](deploy/aws/README.md#restore-a-snapshot). The commands below don't work there.
+
+Anywhere else, one request makes a copy of everything in `/data/backup` while Hoofbeat runs. Every event that was accepted before is in it. It needs as much free space as the data takes, and replaces the previous copy there. So take each one off the server, to a folder of its own.
+
+To restore one, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. This also works on a new server. The data that was there, if any, stays in a folder called `replaced-` and a number. Run the version that made the backup, or a newer one. A backup holds project keys and the admin token, so keep it as safe as those.
+
+**With `compose.yaml`,** in its folder. On a new server Docker warns that Compose didn't create the volume, and that is fine:
+
+```bash
+# Back up
+curl -f -X POST -H "Authorization: Bearer <admin token>" https://<domain>/api/v1/backup &&
+  docker compose cp hoofbeat:/data/backup "backup-$(date +%F-%H%M%S)"
+
+# Restore. To go back to an older version, first set VERSION in .env.
+docker compose stop hoofbeat
+docker run --rm --user root -v hoofbeat_hoofbeat:/data -v "$PWD/backup-<date>:/backup:ro" \
+  "$(docker compose config --images hoofbeat)" sh -ec 'test -s /backup/state.db
+  test ! -e /data/default || mv /data/default "/data/replaced-$(date +%s)"
+  cp -r /backup /data/default && chown -R node:node /data/default'
+docker compose up -d
+```
+
+**With `docker run`,** when the container, the volume and the image are all called `hoofbeat`:
+
+```bash
+# Back up
+curl -f -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/backup &&
+  docker cp hoofbeat:/data/backup "backup-$(date +%F-%H%M%S)"
+
+# Restore. A new server has no container to stop, so there the first line only says so.
+docker stop hoofbeat && docker rm hoofbeat
+docker run --rm --user root -v hoofbeat:/data -v "$PWD/backup-<date>:/backup:ro" \
+  hoofbeat sh -ec 'test -s /backup/state.db
+  test ! -e /data/default || mv /data/default "/data/replaced-$(date +%s)"
+  cp -r /backup /data/default && chown -R node:node /data/default'
+docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with your own settings
+```
+
 ## Settings
 
 | Variable                 | Default                 | Meaning                                           |
@@ -192,8 +241,6 @@ Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat call
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                  |
 | `HOOFBEAT_TOKEN`         | made on first start     | Admin token                                       |
 | `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses  |
-
-Run one process per data folder. Put HTTPS in front of it.
 
 ## Licence
 

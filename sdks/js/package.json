@@ -2,8 +2,24 @@
   "name": "hoofbeat",
   "version": "0.0.0",
   "description": "Monitor jobs and errors with Hoofbeat. No dependencies.",
+  "keywords": [
+    "monitoring",
+    "cron",
+    "jobs",
+    "errors",
+    "heartbeat",
+    "observability"
+  ],
+  "homepage": "https://github.com/lgtmoose/hoofbeat#readme",
+  "bugs": "https://github.com/lgtmoose/hoofbeat/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lgtmoose/hoofbeat.git",
+    "directory": "sdks/js"
+  },
   "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

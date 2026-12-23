@@ -1,7 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
 import type { Alerts } from "./alerts.ts";
-import { problems } from "./health.ts";
+import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { agentToken, mcp } from "./mcp.ts";
 import { web, type Page } from "./web.ts";
@@ -175,6 +176,11 @@ export function serve(
     if (url.pathname === "/api/v1/alerts") return { alerts: alerts.list(limit) };
     if (url.pathname === "/api/v1/alerts/test" && request.method === "POST")
       return { channels: await alerts.test() };
+    if (url.pathname === "/api/v1/backup" && request.method === "POST") {
+      const folder = join(dirname(store.folder), "backup");
+      await store.backup(folder);
+      return { folder };
+    }
     if (url.pathname === "/api/v1/issues") return { issues: store.issues("open", {}, limit) };
     if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
     if (url.pathname === "/api/v1/events") {
@@ -212,7 +218,7 @@ export function serve(
       const { stuck, found } = await problems(store, alerts);
       // Only a restart fixes a stuck process. It wouldn't fix a full disk or Slack being down.
       if (stuck) response.statusCode = 503;
-      return { ok: !found.length, problems: found };
+      return { ok: !found.length, version: VERSION, problems: found };
     }
     if (pathname.startsWith("/api/v1/")) return api(request, url);
     if (pathname === "/mcp") return agent(request);

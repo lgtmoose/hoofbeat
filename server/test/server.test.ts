@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
@@ -19,7 +19,7 @@ const folder = () => {
 after(() => folders.forEach((path) => rmSync(path, { recursive: true, force: true })));
 
 async function start(t: TestContext) {
-  const store = await Store.open(folder());
+  const store = await Store.open(join(folder(), "default"));
   await store.write(() => store.addProject("test"));
   const key = store.projects()[0]?.keys[0]?.key as string;
   const server = serve(store, new Alerts(store, []), "admin", new URL("http://localhost")).listen(
@@ -338,6 +338,76 @@ test("data from a newer version is refused, not damaged", async () => {
   db.exec("PRAGMA user_version = 999");
   db.close();
   await assert.rejects(Store.open(path), /newer Hoofbeat/);
+});
+
+test("a backup made while events arrive has every one of them, and works when restored", async (t) => {
+  const { store, key, origin, read } = await start(t);
+  const send = async (job: string) => {
+    const response = await fetch(`${origin}/p/${key}/${job}`, { method: "POST", body: job });
+    assert.equal(response.status, 202);
+  };
+  for (let n = 0; n < 40; n++) await send(`before-${n}`);
+  await store.flush();
+  await send("still-in-sqlite");
+  const target = join(dirname(store.folder), "backup");
+  const make = () =>
+    fetch(`${origin}/api/v1/backup`, {
+      method: "POST",
+      headers: { authorization: "Bearer admin" },
+    });
+  assert.equal((await fetch(`${origin}/api/v1/backup`, { method: "POST" })).status, 401);
+  let running = true;
+  const busy = (async () => {
+    for (let n = 0; running && n < 900; n++) {
+      await send(`during-${n}`);
+      void store.flush();
+    }
+  })();
+  // The second one replaces the first.
+  const answers = await Promise.all([make(), make()]);
+  running = false;
+  await busy;
+  assert.deepEqual(await answers[1].json(), { folder: target });
+  const { events } = await read("/api/v1/events?kind=ping&limit=1000");
+
+  const restored = folder();
+  cpSync(target, restored, { recursive: true });
+  const copy = await Store.open(restored);
+  t.after(() => copy.close());
+  const select = "SELECT seq::INTEGER AS seq, message FROM events ORDER BY seq";
+  // What arrived later isn't in the copy, but there is no gap in what is.
+  await copy.flush();
+  const rows = await copy.query(select);
+  assert.ok(rows.length >= 41 && rows.length <= (events?.length ?? 0));
+  assert.deepEqual(rows, (await store.query(select)).slice(0, rows.length));
+  // The jobs and the events are from the same moment.
+  assert.equal(copy.jobs().length, rows.length);
+  assert.deepEqual(copy.projects()[0]?.keys[0]?.key, key);
+});
+
+test("a backup that doesn't work leaves the last one, and events keep being stored", async (t) => {
+  const { store } = await start(t);
+  const target = join(folder(), "backup");
+  await store.write(() => store.addEvents(1, [{ time: 1, kind: "log" }]));
+  await store.backup(target);
+  await store.query("ATTACH ':memory:' AS saved");
+  await assert.rejects(store.backup(target), /saved/);
+  await store.query("DETACH saved");
+  assert.deepEqual(readdirSync(target).sort(), ["events.duckdb", "state.db"]);
+  assert.deepEqual(readdirSync(dirname(target)), ["backup"]);
+  await store.write(() => store.addEvents(1, [{ time: 2, kind: "log" }]));
+  await store.flush();
+  assert.equal(store.pending(), 0);
+  await store.backup(target);
+});
+
+test("a backup that was cut off is gone after the next start, and the last one stays", async () => {
+  const data = folder();
+  mkdirSync(join(data, "backup.part"));
+  writeFileSync(join(data, "backup.part", "state.db"), "half");
+  mkdirSync(join(data, "backup"));
+  await (await Store.open(join(data, "default"))).close();
+  assert.deepEqual(readdirSync(data).sort(), ["backup", "default"]);
 });
 
 test("one event that DuckDB refuses does not hold up the others", async (t) => {

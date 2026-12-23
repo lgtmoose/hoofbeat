@@ -1,0 +1,47 @@
+# Hoofbeat with automatic HTTPS, for any server with Docker. Ports 80 and 443 must be reachable,
+# and DOMAIN must point to the server. Next to this file, put a file called .env:
+#
+#   DOMAIN=hoofbeat.example.com
+#   VERSION=0.1.0
+#   HOOFBEAT_SLACK_TOKEN=xoxb-...     # and any other setting from the README
+#
+# Then: docker compose up -d && docker compose logs hoofbeat
+name: hoofbeat
+
+services:
+  hoofbeat:
+    image: ghcr.io/lgtmoose/hoofbeat:${VERSION:?Set VERSION in .env}
+    env_file: .env
+    environment:
+      HOOFBEAT_URL: https://${DOMAIN:?Set DOMAIN in .env}
+    volumes: [hoofbeat:/data]
+    restart: unless-stopped
+    stop_grace_period: 1m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: &logging
+      options: { max-size: 10m, max-file: "3" }
+
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443"]
+    configs:
+      - { source: caddyfile, target: /etc/caddy/Caddyfile }
+    volumes: [caddy:/data]
+    restart: unless-stopped
+    logging: *logging
+
+configs:
+  caddyfile:
+    content: |
+      ${DOMAIN} {
+        reverse_proxy hoofbeat:4417 {
+          # A request that arrives during a restart waits, instead of failing.
+          lb_try_duration 30s
+        }
+      }
+
+volumes:
+  hoofbeat:
+  caddy:

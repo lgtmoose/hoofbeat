@@ -1,0 +1,442 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Hoofbeat on one small Arm instance, with its data on a volume of its own. See README.md next to this file.
+
+Parameters:
+  Domain:
+    Type: String
+    Description: The name Hoofbeat gets, such as hoofbeat.example.com. You add its DNS record after the first install.
+    AllowedPattern: "[a-z0-9-]+([.][a-z0-9-]+)+"
+  Version:
+    Type: String
+    Description: The version to install on an empty volume. Change it later with "hoofbeat upgrade", not here.
+    AllowedPattern: "[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.]+)?"
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: Where the volume lives. It can't be changed later.
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues: [t4g.small, t4g.medium, t4g.large, m7g.medium, m7g.large, m7g.xlarge]
+  VolumeSize:
+    Type: Number
+    Default: 20
+    MinValue: 10
+    MaxValue: 1000
+    Description: Size of the data volume in GB. It can grow, but not shrink.
+  VolumeId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(vol-[0-9a-f]+)?"
+    Description: Uses this volume instead of the one that the stack makes, for example one made from a snapshot. Its hoofbeat tag must be the name of this stack, or it gets no snapshots.
+  Image:
+    Type: String
+    Default: ghcr.io/lgtmoose/hoofbeat
+    Description: The image, without its version. Anyone must be able to download it.
+
+Conditions:
+  OwnVolume: !Equals [!Ref VolumeId, ""]
+
+Resources:
+  # Never deleted, not with the stack either.
+  Volume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: !Ref AvailabilityZone
+      VolumeType: gp3
+      Size: !Ref VolumeSize
+      Encrypted: true
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName }
+        - { Key: hoofbeat, Value: !Ref AWS::StackName }
+
+  Snapshots:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: Daily snapshots of the Hoofbeat volume
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt SnapshotRole.Arn
+      PolicyDetails:
+        ResourceTypes: [VOLUME]
+        TargetTags:
+          - { Key: hoofbeat, Value: !Ref AWS::StackName }
+        Schedules:
+          - Name: Daily
+            CopyTags: true
+            CreateRule: { Interval: 24, IntervalUnit: HOURS, Times: ["09:00"] }
+            RetainRule: { Count: 14 }
+
+  SnapshotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dlm.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole
+
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.44.0.0/24
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName }
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.44.0.0/24
+      AvailabilityZone: !Ref AvailabilityZone
+      MapPublicIpOnLaunch: true
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Network, InternetGatewayId: !Ref Gateway }
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Network }
+  Route:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref Routes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref Routes }
+  Address:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName }
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS, and HTTP to redirect to it. There is no SSH.
+      VpcId: !Ref Network
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: hoofbeat
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SessionManager
+                Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+              - Sid: ReadItsOwnSettings
+                Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}
+              - Sid: TakeItsOwnVolumeAndAddress
+                Effect: Allow
+                Action: [ec2:AttachVolume, ec2:AssociateAddress]
+                Resource:
+                  - !Sub
+                    - arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/${Used}
+                    - Used: !If [OwnVolume, !Ref Volume, !Ref VolumeId]
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${Address.AllocationId}
+              - Sid: ButOnlyToAHoofbeatInstance
+                Effect: Allow
+                Action: [ec2:AttachVolume, ec2:AssociateAddress]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals: { "aws:ResourceTag/hoofbeat": !Ref AWS::StackName }
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref Role] }
+
+  # One instance. If it breaks, the group replaces it, and the new one takes the volume and the
+  # address. A gp3 volume attaches to one instance at a time, so two copies can never run.
+  Group:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [Route, SubnetRoutes]
+    CreationPolicy:
+      ResourceSignal: { Count: 1, Timeout: PT15M }
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 0
+        MaxBatchSize: 1
+        WaitOnResourceSignals: true
+        PauseTime: PT15M
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance]
+    Properties:
+      MinSize: "1"
+      MaxSize: "1"
+      VPCZoneIdentifier: [!Ref Subnet]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Launch
+        Version: !GetAtt Launch.LatestVersionNumber
+      Tags:
+        - { Key: Name, Value: !Ref AWS::StackName, PropagateAtLaunch: true }
+        - { Key: hoofbeat, Value: !Ref AWS::StackName, PropagateAtLaunch: true }
+
+  Launch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        # Looked up at each launch, so a new instance has the latest security updates.
+        ImageId: resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt Profile.Arn }
+        SecurityGroupIds: [!Ref Firewall]
+        # One hop: a container is one further away, so it can't get the instance's credentials.
+        MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1 }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeType: gp3, VolumeSize: 8, Encrypted: true, DeleteOnTermination: true }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # CloudFormation fills in what is in braces. No secrets here: every user of the
+              # instance can read this.
+              set -euo pipefail
+              cat >/etc/hoofbeat.conf <<'END'
+              export AWS_REGION=${AWS::Region}
+              settings=/${AWS::StackName}
+              domain=${Domain}
+              image=${Image}
+              END
+
+              cat >/usr/local/bin/hoofbeat <<'END'
+              #!/bin/bash
+              # Runs Hoofbeat and changes its version. The version is kept on the volume, next to the
+              # data, so a new instance and a restored snapshot run the one that fits.
+              set -euo pipefail
+              . /etc/hoofbeat.conf
+              data=/data/hoofbeat/default
+              saved=/data/before-upgrade
+
+              load_settings() {
+                umask 077
+                if aws ssm get-parameters-by-path --path "$settings" --with-decryption \
+                  --query 'Parameters[].[Name,Value]' --output text >/run/hoofbeat.new; then
+                  sed -n 's#^.*/\(HOOFBEAT_[A-Z_]*\)\t#\1=#p' /run/hoofbeat.new >/run/hoofbeat.env
+                fi
+                rm -f /run/hoofbeat.new
+                # After a crash, the settings from before will do when AWS doesn't answer.
+                [[ -e /run/hoofbeat.env ]]
+              }
+
+              runs() { [[ $(curl -fs http://127.0.0.1:4417/health) == *"\"version\":\"$1\""* ]]; }
+
+              has_copy() { [[ -s $saved/version && -e $saved/default ]]; }
+
+              start() {
+                # The volume may have been made bigger because it was full.
+                xfs_growfs /data >/dev/null
+                # A power cut or a full disk leaves the old version or the new one, never an empty file.
+                if ! { echo "$1" >/data/version.new && sync /data/version.new && mv /data/version.new /data/version; }; then
+                  echo "Can't write to /data. Is it full? Nothing was changed."
+                  exit 1
+                fi
+                systemctl stop hoofbeat
+                # Failures from before must not count against this version.
+                systemctl reset-failed hoofbeat
+                began=$(date +%s)
+                systemctl start hoofbeat
+                for _ in {1..60}; do
+                  sleep 2
+                  if runs "$1"; then
+                    echo "Hoofbeat $1 is running."
+                    return
+                  fi
+                  # It ends each time it starts, so waiting longer won't help.
+                  [[ $(systemctl show -P NRestarts hoofbeat) -lt 3 ]] || break
+                done
+                echo "Hoofbeat $1 doesn't start. Its last messages:"
+                journalctl -u hoofbeat -n 20 --no-pager -o cat
+                return 1
+              }
+
+              # Puts the copy from before the upgrade back. It never deletes the newer data.
+              put_back() {
+                systemctl stop hoofbeat
+                newer="$data.newer-$(date +%Y%m%d-%H%M%S)"
+                mv "$data" "$newer"
+                echo "The data from before the upgrade is back. What was there is now in $newer."
+                start "$(cat "$saved/version")"
+              }
+
+              # One at a time. It finishes even when the session is cut off, and never leaves Hoofbeat stopped.
+              protect() {
+                exec 9>/run/hoofbeat.lock
+                flock -n 9 || { echo "Another restart, upgrade or rollback is still running."; exit 1; }
+                trap '' HUP
+                exec > >(tee -a /var/log/hoofbeat-upgrade.log) 2>&1
+                trap 'systemctl start hoofbeat' EXIT
+              }
+
+              case "$*" in
+                run)
+                  load_settings
+                  # The second half of put_back. It is here so that a power cut in the middle does no harm.
+                  [[ -e $data || ! -e $saved/default ]] || mv "$saved/default" "$data"
+                  docker rm -f hoofbeat 2>/dev/null || true
+                  xfs_growfs /data >/dev/null
+                  exec docker run -q --rm --name hoofbeat --network hoofbeat -p 127.0.0.1:4417:4417 \
+                    -v /data/hoofbeat:/data --env-file /run/hoofbeat.env -e "HOOFBEAT_URL=https://$domain" \
+                    --read-only --cap-drop ALL --security-opt no-new-privileges \
+                    --health-start-period 5m --health-timeout 10s --log-driver none "$image:$(cat /data/version)"
+                  ;;
+                "upgrade "[0-9]*)
+                  protect
+                  docker pull -q "$image:$2"
+                  old=$(cat /data/version)
+                  # When this version doesn't run, maybe because a rollback was cut off, the last copy may be
+                  # the only good one.
+                  if runs "$old" || start "$old" || ! has_copy; then
+                    copied=yes
+                    systemctl stop hoofbeat
+                    # The copy from the last upgrade goes only once the new one is complete.
+                    rm -rf "$saved.new"
+                    mkdir "$saved.new"
+                    cp -a --reflink=auto "$data" "$saved.new/default"
+                    cp /data/version "$saved.new/version"
+                    sync -f "$saved.new"
+                    rm -f "$saved/version"
+                    rm -rf "$saved"
+                    mv "$saved.new" "$saved"
+                  else
+                    copied=no
+                    echo "Hoofbeat $old doesn't run, so the copy from version $(cat "$saved/version") stays. A rollback goes back to that one."
+                  fi
+                  if ! start "$2"; then
+                    echo "Going back to $old."
+                    # A new copy is a minute old. It is only needed when the old version can't use the data now.
+                    start "$old" || [[ $copied == no ]] || put_back
+                    exit 1
+                  fi
+                  # The version from before stays, so going back needs no download.
+                  for tag in $(docker images --format '{{.Tag}}' "$image"); do
+                    [[ $tag == "$2" || $tag == "$(cat "$saved/version")" ]] || docker rmi "$image:$tag" >/dev/null || true
+                  done
+                  ;;
+                rollback)
+                  protect
+                  has_copy || { echo "There is no earlier version to go back to."; exit 1; }
+                  now=$(cat /data/version)
+                  old=$(cat "$saved/version")
+                  docker image inspect "$image:$old" >/dev/null 2>&1 || docker pull -q "$image:$old"
+                  if ! start "$old"; then
+                    # Only an old version that can't read the newer database needs the old data.
+                    if journalctl -u hoofbeat --since "@$began" --no-pager -o cat |
+                      grep -c '^Error: This data was written by a newer Hoofbeat' >/dev/null; then
+                      put_back
+                    else
+                      echo "That isn't because of the data, so the data stays. Going back to $now."
+                      start "$now"
+                      exit 1
+                    fi
+                  fi
+                  ;;
+                restart)
+                  protect
+                  start "$(cat /data/version)"
+                  ;;
+                status) curl -sS http://127.0.0.1:4417/health && echo && df -h /data ;;
+                logs) journalctl -u hoofbeat -u caddy -n 200 --no-pager -o short-iso ;;
+                *) echo "Usage: hoofbeat status | logs | restart | upgrade <version> | rollback"; exit 2 ;;
+              esac
+              END
+              chmod 755 /usr/local/bin/hoofbeat
+
+              cat >/etc/Caddyfile <<'END'
+              ${Domain} {
+                reverse_proxy hoofbeat:4417 {
+                  # A request that arrives during a restart waits, instead of failing.
+                  lb_try_duration 30s
+                }
+              }
+              END
+
+              unit() {
+                printf '%s\n' "[Unit]" "Requires=docker.service" "After=docker.service network-online.target" \
+                  "RequiresMountsFor=/data" "[Service]" "ExecStart=$2" "ExecStop=/usr/bin/docker stop -t 60 $1" \
+                  "TimeoutStopSec=90" "Restart=always" "RestartSec=5" "[Install]" "WantedBy=multi-user.target" \
+                  >"/etc/systemd/system/$1.service"
+              }
+              unit hoofbeat "/usr/local/bin/hoofbeat run"
+              unit caddy "/usr/bin/docker run --rm --name caddy --network hoofbeat -p 80:80 -p 443:443 \
+                -v /etc/Caddyfile:/etc/caddy/Caddyfile:ro -v /data/caddy:/data --read-only --tmpfs /config \
+                --cap-drop ALL --cap-add NET_BIND_SERVICE --log-driver none public.ecr.aws/docker/library/caddy:2"
+
+              # A process that hangs doesn't end by itself. When it is killed, systemd starts it again.
+              cat >/etc/systemd/system/hoofbeat-check.service <<'END'
+              [Service]
+              Type=oneshot
+              ExecStart=/bin/bash -c 'docker ps -q -f name=hoofbeat -f health=unhealthy | while read -r id; do docker kill $$id; done'
+              END
+              cat >/etc/systemd/system/hoofbeat-check.timer <<'END'
+              [Timer]
+              OnActiveSec=1min
+              OnUnitActiveSec=1min
+              [Install]
+              WantedBy=timers.target
+              END
+
+              # Tried until it works: the last instance may still hold the volume, and AWS may be busy.
+              # If it never does, CloudFormation gives up after 15 minutes.
+              try() { until "$@"; do sleep 5; done; }
+              export AWS_REGION=${AWS::Region}
+              volume=${Used}
+              metadata=http://169.254.169.254/latest
+              token=$(curl -sS --retry 5 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 300" $metadata/api/token)
+              instance=$(curl -sS --retry 5 -H "X-aws-ec2-metadata-token: $token" $metadata/meta-data/instance-id)
+              try aws ec2 attach-volume --volume-id "$volume" --instance-id "$instance" --device /dev/sdf
+              try aws ec2 associate-address --allocation-id ${Address.AllocationId} --instance-id "$instance"
+              try dnf -qy install docker
+
+              disk=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${!volume/-/}
+              try test -b "$disk"
+              # Without -f, mkfs refuses a disk that holds anything.
+              blkid "$disk" || mkfs.xfs -q "$disk"
+              mkdir -p /data
+              echo "$disk /data xfs noatime,nofail 0 0" >>/etc/fstab
+              systemctl daemon-reload
+              mount /data
+              [[ -s /data/version ]] || echo "${Version}" >/data/version
+              install -d -m 700 -o 1000 -g 1000 /data/hoofbeat
+              mkdir -p /data/caddy
+
+              systemctl enable --now docker
+              docker network create hoofbeat
+              systemctl enable --now hoofbeat caddy hoofbeat-check.timer
+              try curl -fsS -o /dev/null http://127.0.0.1:4417/health
+              # Only a stack that is being created or updated waits for this.
+              /opt/aws/bin/cfn-signal --stack ${AWS::StackName} --resource Group --region ${AWS::Region} || true
+            - Used: !If [OwnVolume, !Ref Volume, !Ref VolumeId]
+
+Outputs:
+  Address:
+    Description: Point the domain here, with an A record.
+    Value: !Ref Address
+  VolumeId:
+    Description: The volume with all data.
+    Value: !If [OwnVolume, !Ref Volume, !Ref VolumeId]
