@@ -161,6 +161,8 @@ The first three were measured, on a small database. The others are estimates. Af
 
 Read the release's notes, then run `sudo hoofbeat upgrade 0.2.0`. It downloads the version, stops Hoofbeat, copies the data (at once: the volume shares the unchanged parts), and starts the new version, which changes the database if it has to. If that doesn't work, it goes back to the old version, and to the copy if the old version can't use the data any more.
 
+It makes a new copy only when the version you have runs. Otherwise the last copy may be the only good one, so it stays, and `sudo hoofbeat rollback` goes back to that one.
+
 If you find a problem later, `sudo hoofbeat rollback` starts the old version with the data as it is, and nothing is lost. Only when the old version refuses that data, because the upgrade changed the database, does the copy from before the upgrade come back. If the old version can't be downloaded, or doesn't start for another reason, the data stays as it is and the newer version keeps running.
 
 Data that was replaced by the copy is never deleted. It is in `/data/hoofbeat/default.newer-` and a date. Delete that folder when you don't need it, because it takes space. Only one restart, upgrade or rollback runs at a time.
@@ -194,7 +196,8 @@ AWS makes a snapshot each day at about 09:00 UTC, and keeps 14.
 # 1. Choose a snapshot that is completed.
 aws ec2 describe-snapshots --owner-ids self --filters Name=tag:hoofbeat,Values=hoofbeat \
   --query 'sort_by(Snapshots,&StartTime)[].[SnapshotId,StartTime,State]' --output text
-# 2. Make a volume from it, in the same zone as the instance.
+# 2. Make a volume from it, in the same zone as the instance. Value is the name of the stack that
+#    will use it. With another name, the volume gets no snapshots.
 aws ec2 create-volume --snapshot-id <snapshot> --availability-zone us-east-1b --volume-type gp3 \
   --tag-specifications 'ResourceType=volume,Tags=[{Key=hoofbeat,Value=hoofbeat}]' --query VolumeId --output text
 # 3. Use it.
@@ -204,7 +207,7 @@ aws cloudformation deploy --stack-name hoofbeat --template-file hoofbeat.yaml --
 
 The old volume stays, so you can go back with `VolumeId=<the old volume>`. Delete it when you are sure, as it costs money and gets snapshots too. After a restore, an alert that was open back then may be sent again.
 
-**To practise,** make a second stack with another name, its own `/<name>/HOOFBEAT_TOKEN` and `VolumeId`. Don't copy the Slack and email settings, or it sends real alerts. Look at it with `sudo hoofbeat status`, then delete the stack and its volumes.
+**To practise,** make a second stack with another name, its own `/<name>/HOOFBEAT_TOKEN` and `VolumeId`. Give that volume the tag `hoofbeat` with the second stack's name. Don't copy the Slack and email settings, or it sends real alerts. Look at it with `sudo hoofbeat status`, then delete the stack and its volumes.
 
 **If the zone is down,** do the same in another zone with the real settings, and point the domain at the new address.
 
@@ -231,7 +234,7 @@ Without an AWS account, so with a fake `aws` command, a local disk image as the 
 
 - The template's own setup script, from start to finish, with systemd, Docker, XFS and HTTPS from Caddy's own test authority.
 - Settings, a wrong setting, restarts under load, an upgrade, an upgrade with a database change, a broken upgrade, both kinds of rollback, a version that doesn't exist, and Parameter Store being away.
-- A restart, a rollback and an upgrade at once, and a rollback without the registry, with an old version that is broken, and cut off in the middle.
+- A restart, a rollback and an upgrade at once, and a rollback without the registry, with an old version that is broken, and cut off in the middle. An upgrade after a rollback or an upgrade that was cut off.
 - A process that hangs, a session that is cut off during an upgrade, and a bigger volume.
 - The disk copied while Hoofbeat was receiving, without a clean stop, and started on a new "instance": none of 11,220 accepted events was missing or doubled.
 

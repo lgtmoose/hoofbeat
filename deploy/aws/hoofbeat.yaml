@@ -27,7 +27,7 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: "(vol-[0-9a-f]+)?"
-    Description: Uses this volume instead of the one that the stack makes, for example one made from a snapshot.
+    Description: Uses this volume instead of the one that the stack makes, for example one made from a snapshot. Its hoofbeat tag must be the name of this stack, or it gets no snapshots.
   Image:
     Type: String
     Default: ghcr.io/lgtmoose/hoofbeat
@@ -244,16 +244,23 @@ Resources:
                 [[ -e /run/hoofbeat.env ]]
               }
 
+              runs() { [[ $(curl -fs http://127.0.0.1:4417/health) == *"\"version\":\"$1\""* ]]; }
+
+              has_copy() { [[ -s $saved/version && -e $saved/default ]]; }
+
               start() {
                 systemctl stop hoofbeat
                 # Failures from before must not count against this version.
                 systemctl reset-failed hoofbeat
-                echo "$1" >/data/version
+                # A power cut leaves the old version or the new one, never an empty file.
+                echo "$1" >/data/version.new
+                sync /data/version.new
+                mv /data/version.new /data/version
                 began=$(date +%s)
                 systemctl start hoofbeat
                 for _ in {1..60}; do
                   sleep 2
-                  if [[ $(curl -fs http://127.0.0.1:4417/health) == *"\"version\":\"$1\""* ]]; then
+                  if runs "$1"; then
                     echo "Hoofbeat $1 is running."
                     return
                   fi
@@ -298,31 +305,39 @@ Resources:
                 "upgrade "[0-9]*)
                   protect
                   docker pull -q "$image:$2"
-                  systemctl stop hoofbeat
-                  # The copy from the last upgrade goes only once the new one is complete.
-                  rm -rf "$saved.new"
-                  mkdir "$saved.new"
-                  cp -a --reflink=auto "$data" "$saved.new/default"
-                  cp /data/version "$saved.new/version"
-                  sync -f "$saved.new"
-                  rm -f "$saved/version"
-                  rm -rf "$saved"
-                  mv "$saved.new" "$saved"
-                  old=$(cat "$saved/version")
+                  old=$(cat /data/version)
+                  # When this version doesn't run, maybe because a rollback was cut off, the last copy may be
+                  # the only good one.
+                  if runs "$old" || start "$old" || ! has_copy; then
+                    copied=yes
+                    systemctl stop hoofbeat
+                    # The copy from the last upgrade goes only once the new one is complete.
+                    rm -rf "$saved.new"
+                    mkdir "$saved.new"
+                    cp -a --reflink=auto "$data" "$saved.new/default"
+                    cp /data/version "$saved.new/version"
+                    sync -f "$saved.new"
+                    rm -f "$saved/version"
+                    rm -rf "$saved"
+                    mv "$saved.new" "$saved"
+                  else
+                    copied=no
+                    echo "Hoofbeat $old doesn't run, so the copy from version $(cat "$saved/version") stays. A rollback goes back to that one."
+                  fi
                   if ! start "$2"; then
                     echo "Going back to $old."
-                    # The copy is a minute old. It is only needed when the old version can't use the data now.
-                    start "$old" || put_back
+                    # A new copy is a minute old. It is only needed when the old version can't use the data now.
+                    start "$old" || [[ $copied == no ]] || put_back
                     exit 1
                   fi
                   # The version from before stays, so going back needs no download.
                   for tag in $(docker images --format '{{.Tag}}' "$image"); do
-                    [[ $tag == "$2" || $tag == "$old" ]] || docker rmi "$image:$tag" >/dev/null || true
+                    [[ $tag == "$2" || $tag == "$(cat "$saved/version")" ]] || docker rmi "$image:$tag" >/dev/null || true
                   done
                   ;;
                 rollback)
                   protect
-                  [[ -s $saved/version && -e $saved/default ]] || { echo "There is no earlier version to go back to."; exit 1; }
+                  has_copy || { echo "There is no earlier version to go back to."; exit 1; }
                   now=$(cat /data/version)
                   old=$(cat "$saved/version")
                   docker image inspect "$image:$old" >/dev/null 2>&1 || docker pull -q "$image:$old"
@@ -403,7 +418,7 @@ Resources:
               echo "$disk /data xfs noatime,nofail 0 0" >>/etc/fstab
               systemctl daemon-reload
               mount /data
-              [[ -e /data/version ]] || echo "${Version}" >/data/version
+              [[ -s /data/version ]] || echo "${Version}" >/data/version
               install -d -m 700 -o 1000 -g 1000 /data/hoofbeat
               mkdir -p /data/caddy
 
