@@ -1,0 +1,267 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { after, test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
+import { serve } from "../src/http.ts";
+import { Store } from "../src/store.ts";
+
+const folders: string[] = [];
+const folder = () => {
+  folders.push(mkdtempSync(join(tmpdir(), "hoofbeat-")));
+  return folders.at(-1) as string;
+};
+after(() => folders.forEach((path) => rmSync(path, { recursive: true, force: true })));
+
+async function start(t: TestContext) {
+  const store = await Store.open(folder());
+  await store.write(() => store.addProject("test"));
+  const key = store.projects()[0]?.key as string;
+  const server = serve(store, "admin").listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+  });
+  const read = async (path: string) => {
+    await store.flush();
+    const response = await fetch(origin + path, { headers: { authorization: "Bearer admin" } });
+    return (await response.json()) as Record<string, any[]>;
+  };
+  return { store, key, origin, read };
+}
+
+test("pings arrive in Hoofbeat's, Cronitor's, Healthchecks' and Sentry's spelling", async (t) => {
+  const { store, key, origin, read } = await start(t);
+  const calls: [string, RequestInit?][] = [
+    [`/p/${key}/ours?state=run&run=1&schedule=0+2+*+*+*&timezone=Europe/Amsterdam&grace=60`],
+    [`/p/${key}/ours?state=ok&run=1&count=42`],
+    [`/ping/${key}/cronitor?state=run&series=a&env=staging`],
+    [
+      `/ping/${key}/cronitor?state=complete&series=a&env=staging&metric=count:7&metric=duration:1.5`,
+    ],
+    [`/${key}/healthchecks/start`],
+    [`/${key}/healthchecks/3`, { method: "POST", body: "disk full" }],
+    [`/api/1/cron/sentry/${key}/?status=in_progress`],
+    [
+      `/api/1/cron/sentry/${key}/?status=ok`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          monitor_config: {
+            schedule: { type: "interval", value: 2, unit: "hour" },
+            checkin_margin: 3,
+            max_runtime: null,
+          },
+        }),
+      },
+    ],
+  ];
+  for (const [path, init] of calls) {
+    const response = await fetch(origin + path, init);
+    assert.equal(response.status, 202, path);
+    assert.deepEqual(await response.json(), {}, path);
+  }
+  const jobs = Object.fromEntries(store.jobs().map((job) => [job.name, job]));
+  assert.equal(jobs["ours"]?.config.timezone, "Europe/Amsterdam");
+  assert.equal(jobs["ours"]?.state.status, "ok");
+  assert.equal(jobs["cronitor"]?.env, "staging");
+  assert.equal(jobs["healthchecks"]?.state.reason, "The run reported a failure: disk full");
+  assert.equal(jobs["sentry"]?.config.schedule, "every 2 hours".replace("hours", "hour"));
+  assert.equal(jobs["sentry"]?.config.grace, 180);
+  assert.deepEqual(jobs["sentry"]?.state.runs, []);
+  const { events } = await read("/api/v1/events?kind=ping");
+  assert.equal(events?.length, 8);
+  assert.deepEqual(events?.find((e) => e.type === "cronitor" && e.level === "ok").data, {
+    run: "a",
+    seconds: 1.5,
+    count: 7,
+  });
+  const { changes } = await read("/api/v1/changes");
+  assert.deepEqual(
+    changes?.map((change) => [change.job, change.status]),
+    [["healthchecks", "failing"]],
+  );
+});
+
+test("a ping with a bad schedule or timezone still counts, and says what is wrong", async (t) => {
+  const { store, key, origin } = await start(t);
+  for (const bad of ["schedule=nonsense", "schedule=every+5+minutes&timezone=Mars/Base"]) {
+    const response = await fetch(`${origin}/p/${key}/job?${bad}`);
+    assert.match(JSON.stringify(await response.json()), /Ignored the job's settings/);
+  }
+  assert.equal(store.jobs()[0]?.state.status, "ok");
+  assert.equal(store.jobs()[0]?.config.schedule, undefined);
+});
+
+test("errors arrive from OpenTelemetry and from Sentry's SDKs", async (t) => {
+  const { key, origin, read } = await start(t);
+  const attribute = (name: string, stringValue: string) => ({ key: name, value: { stringValue } });
+  const otlp = {
+    resourceLogs: [
+      {
+        resource: { attributes: [attribute("service.name", "api")] },
+        scopeLogs: [
+          {
+            logRecords: [
+              { body: { stringValue: "plain log" } },
+              { attributes: [attribute("exception.type", "TypeError")], traceId: "abc" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const sent = await fetch(`${origin}/v1/logs`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify(otlp),
+  });
+  assert.deepEqual(await sent.json(), { partialSuccess: {} });
+
+  const event = JSON.stringify({
+    exception: { values: [{ type: "ValueError", value: "half an emoji: \ud83d and é" }] },
+    extra: { broken: "\ud83d", kept: "\\ud83d" },
+  });
+  const envelope = [
+    JSON.stringify({ event_id: "e1", dsn: `https://${key}@host/1` }),
+    JSON.stringify({ type: "event", length: Buffer.byteLength(event) }),
+    event,
+    JSON.stringify({ type: "session" }),
+    "{}",
+    JSON.stringify({ type: "check_in" }),
+    JSON.stringify({ monitor_slug: "from-sentry", status: "error" }),
+  ].join("\n");
+  const response = await fetch(`${origin}/api/1/envelope/`, {
+    method: "POST",
+    headers: { "content-encoding": "gzip" },
+    body: gzipSync(envelope),
+  });
+  assert.deepEqual(await response.json(), { id: "e1", ignored: ["session"] });
+
+  const { events } = await read("/api/v1/events");
+  assert.deepEqual(
+    events?.map((e) => [e.type, e.message, e.service]),
+    [
+      ["ValueError", "half an emoji: \ufffd and é", null],
+      ["TypeError", null, "api"],
+    ],
+  );
+  assert.deepEqual(events?.[0].data.extra, { broken: "\ufffd", kept: "\\ud83d" });
+  assert.equal((await read("/api/v1/events?kind=log"))["events"]?.[0].message, "plain log");
+});
+
+test("bad input is refused and changes nothing", async (t) => {
+  const { store, key, origin } = await start(t);
+  const post = (path: string, body: string | Buffer, headers = {}) =>
+    fetch(origin + path, { method: "POST", body, headers });
+  const auth = { authorization: `Bearer ${key}`, "content-type": "application/json" };
+  const bomb = gzipSync(Buffer.alloc(50 * 1024 * 1024));
+  for (const [expected, response] of [
+    [401, await fetch(`${origin}/p/wrong/job`)],
+    [400, await fetch(`${origin}/p/${key}/job?state=odd`)],
+    [400, await fetch(`${origin}/p/${key}/%E0%A4%A`)],
+    [401, await fetch(`${origin}/api/v1/jobs`, { headers: auth })],
+    [404, await fetch(`${origin}/`)],
+    [413, await post(`/p/${key}/job`, "x".repeat(200_000))],
+    [413, await post("/v1/logs", bomb, { ...auth, "content-encoding": "gzip" })],
+    [415, await post("/v1/logs", "x", { ...auth, "content-type": "application/x-protobuf" })],
+    [400, await post("/v1/logs", "{", auth)],
+    [400, await post(`/api/1/envelope/?sentry_key=${key}`, '{}\n{"type":"event","length":99}\n{}')],
+  ] as const)
+    assert.equal(response.status, expected, `${response.url} ${await response.text()}`);
+  assert.deepEqual(store.jobs(), []);
+  assert.equal(store.pending(), 0);
+});
+
+test("one event that DuckDB refuses does not hold up the others", async (t) => {
+  const { store } = await start(t);
+  const event = (time: number) => ({ time, kind: "log" as const });
+  await store.write(() =>
+    store.addEvents(1, [event(1), event(2), { ...event(3), time: 9e18 }, event(4)]),
+  );
+  await store.flush();
+  assert.equal(store.flushError, undefined);
+  assert.equal(store.pending(), 0);
+  const rows = await store.query("SELECT data FROM events ORDER BY seq");
+  assert.equal(rows.length, 4);
+  assert.match(rows[2]?.["data"] as string, /refused/);
+});
+
+test("a late job is found by the clock, and an outage of Hoofbeat's is not held against it", async () => {
+  const store = await Store.open(folder());
+  const begin = Date.parse("2026-01-05T00:00Z");
+  const minute = 60_000;
+  const config = { schedule: "every 5 minutes", grace: 60 };
+  await store.write(() => {
+    store.addProject("test");
+    store.tick(begin);
+    store.ping(1, { job: "a", env: "production", state: "ok", config }, begin);
+    store.tick(begin + 5000);
+    store.tick(begin + 60 * minute);
+  });
+  assert.equal(store.jobs()[0]?.state.status, "ok");
+  await store.write(() => {
+    for (let now = 60 * minute; now < 67 * minute; now += 1000) store.tick(begin + now);
+  });
+  assert.equal(store.jobs()[0]?.state.status, "late");
+  assert.equal(store.changes().length, 1);
+  await store.close();
+});
+
+test("nothing that was accepted is lost or doubled when the server is killed", async () => {
+  const data = folder();
+  const port = 20_000 + (process.pid % 20_000);
+  const origin = `http://127.0.0.1:${port}`;
+  let output = "";
+  const boot = async (): Promise<ChildProcess> => {
+    const child = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], {
+      env: { ...process.env, PORT: String(port), HOOFBEAT_DATA: data, HOOFBEAT_TOKEN: "admin" },
+    });
+    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    for (let tries = 0; !output.includes("HOOFBEAT_DSN="); tries++) {
+      assert.ok(tries < 100, output);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return child;
+  };
+  const accepted: string[] = [];
+  let sent = 0;
+  for (let round = 0; round < 3; round++) {
+    const child = await boot();
+    const key = /\/\/(\w{32})@/.exec(output)?.[1];
+    const sender = async () => {
+      for (;;) {
+        const id = `run-${sent++}`;
+        const response = await fetch(`${origin}/p/${key}/job?state=log&message=${id}`);
+        if (response.status === 202) accepted.push(id);
+      }
+    };
+    const senders = Array.from({ length: 8 }, () => sender().catch(() => undefined));
+    // Lands at a different point of the one-second flush each round.
+    await new Promise((resolve) => setTimeout(resolve, 1000 + round * 350));
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGKILL");
+    await Promise.all([exited, ...senders]);
+    output = "";
+  }
+  const store = await Store.open(join(data, "default"));
+  await store.flush();
+  const stored = (await store.query("SELECT message FROM events")).map((row) => row["message"]);
+  await store.close();
+  assert.ok(accepted.length > 100, String(accepted.length));
+  assert.equal(new Set(stored).size, stored.length, "an event was stored twice");
+  const found = new Set(stored);
+  assert.deepEqual(
+    accepted.filter((id) => !found.has(id)),
+    [],
+  );
+  console.log(`${accepted.length} accepted, ${stored.length} stored`);
+});

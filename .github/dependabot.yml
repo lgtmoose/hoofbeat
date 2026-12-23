@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dev-tooling:
+        dependency-type: development
+    ignore:
+      # Stays on the runtime's major, so code can't use APIs that Node 24 doesn't have.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]

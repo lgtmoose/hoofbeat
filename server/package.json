@@ -1,0 +1,15 @@
+{
+  "name": "@hoofbeat/server",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@duckdb/node-api": "2.0.1-r.1",
+    "croner": "^11.2.0"
+  }
+}

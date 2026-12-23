@@ -1,0 +1,7 @@
+packages:
+  - server
+  - sdks/js
+
+# Don't resolve a package version until it has been published for 3 days (in minutes).
+# A malicious release is usually caught and pulled within that time.
+minimumReleaseAge: 4320
