@@ -4,7 +4,7 @@ import type { Alerts } from "./alerts.ts";
 import { problems } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { web, type Page } from "./web.ts";
-import { StoreError, type Project, type Store } from "./store.ts";
+import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
 const MAX_PING_BODY = 100 * 1024;
@@ -49,20 +49,17 @@ export function serve(
   clock = Date.now,
 ): Server {
   const pages = web(store, alerts, { token, url, clock });
-  let projects = store.projects();
-  const project = (key: string | null | undefined): Project => {
-    const find = () => projects.find((candidate) => candidate.key === key);
-    if (!find()) projects = store.projects();
-    const found = find();
+  const project = (key: string | null | undefined): number => {
+    const found = store.owner(key ?? "", clock());
     if (!found) throw new BadInput("Unknown project key.", 401);
     return found;
   };
 
-  async function record(owner: Project, batch: ingest.Batch) {
+  async function record(owner: number, batch: ingest.Batch) {
     const now = clock();
     await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner.id, ping, now);
-      store.addEvents(owner.id, batch.events);
+      for (const { ping } of batch.pings) store.ping(owner, ping, now);
+      store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
     return {
@@ -121,8 +118,7 @@ export function serve(
     if (url.pathname === "/api/v1/alerts") return { alerts: alerts.list(limit) };
     if (url.pathname === "/api/v1/alerts/test" && request.method === "POST")
       return { channels: await alerts.test() };
-    if (url.pathname === "/api/v1/issues")
-      return { issues: store.issues("open", undefined, limit) };
+    if (url.pathname === "/api/v1/issues") return { issues: store.issues("open", {}, limit) };
     if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
     if (url.pathname === "/api/v1/events") {
       const sql = "SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2";

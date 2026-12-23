@@ -50,7 +50,15 @@ test("only a signed-in person sees the pages", async (t) => {
   await ping("secret-job", "fail");
   assert.equal(login.headers.get("location"), "/errors");
   assert.match(String(login.headers.get("set-cookie")), /HttpOnly; SameSite=Lax; .*; Secure$/);
-  for (const path of ["/", "/jobs/1", "/errors", "/errors/1", "/alerts/1", "/alerts/1?key=wrong"]) {
+  for (const path of [
+    "/",
+    "/jobs/1",
+    "/errors",
+    "/errors/1",
+    "/projects",
+    "/alerts/1",
+    "/alerts/1?key=wrong",
+  ]) {
     const response = await ask(path);
     assert.equal(response.status, 303, path);
     assert.equal(response.headers.get("location"), `/login?next=${encodeURIComponent(path)}`);
@@ -86,6 +94,7 @@ test("text from outside is never markup, and pages allow no script", async (t) =
   );
   await store.flush();
   await act("/jobs/1", { action: "publish", public: attack });
+  await act("/projects", { action: "add", name: attack });
   const paths = [
     "/",
     "/jobs/1",
@@ -144,6 +153,44 @@ test("an error can be fixed, ignored and opened again", async (t) => {
   await act("/errors/1", { status: "nonsense" });
   assert.equal(store.issue(1)?.status, "open");
   assert.match(await see("/errors/1"), /2 times\. First/);
+});
+
+test("projects are apart, and a deleted key or project stops at once", async (t) => {
+  const { store, act, see, ask, time } = await start(t);
+  const change = async (form: Record<string, string>) => (await act("/projects", form)).status;
+  const send = async (key = "none") => (await ask(`/p/${key}/job-of-${key}?state=fail`)).status;
+  assert.equal(await change({ action: "add", name: "shop" }), 303);
+  assert.equal(await change({ action: "add", name: "shop" }), 400);
+  assert.equal(await change({ action: "rename", id: "2", name: "test" }), 400);
+  assert.equal(await change({ action: "rename", id: "2", name: "web shop" }), 303);
+  assert.equal(await change({ action: "add-key", id: "2" }), 303);
+  const [first, shop] = store.projects();
+  const [old, fresh] = shop?.keys ?? [];
+  assert.equal(shop?.name, "web shop");
+  assert.deepEqual([await send(old?.key), await send(fresh?.key)], [202, 202]);
+  assert.equal(await send(first?.keys[0]?.key), 202);
+  assert.match(await see("/projects"), /last used/);
+
+  await change({ action: "delete-key", id: "1", key: String(old?.key) });
+  assert.equal(await send(old?.key), 202, "a key is only deleted from its own project");
+  await change({ action: "delete-key", id: "2", key: String(old?.key) });
+  assert.equal(await send(old?.key), 401);
+  assert.equal(await send(fresh?.key), 202);
+
+  assert.match(await see("/"), /All projects/);
+  const only = await see("/?project=1");
+  assert.ok(only.includes(`job-of-${first?.keys[0]?.key}`) && !only.includes(`job-of-${old?.key}`));
+
+  const error = { time: time.now, kind: "error" as const, message: "x" };
+  await store.write(() => store.addEvents(2, [error]));
+  assert.equal(await change({ action: "delete", id: "2", name: "shop" }), 400);
+  assert.equal(await change({ action: "delete", id: "2", name: "web shop" }), 303);
+  assert.equal(await send(fresh?.key), 401);
+  assert.deepEqual([store.jobs().length, store.issues("open").length], [1, 0]);
+  const left = await store.query("SELECT DISTINCT project FROM events");
+  assert.deepEqual(left, [{ project: 1 }]);
+  await change({ action: "add", name: "next" });
+  assert.equal(store.projects()[1]?.id, 3, "a number is never used twice");
 });
 
 test("environments are listed apart", async (t) => {

@@ -37,8 +37,9 @@ const alerts = new Alerts(store, channelsFrom(process.env), {
 });
 const server = serve(store, alerts, token, url).listen(port, () => {
   console.log(`Hoofbeat is ready: ${url.origin}`);
-  for (const { id, name, key } of store.projects())
-    console.log(`HOOFBEAT_DSN=${url.protocol}//${key}@${url.host}/${id}  (project: ${name})`);
+  for (const { id, name, keys } of store.projects())
+    for (const { key } of keys)
+      console.log(`HOOFBEAT_DSN=${url.protocol}//${key}@${url.host}/${id}  (project: ${name})`);
 });
 
 const report = (error: unknown) => console.error("The job check failed:", error);
