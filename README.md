@@ -82,6 +82,12 @@ Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses 
 
 `/status` is public. It starts empty: give a job a public name on its page to show it there, with 90 days of history. It never shows internal names, errors or environments.
 
+## Secrets and personal data
+
+Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private keys, card numbers and common API keys, shortens IP addresses, and turns each email address into a code. The code is the same every time, so affected people can still be counted. This covers secrets that programs print in normal ways, not ones disguised to get through. Names of jobs, services, environments and releases are kept as sent.
+
+`HOOFBEAT_REMOVE_FIELDS` removes more fields by name, and `HOOFBEAT_KEEP_FIELDS` keeps fields that were removed by mistake. Both are lists with commas.
+
 ## Old data
 
 Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file doesn't shrink.

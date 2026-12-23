@@ -8,7 +8,12 @@ import { Store } from "./store.ts";
 
 const port = Number(process.env["PORT"] ?? 4417);
 const url = new URL(process.env["HOOFBEAT_URL"] ?? `http://localhost:${port}`);
-const store = await Store.open(join(process.env["HOOFBEAT_DATA"] ?? "data", "default"));
+const names = (setting: string) =>
+  process.env[setting]?.split(",").map((name) => name.trim()) ?? [];
+const store = await Store.open(join(process.env["HOOFBEAT_DATA"] ?? "data", "default"), {
+  remove: names("HOOFBEAT_REMOVE_FIELDS"),
+  keep: names("HOOFBEAT_KEEP_FIELDS"),
+});
 
 const keepDays = Number(process.env["HOOFBEAT_KEEP_DAYS"] ?? 90);
 if (!(keepDays >= 1)) throw new Error("HOOFBEAT_KEEP_DAYS must be a number of days, 1 or more.");
