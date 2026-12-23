@@ -4,6 +4,10 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
+import { aboutCheck, checksPage, SHORTEST } from "./checks-page.ts";
+import { eventPages, sentWith } from "./events.ts";
+import { problems, UNDELIVERED } from "./health.ts";
+import { historyPages } from "./history.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { duration, isBroken, pause, resume, type JobConfig, type Status } from "./rules.ts";
 import { agentToken } from "./mcp.ts";
@@ -18,12 +22,16 @@ import {
 } from "./store.ts";
 
 const DAY = 86_400_000;
+/** The most jobs or errors that one alert names on the home page. */
+const MAX_LINES = 5;
+/** The most errors on one page. */
+const MAX_ISSUES = 200;
 const SESSION = 30 * DAY;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
 const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b0d10"/><path d="M4 17h6l3-9 6 16 3-7h6" fill="none" stroke="#c6f432" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 /** Text that is already safe to send. */
-class Html {
+export class Html {
   text: string;
   constructor(text: string) {
     this.text = text;
@@ -44,7 +52,7 @@ function render(value: Value): string {
   if (value === null || value === undefined || value === false) return "";
   return String(value).replace(/[&<>"']/g, (character) => ENTITIES[character] as string);
 }
-const html = (parts: TemplateStringsArray, ...values: Value[]) =>
+export const html = (parts: TemplateStringsArray, ...values: Value[]) =>
   new Html(parts.map((part, index) => part + render(values[index])).join(""));
 
 export interface Page {
@@ -61,7 +69,7 @@ const HEADERS = {
   "x-content-type-options": "nosniff",
 };
 
-const redirect = (to: string, headers = {}): Page => ({
+export const redirect = (to: string, headers = {}): Page => ({
   status: 303,
   headers: { ...HEADERS, location: to, ...headers },
   body: "",
@@ -77,11 +85,12 @@ interface Layout {
   status?: number;
 }
 
-function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page {
+export function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page {
   const link = (to: string, name: string) =>
     html`<a href="${to}" ${at === to && html`aria-current="page"`}>${name}</a>`;
   const menu = html`<nav>
-    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/projects", "Projects")}
+    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
+    ${link("/alerts", "Alerts")} ${link("/events", "Events")} ${link("/projects", "Projects")}
     ${link("/status", "Status page")}
     <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
   </nav>`;
@@ -91,13 +100,14 @@ function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page 
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         ${refresh && html`<meta http-equiv="refresh" content="${refresh}" />`}
-        <title>${heading}</title>
+        <title>${heading.slice(0, 100)} · Hoofbeat</title>
         <link rel="icon" href="/icon.svg" />
         <link rel="stylesheet" href="/style.css" />
       </head>
       <body>
+        <a class="skip" href="#main">Skip to the content</a>
         ${user && html`<header><a class="home" href="/">hoofbeat</a>${menu}</header>`}
-        <main>
+        <main id="main">
           <h1>${heading}</h1>
           ${body}
         </main>
@@ -110,7 +120,7 @@ function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page 
   };
 }
 
-const LOOK: Record<Status, string> = {
+export const LOOK: Record<Status, string> = {
   ok: "good",
   late: "bad",
   failing: "bad",
@@ -257,7 +267,34 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${alert.remind && !alert.closed && html`The next reminder is ${ago(alert.remind)}.`}
     </p>`;
 
-  function home(user: string, params: URLSearchParams): Page {
+  const events = eventPages(store, clock, tags);
+  const history = historyPages(alerts, clock, { ago, tags, answered });
+
+  /** What is wrong with Hoofbeat itself. An alert that can't be sent must be seen here. */
+  async function ownProblems() {
+    // Which channel and why is said below.
+    const found = (await problems(store, alerts)).found.filter((one) => one !== UNDELIVERED);
+    const failing = alerts.failing();
+    if (!found.length && !failing.length && alerts.channels.length) return undefined;
+    if (!found.length && !failing.length)
+      return html`<p class="muted">
+        No alert channel is set up, so this page is the only place that shows problems.
+      </p>`;
+    return html`<section class="card" role="alert">
+      <strong>Hoofbeat itself needs attention</strong>
+      ${found.map((problem) => html`<p>${problem}</p>`)}
+      ${failing.map(
+        ({ channel, since, error, waiting }) =>
+          html`<p>
+            <strong>${channel}</strong> refuses alerts since ${ago(since)}: ${error}.
+            ${waiting > 0 && `${waiting} ${waiting === 1 ? "message is" : "messages are"} waiting.`}
+            <a href="/alerts">See the messages</a>
+          </p>`,
+      )}
+    </section>`;
+  }
+
+  async function home(user: string, params: URLSearchParams): Promise<Page> {
     const filter = filterOf(params);
     const fits = (item: { env: string; project: number }) =>
       (!filter.env || item.env === filter.env) &&
@@ -272,7 +309,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       .filter((alert) => fits(alert) && (alert.kind === "job" || !alert.acked));
     if (!all.length && !open.length) {
       const { key } = store.projects()[0]?.keys[0] ?? { key: "<key>" };
-      const body = html`<p>Send the first ping. This page shows it within 10 seconds.</p>
+      const body = html`${await ownProblems()}
+        <p>Send the first ping. This page shows it within 10 seconds.</p>
         <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
@@ -283,7 +321,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const line = (job: Job) =>
       html`<li>
         <div class="row">
-          <a class="${LOOK[job.state.status]}" href="/jobs/${job.id}">${job.name}</a>
+          <a class="${LOOK[job.state.status]} short" href="/jobs/${job.id}">${job.name}</a>
           <span class="muted">
             ${tags(job)}
             ${job.state.status}${
@@ -302,22 +340,33 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       time: number;
       status: Status;
     }[];
-    const body = html`${filters("/", params, names)}
+    const count = (status: Status) => jobs.filter((job) => job.state.status === status).length;
+    const tally = (["failing", "late", "ok", "paused", "new"] as Status[]).filter(count);
+    const body = html`${await ownProblems()}
+      <p class="tally">
+        ${tally.map((status) => html`<span class="${LOOK[status]}">${count(status)} ${status}</span> `)}
+      </p>
+      ${filters("/", params, names)}
       ${open.map(
         (alert) =>
           html`<section class="card ${alert.acked !== null && "answered"}">
             <div class="row">
-              <a href="/alerts/${alert.id}"><strong>${title(alert.jobs)}</strong></a>
+              <a class="short" href="/alerts/${alert.id}"><strong>${title(alert.jobs)}</strong></a>
               <small>${tags(alert)} ${ago(alert.opened)}</small>
             </div>
             ${alert.jobs
               .filter((job) => isBroken(job.status))
+              .slice(0, MAX_LINES)
               .map(
                 (job) =>
-                  html`<p>
+                  html`<p class="short">
                     ${alert.jobs.length > 1 && html`<strong>${label(job)}</strong>: `}${job.reason}
                   </p>`,
               )}
+            ${
+              alert.jobs.filter((job) => isBroken(job.status)).length > MAX_LINES &&
+              html`<p><a href="/alerts/${alert.id}">See all of them</a></p>`
+            }
             ${answered(alert)} ${alert.acked === null && answer(alert, user, null)}
           </section>`,
       )}
@@ -356,45 +405,63 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const whole = html`type="number" min="1" required`;
     const button = (action: string, words: string, look = "quiet") =>
       html`<button name="action" value="${action}" class="${look}">${words}</button>`;
-    const body = html`<p>
+    const [open] = store.rows(
+      `SELECT alerts.id FROM changes JOIN alerts ON alerts.id = alert
+       WHERE job = ? AND closed IS NULL LIMIT 1`,
+      job.id,
+    );
+    const [newest] = runs;
+    const isBad = isBroken(state.status);
+    const body = html`<section class="${isBad && "card"}">
         <span class="${LOOK[state.status]}">${state.status}</span>
-        ${tags(job)} changed ${ago(state.since, config.timezone)}
-      </p>
-      <p>${state.reason}</p>
-      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
+        ${tags(job)} since ${ago(state.since, config.timezone)}
+        <p>${state.reason}</p>
+        ${open && html`<p><a href="/alerts/${Number(open["id"])}">See the alert, and who is on it</a></p>`}
+      </section>
+      ${aboutCheck(job)} ${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <p class="muted">
         ${state.due ? html`Next run ${ago(state.due, config.timezone)}. ` : "No schedule. "}
         ${state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
       </p>
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
-      <details>
-        <summary>Show as a table, with output</summary>
-        <div class="wide">
-          <table>
-            <tr>
-              <th>Finished</th>
-              <th>Result</th>
-              <th>Took</th>
-              <th>Count</th>
-              <th>Output</th>
-            </tr>
+      ${
+        newest?.message &&
+        isBad &&
+        html`<h2>Output of the last run</h2>
+          <pre>${newest.message}</pre>`
+      }
+      ${
+        newest &&
+        html`<details>
+          <summary>Show the runs as a list, with output</summary>
+          <ul>
             ${runs.map(
               (run) =>
-                html`<tr>
-                  <td>${ago(run.time, config.timezone)}</td>
-                  <td class="${run.level === "ok" ? "good" : "bad"}">${run.level}</td>
-                  <td>${took(run.seconds)}</td>
-                  <td>${run.count}</td>
-                  <td>${run.message && html`<pre>${run.message}</pre>`}</td>
-                </tr>`,
+                html`<li>
+                  <div class="row">
+                    <span class="${run.level === "ok" ? "good" : "bad"}"
+                      >${run.level} ${ago(run.time, config.timezone)}</span
+                    >
+                    <small>
+                      ${run.seconds !== null && `Took ${took(run.seconds)}.`}
+                      ${run.count !== null && `Count: ${run.count}.`}
+                      <a href="/events/${run.seq}#around">Around this</a>
+                    </small>
+                  </div>
+                  ${run.message && html`<pre>${run.message}</pre>`}
+                </li>`,
             )}
-          </table>
-        </div>
-      </details>
+          </ul>
+        </details>`
+      }
       <h2>Settings</h2>
       <p class="muted">
-        A schedule sent with a ping, such as by beat(), replaces what you set here.
+        ${
+          job.site
+            ? "The two times in seconds below don't matter for a website check."
+            : "A schedule sent with a ping, such as by beat(), replaces what you set here."
+        }
       </p>
       <form method="post" class="fields">
         ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes"`)}
@@ -415,7 +482,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${state.status === "paused" ? button("resume", "Resume") : button("pause", "Pause")}
         <details>
           <summary>Delete this job</summary>
-          <p>It comes back if it sends another ping.</p>
+          ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
           ${button("delete", "Delete", "danger")}
         </details>
       </form>`;
@@ -430,7 +497,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       await store.write(() => store.remove(job, now));
       return redirect("/");
     }
-    const { config: wanted, warning } = parseConfig(Object.fromEntries(form));
+    const shortest = job.site ? SHORTEST : undefined;
+    const { config: wanted, warning } = parseConfig(Object.fromEntries(form), shortest);
     if (action === "settings" && warning) return jobPage(job, user, warning);
     await store.write(() => {
       // Read again: a ping may have changed it since the page was opened.
@@ -443,7 +511,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         store.publish(fresh, form.get("public")?.trim().slice(0, 100) || null);
       if (action === "settings") {
         const next: JobConfig = { ...config, ...wanted };
-        if (!form.get("schedule")?.trim()) delete next.schedule;
+        if (!form.get("schedule")?.trim() && !job.site) delete next.schedule;
         store.update(fresh, next, state, now);
       }
     });
@@ -452,6 +520,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   function alertPage(alert: Alert, user: string | undefined, key: string | null): Page {
     const jobs = alerts.changes(alert.id, true);
+    const all = alerts.changes(alert.id);
     const body = html`<p class="muted">
         ${tags(alert)} Opened
         ${ago(alert.opened)}${alert.closed && html`, over ${ago(alert.closed)}`}.
@@ -459,10 +528,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${answered(alert)} ${!alert.closed && answer(alert, user, key)}
       <h2>What happened</h2>
       <ul>
-        ${alerts
-          .changes(alert.id)
-          .toReversed()
-          .map(
+        ${
+          // Errors come with the open ones first, and changes with the oldest.
+          (alert.kind === "error" ? all : all.toReversed()).map(
             (change) =>
               html`<li>
                 <span class="${LOOK[change.status]}"
@@ -474,10 +542,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                 >
                 <small>${ago(change.time)}</small><br />${change.reason}
               </li>`,
-          )}
-      </ul>`;
+          )
+        }
+      </ul>
+      ${
+        // Whoever has only the link sees nothing about the channels.
+        user &&
+        html`<h2>Messages</h2>
+          ${history.messages(alert)}`
+      }`;
     return page({
-      heading: jobs.length ? title(jobs) : "What this was about was deleted",
+      heading: title(jobs),
       body,
       user,
     });
@@ -485,7 +560,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   function errors(user: string, params: URLSearchParams): Page {
     const status = STATUSES.find((name) => name === params.get("status")) ?? "open";
-    const issues = store.issues(status, filterOf(params));
+    const text = params.get("text")?.trim().slice(0, 200) ?? "";
+    const issues = store.issues(status, { ...filterOf(params), text }, MAX_ISSUES);
     const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
     const link = (name: IssueStatus) => {
       const query = new URLSearchParams(params);
@@ -496,19 +572,26 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         >${name}</a
       > `;
     };
-    const body = html`${filters(
+    const kept = [...params].filter(([name]) => name !== "text");
+    const body = html`<form class="fields" role="search">
+        ${kept.map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`)}
+        <label>Text <input name="text" value="${text}" /></label>
+        <button>Search</button>
+      </form>
+      ${filters(
         "/errors",
         params,
         names.map((row) => String(row["env"])),
       )}
       <nav aria-label="Status">${STATUSES.map(link)}</nav>
-      ${!issues.length && html`<p>Nothing here. Report an error with capture(error).</p>`}
+      ${!issues.length && html`<p>${text ? `No ${status} error has this text.` : `No ${status} errors.`}</p>`}
+      ${issues.length === MAX_ISSUES && html`<p class="muted">These are the latest ${MAX_ISSUES}.</p>`}
       <ul>
         ${issues.map(
           (issue) =>
             html`<li>
               <div class="row">
-                <a href="/errors/${issue.id}"><strong>${issue.title}</strong></a>
+                <a class="short" href="/errors/${issue.id}"><strong>${issue.title}</strong></a>
                 <small>${times(issue.count)}, last ${ago(issue.last)} ${tags(issue)}</small>
               </div>
               <small>${issue.place} ${issue.service && `from ${issue.service}`}</small>
@@ -552,6 +635,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             : button("open", "Open again", "quiet")
         }
       </form>
+      ${issue.alert && html`<p><a href="/alerts/${issue.alert}">See its alert</a></p>`}
       <p class="muted">
         ${times(issue.count)}. First ${ago(issue.first)}, last ${ago(issue.last)}.
         ${releases.length > 0 && `Seen in ${releases.slice(-5).join(", ")}.`}
@@ -562,22 +646,27 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${
         newest &&
         html`<p>${newest.message}</p>
+          <p class="muted">
+            ${ago(newest.time)} ${newest.service} ${newest.release}.
+            <a href="/events/${newest.seq}#around">Around this</a>
+          </p>
           ${newest.stack && html`<pre>${newest.stack}</pre>`}
           <details>
             <summary>Everything that was sent</summary>
-            <pre>${JSON.stringify(newest.data, null, 2)}</pre>
+            ${sentWith(newest.data)}
           </details>`
       }
-      <h2>Before that</h2>
+      ${samples.length > 1 && html`<h2>Before that</h2>`}
       <ul>
-        ${samples
-          .slice(1)
-          .map(
-            (row) =>
-              html`<li>
-                <small>${ago(row.time)} ${row.service} ${row.release}</small><br />${row.message}
-              </li>`,
-          )}
+        ${samples.slice(1).map(
+          (row) =>
+            html`<li>
+              <small
+                >${ago(row.time)} ${row.service} ${row.release}
+                <a href="/events/${row.seq}#around">Around this</a></small
+              ><br /><span class="short">${row.message}</span>
+            </li>`,
+        )}
       </ul>`;
     return page({ heading: issue.title, body, user });
   }
@@ -600,6 +689,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                 ({ key, created, used }) =>
                   html`<li>
                     <pre>HOOFBEAT_DSN=${base.protocol}//${key}@${base.host}/${id}</pre>
+                    <small>Or send the first ping of a job from any shell:</small>
+                    <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
                     <form method="post" class="row">
                       <input type="hidden" name="id" value="${id}" />
                       <input type="hidden" name="key" value="${key}" />
@@ -759,8 +850,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!post && request.method !== "GET" && request.method !== "HEAD") return undefined;
     if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
     if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
-    const [, kind, id] = /^\/(jobs|alerts|errors)\/(\d{1,15})$/.exec(pathname) ?? [];
-    if (!kind && !["/", "/login", "/logout", "/errors", "/projects", "/status"].includes(pathname))
+    const [, kind, id] = /^\/(jobs|alerts|errors|events|checks)\/(\d{1,15})$/.exec(pathname) ?? [];
+    if (
+      !kind &&
+      ![
+        "/",
+        "/login",
+        "/logout",
+        "/errors",
+        "/checks",
+        "/alerts",
+        "/events",
+        "/projects",
+        "/status",
+      ].includes(pathname)
+    )
       return undefined;
 
     const from = request.headers["sec-fetch-site"];
@@ -797,6 +901,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/") return home(user, searchParams);
     if (pathname === "/projects") return post ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors") return errors(user, searchParams);
+    if (kind === "checks" || pathname === "/checks") {
+      const found = await checksPage(store, user, Number(id), post ? form : undefined, clock());
+      if (found) return found;
+    }
+    if (pathname === "/alerts") return history.list(user, searchParams);
+    if (pathname === "/events") return events.list(user, searchParams);
+    const event = kind === "events" && (await events.one(user, Number(id)));
+    if (event) return event;
     const issue = kind === "errors" ? store.issue(Number(id)) : undefined;
     if (issue && post) {
       const status = STATUSES.find((name) => name === form.get("status"));

@@ -60,6 +60,18 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
 
+## Website checks
+
+Hoofbeat can also ask for a web page or an API itself, as often as every 30 seconds. Add one on the Checks page. A check is a job like any other, with the same alerts, history, status page and answers for coding agents.
+
+- **What is right:** any status from 200 to 299 after up to 5 redirects, or the one status that you expect. You can also ask for a text in the page's source, and for an answer within some seconds.
+- **A failure is tried again at once,** and counts only if it fails twice. The reason says what happened, such as "Answered 503, expected 200", and the start of the answer is kept with the run.
+- **Before a certificate expires,** 14 days unless you change it, you hear about it once, as an error on the Errors page. The site still counts as working.
+- **Private addresses are refused,** also when a name or a redirect leads to one, so nobody can use a check to look around your network. `HOOFBEAT_CHECK_PRIVATE=true` allows them, but not the addresses where AWS, Google Cloud, Azure, Oracle, Alibaba, Linode and Scaleway keep a server's own keys. Another cloud may use one that isn't in that list.
+- **50 checks run at the same time,** and slow sites get at most half of the places. If checks fall 5 minutes behind, `/health` says so.
+
+Not covered: checks from more than one place, TCP and DNS checks, steps in a browser, and sending your own headers, so a page behind a sign-in can't be checked. Only the first 1 MB of a page is read. Names come from DNS, so one that is only in `/etc/hosts` isn't found, and proxy settings aren't used.
+
 ## Alerts
 
 Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
@@ -75,7 +87,7 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 - **One problem is one thread:** when it opens, when it changes and when it recovers. Jobs that break within 5 minutes of each other share it.
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
 - **No answer** means a reminder every 4 hours until someone answers or it recovers.
-- **Refused messages are tried again** for a day, in order. `GET /api/v1/alerts` shows what happened to each. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
+- **Refused messages are tried again** for a day, in order. The Alerts page shows what happened to each and why, and the first page names a channel that refuses them. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
 - **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
 
 ## Errors
@@ -86,11 +98,21 @@ Errors with the same type, thrown at the same place in your own code, are one is
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
 - **Ignore it,** and it is still counted, but you never hear about it.
 
+The Errors page searches titles, places and services.
+
 Minified code can't be grouped well yet, because its names change with every build.
+
+## Events
+
+The Events page searches everything that was sent: errors, logs and job runs, by text, kind, project, environment, service, level and time. Each event opens to all of its data and to what happened around it: what the same service and the jobs sent in the 5 minutes before and after.
+
+- **Text** is found in messages, error types and job names, in any case. The rest of an event's data isn't searched.
+- **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.
+- **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
 ## Coding agents
 
-An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol.io), read the stack trace or a job's output, tell the team it's on it, and mark an issue as fixed. In Claude Code, for example:
+An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol.io), read the stack trace or a job's output, search events, see what changed lately, tell the team it's on it, and mark an issue as fixed. In Claude Code, for example:
 
 ```bash
 claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
@@ -102,7 +124,7 @@ Error messages are written by your apps' users, and may try to give the agent or
 
 ## Projects and keys
 
-Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
+Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key, with a command that makes a first job. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
 
 To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out, ends the links in old alerts, and changes the agent tokens.
 
@@ -126,7 +148,7 @@ Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEE
 
 ## Watch the watcher
 
-Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
+Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs and websites are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
 
 ## Run it for real
 
@@ -159,15 +181,16 @@ Here the container, the volume and the image are all called `hoofbeat`. With `co
 
 ## Settings
 
-| Variable                | Default                 | Meaning                                           |
-| ----------------------- | ----------------------- | ------------------------------------------------- |
-| `PORT`                  | `4417`                  | Port to listen on                                 |
-| `HOOFBEAT_URL`          | `http://localhost:4417` | Public address, used in the DSN                   |
-| `HOOFBEAT_DATA`         | `data`                  | Folder for all data                               |
-| `HOOFBEAT_KEEP_DAYS`    | `90`                    | Days to keep runs, errors, logs and closed alerts |
-| `HOOFBEAT_REMIND_HOURS` | `4`                     | Hours between reminders. `0` turns them off       |
-| `HOOFBEAT_QUIET_ENVS`   | `development,test`      | Environments that send no alerts                  |
-| `HOOFBEAT_TOKEN`        | made on first start     | Admin token                                       |
+| Variable                 | Default                 | Meaning                                           |
+| ------------------------ | ----------------------- | ------------------------------------------------- |
+| `PORT`                   | `4417`                  | Port to listen on                                 |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN                   |
+| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                               |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts |
+| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off       |
+| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                  |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token                                       |
+| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses  |
 
 ## Licence
 

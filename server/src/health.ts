@@ -5,6 +5,7 @@ import type { Store } from "./store.ts";
 
 /** Set when the image is built. */
 export const VERSION = process.env["HOOFBEAT_VERSION"] || "development";
+export const UNDELIVERED = "Alerts can't be delivered.";
 /** Below this many bytes the disk counts as nearly full. */
 export const MIN_FREE = 200 * 1024 * 1024;
 
@@ -14,7 +15,8 @@ export async function problems(store: Store, alerts: Alerts) {
   if (stuck) found.push("Jobs are not being checked.");
   else if (Date.now() - store.saved > 30_000) found.push("Job checks can't be saved.");
   if (store.flushError) found.push("Events can't be moved to the event database.");
-  if (alerts.overdue()) found.push("Alerts can't be delivered.");
+  if (store.dueChecks(Date.now() - 300_000).jobs.length) found.push("Website checks are behind.");
+  if (alerts.overdue()) found.push(UNDELIVERED);
   const disk = await statfs(store.folder);
   if (disk.bavail * disk.bsize < MIN_FREE) found.push("The disk is nearly full.");
   return { stuck, found };

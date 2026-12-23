@@ -71,7 +71,7 @@ export function nextDue(config: JobConfig, from: number): number | null {
 }
 
 /** A run that starts just before its slot (clock skew) counts for that slot, not the one before. */
-function dueAfterPing(config: JobConfig, now: number): number | null {
+export function dueAfterPing(config: JobConfig, now: number): number | null {
   const due = nextDue(config, now);
   if (due === null || intervalSeconds(config.schedule ?? "")) return due;
   const following = nextDue(config, due);
@@ -137,6 +137,8 @@ export interface PingInput {
   state: PingState;
   run?: string;
   message?: string;
+  /** The whole reason of a failure, in words for people. */
+  why?: string;
 }
 
 /** The open run that a ping finishes. A finish with no run ID belongs to the latest one. */
@@ -176,6 +178,7 @@ export function onPing(config: JobConfig, before: JobState, ping: PingInput, now
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") return good(config, state, now);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
   return bad(config, state, "failing", `The run reported a failure${detail}`, now);

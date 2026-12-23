@@ -6,7 +6,14 @@ import {
   zstdDecompressSync,
   type InputType,
 } from "node:zlib";
-import { intervalSeconds, nextDue, DEFAULTS, type JobConfig, type PingState } from "./rules.ts";
+import {
+  duration,
+  intervalSeconds,
+  nextDue,
+  DEFAULTS,
+  type JobConfig,
+  type PingState,
+} from "./rules.ts";
 import type { Event, Ping } from "./store.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
@@ -238,7 +245,11 @@ export async function parseBody(
   return { sent: fieldsUsed, ...(isMore && { output: Object.fromEntries(rest) }) };
 }
 
-export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {
+/** `shortest` is the fewest seconds between two runs. */
+export function parseConfig(
+  input: Fields,
+  shortest = 60,
+): { config?: Partial<JobConfig>; warning?: string } {
   const picked: Partial<JobConfig> = {};
   const schedule = text(input["schedule"]);
   const timezone = text(input["timezone"]);
@@ -258,7 +269,8 @@ export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warni
     if (schedule && !schedule.startsWith("every ") && schedule.trim().split(/\s+/).length > 5)
       throw new Error("a cron expression has five fields, without seconds");
     const interval = intervalSeconds(schedule ?? "") ?? 60;
-    if (interval < 60) throw new Error("the shortest schedule is every 1 minute");
+    if (interval < shortest)
+      throw new Error(`the shortest schedule is every ${duration(shortest)}`);
     const longest = Math.max(
       interval,
       ...Object.values(picked).filter((value) => typeof value === "number"),
