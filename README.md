@@ -9,7 +9,7 @@ Open-source production monitoring in one process: know when a job didn't run, ra
 
 ```bash
 docker build -t hoofbeat .
-docker run -p 4417:4417 -v hoofbeat:/data hoofbeat
+docker run --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat
 ```
 
 Or without Docker, with Node 24 and pnpm: `pnpm install && pnpm start`.
@@ -23,7 +23,7 @@ curl "http://localhost:4417/p/<key>/nightly-backup?schedule=every+1+day"
 curl -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/jobs
 ```
 
-Or wrap it in JavaScript or TypeScript. The package has no dependencies ([all options](sdks/js/src/index.ts)):
+Or wrap it in JavaScript or TypeScript. The package has no dependencies ([all options](sdks/js/README.md)):
 
 ```ts
 import { beat, capture } from "hoofbeat"; // reads HOOFBEAT_DSN
@@ -128,6 +128,35 @@ Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEE
 
 Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
 
+## Run it for real
+
+- **On AWS:** [one CloudFormation template](deploy/aws/README.md) with HTTPS, daily snapshots, upgrades and rollbacks, for about $19 a month.
+- **On any server with Docker:** [`deploy/compose.yaml`](deploy/compose.yaml) runs Hoofbeat with automatic HTTPS.
+
+Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. The log and `/health` show the version.
+
+**Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back.
+
+### Back up and restore
+
+One request makes a copy of everything while Hoofbeat runs, and replaces the previous copy. Every event that was accepted before is in it. It needs as much free space as the data takes.
+
+```bash
+curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/backup
+docker cp hoofbeat:/data/backup ./backup
+```
+
+To restore it, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. The data that was there stays in a folder called `replaced-` and a number.
+
+```bash
+docker stop hoofbeat
+docker run --rm --user root -v hoofbeat:/data -v "$PWD/backup:/backup:ro" hoofbeat sh -c \
+  'mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
+docker start hoofbeat
+```
+
+Here the container, the volume and the image are all called `hoofbeat`. With `compose.yaml`, they are `hoofbeat-hoofbeat-1`, `hoofbeat_hoofbeat` and `ghcr.io/lgtmoose/hoofbeat:<version>`. A backup holds project keys and the admin token, so keep it as safe as those.
+
 ## Settings
 
 | Variable                | Default                 | Meaning                                           |
@@ -139,8 +168,6 @@ Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat call
 | `HOOFBEAT_REMIND_HOURS` | `4`                     | Hours between reminders. `0` turns them off       |
 | `HOOFBEAT_QUIET_ENVS`   | `development,test`      | Environments that send no alerts                  |
 | `HOOFBEAT_TOKEN`        | made on first start     | Admin token                                       |
-
-Run one process per data folder. Put HTTPS in front of it.
 
 ## Licence
 

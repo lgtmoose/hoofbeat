@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the image as a small server would (1 core, 1 GB), sends data, restarts it, and checks that
-# the data is still there. Usage: scripts/smoke.sh <image>
+# Runs the image as a small server would (1 core, 1 GB), sends data, restarts it, restores a backup
+# with the README's commands, and checks that the data is still there. Usage: scripts/smoke.sh <image>
 set -euo pipefail
 
 name="hoofbeat-smoke-$$"
@@ -32,4 +32,19 @@ count() { curl -fsS -H "Authorization: Bearer smoke" "$address/api/v1/$1" | grep
 jobs=$(count jobs '"status":"ok"')
 pings=$(count 'events?kind=ping&limit=1000' '"kind":"ping"')
 echo "After a restart: $jobs jobs, $pings pings"
+[[ $jobs == 50 && $pings == 1000 ]]
+
+backup=$(mktemp -d)
+trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; docker volume rm "$name" >/dev/null 2>&1 || true; rm -rf "$backup"' EXIT
+curl -fsS -X POST -H "Authorization: Bearer smoke" "$address/api/v1/backup"
+docker cp -q "$name:/data/backup" "$backup/copy"
+curl -fsS "$address/p/$key/after-the-backup" >/dev/null
+docker stop "$name" >/dev/null
+docker run --rm --user root -v "$name:/data" -v "$backup/copy:/backup:ro" "$1" sh -c \
+  'mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
+docker start "$name" >/dev/null
+ready
+jobs=$(count jobs '"status":"ok"')
+pings=$(count 'events?kind=ping&limit=1000' '"kind":"ping"')
+echo "After restoring the backup: $jobs jobs, $pings pings"
 [[ $jobs == 50 && $pings == 1000 ]]
