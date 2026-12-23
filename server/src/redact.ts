@@ -8,11 +8,18 @@ const MAX_DEPTH = 40;
 
 /** Names whose value is a secret, whatever it looks like. Compared in lower case, without - and _. */
 const SECRET_NAME =
-  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api)tokens$/;
-/** "pass" is also a word, so it needs its own start: smtp_pass and smtpPass, but not bypass. */
-const PASS = /(?:^|[_.-])pass$|[a-z0-9]Pass$|^PASS$/;
+  /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|dbpass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api)tokens$/;
+/** Short names that are also parts of words, so they count only as a word: card_cvc and userPin, but not spinner. */
+const SECRET_WORD =
+  /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp)(?: |$)|(?:^| )(?:pass|auth|session|jwt|bearer)$/;
 const isSecret = (name: string) =>
-  SECRET_NAME.test(plain(name)) || PASS.test(name) || /[_-]PASS$/.test(name);
+  SECRET_NAME.test(plain(name)) ||
+  SECRET_WORD.test(
+    name
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " "),
+  );
 
 const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing|account|master)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
 /** Names that are also common words, so they count only in quotes. */
@@ -153,7 +160,7 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
     const short = plain(name);
     if (value === null || value === undefined || value === "" || kept.has(short)) return value;
     if (removed.has(short) || (isSecret(name) && typeof value !== "boolean"))
-      return `[${name.slice(0, 50)} removed]` as T;
+      return `[${text(name.slice(0, 50))} removed]` as T;
     if (typeof value === "number" && value > 1e12) {
       const printed = text(String(value));
       return (printed === String(value) ? value : printed) as T;
@@ -162,17 +169,19 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
     if (typeof value !== "object") return value;
     if (depth > MAX_DEPTH) return "[too deep]" as T;
     if (Array.isArray(value)) {
+      const named = (item: unknown, pattern: RegExp) =>
+        typeof item === "string" && pattern.test(item) ? item : name;
       // Headers and query strings also arrive as ["name", "value"].
-      const [first, second] = value as unknown[];
-      if (value.length === 2 && typeof first === "string" && typeof second === "string")
-        return [text(first), clean(second, first, depth + 1)] as T;
+      if (value.length === 2 && value.every((item) => typeof item === "string"))
+        return [
+          text(value[0] as string),
+          clean(value[1], named(value[0], /^[\w.-]+$/), depth + 1),
+        ] as T;
       // So do command lines, "--password" and then its value, and Node's raw headers.
-      const isName = (item: unknown): item is string =>
-        typeof item === "string" && /^--?\w|^(?:set-)?cookie$|authorization$/i.test(item);
-      return value.map((item, index) => {
-        const before: unknown = value[index - 1];
-        return clean(item, isName(before) ? before : name, depth + 1);
-      }) as T;
+      const before = /^(?:[\w.]*-[\w.-]*|cookie|authorization)$/i;
+      return value.map((item, index) =>
+        clean(item, named(value[index - 1], before), depth + 1),
+      ) as T;
     }
     // So do settings of containers, as {name, value}.
     const all = Object.entries(value) as [string, unknown][];

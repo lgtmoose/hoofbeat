@@ -490,8 +490,9 @@ test("a job's own JSON output is its message, and never hides a failure", async 
     await post(`/p/${key}/c?state=fail`, '{"cut off'),
     await post(`/p/${key}/d`, '{"cut off'),
     await post(`/p/${key}/e`, '{"status":"failed"}'),
+    await post(`/p/${key}/f?status=fail`, '{"state":"ok"}'),
   ].map(({ status }) => status);
-  assert.deepEqual(statuses, [202, 202, 202, 400, 202]);
+  assert.deepEqual(statuses, [202, 202, 202, 400, 202, 202]);
   assert.deepEqual(
     store.jobs().map(({ name, env, state }) => [name, env, state.status]),
     [
@@ -499,6 +500,7 @@ test("a job's own JSON output is its message, and never hides a failure", async 
       ["b", "production", "ok"],
       ["c", "production", "failing"],
       ["e", "production", "failing"],
+      ["f", "production", "failing"],
     ],
   );
 });

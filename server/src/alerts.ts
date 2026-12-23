@@ -541,11 +541,11 @@ export function webhook(url: string, secret: string): Channel {
   };
 }
 
-export function email(smtp: string, from: string, to: string): Channel {
+export function email(smtp: string, from: string, to: string, name = "email"): Channel {
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   const transport = nodemailer.createTransport({ url: smtp, ...limits }, { from, to });
   return {
-    name: "email",
+    name,
     async send(message, thread) {
       // Mail clients thread by the first message's ID, and some also by its subject.
       const first = thread
@@ -578,8 +578,13 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   const forSlack = all("HOOFBEAT_SLACK_TOKEN", "HOOFBEAT_SLACK_CHANNEL");
   if (forSlack) channels.push(slack(forSlack[0] as string, forSlack[1] as string));
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", "HOOFBEAT_EMAIL_TO");
-  if (forEmail)
-    channels.push(email(forEmail[0] as string, forEmail[1] as string, forEmail[2] as string));
+  if (forEmail) {
+    const [smtp = "", from = "", list = ""] = forEmail;
+    const people = [...new Set(list.split(",").map((to) => to.trim()))].filter(Boolean);
+    // Each on its own, so an address that is refused is tried again and holds up no other.
+    for (const to of people)
+      channels.push(email(smtp, from, to, people.length > 1 ? `email ${to}` : "email"));
+  }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));
   return channels;

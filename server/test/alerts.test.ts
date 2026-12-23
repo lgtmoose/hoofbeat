@@ -365,6 +365,13 @@ test("a message names the project once there are several", async (t) => {
 test("half a setup stops the start and names what is missing", () => {
   assert.deepEqual(channelsFrom({}), []);
   assert.throws(() => channelsFrom({ HOOFBEAT_SLACK_TOKEN: "x" }), /HOOFBEAT_SLACK_CHANNEL/);
+  const mail = { HOOFBEAT_SMTP_URL: "smtp://x", HOOFBEAT_EMAIL_FROM: "h@example.com" };
+  assert.deepEqual(
+    channelsFrom({ ...mail, HOOFBEAT_EMAIL_TO: "a@example.com, b@example.com" }).map(
+      ({ name }) => name,
+    ),
+    ["email a@example.com", "email b@example.com"],
+  );
   const env = { HOOFBEAT_WEBHOOK_URL: "https://example.com", HOOFBEAT_WEBHOOK_SECRET: "x" };
   assert.deepEqual(
     channelsFrom(env).map(({ name }) => name),

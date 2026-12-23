@@ -108,6 +108,9 @@ test("one problem is one group, in every language", () => {
 });
 
 test("different problems are different groups", () => {
+  const node = "Error: x\n    at GetAddrInfoReqWrap.onlookupall [as oncomplete] (node:dns:122:26)";
+  const next = (folder: string, name: string) =>
+    `TypeError: x\n    at ${name} (/app/.next/server/app/${folder}/page.js:1:20)\n    at render (/app/node_modules/next/a.js:1:2)`;
   const events = [
     traced("TypeError", "a", js(12)),
     traced("RangeError", "a", js(12)),
@@ -120,6 +123,10 @@ test("different problems are different groups", () => {
     traced("Range", "a", csharp(4)),
     traced("Error", "disk full", ""),
     traced("Error", "disk missing", ""),
+    traced("Error", "getaddrinfo ENOTFOUND db.internal", node),
+    traced("Error", "getaddrinfo ENOTFOUND api.example.com", node),
+    traced("TypeError", "x", next("(shop)/cart", "CartPage")),
+    traced("TypeError", "x", next("(admin)/users", "AdminPage")),
     traced("Error", "card declined", "Error: x\n    at /app/routes.js:12:5"),
     traced("Error", "no such user", "Error: x\n    at /app/routes.js:40:5"),
     traced("Error", "x failed", "Error: x\n    at Object.<anonymous> (/app/routes.js:50:5)"),

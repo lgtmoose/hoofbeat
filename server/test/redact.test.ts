@@ -110,6 +110,7 @@ test("fields are removed by name, at any depth", () => {
       tokens: 512,
       total_tokens: 12,
       author: "Kim",
+      words: ["spinner", "session_count", "auth_method"].map((name) => ({ [name]: "x" })),
       empty: { password: "" },
       numbers: { cvv: 123, card: 4242424242424242, time: 1734950000000, auth: true },
     }),
@@ -126,6 +127,7 @@ test("fields are removed by name, at any depth", () => {
       tokens: 512,
       total_tokens: 12,
       author: "Kim",
+      words: [{ spinner: "x" }, { session_count: "x" }, { auth_method: "x" }],
       empty: { password: "" },
       numbers: {
         cvv: "[cvv removed]",
@@ -143,12 +145,16 @@ test("fields are removed by name, at any depth", () => {
   assert.deepEqual(
     clean({
       argv: ["job.py", "--password", "hunter22", "--name", "x"],
-      raw: ["Host", "x", "Cookie", "a=1", "Accept", "*"],
+      raw: ["Host", "x", "Cookie", "a=1", "X-Api-Key", "abc", "Accept", "*"],
+      joined: ["job.py", "--password=hunter22", "run"],
+      env: ["DB_PASSWORD=hunter22", "PORT=80"],
       missing: ["name", "password", "email"],
     }),
     {
       argv: ["job.py", "--password", "[--password removed]", "--name", "x"],
-      raw: ["Host", "x", "Cookie", "[Cookie removed]", "Accept", "*"],
+      raw: "Host,x,Cookie,[Cookie removed],X-Api-Key,[X-Api-Key removed],Accept,*".split(","),
+      joined: ["job.py", "--password=[secret removed]", "run"],
+      env: ["DB_PASSWORD=[secret removed]", "PORT=80"],
       missing: ["name", "password", "email"],
     },
   );
@@ -296,6 +302,16 @@ test("a secret is removed in every common way of printing it", () => {
     "http.request.header.authorization",
     "http.request.header.cookie",
     "x-csrf-token",
+    "cardCvc",
+    "cvv2",
+    "securityCode",
+    "user_ssn",
+    "social_security_number",
+    "userPin",
+    "otpCode",
+    "basic_auth",
+    "session_key",
+    "ssh_key",
   ];
   for (const name of names)
     assert.doesNotMatch(JSON.stringify(clean({ [name]: secret })), /Hunter2Secret/, name);

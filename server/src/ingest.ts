@@ -80,14 +80,18 @@ const DECODERS: Record<string, (body: InputType, options: { maxOutputLength: num
   };
 
 export function decompress(body: Buffer, encoding: string | undefined, limit: number): Buffer {
-  if (!encoding || encoding === "identity") return body;
+  const tooLarge = () => new BadInput("The body is too large.", 413);
+  if (!encoding || encoding === "identity") {
+    if (body.length > limit) throw tooLarge();
+    return body;
+  }
   const decode = DECODERS[encoding];
   if (!decode) throw new BadInput(`Unsupported content encoding: ${encoding}`, 415);
   try {
     return decode(body, { maxOutputLength: limit });
   } catch (error) {
     const tooBig = (error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE";
-    throw tooBig ? new BadInput("The body is too large.", 413) : new BadInput("Can't decompress.");
+    throw tooBig ? tooLarge() : new BadInput("Can't decompress.");
   }
 }
 

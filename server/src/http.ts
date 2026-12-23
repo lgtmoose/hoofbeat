@@ -50,37 +50,46 @@ export function serve(
   };
 
   let waiting = 0;
-  async function read(request: IncomingMessage, limit: number): Promise<Buffer> {
+  /** Runs `work` on the body as it was sent. */
+  async function read<T>(
+    request: IncomingMessage,
+    limit: number,
+    work: (body: Buffer) => T | Promise<T>,
+  ): Promise<T> {
     const chunks: Buffer[] = [];
     let size = 0;
-    request.once("close", () => (waiting -= size));
-    for await (const chunk of request as AsyncIterable<Buffer>) {
-      size += chunk.length;
-      waiting += chunk.length;
-      if (size > limit) throw new BadInput("The body is too large.", 413);
-      if (waiting > MAX_WAITING) throw new BadInput("Hoofbeat is busy. Try again.", 503);
-      chunks.push(chunk);
+    try {
+      for await (const chunk of request as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        waiting += chunk.length;
+        if (size > limit) throw new BadInput("The body is too large.", 413);
+        if (waiting > MAX_WAITING) throw new BadInput("Hoofbeat is busy. Try again.", 503);
+        chunks.push(chunk);
+      }
+      return await work(Buffer.concat(chunks));
+    } finally {
+      waiting -= size;
     }
-    return Buffer.concat(chunks);
   }
 
   let turn: Promise<unknown> = Promise.resolve();
   /** Runs `work` on the body, and a large body only when those before it are stored. */
   async function withBody<T>(request: IncomingMessage, work: (body: Buffer) => Promise<T>) {
-    const sent = await read(request, ingest.MAX_BODY);
-    const unpack = (limit: number) =>
-      ingest.decompress(sent, request.headers["content-encoding"], limit);
-    let small: Buffer | undefined;
-    try {
-      small = unpack(SMALL);
-    } catch (error) {
-      if (!(error instanceof BadInput) || error.status !== 413) throw error;
-    }
-    if (small) return work(small);
-    const result = turn.then(() => work(unpack(ingest.MAX_BODY)));
-    // The clock's checks get their turn in between.
-    turn = result.catch(() => undefined).then(() => new Promise((next) => setTimeout(next)));
-    return result;
+    return read(request, ingest.MAX_BODY, (sent) => {
+      const unpack = (limit: number) =>
+        ingest.decompress(sent, request.headers["content-encoding"], limit);
+      let small: Buffer | undefined;
+      try {
+        small = unpack(SMALL);
+      } catch (error) {
+        if (!(error instanceof BadInput) || error.status !== 413) throw error;
+      }
+      if (small) return work(small);
+      const result = turn.then(() => work(unpack(ingest.MAX_BODY)));
+      // The clock's checks get their turn in between.
+      turn = result.catch(() => undefined).then(() => new Promise((next) => setTimeout(next)));
+      return result;
+    });
   }
 
   async function record(owner: number, batch: ingest.Batch) {
@@ -102,7 +111,9 @@ export function serve(
     if (!isJson || !body.length) return { message: body.toString() };
     try {
       const sent = ingest.parseJson(body);
-      if (sent["state"] === undefined && !ingest.isState(sent["status"])) delete sent["status"];
+      if (stateKnown) delete sent["state"];
+      if (stateKnown || (sent["state"] === undefined && !ingest.isState(sent["status"])))
+        delete sent["status"];
       return sent;
     } catch (error) {
       // Without a state, this could be a failure that would count as a success.
@@ -205,7 +216,7 @@ export function serve(
     const page = await pages(request, url, async () => {
       // A browser never packs a form.
       if (request.headers["content-encoding"]) throw new BadInput("Send the form unpacked.", 415);
-      return read(request, MAX_FORM);
+      return read(request, MAX_FORM, (body) => body);
     });
     if (page) return page;
 

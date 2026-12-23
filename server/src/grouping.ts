@@ -21,12 +21,12 @@ const LINES = [
   // C#: at Shop.Cart.Total(Int32 id) in /src/Cart.cs:line 12
   /^\s*at (?<function>[^(]+)\(.*\) in (?<file>.+):line (?<line>\d+)$/,
   // JavaScript and Java: at total (/app/cart.js:12:7), at shop.Cart.total(Cart.java:12)
-  /^\s*at (?:async )?(?<function>[^(]+?) ?\((?<file>[^()]+?)(?::(?<line>\d+))?(?::\d+)?\)$/,
-  /^\s*at (?:async )?(?<file>\S+?):(?<line>\d+):\d+$/,
+  /^\s*at (?:async )?(?<function>[^(]+?) ?\((?<file>.+?)(?::(?<line>\d+))?(?::\d+)?\)$/,
+  /^\s*at (?:async )?(?<file>.+?):(?<line>\d+):\d+$/,
   // Python: File "/app/cart.py", line 12, in total
   /^\s*File "(?<file>[^"]+)", line (?<line>\d+)(?:, in (?<function>.+))?$/,
   // PHP: #0 /app/cart.php(12): Cart->total()
-  /^#\d+ (?<file>[^(]+)\((?<line>\d+)\): (?<function>[^(]+)/,
+  /^#\d+ (?<file>.+?)\((?<line>\d+)\): (?<function>[^(]+)/,
   // Ruby: app/cart.rb:12:in 'total'
   /^\s*(?:from )?(?<file>[^:]+):(?<line>\d+):in [`'](?<function>[^']+)'/,
   // Go: /app/cart.go:12 +0x1d
@@ -46,8 +46,8 @@ function parse(stack: string): Frame[] {
     const found = LINES.map((format) => format.exec(line)?.groups).find(Boolean);
     if (!found) return [];
     const { file = "", line: number } = found;
-    // at async Promise.all (index 3)
-    if (/^index \d+$/.test(file)) return [];
+    // at async Promise.all (index 3), at eval (eval at run (/app/a.js:1:1), <anonymous>:1:1)
+    if (/^index \d+$|^eval at /.test(file)) return [];
     // Go names the function on the line before: shop.(*Cart).Total(0xc000012345)
     const before = () =>
       (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)\)/, "$1");
@@ -137,8 +137,9 @@ export function describe(event: Event): Problem {
     .filter((name, index, all) => name !== all[index - 1]);
   const message = event.message ?? "";
   const usual = [event.type, ...names.slice(0, FRAMES)];
-  // A function without a name says too little: a file can hold many of them.
-  if (!names[0] || names[0].startsWith(" in ")) usual.push(shape(message));
+  // A function without a name says too little: a file can hold many of them. So does a library:
+  // every refused connection fails at the same place in Node.
+  if (!own.length || names[0]?.startsWith(" in ")) usual.push(shape(message));
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = (event.data as Fields | undefined)?.["fingerprint"];
   const parts: unknown[] =
