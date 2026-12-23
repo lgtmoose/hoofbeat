@@ -524,6 +524,26 @@ test("a state comes from the address or a field called state, and never from a g
     ["fail&output=json", "text/plain", "disk full", 202, "failing", `${failed}: disk full.`],
     ["fail", form, "stripe_key=abc&room=1", 202, "failing", '{"stripe_key":"[stripe_key removed]"'],
     ["fail", form, "disk = full", 202, "failing", "disk = full"],
+    ["fail", form, "stripe_key=abc&note=disk full&", 202, "failing", '{"stripe_key":"[stripe_key'],
+    [
+      "fail",
+      json,
+      `{"stripe_key":"abc","log":"${"x".repeat(1_100_000)}"}`,
+      202,
+      "failing",
+      "too large",
+    ],
+    ["p", json, `{"state":"fail","log":"${"x".repeat(1_100_000)}"}`, 413],
+    ["p", "text/plain", `[INFO] ${"a,".repeat(60_000)}`, 202, "ok"],
+    ["p", form, "state=ok&state=fail", 202, "failing", failed],
+    [
+      "p",
+      json,
+      '{"state":"fail","status":500,"message":"b","msg":"m"}',
+      202,
+      "failing",
+      '"status":500,"msg":"m"',
+    ],
     ["hc", json, '{"state":"fail"}', 202, "ok"],
     ["sentry?status=error", json, '{"cut off', 202, "failing", "cut off"],
     ["sentry", json, '{"status":"error"}', 202, "failing", failed],
@@ -557,9 +577,10 @@ test("a state comes from the address or a field called state, and never from a g
   const body = new FormData();
   body.set("state", "fail");
   body.set("message", new Blob(["disk full"]), "log.txt");
+  body.set("csv", new Blob(["1,2,3\n".repeat(30_000)]), "a.csv");
   assert.equal((await fetch(`${origin}/p/${key}/multi`, { method: "POST", body })).status, 202);
   const multi = store.jobs().find(({ name }) => name === "multi");
-  assert.equal(multi?.state.reason, `${failed}: disk full.`);
+  assert.match(String(multi?.state.reason), /^The run reported a failure: disk full\n/);
   assert.equal((await fetch(`${origin}/p/${key}/x?state=constructor`)).status, 400);
   for (const schedule of ["every 5 seconds", "* * * * * *"]) {
     const answer = await fetch(`${origin}/p/${key}/x?schedule=${encodeURIComponent(schedule)}`);

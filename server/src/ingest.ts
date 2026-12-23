@@ -123,7 +123,9 @@ const PING_FIELDS = new Set(
   ).split(" "),
 );
 
-/** A name that comes back holds a list, so nothing is lost. */
+const isMessage = (name: string) => name === "message" || name === "msg";
+
+/** A name that comes back holds a list, so nothing is lost. For a ping's own, the last one counts. */
 function collect(entries: Iterable<readonly [string, string]>): Fields {
   const found = new Map<string, string[]>();
   for (const [name, value] of entries) {
@@ -131,7 +133,9 @@ function collect(entries: Iterable<readonly [string, string]>): Fields {
     if (values) values.push(value);
     else found.set(name, [value]);
   }
-  return Object.fromEntries([...found].map(([name, all]) => [name, all.length > 1 ? all : all[0]]));
+  const pick = (name: string, all: string[]) =>
+    all.length === 1 || (PING_FIELDS.has(name) && !isMessage(name)) ? all.at(-1) : all;
+  return Object.fromEntries([...found].map(([name, all]) => [name, pick(name, all)]));
 }
 
 async function readForm(body: Buffer, type: string): Promise<Fields> {
@@ -168,37 +172,54 @@ export async function parseBody(
   const printed = body.toString();
   const isJson = type.includes("json");
   // curl -d calls everything a form, so JSON is also known by its first character.
-  const looksJson = isJson || body[0] === 123 || body[0] === 91;
+  const isObject = body[0] === 123;
+  const looksJson = isJson || isObject || body[0] === 91;
   const isForm = !looksJson && type.includes("form-urlencoded");
   const isMultipart = !looksJson && type.includes("multipart/form-data");
   if (!looksJson && !isForm && !isMultipart) return { sent: {}, output: printed };
+
+  // Cleaning many fields takes long, and only the start of them is kept.
+  const count = () => {
+    if (looksJson) return countValues(body);
+    return isForm ? printed.split("&").length : 0;
+  };
+  if (body.length > MAX_PING_BODY || count() > MAX_PING_VALUES) {
+    // A log can start with "[".
+    if (looksJson && !isJson && !isObject) return { sent: {}, output: printed };
+    // Without a state in the address, this could be a failure that would count as a success.
+    if (!stateKnown)
+      throw new BadInput("There is too much in the body. Put the state in the address.", 413);
+    // As text, it could keep a secret that only the name of its field gives away.
+    const size = (body.length / 1024 / 1024).toFixed(1);
+    return { sent: {}, output: `[${size} MB of fields, too large to keep. Send it as plain text]` };
+  }
   let output: unknown = printed;
   let parsed: unknown;
   try {
-    // Cleaning many fields takes long, and only the start of them is kept.
-    const parts = () => countValues(body) + (isForm ? printed.split("&").length : 0);
-    if (body.length > MAX_PING_BODY || parts() > MAX_PING_VALUES)
-      throw new BadInput("There is too much in the body. Put the state in the address.", 413);
     if (isMultipart) output = parsed = await readForm(body, type);
     else if (isForm) {
       parsed = collect(new URLSearchParams(printed));
-      // Text that somebody sends with curl -d has spaces, or no names.
-      if (printed.split("&").every((pair) => /^[^\s=]+=\S*$/.test(pair))) output = parsed;
+      // Text that somebody sends with curl -d has no names.
+      const pairs = printed.split("&").filter(Boolean);
+      if (pairs.every((pair) => /^[^\s=]+=[^\r\n]*$/.test(pair))) output = parsed;
     } else output = parsed = JSON.parse(printed);
   } catch (error) {
-    // Without a state in the address, this could be a failure that would count as a success.
     if (!stateKnown && error instanceof BadInput) throw error;
     if (!stateKnown && isJson) throw new BadInput("The body is not valid JSON.");
     return { sent: {}, output: printed };
   }
   const sent = fields(parsed);
-  const isPing = [stateField, "monitor_config"].some((name) => name && Object.hasOwn(sent, name));
-  if (!stateField || !isPing) return { sent: {}, output };
-  // It may say more than a ping can.
-  const isRest = ([name, value]: [string, unknown]) =>
-    !PING_FIELDS.has(name) || (/^(?:message|msg)$/.test(name) && value && !text(value, 1));
-  const rest = Object.entries(sent).filter(isRest);
-  return { sent, ...(rest.length && { output: Object.fromEntries(rest) }) };
+  const has = (name: string) => Object.hasOwn(sent, name);
+  if (!stateField || !(has(stateField) || has("monitor_config"))) return { sent: {}, output };
+  // When it says more than a ping can, all of it is kept, apart from the message that is used.
+  const used = ["message", "msg"].find((name) => text(sent[name], 1));
+  const isMore =
+    Object.entries(sent).some(
+      ([name, value]) => !PING_FIELDS.has(name) || (isMessage(name) && name !== used && value),
+    ) ||
+    (has("state") && has("status"));
+  const rest = Object.entries(sent).filter(([name]) => name !== used);
+  return { sent, ...(isMore && { output: Object.fromEntries(rest) }) };
 }
 
 export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warning?: string } {

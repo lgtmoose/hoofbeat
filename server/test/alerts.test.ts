@@ -380,6 +380,7 @@ test("half a setup stops the start and names what is missing", () => {
   assert.throws(() => to("a@example.com, b"), /no address: "b"/);
   for (const list of ["ops@example.com <ops@example.com>", '"ops@night" <ops@example.com>'])
     assert.equal(to(list).length, 1);
+  assert.throws(() => to("a@example.com B <b@example.com>"), /comma/);
   assert.throws(() => to("A <a@example.com>\nB <b@example.com>"), /comma/);
   const env = { HOOFBEAT_WEBHOOK_URL: "https://example.com", HOOFBEAT_WEBHOOK_SECRET: "x" };
   assert.deepEqual(

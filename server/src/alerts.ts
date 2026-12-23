@@ -582,15 +582,18 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", "HOOFBEAT_EMAIL_TO");
   if (forEmail) {
     const [smtp = "", from = "", list = ""] = forEmail;
-    const people = addressparser(list, { flatten: true }).map((one) => one.address || one.name);
+    const parsed = addressparser(list, { flatten: true });
+    const people = parsed.map(({ address, name }) => address || name);
     // Each on its own, so an address that is refused is tried again and holds up no other.
     for (const to of new Set(people)) {
       if (!/^[^\s@]+@[^\s@]+$/.test(to))
         throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${to}".`);
       channels.push(email(smtp, from, to));
     }
-    // The parser leaves out what follows a <...>, up to the next comma.
-    if (/>\s*[^\s,;]/.test(list.replace(/"[^"]*"/g, "x")))
+    // Without a comma, the parser leaves out what follows a <...>, or takes an address for a name.
+    const isOther = ({ address, name }: { address: string; name: string }) =>
+      ![undefined, "", address].includes(/[^\s@]+@[^\s@]+\.[^\s@]+/.exec(name)?.[0]);
+    if (/>\s*[^\s,;]/.test(list.replace(/"[^"]*"/g, "x")) || parsed.some(isOther))
       throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
