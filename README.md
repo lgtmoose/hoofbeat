@@ -195,21 +195,22 @@ Run one process per data folder, on a local disk, not a network folder, and put 
 
 Anywhere else, one request makes a copy of everything in `/data/backup` while Hoofbeat runs. Every event that was accepted before is in it. It needs as much free space as the data takes, and replaces the previous copy there. So take each one off the server, to a folder of its own.
 
-To restore one, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. The data that was there stays in a folder called `replaced-` and a number. A backup holds project keys and the admin token, so keep it as safe as those.
+To restore one, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. This also works on a new server. The data that was there, if any, stays in a folder called `replaced-` and a number. Run the version that made the backup, or a newer one. A backup holds project keys and the admin token, so keep it as safe as those.
 
-**With `compose.yaml`,** in its folder:
+**With `compose.yaml`,** in its folder. On a new server Docker warns that Compose didn't create the volume, and that is fine:
 
 ```bash
 # Back up
 curl -f -X POST -H "Authorization: Bearer <admin token>" https://<domain>/api/v1/backup &&
   docker compose cp hoofbeat:/data/backup "backup-$(date +%F-%H%M%S)"
 
-# Restore
+# Restore. To go back to an older version, first set VERSION in .env.
 docker compose stop hoofbeat
 docker run --rm --user root -v hoofbeat_hoofbeat:/data -v "$PWD/backup-<date>:/backup:ro" \
-  "$(docker compose config --images hoofbeat)" sh -c 'test -s /backup/state.db &&
-  mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
-docker compose start hoofbeat
+  "$(docker compose config --images hoofbeat)" sh -ec 'test -s /backup/state.db
+  test ! -e /data/default || mv /data/default "/data/replaced-$(date +%s)"
+  cp -r /backup /data/default && chown -R node:node /data/default'
+docker compose up -d
 ```
 
 **With `docker run`,** when the container, the volume and the image are all called `hoofbeat`:
@@ -219,12 +220,13 @@ docker compose start hoofbeat
 curl -f -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/backup &&
   docker cp hoofbeat:/data/backup "backup-$(date +%F-%H%M%S)"
 
-# Restore
-docker stop hoofbeat
+# Restore. A new server has no container to stop, so there the first line only says so.
+docker stop hoofbeat && docker rm hoofbeat
 docker run --rm --user root -v hoofbeat:/data -v "$PWD/backup-<date>:/backup:ro" \
-  hoofbeat sh -c 'test -s /backup/state.db &&
-  mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
-docker start hoofbeat
+  hoofbeat sh -ec 'test -s /backup/state.db
+  test ! -e /data/default || mv /data/default "/data/replaced-$(date +%s)"
+  cp -r /backup /data/default && chown -R node:node /data/default'
+docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with your own settings
 ```
 
 ## Settings

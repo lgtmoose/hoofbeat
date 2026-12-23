@@ -40,9 +40,10 @@ curl -fsS -X POST -H "Authorization: Bearer smoke" "$address/api/v1/backup"
 docker cp -q "$name:/data/backup" "$backup/copy"
 curl -fsS "$address/p/$key/after-the-backup" >/dev/null
 docker stop "$name" >/dev/null
-docker run --rm --user root -v "$name:/data" -v "$backup/copy:/backup:ro" "$1" sh -c \
-  'test -s /backup/state.db &&
-  mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
+docker run --rm --user root -v "$name:/data" -v "$backup/copy:/backup:ro" "$1" sh -ec \
+  'test -s /backup/state.db
+  test ! -e /data/default || mv /data/default "/data/replaced-$(date +%s)"
+  cp -r /backup /data/default && chown -R node:node /data/default'
 docker start "$name" >/dev/null
 ready
 jobs=$(count jobs '"status":"ok"')
