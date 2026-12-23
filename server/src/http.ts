@@ -1,5 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Alerts } from "./alerts.ts";
+import { problems } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { StoreError, type Project, type Store } from "./store.ts";
 
@@ -35,7 +37,7 @@ function same(given: string | undefined, expected: string): boolean {
 }
 
 /** `token` reads data. A project's key can only send it. */
-export function serve(store: Store, token: string, clock = Date.now): Server {
+export function serve(store: Store, alerts: Alerts, token: string, clock = Date.now): Server {
   let projects = store.projects();
   const project = (key: string | null | undefined): Project => {
     const find = () => projects.find((candidate) => candidate.key === key);
@@ -105,6 +107,9 @@ export function serve(store: Store, token: string, clock = Date.now): Server {
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
     const kind = url.searchParams.get("kind") ?? "error";
     if (url.pathname === "/api/v1/jobs") return { jobs: store.jobs() };
+    if (url.pathname === "/api/v1/alerts") return { alerts: alerts.list(limit) };
+    if (url.pathname === "/api/v1/alerts/test" && request.method === "POST")
+      return { channels: await alerts.test() };
     if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
     if (url.pathname === "/api/v1/events") {
       const sql = "SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2";
@@ -119,8 +124,10 @@ export function serve(store: Store, token: string, clock = Date.now): Server {
     const { pathname } = url;
     const { method } = request;
     if (pathname === "/health") {
-      if (store.flushError) response.statusCode = 503;
-      return { ok: !store.flushError, pending: store.pending() };
+      const { stuck, found } = await problems(store, alerts);
+      // Only a restart fixes a stuck process. It wouldn't fix a full disk or Slack being down.
+      if (stuck) response.statusCode = 503;
+      return { ok: !found.length, problems: found };
     }
     if (pathname.startsWith("/api/v1/")) return api(request, url);
 

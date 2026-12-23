@@ -3,16 +3,16 @@
 Open-source production monitoring in one process: know when a job didn't run, ran too long or failed, and why. From the makers of [LGTMoose](https://github.com/lgtmoose/lgtmoose).
 
 > [!WARNING]
-> Early development. Jobs and errors are recorded and checked, but there is no web page and no alert yet. Don't rely on it.
+> Early development. Job alerts work, but there is no web page yet, errors are stored without alerts, and old data is never deleted.
 
 ## Try it
 
-You need Node 24 and pnpm.
-
 ```bash
-pnpm install
-pnpm start
+docker build -t hoofbeat .
+docker run -p 4417:4417 -v hoofbeat:/data hoofbeat
 ```
+
+Or without Docker, with Node 24 and pnpm: `pnpm install && pnpm start`.
 
 The first start prints an admin token, which reads data, and a `HOOFBEAT_DSN`, which only sends it.
 
@@ -55,6 +55,26 @@ Tested with unmodified clients: Sentry's Node and Python SDKs, and OpenTelemetry
 
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
+
+## Alerts
+
+Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
+
+| Channel        | Variables                                                                                                 |
+| -------------- | --------------------------------------------------------------------------------------------------------- |
+| Slack          | `HOOFBEAT_SLACK_TOKEN` (a bot token with `chat:write`) and `HOOFBEAT_SLACK_CHANNEL`. Invite the bot first |
+| Email          | `HOOFBEAT_SMTP_URL` (`smtps://user:password@host`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`         |
+| Signed webhook | `HOOFBEAT_WEBHOOK_URL` and `HOOFBEAT_WEBHOOK_SECRET`                                                      |
+
+Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
+
+- **One problem is one thread:** when it opens, when it changes and when it recovers. Jobs that break within 5 minutes of each other share it.
+- **Refused messages are tried again** for a day, in order. `GET /api/v1/alerts` shows what happened to each. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
+- **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
+
+## Watch the watcher
+
+Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat calls it every minute while jobs are being checked, events are stored, alerts get through and the disk has space. When one of those stops, so does the call. `/health` says which.
 
 ## Settings
 

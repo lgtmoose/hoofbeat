@@ -4,8 +4,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
+import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { Store } from "../src/store.ts";
 
@@ -20,7 +22,7 @@ async function start(t: TestContext) {
   const store = await Store.open(folder());
   await store.write(() => store.addProject("test"));
   const key = store.projects()[0]?.key as string;
-  const server = serve(store, "admin").listen(0, "127.0.0.1");
+  const server = serve(store, new Alerts(store, []), "admin").listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -72,7 +74,7 @@ test("pings arrive in Hoofbeat's, Cronitor's, Healthchecks' and Sentry's spellin
   assert.equal(jobs["ours"]?.config.timezone, "Europe/Amsterdam");
   assert.equal(jobs["ours"]?.state.status, "ok");
   assert.equal(jobs["cronitor"]?.env, "staging");
-  assert.equal(jobs["healthchecks"]?.state.reason, "The run reported a failure: disk full");
+  assert.equal(jobs["healthchecks"]?.state.reason, "The run reported a failure: disk full.");
   assert.equal(jobs["sentry"]?.config.schedule, "every 2 hours".replace("hours", "hour"));
   assert.equal(jobs["sentry"]?.config.grace, 180);
   assert.deepEqual(jobs["sentry"]?.state.runs, []);
@@ -178,6 +180,15 @@ test("bad input is refused and changes nothing", async (t) => {
     assert.equal(response.status, expected, `${response.url} ${await response.text()}`);
   assert.deepEqual(store.jobs(), []);
   assert.equal(store.pending(), 0);
+});
+
+test("data from a newer version is refused, not damaged", async () => {
+  const path = folder();
+  await (await Store.open(path)).close();
+  const db = new DatabaseSync(join(path, "state.db"));
+  db.exec("PRAGMA user_version = 999");
+  db.close();
+  await assert.rejects(Store.open(path), /newer Hoofbeat/);
 });
 
 test("one event that DuckDB refuses does not hold up the others", async (t) => {

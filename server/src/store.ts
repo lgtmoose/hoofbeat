@@ -81,11 +81,50 @@ const COLUMNS = {
 const eventJson = (event: unknown) =>
   JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
 
+/** One step per release that changes the tables. Never edit a step that has been released. */
+const MIGRATIONS = [
+  `CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+   CREATE TABLE projects (
+     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, key TEXT NOT NULL UNIQUE);
+   CREATE TABLE jobs (
+     id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, name TEXT NOT NULL,
+     env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, UNIQUE (project, name, env));
+   CREATE TABLE pending (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL);
+   CREATE TABLE alerts (
+     id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects,
+     opened INTEGER NOT NULL, closed INTEGER);
+   CREATE TABLE changes (
+     id INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs, time INTEGER NOT NULL,
+     previous TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
+     grouped INTEGER NOT NULL DEFAULT 0, alert INTEGER REFERENCES alerts);
+   CREATE INDEX changes_alert ON changes (alert);
+   CREATE INDEX changes_new ON changes (id) WHERE grouped = 0;
+   CREATE TABLE deliveries (
+     id INTEGER PRIMARY KEY, alert INTEGER NOT NULL REFERENCES alerts, channel TEXT NOT NULL,
+     event TEXT NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, created INTEGER NOT NULL,
+     next INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, done INTEGER, error TEXT);
+   CREATE INDEX deliveries_open ON deliveries (channel, alert) WHERE done IS NULL;
+   CREATE TABLE threads (
+     alert INTEGER NOT NULL REFERENCES alerts, channel TEXT NOT NULL, ref TEXT NOT NULL,
+     PRIMARY KEY (alert, channel));`,
+];
+
+function migrate(db: DatabaseSync) {
+  const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
+  if (version > MIGRATIONS.length)
+    throw new Error("This data was written by a newer Hoofbeat. Upgrade, or restore a backup.");
+  for (const [index, step] of MIGRATIONS.entries())
+    if (index >= version) db.exec(`BEGIN; ${step} PRAGMA user_version = ${index + 1}; COMMIT;`);
+}
+
 export class StoreError extends Error {}
 
 export class Store {
   /** Set while events can't reach DuckDB. They stay safe in SQLite and are tried again. */
   flushError: string | undefined;
+  folder: string;
+  /** When the jobs were last checked. */
+  ticked = Date.now();
   #db: DatabaseSync;
   #duck: DuckDBConnection;
   #instance: DuckDBInstance;
@@ -94,7 +133,13 @@ export class Store {
     [];
   #flushing: Promise<void> | undefined;
 
-  private constructor(db: DatabaseSync, instance: DuckDBInstance, duck: DuckDBConnection) {
+  private constructor(
+    folder: string,
+    db: DatabaseSync,
+    instance: DuckDBInstance,
+    duck: DuckDBConnection,
+  ) {
+    this.folder = folder;
     this.#db = db;
     this.#instance = instance;
     this.#duck = duck;
@@ -104,19 +149,8 @@ export class Store {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(join(folder, "state.db"));
     // FULL: a commit returns only after the log is on disk.
-    db.exec(`
-      PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
-      CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS projects (
-        id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, key TEXT NOT NULL UNIQUE);
-      CREATE TABLE IF NOT EXISTS jobs (
-        id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, name TEXT NOT NULL,
-        env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, UNIQUE (project, name, env));
-      CREATE TABLE IF NOT EXISTS changes (
-        id INTEGER PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs, time INTEGER NOT NULL,
-        previous TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL);
-    `);
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+    migrate(db);
     const instance = await DuckDBInstance.create(join(folder, "events.duckdb"), {
       memory_limit: "512MB",
       threads: "2",
@@ -124,10 +158,10 @@ export class Store {
     const duck = await instance.connect();
     const columns = Object.entries({ ...COLUMNS, time: "TIMESTAMP" }).map((c) => c.join(" "));
     await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
-    const store = new Store(db, instance, duck);
+    const store = new Store(folder, db, instance, duck);
     const [row] = await store.query("SELECT coalesce(max(seq), 0)::INTEGER AS last FROM events");
     store.#last = Number(row?.["last"]);
-    store.#run("DELETE FROM pending WHERE seq <= ?", store.#last);
+    store.run("DELETE FROM pending WHERE seq <= ?", store.#last);
     return store;
   }
 
@@ -165,22 +199,22 @@ export class Store {
 
   meta(name: string, value?: string): string | undefined {
     if (value !== undefined)
-      this.#run("INSERT OR REPLACE INTO meta (name, value) VALUES (?, ?)", name, value);
-    return this.#rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
+      this.run("INSERT OR REPLACE INTO meta (name, value) VALUES (?, ?)", name, value);
+    return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
   projects(): Project[] {
-    return this.#rows("SELECT id, name, key FROM projects ORDER BY id") as unknown as Project[];
+    return this.rows("SELECT id, name, key FROM projects ORDER BY id") as unknown as Project[];
   }
 
   addProject(name: string) {
     const key = randomBytes(16).toString("hex");
-    this.#run("INSERT INTO projects (name, key) VALUES (?, ?)", name, key);
+    this.run("INSERT INTO projects (name, key) VALUES (?, ?)", name, key);
   }
 
   addEvents(project: number, events: Event[]) {
     for (const event of events)
-      this.#run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event }));
+      this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event }));
   }
 
   /** Records a ping and updates its job, creating the job on its first ping. */
@@ -223,7 +257,7 @@ export class Store {
   }
 
   changes(limit = 100) {
-    return this.#rows(
+    return this.rows(
       `SELECT changes.id, jobs.name AS job, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job ORDER BY changes.id DESC LIMIT ?`,
       limit,
@@ -232,6 +266,7 @@ export class Store {
 
   /** Checks every job against the clock. */
   tick(now: number) {
+    this.ticked = Date.now();
     const alive = Number(this.meta("alive") ?? now);
     const outage = now - alive > OUTAGE_MS;
     if (outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
@@ -263,7 +298,7 @@ export class Store {
 
   async #flush() {
     for (;;) {
-      const rows = this.#rows(
+      const rows = this.rows(
         "SELECT seq, event FROM pending WHERE seq > ? ORDER BY seq LIMIT ?",
         this.#last,
         BATCH,
@@ -272,7 +307,7 @@ export class Store {
       await this.#insert(
         rows.map((row) => ({ ...JSON.parse(String(row["event"])), seq: row["seq"] })),
       );
-      await this.write(() => this.#run("DELETE FROM pending WHERE seq <= ?", this.#last));
+      await this.write(() => this.run("DELETE FROM pending WHERE seq <= ?", this.#last));
     }
   }
 
@@ -306,7 +341,7 @@ export class Store {
   }
 
   pending(): number {
-    return Number(this.#rows("SELECT count(*) AS n FROM pending")[0]?.["n"]);
+    return Number(this.rows("SELECT count(*) AS n FROM pending")[0]?.["n"]);
   }
 
   async close() {
@@ -316,16 +351,16 @@ export class Store {
     this.#db.close();
   }
 
-  #run(sql: string, ...values: SQLInputValue[]) {
+  run(sql: string, ...values: SQLInputValue[]) {
     return this.#db.prepare(sql).run(...values);
   }
 
-  #rows(sql: string, ...values: SQLInputValue[]) {
+  rows(sql: string, ...values: SQLInputValue[]) {
     return this.#db.prepare(sql).all(...values);
   }
 
   #jobs(where: string, values: SQLInputValue[]): Job[] {
-    return this.#rows(`SELECT * FROM jobs ${where}`, ...values).map((row) => ({
+    return this.rows(`SELECT * FROM jobs ${where}`, ...values).map((row) => ({
       ...(row as unknown as Job),
       config: JSON.parse(String(row["config"])),
       state: JSON.parse(String(row["state"])),
@@ -333,7 +368,7 @@ export class Store {
   }
 
   #createJob(project: number, ping: Ping, config: JobConfig, state: JobState): Job {
-    const { lastInsertRowid } = this.#run(
+    const { lastInsertRowid } = this.run(
       "INSERT INTO jobs (project, name, env, config, state) VALUES (?, ?, ?, ?, ?)",
       project,
       ping.job,
@@ -345,7 +380,7 @@ export class Store {
   }
 
   #save(job: Job, config: JobConfig, state: JobState, now: number) {
-    this.#run(
+    this.run(
       "UPDATE jobs SET config = ?, state = ? WHERE id = ?",
       JSON.stringify(config),
       JSON.stringify(state),
@@ -353,7 +388,7 @@ export class Store {
     );
     const { status: previous } = job.state;
     if (previous === state.status || (previous === "new" && !isBroken(state.status))) return;
-    this.#run(
+    this.run(
       "INSERT INTO changes (job, time, previous, status, reason) VALUES (?, ?, ?, ?, ?)",
       job.id,
       now,

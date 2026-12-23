@@ -38,6 +38,7 @@ export interface JobState {
   /** The last finished run ID, so a ping that was sent twice counts once. */
   done?: string;
   lastPing: number | null;
+  lastGood: number | null;
 }
 
 export const DEFAULTS: JobConfig = {
@@ -86,6 +87,7 @@ export function newJob(config: JobConfig, now: number): JobState {
     good: 0,
     runs: [],
     lastPing: null,
+    lastGood: null,
   };
 }
 
@@ -94,11 +96,12 @@ export const isBroken = (status: Status) => status === "late" || status === "fai
 function bad(config: JobConfig, state: JobState, status: Status, reason: string, now: number) {
   const next = { ...state, bad: state.bad + 1, good: 0 };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
+  if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
 }
 
 function good(config: JobConfig, state: JobState, now: number): JobState {
-  const next = { ...state, good: state.good + 1 };
+  const next = { ...state, good: state.good + 1, lastGood: now };
   if (!isBroken(state.status))
     return {
       ...next,
@@ -147,7 +150,8 @@ export function onPing(config: JobConfig, before: JobState, ping: PingInput, now
   const finished = ping.run ?? open?.id;
   if (finished) state.done = finished;
   if (ping.state === "ok") return good(config, state, now);
-  const detail = ping.message ? `: ${ping.message.trim().slice(0, 300)}` : ".";
+  const message = ping.message?.trim().slice(0, 300);
+  const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
   return bad(config, state, "failing", `The run reported a failure${detail}`, now);
 }
 
@@ -161,7 +165,10 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
     if (!run.unsure) state = bad(config, state, "failing", reason, now);
   }
   if (state.due !== null && now > state.due + config.grace * 1000) {
-    const heard = state.lastPing ? `Last heard from ${clock(config, state.lastPing)}.` : "";
+    const heard =
+      state.lastPing && state.lastPing !== state.lastGood
+        ? `Last heard from ${clock(config, state.lastPing)}.`
+        : "";
     const reason = `Expected a run ${clock(config, state.due)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
     const due = nextDue(config, state.due);
     state = { ...bad(config, state, "late", reason.trim(), now), due };

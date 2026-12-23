@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { Alerts, channelsFrom } from "./alerts.ts";
+import { heartbeat } from "./health.ts";
 import { serve } from "./http.ts";
 import { Store } from "./store.ts";
 
@@ -17,7 +19,8 @@ const token = await store.write(() => {
   return created;
 });
 
-const server = serve(store, token).listen(port, () => {
+const alerts = new Alerts(store, channelsFrom(process.env));
+const server = serve(store, alerts, token).listen(port, () => {
   console.log(`Hoofbeat is listening on ${url.origin}`);
   for (const { id, name, key } of store.projects())
     console.log(`HOOFBEAT_DSN=${url.protocol}//${key}@${url.host}/${id}  (project: ${name})`);
@@ -26,8 +29,13 @@ const server = serve(store, token).listen(port, () => {
 const report = (error: unknown) => console.error("The job check failed:", error);
 const timer = setInterval(() => {
   store.write(() => store.tick(Date.now())).catch(report);
+  store.write(() => alerts.group(Date.now())).catch(report);
   void store.flush();
+  alerts.deliver(Date.now()).catch(report);
 }, 1000);
+const watcher = process.env["HOOFBEAT_HEARTBEAT_URL"];
+if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
+if (!alerts.channels.length) console.log("No alerts are set up yet. See the README's settings.");
 
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {

@@ -1,0 +1,28 @@
+// Is Hoofbeat itself well? A monitor that is down is worse than none.
+import { statfs } from "node:fs/promises";
+import type { Alerts } from "./alerts.ts";
+import type { Store } from "./store.ts";
+
+const MIN_FREE = 200 * 1024 * 1024;
+
+export async function problems(store: Store, alerts: Alerts) {
+  const stuck = Date.now() - store.ticked > 30_000;
+  const found: string[] = [];
+  if (stuck) found.push("Jobs are not being checked.");
+  if (store.flushError) found.push("Events can't be moved to the event database.");
+  if (alerts.overdue()) found.push("Alerts can't be delivered.");
+  const disk = await statfs(store.folder);
+  if (disk.bavail * disk.bsize < MIN_FREE) found.push("The disk is nearly full.");
+  return { stuck, found };
+}
+
+/** Tells another monitor that all is well. It says nothing when it isn't. */
+export async function heartbeat(url: string, store: Store, alerts: Alerts): Promise<void> {
+  try {
+    const { found } = await problems(store, alerts);
+    if (!found.length) await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    else console.error("No heartbeat was sent:", found.join(" "));
+  } catch (error) {
+    console.error("The heartbeat failed:", String(error));
+  }
+}

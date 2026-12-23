@@ -62,7 +62,7 @@ test("a run that never starts is late, with the reason in one sentence, then rec
   assert.deepEqual(seen, ["01-05T02:00 ok", "01-06T02:10 late"]);
   assert.equal(
     state.reason,
-    "Expected a run at 6 Jan, 02:00 UTC (0 2 * * *), and none started within 10 minutes. Last heard from at 5 Jan, 02:00 UTC.",
+    "Expected a run at 6 Jan, 02:00 UTC (0 2 * * *), and none started within 10 minutes. Last good run: 5 Jan, 02:00 UTC.",
   );
   const back = onPing(
     { ...DEFAULTS, schedule: "0 2 * * *" },
