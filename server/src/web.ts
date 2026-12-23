@@ -435,10 +435,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       await store.write(() => store.remove(job, now));
       return redirect("/");
     }
-    const { config: wanted, warning } = parseConfig(
-      Object.fromEntries(form),
-      job.site ? SHORTEST : undefined,
-    );
+    const shortest = job.site ? SHORTEST : undefined;
+    const { config: wanted, warning } = parseConfig(Object.fromEntries(form), shortest);
     if (action === "settings" && warning) return jobPage(job, user, warning);
     await store.write(() => {
       // Read again: a ping may have changed it since the page was opened.

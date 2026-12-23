@@ -230,7 +230,11 @@ const MIGRATIONS = [
    ALTER TABLE new_deliveries RENAME TO deliveries;
    ALTER TABLE issues ADD COLUMN created INTEGER NOT NULL DEFAULT 0;
    CREATE INDEX deliveries_open ON deliveries (channel, alert) WHERE done IS NULL;`,
-  `ALTER TABLE jobs ADD COLUMN site TEXT;`,
+  // The issues of certificates that expire soon. One that is deleted can be told again.
+  `ALTER TABLE jobs ADD COLUMN site TEXT;
+   CREATE TABLE warnings (
+     issue INTEGER PRIMARY KEY REFERENCES issues ON DELETE CASCADE, job INTEGER NOT NULL,
+     host TEXT NOT NULL, expires INTEGER NOT NULL);`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -580,11 +584,7 @@ export class Store {
     ];
     const message = parts.filter(Boolean).join("\n").slice(0, MAX_MESSAGE);
     const ping = { ...sent, ...(message && { message }), ...(why && { why }) };
-    const found = this.#jobs("WHERE project = ? AND name = ? AND env = ?", [
-      project,
-      ping.job,
-      ping.env,
-    ])[0];
+    const found = this.#find(project, ping.job, ping.env);
     // The key may be public, and only Hoofbeat knows how its own checks went.
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
@@ -615,6 +615,10 @@ export class Store {
     return { ...job, config, state };
   }
 
+  #find(...place: [project: number, name: string, env: string]): Job | undefined {
+    return this.#jobs("WHERE project = ? AND name = ? AND env = ?", place)[0];
+  }
+
   jobs(): Job[] {
     return this.#jobs("ORDER BY name, env", []);
   }
@@ -628,16 +632,15 @@ export class Store {
     const moved =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const due = state.status === "paused" ? null : nextDue(config, now);
-    this.#save(job, config, moved ? { ...state, due } : state, now);
+    this.#save(job, config, moved && state.due === job.state.due ? { ...state, due } : state, now);
   }
 
   /** Adds a website check, which runs at once. */
-  addCheck(project: number, name: string, env: string, config: JobConfig, site: Site, now: number) {
-    const others = [project, name, env];
-    if (this.#jobs("WHERE project = ? AND name = ? AND env = ?", others).length)
+  addCheck(project: number, ping: Ping, site: Site, now: number): number {
+    if (this.#find(project, ping.job, ping.env))
       throw new StoreError("This project already has a job with this name.");
+    const config = { ...DEFAULTS, ...ping.config };
     const state = { ...newJob(config, now), due: now };
-    const ping: Ping = { job: name, env, state: "ok" };
     const { id } = this.#createJob(project, ping, config, state, now);
     this.setSite(id, site);
     return id;
@@ -645,6 +648,22 @@ export class Store {
 
   setSite(job: number, site: Site) {
     this.run("UPDATE jobs SET site = ? WHERE id = ?", JSON.stringify(site), job);
+  }
+
+  /** What a check said about certificates, of one host or all. */
+  warnings(job: number, host: string | null = null) {
+    return this.rows(
+      "SELECT issue, expires FROM warnings WHERE job = ?1 AND (?2 IS NULL OR host = ?2)",
+      job,
+      host,
+    ) as { issue: number; expires: number }[];
+  }
+
+  closeWarnings(job: number, now: number, host: string | null = null) {
+    for (const { issue } of this.warnings(job, host)) {
+      if (this.issue(issue)?.status === "open") this.resolve(issue, "fixed", "Hoofbeat", now);
+      this.run("DELETE FROM warnings WHERE issue = ?", issue);
+    }
   }
 
   /** The website checks that should run now, the longest overdue first, and how many there are. */
@@ -661,6 +680,7 @@ export class Store {
 
   /** Forgets a job. Its past runs stay in the event database. */
   remove(job: Job, now: number) {
+    this.closeWarnings(job.id, now);
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
     this.#closeAlerts(now);

@@ -1,8 +1,8 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
 import type { Site } from "./checks.ts";
 import { parseConfig } from "./ingest.ts";
-import { DEFAULTS, duration, type JobConfig } from "./rules.ts";
-import { StoreError, type Job, type Store } from "./store.ts";
+import { duration, type JobConfig } from "./rules.ts";
+import { StoreError, type Job, type Ping, type Store } from "./store.ts";
 import { html, LOOK, page, redirect, type Html, type Page } from "./web.ts";
 
 /** Fewer seconds between two runs of a check are refused. */
@@ -10,7 +10,7 @@ export const SHORTEST = 30;
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
   (seconds) => `every ${duration(seconds)}`,
 );
-const USUAL = { every: "every 5 minutes", env: "production", timeout: 10, days: 14, failures: 1 };
+const USUAL = { env: "production", timeout: 10, certificateDays: 14, failures: 1 };
 
 /** Said to the person who filled in the form. */
 class Refused extends Error {}
@@ -40,18 +40,16 @@ function read(form: URLSearchParams): { site: Site; config: Partial<JobConfig> }
     throw new Refused("The address can't hold a user name or password: it is shown to the team.");
   url.hash = "";
   const failures = number("failures", "Failures in a row", 1, 100) ?? USUAL.failures;
-  const { config, warning } = parseConfig(
-    { schedule: text("every", 100) || USUAL.every, failures },
-    SHORTEST,
-  );
-  if (!config) throw new Refused(warning ?? "How often is missing.");
+  const schedule = text("schedule", 100);
+  const { config, warning } = parseConfig({ schedule, failures }, SHORTEST);
+  if (!config?.schedule) throw new Refused(warning ?? "How often is missing.");
   const status = number("status", "The expected status", 200, 599);
   const slowest = number("slowest", "The slowest answer", 0.1, 30);
   const contains = text("contains", 200);
   const site: Site = {
     url: url.href,
     timeout: number("timeout", "The timeout", 1, 30) ?? USUAL.timeout,
-    certificateDays: number("days", "Days before", 0, 365) ?? USUAL.days,
+    certificateDays: number("certificateDays", "Days", 0, 365) ?? USUAL.certificateDays,
     ...(status && { status }),
     ...(slowest && { slowest }),
     ...(contains && { contains }),
@@ -61,32 +59,28 @@ function read(form: URLSearchParams): { site: Site; config: Partial<JobConfig> }
 
 /** `sent` is what was filled in before, when it was refused. */
 function fields(store: Store, job: Job | undefined, sent: URLSearchParams | undefined): Html {
-  const { site, config } = job ?? {};
-  const saved: Record<string, string | number | undefined> = {
-    ...USUAL,
-    ...site,
-    ...(site && { days: site.certificateDays }),
-    ...(config && { every: config.schedule, failures: config.failures }),
-  };
+  // The fields have the names that `Site` and `JobConfig` use.
+  const usual = { schedule: "every 5 minutes", ...USUAL };
+  const saved: Record<string, string | number> = { ...usual, ...job?.site, ...job?.config };
   const value = (name: string) => sent?.get(name) ?? saved[name] ?? "";
   const input = (name: string, words: string, extra = html``) =>
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
   const whole = (least: number, most: number) =>
     html`type="number" min="${least}" max="${most}" required`;
+  const option =
+    (chosen: string) =>
+    ([one, shown]: [string, string]) =>
+      html`<option value="${one}" ${one === chosen && html`selected`}>${shown}</option>`;
   const select = (name: string, words: string, options: [string, string][]) =>
     html`<label
       >${words}
       <select name="${name}">
-        ${options.map(
-          ([one, shown]) =>
-            html`<option value="${one}" ${one === String(value(name)) && html`selected`}>
-              ${shown}
-            </option>`,
-        )}
+        ${options.map(option(String(value(name))))}
       </select></label
     >`;
   // The job page takes any schedule, so it may be one that isn't in the list.
-  const every = [...new Set([...EVERY, String(value("every"))])].filter(Boolean);
+  const every = [...new Set([...EVERY, String(value("schedule"))])].filter(Boolean);
+  const often = every.map((one): [string, string] => [one, one]);
   const projects = store.projects().map(({ id, name }): [string, string] => [String(id), name]);
   return html`<form method="post" class="fields">
     ${
@@ -96,16 +90,12 @@ function fields(store: Store, job: Job | undefined, sent: URLSearchParams | unde
       ${input("env", "Environment", html`required maxlength="100"`)}`
     }
     ${input("url", "Address", html`type="url" required placeholder="https://example.com/health"`)}
-    ${select(
-      "every",
-      "How often",
-      every.map((one) => [one, one]),
-    )}
+    ${select("schedule", "How often", often)}
     ${input("timeout", "Give up after (seconds)", whole(1, 30))}
     ${input("status", "Expected status (empty is any from 200 to 299)", html`type="number" min="200" max="599"`)}
     ${input("contains", "Text that the page's source must contain (optional)", html`maxlength="200"`)}
     ${input("slowest", "Slowest right answer, in seconds (optional)", html`type="number" min="0.1" max="30" step="0.1"`)}
-    ${input("days", "Warn this many days before the certificate expires (0 is never)", whole(0, 365))}
+    ${input("certificateDays", "Warn this many days before the certificate expires (0 is never)", whole(0, 365))}
     ${input("failures", "Failures in a row before an alert", whole(1, 100))}
     <button>${job ? "Save" : "Add"}</button>
   </form>`;
@@ -168,32 +158,24 @@ export async function checksPage(
     if (job) {
       await store.write(() => {
         const fresh = store.job(job.id);
-        if (!fresh?.site) return;
-        const { warned, issue } = fresh.site;
-        const isSame = fresh.site.url === site.url;
-        store.setSite(job.id, {
-          ...site,
-          ...(isSame && warned && { warned }),
-          ...(isSame && issue && { issue }),
-        });
+        if (!fresh) return;
+        if (fresh.site?.url !== site.url) store.closeWarnings(job.id, now);
+        store.setSite(job.id, site);
         // It runs again at once, unless it is paused.
-        const { state } = fresh;
-        const next = state.status === "paused" ? state : { ...state, due: now };
-        store.update(fresh, { ...fresh.config, ...config }, next, now);
+        const due = fresh.state.status === "paused" ? null : now;
+        store.update(fresh, { ...fresh.config, ...config }, { ...fresh.state, due }, now);
       });
       return redirect(`/jobs/${job.id}`);
     }
     const name = form.get("name")?.trim().slice(0, 100).toWellFormed();
     const env = form.get("env")?.trim().slice(0, 100).toWellFormed() || USUAL.env;
     if (!name) throw new Refused("A check needs a name.");
-    const projects = store.projects();
-    const project = projects.find((one) => String(one.id) === form.get("project")) ?? projects[0];
+    const all = store.projects();
+    const project = all.find((one) => String(one.id) === form.get("project")) ?? all[0];
     if (!project) throw new Refused("Add a project first.");
-    const settings = { ...DEFAULTS, ...config };
-    const added = await store.write(() =>
-      store.addCheck(project.id, name, env, settings, site, now),
-    );
-    return redirect(`/jobs/${added}`);
+    const ping: Ping = { job: name, env, state: "ok", config };
+    const id = await store.write(() => store.addCheck(project.id, ping, site, now));
+    return redirect(`/jobs/${id}`);
   } catch (error) {
     if (!(error instanceof Refused || error instanceof StoreError)) throw error;
     return show(store, user, job, form, error.message);

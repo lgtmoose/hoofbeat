@@ -61,11 +61,7 @@ const timer = setInterval(() => {
     store.write(() => alerts.group(Date.now())),
   ]).then(() => (store.saved = Date.now()), report);
   void store.flush();
-  try {
-    checker.run(Date.now());
-  } catch (error) {
-    report(error);
-  }
+  checker.run(Date.now()).catch(report);
   alerts.deliver(Date.now()).catch(report);
 }, 1000);
 const prune = () =>
@@ -82,7 +78,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {
     clearInterval(timer);
     clearInterval(cleaner);
-    checker.stop();
+    checker.isStopped = true;
     server.close(() => void store.close().then(() => process.exit(0)));
     server.closeIdleConnections();
   });

@@ -1,13 +1,14 @@
 // Website checks. A check is a job whose pings Hoofbeat makes itself, so everything that works for
 // a job works for a check. The person who adds one chooses the address, and the site chooses where
 // it leads, so no address is connected to before it is known to be public.
-import { once } from "node:events";
 import { Resolver } from "node:dns/promises";
+import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { BlockList, connect, isIP, isIPv4, type Socket } from "node:net";
 import { pipeline } from "node:stream";
+import { setTimeout as pause } from "node:timers/promises";
 import { connect as connectTls, type TLSSocket } from "node:tls";
-import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
+import { createGunzip } from "node:zlib";
 import { duration } from "./rules.ts";
 import type { Job, Store } from "./store.ts";
 
@@ -23,10 +24,6 @@ export interface Site {
   slowest?: number;
   /** Days before its certificate expires to say so. 0 is never. */
   certificateDays: number;
-  /** When the certificate expires that was warned about, so each is told once. */
-  warned?: number;
-  /** The issue with that warning, until the certificate is replaced. */
-  issue?: number;
 }
 
 const DAY = 86_400_000;
@@ -34,6 +31,8 @@ const MAX_REDIRECTS = 5;
 /** The most of an answer that is read, after it is unpacked. */
 const MAX_PAGE = 1024 * 1024;
 const MAX_OUTPUT = 2000;
+/** The most hosts that one check warns about. A site can lead to a new one each time. */
+const MAX_WARNINGS = 10;
 const MAX_RUNNING = 50;
 /** Checks that took this many seconds share half of the places, so they can't take all of them. */
 const SLOW = 3;
@@ -49,9 +48,13 @@ function addresses(ranges: string): BlockList {
 const PRIVATE = addresses(
   "10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128 fc00::/7",
 );
-/** Never a website: a cloud's metadata, which holds its keys, and what is reserved. */
+/**
+ * Never a website. First where clouds keep a server's own keys: AWS (also Google, Azure and most
+ * others), Azure, Alibaba, AWS, Google, Oracle, Scaleway, Linode, Alibaba. Then what is reserved.
+ */
 const NEVER = addresses(
-  `169.254.0.0/16 168.63.129.16/32 100.100.100.200/32 fd00:ec2::/32
+  `169.254.0.0/16 168.63.129.16/32 100.100.100.200/32 fd00:ec2::/32 fd20:ce::254/128
+   fd00:c1::a9fe:a9fe/128 fd00:42::42/128 fd00:a9fe:a9fe::1/128 fd00:100::100:200/128
    0.0.0.0/8 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 198.18.0.0/15 198.51.100.0/24
    203.0.113.0/24 224.0.0.0/3 2001::/23 2001:db8::/32 2002::/16 3fff::/20`,
 );
@@ -73,17 +76,24 @@ export type Lookup = (host: string) => Promise<string[]>;
 
 // Not dns.lookup(): it has four places for the whole process, and alerts need them too.
 const dns = new Resolver({ timeout: 2000, tries: 2 });
-const lookUp: Lookup = async (host) => {
-  const found = await Promise.allSettled([dns.resolve4(host), dns.resolve6(host)]);
-  const all = found.flatMap((answer) => (answer.status === "fulfilled" ? answer.value : []));
-  if (all.length) return all;
-  const isMissing = found.every(
+/** `from` is another resolver in tests. */
+export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "resolve6"> = dns) {
+  const found: string[] = [];
+  const asked = [from.resolve4(host), from.resolve6(host)].map(async (answer) =>
+    found.push(...(await answer)),
+  );
+  const all = Promise.allSettled(asked);
+  // Some name servers never answer questions about IPv6.
+  const enough = Promise.any(asked).then(() => pause(300));
+  await Promise.race([all, enough.catch(() => all)]);
+  if (found.length) return found.sort((a, b) => isIP(a) - isIP(b));
+  const isMissing = (await all).every(
     (answer) =>
       answer.status === "rejected" &&
       /^(?:ENOTFOUND|ENODATA)$/.test((answer.reason as NodeJS.ErrnoException).code ?? ""),
   );
   throw new Failed(isMissing ? `The name ${host} was not found` : `Looking up ${host} failed`);
-};
+}
 
 const WORDS = new Map([
   ["ECONNREFUSED", "The connection was refused"],
@@ -102,8 +112,7 @@ function words(error: unknown): string {
   if (error instanceof Failed) return error.message;
   const { code = "unknown" } = error as NodeJS.ErrnoException;
   if (code.startsWith("HPE_")) return "The answer is not valid HTTP";
-  if (code.startsWith("Z_") || code.startsWith("ERR_BROTLI"))
-    return "The answer could not be unpacked";
+  if (code.startsWith("Z_")) return "The answer could not be unpacked";
   if (code === "EPROTO" || code.startsWith("ERR_SSL")) return "No secure connection could be made";
   return WORDS.get(code) ?? `The connection failed (${code})`;
 }
@@ -126,21 +135,23 @@ function checkCertificate(socket: TLSSocket, host: string): number {
   throw new Failed(WORDS.get(code) ?? `The certificate is not trusted (${code})`);
 }
 
-const UNPACK = new Map([
-  ["gzip", createGunzip],
-  ["deflate", createInflate],
-  ["br", createBrotliDecompress],
-]);
 /** The start of an answer. Unpacked piece by piece, so a small one can't fill the memory. */
 async function readPage(response: IncomingMessage): Promise<string> {
-  const unpack = UNPACK.get(response.headers["content-encoding"] ?? "")?.();
+  const unpack = response.headers["content-encoding"] === "gzip" ? createGunzip() : undefined;
   const stream = unpack ? pipeline(response, unpack, () => undefined) : response;
+  let isEmpty = true;
+  response.once("data", () => (isEmpty = false));
   const chunks: Buffer[] = [];
   let left = MAX_PAGE;
-  for await (const chunk of stream as AsyncIterable<Buffer>) {
-    chunks.push(chunk.subarray(0, left));
-    left -= chunk.length;
-    if (left <= 0) break;
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      chunks.push(chunk.subarray(0, left));
+      left -= chunk.length;
+      if (left <= 0) break;
+    }
+  } catch (error) {
+    // An empty page may still be called gzip.
+    if (!isEmpty || !response.complete) throw error;
   }
   return Buffer.concat(chunks).toString();
 }
@@ -163,8 +174,8 @@ export interface Result {
   problem?: string;
   output?: unknown;
   seconds: number;
-  /** The certificate that expires first of those on the way, when all were good. */
-  certificate?: { host: string; expires: number };
+  /** The good certificates on the way. */
+  certificates: { host: string; expires: number }[];
 }
 
 export interface CheckOptions {
@@ -178,7 +189,7 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
   const started = performance.now();
   let isOver = false;
   let socket: Socket | undefined;
-  let certificate: Result["certificate"];
+  const certificates: Result["certificates"] = [];
   /** What is wrong if nothing more arrives. */
   let stuck = `No answer in ${duration(site.timeout)}`;
 
@@ -191,17 +202,16 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
     if (!found.length)
       // Not the address itself: its last part would be removed, which is confusing here.
       throw new Failed(`${isIP(host) ? "This" : host} is a private address, which is not checked`);
+    const list = found.map((address) => ({ address, family: isIP(address) }));
     const secure = url.protocol === "https:";
     const to = {
       host,
       port: Number(url.port) || (secure ? 443 : 80),
       autoSelectFamily: true,
+      // Time for each address, and as much for the answer. Usually Node gives up after 250 ms.
+      autoSelectFamilyAttemptTimeout: Math.ceil((site.timeout * 1000) / (found.length + 1)),
       // It connects to the addresses that were just checked, and never asks for them again.
-      lookup: (_host: string, _options: unknown, done: (...found: any[]) => void) =>
-        done(
-          null,
-          found.map((address) => ({ address, family: isIP(address) })),
-        ),
+      lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
     };
     // An untrusted certificate is refused below, where its dates can still be read.
     const server = isIP(host) ? {} : { servername: host };
@@ -211,10 +221,7 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
     socket = opened;
     opened.on("error", () => undefined);
     await once(opened, secure ? "secureConnect" : "connect");
-    if (secure) {
-      const expires = checkCertificate(opened as TLSSocket, host);
-      if (!certificate || expires < certificate.expires) certificate = { host, expires };
-    }
+    if (secure) certificates.push({ host, expires: checkCertificate(opened as TLSSocket, host) });
     return opened;
   }
 
@@ -225,7 +232,6 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
       "user-agent": "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)",
       accept: "*/*",
       "accept-encoding": "gzip",
-      connection: "close",
     };
     const path = url.pathname + url.search;
     const request = httpRequest({ createConnection: () => opened, path, headers });
@@ -278,7 +284,7 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
   clearTimeout(timer);
   socket?.destroy();
   const seconds = Math.round(performance.now() - started) / 1000;
-  return { ...answer, seconds, ...(certificate && { certificate }) };
+  return { ...answer, seconds, certificates };
 }
 
 /** Runs the checks that are due. Each waits on its own, so none holds up another, or the jobs. */
@@ -288,7 +294,8 @@ export class Checker {
   /** The checks that are running, and whether each is known to be slow. */
   #running = new Map<number, boolean>();
   #slow = new Set<number>();
-  #isStopped = false;
+  /** Set when Hoofbeat stops. Results that come after that are dropped. */
+  isStopped = false;
 
   constructor(store: Store, options: CheckOptions = {}) {
     this.#store = store;
@@ -296,7 +303,7 @@ export class Checker {
   }
 
   /** Called every second. Starts a few at a time, so that a restart causes no burst. */
-  run(now: number) {
+  async run(now: number) {
     const due = this.#store.dueChecks(now);
     let left = Math.ceil(due.total / SPREAD);
     let slow = [...this.#running.values()].filter(Boolean).length;
@@ -311,10 +318,6 @@ export class Checker {
     }
   }
 
-  stop() {
-    this.#isStopped = true;
-  }
-
   async #check(job: Job) {
     try {
       const site = job.site as Site;
@@ -323,44 +326,44 @@ export class Checker {
       if (result.problem) result = await attempt(site, this.#options);
       if (result.seconds > SLOW) this.#slow.add(job.id);
       else this.#slow.delete(job.id);
-      if (!this.#isStopped) await this.#store.write(() => this.#record(job, result));
+      if (!this.isStopped) await this.#store.write(() => this.#record(job, result));
     } catch (error) {
       console.error(`Can't store the result of the check "${job.name}":`, error);
       // It is still due. Without this, it would ask the site again every second.
-      await new Promise((resolve) => setTimeout(resolve, 30_000).unref());
+      await pause(30_000, undefined, { ref: false });
     }
   }
 
-  #record({ id, created, site: asked }: Job, { problem, output, seconds, certificate }: Result) {
+  #record({ id, created, site: asked }: Job, { problem, output, seconds, certificates }: Result) {
     const now = Date.now();
-    const job = this.#store.job(id);
+    const store = this.#store;
+    const job = store.job(id);
     // It was deleted, paused or changed while it ran.
     if (!job?.site || job.state.due === null) return;
     if (job.created !== created || JSON.stringify(job.site) !== JSON.stringify(asked)) return;
     const { project, name, env, site } = job;
     const result = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
-    this.#store.ping(
+    store.ping(
       project,
       { job: name, env, ...result, output, duration: seconds, isCheck: true },
       now,
     );
-    if (!certificate) return;
-    const { host, expires } = certificate;
-    const isSoon = expires - now < site.certificateDays * DAY;
-    if (isSoon && site.warned !== expires) {
+    for (const { host, expires } of certificates) {
+      const [said] = store.warnings(id, host);
+      // Another server of the same site may still have the old one, or be down.
+      if (said && !problem && expires > said.expires) store.closeWarnings(id, now, host);
+      if (expires - now >= site.certificateDays * DAY || store.warnings(id, host).length) continue;
+      if (store.warnings(id).length >= MAX_WARNINGS) continue;
       // An error is told once, and doesn't make a site that works look broken.
       const date = new Date(expires).toISOString().slice(0, 10);
       const message = `The certificate of ${host} expires in ${span(expires - now)}, on ${date}`;
-      const data = { format: "check", fingerprint: [`certificate of ${host} until ${date}`] };
-      const [issue] = this.#store.addEvents(project, [
+      const data = { format: "check", fingerprint: [`${id} ${created} ${host} ${date}`] };
+      const [issue] = store.addEvents(project, [
         { time: now, kind: "error", env, level: "warning", message, data },
       ]);
-      this.#store.setSite(id, { ...site, warned: expires, ...(issue && { issue }) });
-    } else if (!isSoon && site.issue) {
-      const { issue, ...rest } = site;
-      if (this.#store.issue(issue)?.status === "open")
-        this.#store.resolve(issue, "fixed", "Hoofbeat", now);
-      this.#store.setSite(id, rest);
+      // It stays closed for an hour after it was fixed. Until then, this is tried again.
+      if (issue && store.issue(issue)?.status === "open")
+        store.run("INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?)", issue, id, host, expires);
     }
   }
 }

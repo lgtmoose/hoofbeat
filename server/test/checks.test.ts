@@ -1,19 +1,31 @@
 import assert from "node:assert/strict";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
+import type { Resolver } from "node:dns/promises";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { createServer as createSecure } from "node:https";
-import { createServer as createRaw, type AddressInfo, type Server as RawServer } from "node:net";
+import {
+  createServer as createRaw,
+  Socket,
+  type AddressInfo,
+  type Server as RawServer,
+} from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { gzipSync } from "node:zlib";
 import { Alerts, type Message } from "../src/alerts.ts";
-import { attempt, Checker, isAllowed, type CheckOptions, type Site } from "../src/checks.ts";
+import {
+  attempt,
+  Checker,
+  isAllowed,
+  lookUp,
+  type CheckOptions,
+  type Site,
+} from "../src/checks.ts";
 import { problems } from "../src/health.ts";
 import { serve } from "../src/http.ts";
-import { DEFAULTS } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
 
 const DAY = 86_400_000;
@@ -96,9 +108,12 @@ async function start(t: TestContext, options: CheckOptions = LOCAL) {
     store.write(() =>
       store.addCheck(
         1,
-        name,
-        "production",
-        { ...DEFAULTS, schedule: "every 30 seconds", ...config },
+        {
+          job: name,
+          env: "production",
+          state: "ok",
+          config: { schedule: "every 30 seconds", ...config },
+        },
         one,
         Date.now(),
       ),
@@ -130,6 +145,8 @@ test("each way to fail has a reason in plain words", async (t) => {
     }
     if (pathname === "/bad-gzip")
       return response.writeHead(200, { "content-encoding": "gzip" }).end("not gzip");
+    if (pathname.startsWith("/empty-"))
+      return response.writeHead(Number(pathname.slice(7)), { "content-encoding": "gzip" }).end();
     if (pathname === "/never") return undefined;
     if (pathname === "/half") return response.writeHead(200).write("half");
     if (pathname === "/half-503") return response.writeHead(503).write("half");
@@ -148,6 +165,10 @@ test("each way to fail has a reason in plain words", async (t) => {
     ["/", {}, undefined],
     ["/204", {}, undefined],
     ["/503", { status: 503 }, undefined],
+    ["/empty-200", {}, undefined],
+    ["/empty-204", {}, undefined],
+    ["/empty-304", { status: 304 }, undefined],
+    ["/empty-200", { contains: "Welcome" }, "The page doesn't contain 'Welcome'"],
     ["/503", {}, "Answered 503, expected 200 to 299"],
     ["/503", { status: 200 }, "Answered 503, expected 200"],
     ["/", { status: 201 }, "Answered 200, expected 201"],
@@ -205,7 +226,8 @@ test("only public addresses are allowed", () => {
     assert.ok(!isAllowed(address, false), address);
     assert.ok(isAllowed(address, true), address);
   }
-  const never = `169.254.169.254 169.254.170.2 168.63.129.16 100.100.100.200 fd00:ec2::254 fe80::1
+  const never = `fd20:ce::254 fd00:c1::a9fe:a9fe fd00:42::42 fd00:a9fe:a9fe::1 fd00:100::100:200
+    169.254.169.254 169.254.170.2 168.63.129.16 100.100.100.200 fd00:ec2::254 fe80::1
     fe80::1%eth0 0.0.0.0 :: 224.0.0.1 240.0.0.1 255.255.255.255 ff02::1 192.0.0.1 198.18.0.1
     ::ffff:169.254.169.254 ::ffff:a9fe:a9fe 64:ff9b::a9fe:a9fe 64:ff9b:1::a9fe:a9fe
     2002:a9fe:a9fe:: 2001:0:1::1 ::a9fe:a9fe 2001:db8::1 localhost`;
@@ -289,7 +311,7 @@ test("a certificate that is wrong is a failure, with the reason", async (t) => {
   };
   const good = await ask(certificate("shop.example", now - DAY, now + 90 * DAY));
   assert.equal(good.problem, undefined);
-  assert.equal(Math.round(((good.certificate?.expires ?? 0) - now) / DAY), 90);
+  assert.equal(Math.round(((good.certificates[0]?.expires ?? 0) - now) / DAY), 90);
   const expired = await ask(certificate("shop.example", now - 9 * DAY, now - 2.5 * DAY));
   assert.equal(expired.problem, "The certificate expired 2 days ago");
   const early = await ask(certificate("shop.example", now + DAY, now + 9 * DAY));
@@ -328,10 +350,126 @@ test("a certificate that expires soon is told once, and the site still works", a
   await run(id);
   assert.equal(store.issue(1)?.status, "fixed");
   assert.equal(store.issue(1)?.changed_by, "Hoofbeat");
-  // Some servers of a site may still have the old one.
+  // Some servers of a site may still have the old one. That isn't told again at once.
   server.setSecureContext(old);
   await run(id);
+  await run(id);
   assert.equal(sent.length, 1);
+  // An hour after the fix, it is a new problem.
+  await store.write(() => store.run("UPDATE issues SET changed = changed - 3700000"));
+  await run(id);
+  assert.equal(store.issue(1)?.status, "open");
+});
+
+test("a certificate's issue is open for as long as its check knows that it expires", async (t) => {
+  const now = Date.now();
+  const old = certificate("old.example", now - DAY, now + 5.5 * DAY);
+  const good = certificate("good.example", now - DAY, now + 90 * DAY);
+  trust(old.cert);
+  trust(good.cert);
+  const ports: number[] = [];
+  let isDown = false;
+  const second = createSecure(old, (_, response) => response.end("ok"));
+  second.prependListener("connection", (socket) => isDown && socket.destroy());
+  ports.push(await listen(t, second));
+  let isAlone = false;
+  const first = createSecure(good, (_, response) => {
+    if (isAlone) response.end("ok");
+    else response.writeHead(302, { location: `https://old.example:${ports[0]}/` }).end();
+  });
+  const url = `https://good.example:${await listen(t, first)}/`;
+  const { store, add, run } = await start(t);
+  const open = () => store.issues("open").length;
+  const id = await add("shop", site(url));
+  await run(id);
+  assert.equal(open(), 1);
+  // The first server is fine, and the one with the old certificate is down.
+  isDown = true;
+  assert.equal((await run(id))?.status, "failing");
+  assert.equal(open(), 1);
+  isDown = false;
+  // The check works, but it says nothing about the old certificate.
+  isAlone = true;
+  assert.equal((await run(id))?.status, "ok");
+  assert.equal(open(), 1);
+  isAlone = false;
+
+  // Old issues are deleted, but this one is still a problem.
+  await store.write(() => store.run("UPDATE issues SET last = 1"));
+  await store.prune(90, now);
+  assert.equal(open(), 0);
+  await run(id);
+  assert.equal(open(), 1);
+  // Somebody knows about it.
+  const known = store.issues("open")[0]?.id as number;
+  await store.write(() => store.resolve(known, "ignored", "Sam", now));
+  await run(id);
+  assert.equal(open(), 0);
+
+  const server = serve(store, new Alerts(store, []), "admin", new URL("http://localhost"));
+  const origin = `http://127.0.0.1:${await listen(t, server)}`;
+  const post = (path: string, form: Record<string, string>, cookie = "") =>
+    fetch(origin + path, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie },
+      body: new URLSearchParams(form),
+    });
+  const login = await post("/login", { name: "Sam", token: "admin" });
+  const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
+  const other = await add("changed", site(url));
+  await run(other);
+  assert.equal(open(), 1);
+  const form = { url, schedule: "every 1 hour" };
+  await post(`/checks/${other}`, form, cookie);
+  assert.equal(open(), 1);
+  // With another schedule too, it runs at once.
+  assert.ok(Number(store.job(other)?.state.due) <= Date.now());
+  await post(`/checks/${other}`, { ...form, url: "https://new.example/" }, cookie);
+  assert.equal(open(), 0);
+  const last = await add("deleted", site(url));
+  await run(last);
+  assert.equal(open(), 1);
+  await post(`/jobs/${last}`, { action: "delete" }, cookie);
+  assert.equal(open(), 0);
+  assert.equal(store.rows("SELECT 1 FROM warnings WHERE job = ?", last).length, 0);
+});
+
+test(
+  "a name server that never answers about IPv6 doesn't hold up a check",
+  { timeout: 5000 },
+  async () => {
+    const fails = (code: string) => async () =>
+      Promise.reject(Object.assign(new Error(), { code }));
+    const never = () => new Promise<never>(() => undefined);
+    const four = async () => ["192.0.2.1"];
+    const ask = (resolve4: () => Promise<string[]>, resolve6: () => Promise<string[]>) =>
+      lookUp("shop.example", { resolve4, resolve6 } as unknown as Resolver);
+    const started = performance.now();
+    assert.deepEqual(await ask(four, never), ["192.0.2.1"]);
+    assert.ok(performance.now() - started < 1500);
+    const six = () =>
+      new Promise<string[]>((resolve) => setTimeout(() => resolve(["2001:db8::1"]), 50));
+    assert.deepEqual(await ask(four, six), ["192.0.2.1", "2001:db8::1"]);
+    // One "no" is not an answer yet.
+    assert.deepEqual(await ask(fails("ENODATA"), six), ["2001:db8::1"]);
+    await assert.rejects(ask(fails("ENODATA"), fails("ENOTFOUND")), /was not found/);
+    await assert.rejects(ask(fails("ESERVFAIL"), fails("ENODATA")), /Looking up .* failed/);
+  },
+);
+
+test("a slow address isn't given up for one that can't be reached", async (t) => {
+  let given: number | undefined;
+  const real = Reflect.get(Socket.prototype, "connect") as () => Socket;
+  t.mock.method(Socket.prototype, "connect", function (this: Socket, ...sent: any[]) {
+    given = [sent].flat(2).find(Boolean)?.autoSelectFamilyAttemptTimeout;
+    return Reflect.apply(real, this, sent);
+  });
+  const url = new URL(await web(t, (_, response) => response.end("ok")));
+  const both = async () => ["127.0.0.1", "::1"];
+  const slow = site(`http://shop.example:${url.port}/`, { timeout: 9 });
+  assert.equal((await attempt(slow, { allowPrivate: true, lookup: both })).problem, undefined);
+  assert.equal(given, 3000);
 });
 
 test("a failure is tried again before it counts, and then alerts like any job", async (t) => {
@@ -491,7 +629,7 @@ test("a person adds, changes, pauses and deletes a check", async (t) => {
     name: "Shop",
     env: "production",
     url: "https://shop.example/",
-    every: "every 30 seconds",
+    schedule: "every 30 seconds",
   };
   assert.match(String((await post("/checks", form)).headers.get("location")), /^\/login/);
   assert.equal(store.jobs().length, 0);
@@ -499,7 +637,7 @@ test("a person adds, changes, pauses and deletes a check", async (t) => {
   const wrong: [Record<string, string>, RegExp][] = [
     [{ url: "ftp://shop.example" }, /must start with https/],
     [{ url: "https://sam:secret@shop.example" }, /can&#39;t hold a user name or password/],
-    [{ every: "every 5 seconds" }, /the shortest schedule is every 30 seconds/],
+    [{ schedule: "every 5 seconds" }, /the shortest schedule is every 30 seconds/],
     [{ timeout: "500" }, /The timeout must be a number from 1 to 30/],
     [{ status: "abc" }, /The expected status must be a number/],
     [{ name: " " }, /needs a name/],
@@ -538,7 +676,11 @@ test("a person adds, changes, pauses and deletes a check", async (t) => {
   );
   assert.equal(store.job(1)?.config.failures, 3);
   await post("/jobs/1", { action: "pause" }, cookie);
-  await post("/checks/1", { ...form, url: "https://new.example", every: "every 1 hour" }, cookie);
+  await post(
+    "/checks/1",
+    { ...form, url: "https://new.example", schedule: "every 1 hour" },
+    cookie,
+  );
   assert.equal(store.job(1)?.site?.url, "https://new.example/");
   assert.equal(store.job(1)?.site?.contains, undefined);
   assert.equal(store.job(1)?.config.schedule, "every 1 hour");

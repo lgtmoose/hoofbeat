@@ -67,7 +67,7 @@ Hoofbeat can also ask for a web page or an API itself, as often as every 30 seco
 - **What is right:** any status from 200 to 299 after up to 5 redirects, or the one status that you expect. You can also ask for a text in the page's source, and for an answer within some seconds.
 - **A failure is tried again at once,** and counts only if it fails twice. The reason says what happened, such as "Answered 503, expected 200", and the start of the answer is kept with the run.
 - **Before a certificate expires,** 14 days unless you change it, you hear about it once, as an error on the Errors page. The site still counts as working.
-- **Private addresses are refused,** also when a name or a redirect leads to one, so nobody can use a check to look around your network. `HOOFBEAT_CHECK_PRIVATE=true` allows them, but never a cloud's metadata address.
+- **Private addresses are refused,** also when a name or a redirect leads to one, so nobody can use a check to look around your network. `HOOFBEAT_CHECK_PRIVATE=true` allows them, but not the addresses where AWS, Google Cloud, Azure, Oracle, Alibaba, Linode and Scaleway keep a server's own keys. Another cloud may use one that isn't in that list.
 - **50 checks run at the same time,** and slow sites get at most half of the places. If checks fall 5 minutes behind, `/health` says so.
 
 Not covered: checks from more than one place, TCP and DNS checks, steps in a browser, and sending your own headers, so a page behind a sign-in can't be checked. Only the first 1 MB of a page is read. Names come from DNS, so one that is only in `/etc/hosts` isn't found, and proxy settings aren't used.
