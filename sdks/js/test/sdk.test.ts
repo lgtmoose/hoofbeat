@@ -93,3 +93,14 @@ test("an error that nothing catches is sent before the process exits", async () 
   assert.match(stderr, /RangeError: lost/);
   assert.match(JSON.stringify(requests), /RangeError/);
 });
+
+test("an error with an odd message is passed on unchanged", async () => {
+  const odd = Object.assign(new Error("x"), { message: { code: 1 }, stack: 7 });
+  await assert.rejects(
+    beat("job", () => {
+      throw odd;
+    }),
+    (error) => error === odd,
+  );
+  assert.equal(requests.length, 3);
+});

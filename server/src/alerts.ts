@@ -84,6 +84,8 @@ export class Alerts {
   #store: Store;
   #options: Required<AlertOptions>;
   #busy = new Set<string>();
+  /** What a full disk kept from being stored: which messages were sent, or when to try again. */
+  #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
 
   constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
     this.#store = store;
@@ -254,7 +256,9 @@ export class Alerts {
             now,
             channel.name,
           );
-          for (const delivery of due as unknown as Delivery[]) await this.#send(channel, delivery);
+          for (const delivery of due as unknown as Delivery[])
+            if ((this.#unsaved.get(delivery.id)?.next ?? 0) <= now)
+              await this.#send(channel, delivery);
         } finally {
           this.#busy.delete(channel.name);
         }
@@ -289,28 +293,39 @@ export class Alerts {
         : this.#changes(alert, first, last),
       jobs,
     };
+    const save = async (work: () => void, sent: boolean, ref?: string) => {
+      try {
+        await store.write(work);
+        this.#unsaved.delete(id);
+      } catch (error) {
+        this.#unsaved.set(id, { sent, ref, next: Date.now() + 60_000 });
+        console.error(`Can't store what became of an alert to ${channel.name}:`, error);
+      }
+    };
     try {
-      const ref = await channel.send(message, thread);
-      await store.write(() => {
+      const before = this.#unsaved.get(id);
+      const ref = before?.sent ? before.ref : await channel.send(message, thread);
+      const work = () => {
         store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
         if (ref && !thread)
           store.run("INSERT INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
-      });
+      };
+      await save(work, true, ref);
     } catch (error) {
       const now = Date.now();
       const giveUp = now - delivery.created > GIVE_UP_MS;
       const wait = Math.min(10_000 * 2 ** delivery.attempts, 600_000);
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
-      await store.write(() =>
-        store.run(
+      const work = () =>
+        void store.run(
           "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
           now + wait,
           giveUp ? now : null,
           String(error).slice(0, 500),
           id,
-        ),
-      );
+        );
+      await save(work, false);
     }
   }
 

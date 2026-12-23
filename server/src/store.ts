@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { describe } from "./grouping.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
@@ -122,6 +122,11 @@ const COLUMNS = {
   issue: "INTEGER",
 };
 
+/** How many issues each environment has. Counted once for all events of a request. */
+interface Counts {
+  issues?: Map<string, number>;
+}
+
 type Stored = Event & { seq: number; project: number };
 
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
@@ -206,6 +211,7 @@ export class Store {
   #db: DatabaseSync;
   #duck: DuckDBConnection;
   #instance: DuckDBInstance;
+  #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
   #last = 0;
   #queue: { work: () => unknown; resolve: (value: never) => void; reject: (e: unknown) => void }[] =
@@ -248,6 +254,11 @@ export class Store {
     const [row] = await store.query("SELECT coalesce(max(seq), 0) AS last FROM events");
     store.#last = Number(row?.["last"]);
     store.run("DELETE FROM pending WHERE seq <= ?", store.#last);
+    // In a backup, the events may be a little newer than the state. New ones must come after them.
+    store.run(
+      "INSERT INTO sqlite_sequence SELECT 'pending', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'pending')",
+    );
+    store.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'pending'", store.#last);
     return store;
   }
 
@@ -346,15 +357,16 @@ export class Store {
   }
 
   addEvents(project: number, events: Event[]) {
+    const counts: Counts = {};
     for (const sent of events) {
       const event = this.#clean(sent);
-      const issue = event.kind === "error" ? this.#issue(project, event) : undefined;
+      const issue = event.kind === "error" ? this.#issue(project, event, counts) : undefined;
       this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
     }
   }
 
   /** Counts an error under its issue, and opens the issue if it is new or came back. */
-  #issue(project: number, event: Event): number {
+  #issue(project: number, event: Event, counts: Counts): number {
     const { time, service, release } = event;
     let { env = "production" } = event;
     let { hash, title, place } = describe(event);
@@ -368,20 +380,22 @@ export class Store {
     let found = find();
     if (!found) {
       // Anyone can send with a public key, and each environment has alerts of its own.
-      const [row] = this.rows(
-        `SELECT count(*) AS n, count(DISTINCT env) AS envs, max(env = ?) AS known
-         FROM issues WHERE project = ?`,
-        env,
-        project,
+      counts.issues ??= new Map(
+        this.rows(
+          "SELECT env, count(*) AS n FROM issues WHERE project = ? GROUP BY env",
+          project,
+        ).map((row) => [String(row["env"]), Number(row["n"])]),
       );
-      const full = Number(row?.["n"]) >= MAX_ISSUES;
-      if (full) [hash, title, place] = ["other", `More than ${MAX_ISSUES} different errors`, ""];
-      if (full) env = "production";
-      else if (!row?.["known"] && Number(row?.["envs"]) >= MAX_ENVS) env = "other";
+      const total = [...counts.issues.values()].reduce((sum, n) => sum + n, 0);
+      if (total >= MAX_ISSUES) {
+        [hash, title, place] = ["other", `More than ${MAX_ISSUES} different errors`, ""];
+        env = "production";
+      } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
     }
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
+      counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
         `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -466,7 +480,8 @@ export class Store {
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
   #clean<T extends Event>(event: T): T {
-    const data = this.#redact.clean(event.data);
+    // The numbers that a job reports are its own.
+    const data = event.kind === "ping" ? event.data : this.#redact.clean(event.data);
     const body = (data as { body?: unknown } | undefined)?.body;
     const message = event.message
       ? this.#redact.text(event.message)
@@ -507,6 +522,7 @@ export class Store {
     const job = found ?? this.#createJob(project, ping, config, before, now);
     this.#save(job, config, state, now);
     const seconds = ping.duration ?? (open && ping.state !== "log" ? (now - open.at) / 1000 : null);
+    const run = ping.run ?? open?.id;
     this.addEvents(project, [
       {
         time: now,
@@ -515,7 +531,7 @@ export class Store {
         level: ping.state,
         type: ping.job,
         message: ping.message,
-        data: { run: ping.run ?? open?.id, seconds, ...ping.metrics },
+        data: { ...ping.metrics, run: run && this.#redact.text(run), seconds },
       },
     ]);
     return { ...job, config, state };
@@ -695,11 +711,18 @@ export class Store {
   }
 
   run(sql: string, ...values: SQLInputValue[]) {
-    return this.#db.prepare(sql).run(...values);
+    return this.#statement(sql).run(...values);
   }
 
   rows(sql: string, ...values: SQLInputValue[]) {
-    return this.#db.prepare(sql).all(...values);
+    return this.#statement(sql).all(...values);
+  }
+
+  /** Preparing a statement takes longer than running it. */
+  #statement(sql: string): StatementSync {
+    const found = this.#statements.get(sql) ?? this.#db.prepare(sql);
+    this.#statements.set(sql, found);
+    return found;
   }
 
   #jobs(where: string, values: SQLInputValue[]): Job[] {

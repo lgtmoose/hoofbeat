@@ -20,7 +20,7 @@ const PATTERNS: [string, RegExp][] = [
     "private key",
     /-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,30}-----|$)/g,
   ],
-  ["token", /\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*/g],
+  ["token", /(?<![\w-])eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*/g],
   // GitHub, GitLab, Slack, Stripe, OpenAI and Anthropic, Google, AWS, npm, SendGrid
   [
     "key",
@@ -29,21 +29,31 @@ const PATTERNS: [string, RegExp][] = [
   ["authorization", /(\b(?:Bearer|Basic) )[\w.~+/=-]{8,}/gi],
   // The password in https://user:password@host
   ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?=@)/g],
+  // cookie: ['...', '...'], as Node prints headers
+  [
+    "secret",
+    new RegExp(
+      String.raw`((?:${NAME}|cookie|authorization)(?:\\?["'])?\s?[=:]\s?)\[[^[\]]{4,}\]`,
+      "gi",
+    ),
+  ],
   // "token": "...", up to the closing quote. In JSON inside a string, that is \".
   [
     "secret",
     new RegExp(
-      String.raw`((?:${NAME}|cookie|authorization)(?:\\?["'])?\s?[=:]\s?(\\?["']))(?:(?!\2)(?:\\.|[^\n])){4,1000}`,
+      String.raw`((?:${NAME}|cookie|authorization)(?:\\?["'])?\s?[=:]\s?\[?\s?b?(\\?["']))(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){4,}`,
       "gi",
     ),
   ],
   // The rest of a header's line
   ["header", /(\b(?:cookie|authorization)\s?[=:](?!\s?\\?["'])\s?)[^\r\n]{4,}/gi],
+  // Pwd=... in a connection string, but not the PWD=/folder of a shell
+  ["secret", new RegExp(`(\\bpwd\\s?=\\s?["']?)(?![/~.\\\\]|[a-z]:)${VALUE}`, "gi")],
   // password=..., then --api-key ...
   ["secret", new RegExp(`(${NAME}["']?\\s?[=:]\\s?)${VALUE}`, "gi")],
   ["secret", new RegExp(`(\\s--[\\w-]{0,40}${NAME}\\s["']?)${VALUE}`, "gi")],
 ];
-const EMAIL = /[\w.+%-]{1,64}@(?=([\w-]{1,63}\.))\1(?:[\w-]{1,63}\.){0,4}[a-z]{2,24}\b/gi;
+const EMAIL = /(?<![\w.+%-])[\w.+%-]+@(?=([\w-]{1,63}\.))\1(?:[\w-]{1,63}\.){0,4}[a-z]{2,24}\b/gi;
 const CARD = /(?<![\w.-])\d(?:[ -]?\d){12,18}(?![\w-])/g;
 const IPV4 = /(?<![\w.-]|\w\/)(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}(?![\w-]|\.\w)/g;
 
@@ -112,8 +122,14 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
       // Headers and query strings also arrive as ["name", "value"].
       const [first, second] = value as unknown[];
       if (value.length === 2 && typeof first === "string" && typeof second === "string")
-        return [first, clean(second, first, depth + 1)] as T;
-      return value.map((item) => clean(item, name, depth + 1)) as T;
+        return [text(first), clean(second, first, depth + 1)] as T;
+      // So do command lines, "--password" and then its value, and Node's raw headers.
+      const isName = (item: unknown): item is string =>
+        typeof item === "string" && /^--?\w|^(?:set-)?cookie$|authorization$/i.test(item);
+      return value.map((item, index) => {
+        const before: unknown = value[index - 1];
+        return clean(item, isName(before) ? before : name, depth + 1);
+      }) as T;
     }
     const entries = Object.entries(value).map(([key, item]) => [
       text(key),

@@ -26,7 +26,7 @@ async function read(request: IncomingMessage, limit: number): Promise<Buffer> {
     if (size > limit) throw new BadInput("The body is too large.", 413);
     chunks.push(chunk);
   }
-  return ingest.decompress(Buffer.concat(chunks), request.headers["content-encoding"]);
+  return ingest.decompress(Buffer.concat(chunks), request.headers["content-encoding"], limit);
 }
 
 const bearer = (request: IncomingMessage) =>
@@ -65,7 +65,7 @@ export function serve(
     return {
       ...(batch.id && { id: batch.id }),
       ...(warnings.length && { warnings }),
-      ...(batch.ignored.length && { ignored: [...new Set(batch.ignored)] }),
+      ...(batch.ignored.length && { ignored: batch.ignored }),
     };
   }
 
@@ -172,7 +172,8 @@ export function serve(
       const known = error instanceof BadInput || error instanceof StoreError;
       if (!known) console.error(error);
       response.statusCode = error instanceof BadInput ? error.status : 500;
-      if (error instanceof StoreError) response.statusCode = 429;
+      // Not 429: Sentry's SDKs would then drop everything else, errors too, for a minute.
+      if (error instanceof StoreError) response.statusCode = 400;
       // The rest of a refused body is never read, so the connection can't be used again.
       if (!request.complete) response.setHeader("connection", "close");
       send({ error: known ? error.message : "Hoofbeat could not handle this request." });

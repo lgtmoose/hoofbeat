@@ -351,8 +351,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
     const { config, state } = job;
     const runs = (await store.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, (data->>'seconds')::DOUBLE AS seconds,
-         (data->>'count')::DOUBLE AS count
+      `SELECT epoch_ms(time)::DOUBLE AS time, level, message, TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
+         TRY_CAST(data->>'count' AS DOUBLE) AS count
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
          AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT 60`,
       [job.project, job.name, job.env],

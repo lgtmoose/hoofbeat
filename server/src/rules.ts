@@ -35,8 +35,8 @@ export interface JobState {
   bad: number;
   good: number;
   runs: OpenRun[];
-  /** The last finished run ID, so a ping that was sent twice counts once. */
-  done?: string;
+  /** How the last run with an ID ended, so a ping that was sent twice counts once. */
+  done?: { id: string; state: PingState; at: number };
   lastPing: number | null;
   lastGood: number | null;
 }
@@ -52,6 +52,8 @@ export const DEFAULTS: JobConfig = {
 /** A longer gap in Hoofbeat's own clock is an outage: pings sent during it may be lost. */
 export const OUTAGE_MS = 60_000;
 const MAX_OPEN_RUNS = 100;
+/** A start that arrives this soon after the end of its run was overtaken by it. */
+const OVERTAKEN_MS = 10_000;
 const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
 
 export function intervalSeconds(schedule: string): number | undefined {
@@ -144,8 +146,14 @@ export const matchRun = (state: JobState, run: string | undefined) =>
 export function onPing(config: JobConfig, before: JobState, ping: PingInput, now: number) {
   let state: JobState = { ...before, lastPing: now };
   if (state.status === "paused") return { ...state, due: null };
-  if (ping.state === "log" || (ping.run && ping.run === before.done)) return state;
   const open = matchRun(before, ping.run);
+  // The same ID may also be a second run: a script can use the date.
+  const { done } = before;
+  const repeated =
+    ping.run !== undefined &&
+    ping.run === done?.id &&
+    (ping.state === "run" ? now - done.at < OVERTAKEN_MS : !open && ping.state === done.state);
+  if (ping.state === "log" || repeated) return state;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
   if (startsSlot) state.due = dueAfterPing(config, now);
@@ -165,7 +173,7 @@ export function onPing(config: JobConfig, before: JobState, ping: PingInput, now
 
   state.runs = before.runs.filter((run) => run !== open);
   const finished = ping.run ?? open?.id;
-  if (finished) state.done = finished;
+  if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") return good(config, state, now);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";

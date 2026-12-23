@@ -254,3 +254,13 @@ test("the status page is public and shows only what was chosen", async (t) => {
   assert.match(text, /94% without problems in the last 3 days/);
   assert.doesNotMatch(text, /internal-name|hidden|secret|production/);
 });
+
+test("a count that looks like a card number doesn't break its job's page", async (t) => {
+  const { store, see, time } = await start(t);
+  const metrics = { count: 4242424242424242 };
+  await store.write(() =>
+    store.ping(1, { job: "a", env: "production", state: "ok", metrics }, time.now),
+  );
+  await store.flush();
+  assert.match(await see("/jobs/1"), /4242424242424242/);
+});

@@ -13,6 +13,11 @@ export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
 const MAX_MESSAGE = 10_000;
 const DAY = 86_400_000;
+/** The most JSON in one request, and the most values in it. Parsed, `[{},{}]` takes 60 times the memory. */
+const MAX_JSON = 5 * 1024 * 1024;
+const MAX_VALUES = 500_000;
+/** Each check-in may have a schedule, which takes long to work out. */
+const MAX_PINGS = 100;
 /** The most events in one request. SDKs send a few hundred. */
 const MAX_EVENTS = 10_000;
 /** The longest schedule, in seconds. Longer ones end after the last date that exists. */
@@ -44,7 +49,17 @@ const number = (value: unknown): number | undefined =>
 const plausible = (time: number, now: number) =>
   time > now - 7 * DAY && time < now + 3_600_000 ? Math.round(time) : now;
 
-export function parseJson(body: Buffer | string): Fields {
+/** Refuses JSON that would fill the memory once it is parsed. Each value follows one of `,[{`. */
+function checkSize(body: Buffer) {
+  let values = 0;
+  if (body.length <= MAX_JSON)
+    for (const byte of body) if (byte === 44 || byte === 91 || byte === 123) values++;
+  if (body.length > MAX_JSON || values > MAX_VALUES)
+    throw new BadInput("There is too much in one request.", 413);
+}
+
+export function parseJson(body: Buffer): Fields {
+  checkSize(body);
   try {
     return fields(JSON.parse(body.toString()));
   } catch {
@@ -60,12 +75,12 @@ const DECODERS: Record<string, (body: InputType, options: { maxOutputLength: num
     zstd: zstdDecompressSync,
   };
 
-export function decompress(body: Buffer, encoding: string | undefined): Buffer {
+export function decompress(body: Buffer, encoding: string | undefined, limit: number): Buffer {
   if (!encoding || encoding === "identity") return body;
   const decode = DECODERS[encoding];
   if (!decode) throw new BadInput(`Unsupported content encoding: ${encoding}`, 415);
   try {
-    return decode(body, { maxOutputLength: MAX_BODY });
+    return decode(body, { maxOutputLength: limit });
   } catch (error) {
     const tooBig = (error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE";
     throw tooBig ? new BadInput("The body is too large.", 413) : new BadInput("Can't decompress.");
@@ -99,7 +114,8 @@ export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warni
   try {
     // Both throw on a bad schedule or timezone. The ping still counts: it is proof of life.
     new Intl.DateTimeFormat("en", { timeZone: timezone });
-    nextDue({ ...DEFAULTS, ...picked }, Date.now());
+    const due = nextDue({ ...DEFAULTS, ...picked }, Date.now());
+    if (schedule && due === null) throw new Error("this schedule never happens");
     const longest = Math.max(
       intervalSeconds(schedule ?? "") ?? 0,
       ...Object.values(picked).filter((value) => typeof value === "number"),
@@ -197,10 +213,11 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     offset = end < 0 ? body.length : end + 1;
     return part;
   };
-  const batch: Batch = { pings: [], events: [], ignored: [] };
   const id = text(parseJson(line())["event_id"]);
-  if (id) batch.id = id;
-  while (offset < body.length) {
+  const items: Record<string, Buffer[]> = { check_in: [], event: [] };
+  const ignored = new Set<string>();
+  for (let count = 0; offset < body.length; count++) {
+    if (count >= MAX_EVENTS) throw tooMany();
     const head = line();
     if (!head.length) continue;
     const header = parseJson(head);
@@ -213,14 +230,18 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
       offset += length + 1;
     }
     const type = String(header["type"]).slice(0, 50);
-    if (type === "check_in") {
-      const input = parseJson(payload);
-      batch.pings.push(parsePing(text(input["monitor_slug"]) ?? "", input));
-    } else if (type === "event") batch.events.push(sentryEvent(parseJson(payload), now));
-    else batch.ignored.push(type);
-    if (batch.pings.length + batch.events.length > MAX_EVENTS) throw tooMany();
+    if (Object.hasOwn(items, type)) items[type]?.push(payload);
+    else ignored.add(type);
   }
-  return batch;
+  const { check_in: pings = [], event: events = [] } = items;
+  if (pings.length > MAX_PINGS) throw tooMany();
+  checkSize(Buffer.concat([...pings, ...events]));
+  return {
+    ...(id && { id }),
+    pings: pings.map(parseJson).map((input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
+    events: events.map((payload) => sentryEvent(parseJson(payload), now)),
+    ignored: [...ignored],
+  };
 }
 
 function sentryEvent(input: Fields, now: number): Event {

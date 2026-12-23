@@ -225,3 +225,19 @@ test("Hoofbeat's own outage alerts on nothing it could not have seen", () => {
   assert.equal(after.due, at("2026-01-05T05:00Z"));
   assert.equal(onTick(config, after, at("2026-01-05T05:00Z") + 6 * MINUTE).status, "late");
 });
+
+test("a second run with the same ID counts", () => {
+  const { state } = play(
+    {},
+    "2026-01-05T00:00Z",
+    [
+      ["2026-01-05T01:00Z", "run", { run: "monday" }],
+      ["2026-01-05T01:01Z", "ok", { run: "monday" }],
+      ["2026-01-05T02:00Z", "run", { run: "monday" }],
+      ["2026-01-05T02:01Z", "fail", { run: "monday" }],
+    ],
+    "2026-01-05T02:02Z",
+  );
+  assert.equal(state.status, "failing");
+  assert.deepEqual(state.runs, []);
+});

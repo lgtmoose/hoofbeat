@@ -302,6 +302,26 @@ test("a recovery is told even when alerts are tidied up before it is grouped", a
   );
 });
 
+test("a full disk doesn't repeat a message or hold up the next one", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { sent, channel } = recorder();
+  const { step, store, alerts, now } = await setup(t, []);
+  alerts.channels = [channel];
+  await store.write(() => {
+    store.ping(1, { job: "a", env: "production", state: "fail" }, now());
+    store.ping(1, { job: "b", env: "staging", state: "fail" }, now());
+    alerts.group(now());
+  });
+  const broken = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
+  for (let tries = 0; tries < 3; tries++) await alerts.deliver(Date.now() + 1000);
+  assert.equal(sent.length, 2);
+  broken.mock.restore();
+  await alerts.deliver(Date.now() + 120_000);
+  await step({});
+  assert.equal(sent.length, 2);
+  assert.ok(alerts.list(2).every(({ deliveries }) => deliveries[0]?.["done"]));
+});
+
 test("a channel that was removed doesn't make Hoofbeat unwell", async (t) => {
   t.mock.method(console, "error", () => undefined);
   const { channel } = recorder();

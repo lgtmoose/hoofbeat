@@ -215,6 +215,15 @@ test("bad input is refused and changes nothing", async (t) => {
     [401, await fetch(`${origin}/api/v1/jobs`, { headers: auth })],
     [404, await fetch(`${origin}/nothing`)],
     [413, await post(`/p/${key}/job`, "x".repeat(21 * 1024 * 1024))],
+    [413, await post("/login", gzipSync("a&".repeat(100_000)), { "content-encoding": "gzip" })],
+    [413, await post("/v1/logs", `{"a":[${"{},".repeat(500_000)}1]}`, auth)],
+    [
+      413,
+      await post(
+        `/api/1/envelope/?sentry_key=${key}`,
+        "{}" + '\n{"type":"check_in"}\n{}'.repeat(101),
+      ),
+    ],
     [413, await post("/v1/logs", otlp(10_001, "a"), auth)],
     [413, await post("/v1/logs", otlp(3000, "a".repeat(10_000)), auth)],
     [
@@ -242,13 +251,32 @@ test("a failure counts however much it prints", async (t) => {
   assert.equal(store.jobs()[0]?.state.status, "failing");
 });
 
-test("a time that no calendar holds is ignored", async (t) => {
+test("a schedule that can't work is ignored", async (t) => {
   const { store, key, origin } = await start(t);
-  for (const setting of ["schedule=every+99999999999+days", "limit=1e300"]) {
+  for (const [setting, reason] of [
+    ["schedule=every+99999999999+days", /longer than 10 years/],
+    ["limit=1e300", /longer than 10 years/],
+    ["schedule=0+0+30+2+*", /never happens/],
+  ] as const) {
     const response = await fetch(`${origin}/p/${key}/job?${setting}`);
-    assert.match(await response.text(), /longer than 10 years/);
+    assert.match(await response.text(), reason);
   }
   assert.equal(store.jobs()[0]?.config.schedule, undefined);
+});
+
+test("events sent after a restore are stored", async () => {
+  const path = folder();
+  let store = await Store.open(path);
+  await store.write(() => store.addProject("test"));
+  // The events were copied later than the state, and so hold more.
+  await store.query("INSERT INTO events (seq, project, kind, time) VALUES (9, 1, 'log', now())");
+  await store.close();
+  store = await Store.open(path);
+  await store.write(() => store.addEvents(1, [{ time: Date.now(), kind: "log" }]));
+  await store.flush();
+  const rows = await store.query("SELECT seq::INTEGER AS seq FROM events ORDER BY seq");
+  assert.deepEqual(rows, [{ seq: 9 }, { seq: 10 }]);
+  await store.close();
 });
 
 test("secrets in a structured log are removed by name", async (t) => {
@@ -289,7 +317,6 @@ test("Hoofbeat starts after billions of events, and finishes deleting a project"
   const path = folder();
   let store = await Store.open(path);
   await store.write(() => store.addProject("test"));
-  store.run("INSERT INTO sqlite_sequence VALUES ('pending', 3000000001)");
   await store.query(
     "INSERT INTO events (seq, project, kind, time) VALUES (3000000000, 1, 'log', now()), (3000000001, 7, 'log', now())",
   );

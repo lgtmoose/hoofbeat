@@ -57,6 +57,9 @@ function parse(stack: string): Frame[] {
   return /^Traceback \(most recent/m.test(stack) ? frames.reverse() : frames;
 }
 
+/** Some of the patterns here take far longer on a long name. */
+const short = (value?: string | null) => String(value ?? "").slice(0, 500);
+
 /** Where an error happened, innermost first. */
 function framesOf(event: Event): Frame[] {
   const data = event.data as Fields | undefined;
@@ -69,8 +72,8 @@ function framesOf(event: Event): Frame[] {
     .slice(-MAX_LINES)
     .reverse()
     .map((input: Fields | null): Frame => {
-      const file = String(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"] ?? "");
-      const name = String(input?.["function"] ?? "");
+      const file = short(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"]);
+      const name = short(input?.["function"]);
       const own = input?.["in_app"] ?? !(LIBRARY.test(file) || LIBRARY_FUNCTION.test(name));
       return { function: name, file, line: input?.["lineno"], own: own === true };
     });

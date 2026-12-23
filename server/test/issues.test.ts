@@ -129,7 +129,9 @@ test("a hostile stack doesn't hold up the server", () => {
   const started = performance.now();
   for (const part of ["at ", "at a (", "\n  at a", "(", ":", 'File "', "'", "a@", "0", "\n#1 a"])
     describe(traced("E", part.repeat(10_000), part.repeat(300_000)));
+  const filename = "-".repeat(900_000);
   for (const data of [
+    { exception: { values: [{ stacktrace: { frames: [{ filename, function: filename }] } }] } },
     { exception: { values: [null] } },
     { exception: { values: [{ stacktrace: { frames: [null, 3] } }] } },
     null,

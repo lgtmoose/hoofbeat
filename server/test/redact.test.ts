@@ -30,6 +30,10 @@ test("secrets in text are removed, and the text around them stays", () => {
     ],
     ["{ cookie: 'sid=abc; b=1', a: 1 }", "{ cookie: '[secret removed]', a: 1 }"],
     ["> Set-Cookie: sid=abc; b=1\n> Host: x", "> Set-Cookie: [header removed]\n> Host: x"],
+    [`{"cookie":"${"ab; ".repeat(2000)}"}`, `{"cookie":"[secret removed]"}`],
+    ["{ 'set-cookie': [ 'a=bcd', 'e=f' ] }", "{ 'set-cookie': [secret removed] }"],
+    ["{'password': b'hunter22'}", "{'password': b'[secret removed]'}"],
+    ["User Id=app;Pwd=hunter22;x", "User Id=app;Pwd=[secret removed];x"],
     ["SECRET_KEY=abcdefgh", "SECRET_KEY=[secret removed]"],
     ["378282246310005", "[card number removed]"],
     ["refused by 203.0.113.9.", "refused by 203.0.113.0."],
@@ -49,6 +53,7 @@ test("ordinary text is left alone", () => {
     "token expired after 3600 seconds",
     "The secret is missing",
     "Password must be longer",
+    "PWD=/home/app OLDPWD=/tmp",
     "order 1234567890123456 not found",
     "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
     "version 1.2.3",
@@ -111,6 +116,18 @@ test("fields are removed by name, at any depth", () => {
     room_number: "[room_number removed]",
     csrf: "kept",
   });
+  assert.deepEqual(
+    clean({
+      argv: ["job.py", "--password", "hunter22", "--name", "x"],
+      raw: ["Host", "x", "Cookie", "a=1", "Accept", "*"],
+      missing: ["name", "password", "email"],
+    }),
+    {
+      argv: ["job.py", "--password", "[--password removed]", "--name", "x"],
+      raw: ["Host", "x", "Cookie", "[Cookie removed]", "Accept", "*"],
+      missing: ["name", "password", "email"],
+    },
+  );
   // A trailing comma in a setting
   const empty = redactor("salt", { remove: [""], keep: ["", " "] });
   assert.deepEqual(empty.clean({ a: 1, pin: "1234" }), { a: 1, pin: "[pin removed]" });
@@ -128,6 +145,9 @@ test("a hostile text or depth doesn't hold up the server", () => {
     "password ",
     "x://a:",
     "eyJa",
+    "-eyJa",
+    "token: [",
+    "pwd=",
     "-----BEGIN PRIVATE KEY-----",
     "Bearer ",
     "-",
@@ -138,6 +158,8 @@ test("a hostile text or depth doesn't hold up the server", () => {
   ])
     text(part.repeat(200_000 / part.length));
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  const long = `"token":"${"a".repeat(5_000_000)}"`;
+  assert.equal(text(long), '"token":"[secret removed]"');
   let deep: unknown = "end";
   for (let i = 0; i < 100_000; i++) deep = [deep];
   assert.match(JSON.stringify(clean(deep)), /too deep/);
