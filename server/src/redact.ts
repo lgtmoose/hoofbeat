@@ -122,6 +122,10 @@ const plainSet = (names: string[]) => new Set(names.map(plain).filter(Boolean));
 const network = (address: string) =>
   `${address.split("::")[0]?.split(":").slice(0, 3).join(":")}::`;
 
+/** Any `name=value`, for the names that count as secret in structured data. A shell's PWD is a folder. */
+const ASSIGNED =
+  /(?<![\w.-])(?!(?:OLD)?PWD=)(([\w.-]{1,100})=["']?)(?!\[[\w ]{1,30} removed)[^\s"'&;]+/g;
+
 /** `salt` makes the codes that stand for email addresses differ between installations. */
 export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions = {}) {
   const [removed, kept] = [plainSet(remove), plainSet(keep)];
@@ -139,6 +143,11 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
         (_, before: unknown) => `${typeof before === "string" ? before : ""}[${name} removed]`,
       );
     return clean
+      .replace(ASSIGNED, (all, before: string, name: string) => {
+        const short = plain(name);
+        const isGone = removed.has(short) || (isSecret(name) && !kept.has(short));
+        return isGone ? `${before}[secret removed]` : all;
+      })
       .replace(EMAIL, person)
       .replace(CARD, (number) => (isCard(number) ? "[card number removed]" : number))
       .replace(IPV4, "$1.0")

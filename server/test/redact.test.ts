@@ -343,3 +343,15 @@ test("names that look the same afterwards keep their values", () => {
     "10.0.0.0 (2)": "timeout",
   });
 });
+
+test("a name that is secret in structured data is secret in name=value too", () => {
+  const { text } = redactor("salt", { remove: ["room"], keep: ["otp"] });
+  assert.equal(
+    text(`db_pw=abc ssh_key="abc" room=12 otp=123 page=2 a.basic_auth=x`),
+    `db_pw=[secret removed] ssh_key="[secret removed]" room=[secret removed] otp=123 page=2 a.basic_auth=[secret removed]`,
+  );
+  const begin = Date.now();
+  for (const part of ["a", "a=", "pin", "db_pw=x ", "=", "a.-", 'pin="'])
+    text(part.repeat(300_000));
+  assert.ok(Date.now() - begin < 5000);
+});
