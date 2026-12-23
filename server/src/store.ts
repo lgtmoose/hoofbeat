@@ -11,6 +11,7 @@ import { MAX_MESSAGE } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
+  dueAfterPing,
   OUTAGE_MS,
   isBroken,
   matchRun,
@@ -164,6 +165,8 @@ const COLUMNS = {
 /** How many issues each environment has. Counted once for all events of a request. */
 interface Counts {
   issues?: Map<string, number>;
+  /** Hoofbeat's own errors get an issue even when an app has sent too many. */
+  isOwn?: true;
 }
 
 /** An event as JSON text. It is moved without being parsed, which could take 60 times the memory. */
@@ -434,8 +437,7 @@ export class Store {
   }
 
   /** Returns the issue of each error. */
-  addEvents(project: number, events: Event[]): (number | undefined)[] {
-    const counts: Counts = {};
+  addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
     return events.map((sent) => {
       const event = this.#clean(sent);
       const issue = event.kind === "error" ? this.#issue(project, event, counts) : undefined;
@@ -467,7 +469,7 @@ export class Store {
         ).map((row) => [String(row["env"]), Number(row["n"])]),
       );
       const total = [...counts.issues.values()].reduce((sum, n) => sum + n, 0);
-      if (total >= MAX_ISSUES) {
+      if (total >= MAX_ISSUES && !counts.isOwn) {
         // A new one each day, so the next day's flood is told again.
         const day = new Date().toISOString().slice(0, 10);
         [hash, title, place] = [`other ${day}`, `More than ${MAX_ISSUES} new errors in a day`, ""];
@@ -768,11 +770,8 @@ export class Store {
 
   /** What a check said about certificates, of one host or all. */
   warnings(job: number, host: string | null = null) {
-    return this.rows(
-      "SELECT issue, expires FROM warnings WHERE job = ?1 AND (?2 IS NULL OR host = ?2)",
-      job,
-      host,
-    ) as { issue: number; expires: number }[];
+    const sql = "SELECT issue, expires FROM warnings WHERE job = ?1 AND (?2 IS NULL OR host = ?2)";
+    return this.rows(sql, job, host) as { issue: number; expires: number }[];
   }
 
   closeWarnings(job: number, now: number, host: string | null = null) {
@@ -848,13 +847,17 @@ export class Store {
     this.ticked = Date.now();
     const alive = Number(this.meta("alive") ?? now);
     const outage = now - alive > OUTAGE_MS;
-    if (outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
+    // The clock was ahead, and is right again.
+    const isBack = now < alive;
+    if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
-      // Hoofbeat starts these itself, so a late one says nothing about the site. See health.ts.
-      if (job.site) continue;
       try {
-        const from = outage ? onOutage(job.config, job.state, alive, now) : job.state;
-        const state = onTick(job.config, from, now);
+        let { state } = job;
+        const next = isBack ? dueAfterPing(job.config, now) : null;
+        if (next && state.due && state.due > next) state = { ...state, due: job.site ? now : next };
+        // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
+        if (outage && !job.site) state = onOutage(job.config, state, alive, now);
+        if (!job.site) state = onTick(job.config, state, now);
         if (state !== job.state) this.#save(job, job.config, state, now);
       } catch (error) {
         // One broken job must not stop the checks of the others.

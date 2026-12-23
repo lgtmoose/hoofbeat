@@ -67,30 +67,30 @@ function fields(store: Store, job: Job | undefined, sent: URLSearchParams | unde
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
   const whole = (least: number, most: number) =>
     html`type="number" min="${least}" max="${most}" required`;
-  const option =
-    (chosen: string) =>
-    ([one, shown]: [string, string]) =>
-      html`<option value="${one}" ${one === chosen && html`selected`}>${shown}</option>`;
-  const select = (name: string, words: string, options: [string, string][]) =>
-    html`<label
-      >${words}
-      <select name="${name}">
-        ${options.map(option(String(value(name))))}
-      </select></label
-    >`;
+  const select = (name: string, words: string, all: string[], shown = all) => {
+    const options = all.map((one, index) => {
+      const chosen = one === String(value(name)) && html`selected`;
+      return html`<option value="${one}" ${chosen}>${shown[index]}</option>`;
+    });
+    const box = html`<select name="${name}">
+      ${options}
+    </select>`;
+    return html`<label>${words} ${box}</label>`;
+  };
   // The job page takes any schedule, so it may be one that isn't in the list.
-  const every = [...new Set([...EVERY, String(value("schedule"))])].filter(Boolean);
-  const often = every.map((one): [string, string] => [one, one]);
-  const projects = store.projects().map(({ id, name }): [string, string] => [String(id), name]);
+  const every = [...new Set([...EVERY, String(value("schedule"))])];
+  const projects = store.projects();
+  const ids = projects.map(({ id }) => String(id));
+  const names = projects.map(({ name }) => name);
   return html`<form method="post" class="fields">
     ${
       !job &&
       html`${input("name", "Name", html`required maxlength="100"`)}
-      ${projects.length > 1 && select("project", "Project", projects)}
+      ${ids.length > 1 && select("project", "Project", ids, names)}
       ${input("env", "Environment", html`required maxlength="100"`)}`
     }
     ${input("url", "Address", html`type="url" required placeholder="https://example.com/health"`)}
-    ${select("schedule", "How often", often)}
+    ${select("schedule", "How often", every)}
     ${input("timeout", "Give up after (seconds)", whole(1, 30))}
     ${input("status", "Expected status (empty is any from 200 to 299)", html`type="number" min="200" max="599"`)}
     ${input("contains", "Text that the page's source must contain (optional)", html`maxlength="200"`)}
@@ -109,11 +109,11 @@ function show(
   problem?: string,
 ): Page {
   const wrong = problem && html`<p role="alert" class="bad">${problem}</p>`;
-  const status = problem ? 400 : 200;
+  const shared = { user, at: "/checks", status: problem ? 400 : 200 };
   if (job) {
     const body = html`${wrong} ${fields(store, job, sent)}
       <p><a href="/jobs/${job.id}">See how it is doing, pause it or delete it</a></p>`;
-    return page({ heading: `Change ${job.name}`, body, user, at: "/checks", status });
+    return page({ heading: `Change ${job.name}`, body, ...shared });
   }
   const checks = store.jobs().filter(({ site }) => site);
   const body = html`${wrong}
@@ -139,7 +139,7 @@ function show(
     </ul>
     <h2>New check</h2>
     ${fields(store, undefined, sent)}`;
-  return page({ heading: "Website checks", body, user, at: "/checks", status });
+  return page({ heading: "Website checks", body, ...shared });
 }
 
 /** `id` is a check's job, or nothing for all checks. `undefined` means there is no such check. */

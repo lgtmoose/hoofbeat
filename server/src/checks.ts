@@ -1,16 +1,17 @@
 // Website checks. A check is a job whose pings Hoofbeat makes itself, so everything that works for
 // a job works for a check. The person who adds one chooses the address, and the site chooses where
 // it leads, so no address is connected to before it is known to be public.
+import { isUtf8 } from "node:buffer";
 import { Resolver } from "node:dns/promises";
 import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { BlockList, connect, isIP, isIPv4, type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
-import { connect as connectTls, type TLSSocket } from "node:tls";
+import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
 import { duration } from "./rules.ts";
-import type { Job, Store } from "./store.ts";
+import type { Event, Job, Store } from "./store.ts";
 
 /** What a check asks for and expects. How often it runs is its job's schedule. */
 export interface Site {
@@ -79,28 +80,20 @@ const dns = new Resolver({ timeout: 2000, tries: 2 });
 /** `from` is another resolver in tests. */
 export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "resolve6"> = dns) {
   const found: string[] = [];
-  const asked = [from.resolve4(host), from.resolve6(host)].map(async (answer) =>
-    found.push(...(await answer)),
-  );
-  const all = Promise.allSettled(asked);
+  const add = async (answer: Promise<string[]>) => void found.push(...(await answer));
+  const four = add(from.resolve4(host));
+  const all = Promise.allSettled([four, add(from.resolve6(host))]);
   // Some name servers never answer questions about IPv6.
-  const enough = Promise.any(asked).then(() => pause(300));
-  await Promise.race([all, enough.catch(() => all)]);
-  if (found.length) return found.sort((a, b) => isIP(a) - isIP(b));
-  const isMissing = (await all).every(
-    (answer) =>
-      answer.status === "rejected" &&
-      /^(?:ENOTFOUND|ENODATA)$/.test((answer.reason as NodeJS.ErrnoException).code ?? ""),
-  );
+  await Promise.race([all, four.then(() => pause(300)).catch(() => all)]);
+  if (found.length) return found;
+  const isMissing = !/"code":"(?!ENOTFOUND|ENODATA)/.test(JSON.stringify(await all));
   throw new Failed(isMissing ? `The name ${host} was not found` : `Looking up ${host} failed`);
 }
 
 const WORDS = new Map([
   ["ECONNREFUSED", "The connection was refused"],
   ["ECONNRESET", "The connection was closed before the answer was complete"],
-  ["EHOSTUNREACH", "The server can't be reached"],
-  ["ENETUNREACH", "The server can't be reached"],
-  ["ETIMEDOUT", "The server can't be reached"],
+  ["HPE_HEADER_OVERFLOW", "The answer has more than 256 KB of headers"],
   ["CERT_NOT_YET_VALID", "The certificate is not valid yet"],
   ["DEPTH_ZERO_SELF_SIGNED_CERT", "The certificate is self-signed"],
   ["SELF_SIGNED_CERT_IN_CHAIN", "The certificate is signed by an unknown authority"],
@@ -111,7 +104,8 @@ const WORDS = new Map([
 function words(error: unknown): string {
   if (error instanceof Failed) return error.message;
   const { code = "unknown" } = error as NodeJS.ErrnoException;
-  if (code.startsWith("HPE_")) return "The answer is not valid HTTP";
+  if (code.startsWith("HPE_")) return WORDS.get(code) ?? "The answer is not valid HTTP";
+  if (/UNREACH|^ETIMEDOUT/.test(code)) return "The server can't be reached";
   if (code.startsWith("Z_")) return "The answer could not be unpacked";
   if (code === "EPROTO" || code.startsWith("ERR_SSL")) return "No secure connection could be made";
   return WORDS.get(code) ?? `The connection failed (${code})`;
@@ -174,7 +168,7 @@ export interface Result {
   problem?: string;
   output?: unknown;
   seconds: number;
-  /** The good certificates on the way. */
+  /** The good certificates on the way. The host has its port: each can have its own. */
   certificates: { host: string; expires: number }[];
 }
 
@@ -195,33 +189,38 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
 
   async function open(url: URL): Promise<Socket> {
     const host = url.hostname.replace(/^\[|\]$/g, "");
-    const found = (isIP(host) ? [host] : await lookup(host)).filter((address) =>
-      isAllowed(address, allowPrivate),
-    );
+    const found = isIP(host) ? [host] : await lookup(host);
+    const usable = (family: number) =>
+      found.filter((one) => isIP(one) === family && isAllowed(one, allowPrivate)).slice(0, 2);
+    // IPv4 first, and two of each: more would leave each too little time.
+    const list = [...usable(4), ...usable(6)].map((address) => ({
+      address,
+      family: isIP(address),
+    }));
     if (isOver) throw new Failed(stuck);
-    if (!found.length)
+    if (!list.length)
       // Not the address itself: its last part would be removed, which is confusing here.
       throw new Failed(`${isIP(host) ? "This" : host} is a private address, which is not checked`);
-    const list = found.map((address) => ({ address, family: isIP(address) }));
+    const share = (site.timeout * 1000) / (list.length + 1);
     const secure = url.protocol === "https:";
     const to = {
       host,
       port: Number(url.port) || (secure ? 443 : 80),
       autoSelectFamily: true,
       // Time for each address, and as much for the answer. Usually Node gives up after 250 ms.
-      autoSelectFamilyAttemptTimeout: Math.ceil((site.timeout * 1000) / (found.length + 1)),
+      autoSelectFamilyAttemptTimeout: Math.max(1000, Math.ceil(share)),
       // It connects to the addresses that were just checked, and never asks for them again.
       lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
     };
     // An untrusted certificate is refused below, where its dates can still be read.
     const server = isIP(host) ? {} : { servername: host };
-    const opened = secure
-      ? connectTls({ ...to, ...server, rejectUnauthorized: false })
-      : connect(to);
+    const trust = { ...server, rejectUnauthorized: false };
+    const opened = secure ? connectTls({ ...to, ...trust }) : connect(to);
     socket = opened;
     opened.on("error", () => undefined);
     await once(opened, secure ? "secureConnect" : "connect");
-    if (secure) certificates.push({ host, expires: checkCertificate(opened as TLSSocket, host) });
+    if (opened instanceof TLSSocket)
+      certificates.push({ host: url.host, expires: checkCertificate(opened, host) });
     return opened;
   }
 
@@ -233,25 +232,26 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
       accept: "*/*",
       "accept-encoding": "gzip",
     };
-    const path = url.pathname + url.search;
-    const request = httpRequest({ createConnection: () => opened, path, headers });
+    const how = { createConnection: () => opened, headers, maxHeaderSize: 256 * 1024 };
+    const request = httpRequest({ ...how, path: url.pathname + url.search });
     request.on("error", () => undefined).end();
-    const [response] = (await once(request, "response")) as [IncomingMessage];
-    return response;
+    return (await once(request, "response"))[0] as IncomingMessage;
   }
 
   async function load(): Promise<Pick<Result, "problem" | "output">> {
     let url = new URL(site.url);
     for (let redirects = 0; ; redirects++) {
       const response = await ask(url);
-      const { statusCode: status = 0 } = response;
-      const { location } = response.headers;
+      const { statusCode: status = 0, headers } = response;
       const isRight = site.status ? status === site.status : status >= 200 && status < 300;
-      if (!isRight && location && [301, 302, 303, 307, 308].includes(status)) {
+      if (!isRight && headers.location && [301, 302, 303, 307, 308].includes(status)) {
         socket?.destroy();
         if (redirects === MAX_REDIRECTS)
           throw new Failed(`Redirected more than ${MAX_REDIRECTS} times`);
-        const next = URL.canParse(location, url.href) ? new URL(location, url) : undefined;
+        // Node reads headers as Latin-1, and many sites send UTF-8.
+        const raw = Buffer.from(headers.location, "latin1");
+        const to = isUtf8(raw) ? raw.toString() : headers.location;
+        const next = URL.canParse(to, url.href) ? new URL(to, url) : undefined;
         if (!next || !/^https?:$/.test(next.protocol))
           throw new Failed("Redirected to something that is not a web address");
         url = next;
@@ -273,11 +273,9 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
     }
   }
 
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Failed(stuck)), site.timeout * 1000);
-  });
-  const answer = await Promise.race([load(), timeout]).catch((error: unknown) => ({
+  const late = Promise.withResolvers<never>();
+  const timer = setTimeout(() => late.reject(new Failed(stuck)), site.timeout * 1000);
+  const answer = await Promise.race([load(), late.promise]).catch((error: unknown) => ({
     problem: words(error),
   }));
   isOver = true;
@@ -343,11 +341,8 @@ export class Checker {
     if (job.created !== created || JSON.stringify(job.site) !== JSON.stringify(asked)) return;
     const { project, name, env, site } = job;
     const result = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
-    store.ping(
-      project,
-      { job: name, env, ...result, output, duration: seconds, isCheck: true },
-      now,
-    );
+    const ping = { job: name, env, ...result, output, duration: seconds, isCheck: true as const };
+    store.ping(project, ping, now);
     for (const { host, expires } of certificates) {
       const [said] = store.warnings(id, host);
       // Another server of the same site may still have the old one, or be down.
@@ -358,9 +353,8 @@ export class Checker {
       const date = new Date(expires).toISOString().slice(0, 10);
       const message = `The certificate of ${host} expires in ${span(expires - now)}, on ${date}`;
       const data = { format: "check", fingerprint: [`${id} ${created} ${host} ${date}`] };
-      const [issue] = store.addEvents(project, [
-        { time: now, kind: "error", env, level: "warning", message, data },
-      ]);
+      const event: Event = { time: now, kind: "error", env, level: "warning", message, data };
+      const [issue] = store.addEvents(project, [event], { isOwn: true });
       // It stays closed for an hour after it was fixed. Until then, this is tried again.
       if (issue && store.issue(issue)?.status === "open")
         store.run("INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?)", issue, id, host, expires);

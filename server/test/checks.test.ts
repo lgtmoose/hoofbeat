@@ -29,6 +29,7 @@ import { serve } from "../src/http.ts";
 import { Store } from "../src/store.ts";
 
 const DAY = 86_400_000;
+const HOUR = 3_600_000;
 const LOCAL: CheckOptions = { allowPrivate: true, lookup: async () => ["127.0.0.1"] };
 const site = (url: string, more: Partial<Site> = {}): Site => ({
   url,
@@ -147,6 +148,8 @@ test("each way to fail has a reason in plain words", async (t) => {
       return response.writeHead(200, { "content-encoding": "gzip" }).end("not gzip");
     if (pathname.startsWith("/empty-"))
       return response.writeHead(Number(pathname.slice(7)), { "content-encoding": "gzip" }).end();
+    if (pathname.startsWith("/headers-"))
+      return response.writeHead(200, { long: "x".repeat(Number(pathname.slice(9)) * 1024) }).end();
     if (pathname === "/never") return undefined;
     if (pathname === "/half") return response.writeHead(200).write("half");
     if (pathname === "/half-503") return response.writeHead(503).write("half");
@@ -178,6 +181,8 @@ test("each way to fail has a reason in plain words", async (t) => {
     ["/never", { timeout: 0.2 }, "No answer in 0 seconds"],
     ["/half", { timeout: 0.2 }, "The answer did not finish in 0 seconds"],
     ["/half-503", { timeout: 0.2 }, "Answered 503, expected 200 to 299"],
+    ["/headers-100", {}, undefined],
+    ["/headers-300", {}, "The answer has more than 256 KB of headers"],
     ["/cut", {}, "The connection was closed before the answer was complete"],
     ["/bad-gzip", {}, "The answer could not be unpacked"],
     [`http://127.0.0.1:${gone}/`, {}, "The connection was refused"],
@@ -204,6 +209,11 @@ test("redirects are followed, up to five", async (t) => {
     const left = Number(request.url?.slice(1));
     if (request.url === "/loop") response.writeHead(302, { location: "/loop" }).end();
     else if (request.url === "/ftp") response.writeHead(302, { location: "ftp://x/" }).end();
+    else if (request.url === "/utf-8" || request.url === "/latin-1") {
+      const encoding = request.url === "/utf-8" ? "utf8" : "latin1";
+      const location = Buffer.from("/caf\u00e9", encoding).toString("latin1");
+      response.writeHead(302, { location }).end();
+    } else if (request.url === "/caf%C3%A9") response.end("caf\u00e9");
     else if (left) response.writeHead(302, { location: `/${left - 1}` }).end();
     else response.end("here");
   });
@@ -213,6 +223,8 @@ test("redirects are followed, up to five", async (t) => {
   assert.equal(await problem("/6"), "Redirected more than 5 times");
   assert.equal(await problem("/loop"), "Redirected more than 5 times");
   assert.equal(await problem("/ftp"), "Redirected to something that is not a web address");
+  for (const path of ["/utf-8", "/latin-1"])
+    assert.equal(await problem(path, { contains: "caf\u00e9" }), undefined, path);
   // Somebody who expects the redirect itself gets it.
   assert.equal(await problem("/loop", { status: 302 }), undefined);
 });
@@ -340,7 +352,7 @@ test("a certificate that expires soon is told once, and the site still works", a
   const date = new Date(now + 9.5 * DAY).toISOString().slice(0, 10);
   assert.deepEqual(
     sent.map(({ title }) => title),
-    [`New error: The certificate of shop.example expires in 9 days, on ${date}`],
+    [`New error: The certificate of ${new URL(url).host} expires in 9 days, on ${date}`],
   );
   const job = store.job(id);
   assert.ok(job);
@@ -435,6 +447,95 @@ test("a certificate's issue is open for as long as its check knows that it expir
   assert.equal(store.rows("SELECT 1 FROM warnings WHERE job = ?", last).length, 0);
 });
 
+test("two ports of a host have certificates of their own", async (t) => {
+  const now = Date.now();
+  const old = certificate("shop.example", now - DAY, now + 5.5 * DAY);
+  const good = certificate("shop.example", now - DAY, now + 90 * DAY);
+  trust(old.cert);
+  trust(good.cert);
+  const last = await listen(
+    t,
+    createSecure(good, (_, response) => response.end("ok")),
+  );
+  const first = createSecure(old, (_, response) =>
+    response.writeHead(302, { location: `https://shop.example:${last}/` }).end(),
+  );
+  const { store, add, run } = await start(t);
+  const id = await add("shop", site(`https://shop.example:${await listen(t, first)}/`));
+  await run(id);
+  await run(id);
+  assert.deepEqual(
+    store.issues("open").map(({ count }) => count),
+    [1],
+  );
+});
+
+test("a certificate is told even when an app has sent too many errors", async (t) => {
+  const now = Date.now();
+  const old = certificate("shop.example", now - DAY, now + 5.5 * DAY);
+  const good = certificate("shop.example", now - DAY, now + 90 * DAY);
+  trust(old.cert);
+  trust(good.cert);
+  const server = createSecure(old, (_, response) => response.end("ok"));
+  const { store, add, run } = await start(t);
+  await store.write(() =>
+    store.run(
+      `INSERT INTO issues (project, env, hash, title, place, reason, first, last, releases, created)
+       SELECT 1, 'production', value, 'Error', '', 'New', ?1, ?1, '[]', ?1
+       FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n LIMIT 5000)
+         SELECT value FROM n)`,
+      now,
+    ),
+  );
+  await store.write(() => store.addEvents(1, [{ time: now, kind: "error", type: "Flood" }]));
+  const flood = store.issues("open", {}, 6000).find(({ title }) => title.startsWith("More than"));
+  assert.ok(flood);
+  const id = await add("shop", site(`https://shop.example:${await listen(t, server)}/`));
+  await run(id);
+  const [warning] = store.warnings(id);
+  assert.match(String(store.issue(warning?.issue ?? 0)?.title), /^The certificate of/);
+  server.setSecureContext(good);
+  await run(id);
+  assert.equal(store.issue(warning?.issue ?? 0)?.status, "fixed");
+  assert.equal(store.issue(flood.id)?.status, "open");
+  assert.equal(store.issue(flood.id)?.count, 1);
+});
+
+test("a clock that was ahead stops no check and no job", async (t) => {
+  const { store, add } = await start(t);
+  const now = Date.now();
+  const id = await add("shop", site("http://shop.example/"));
+  const ahead = now + 3 * 365 * DAY;
+  const config = { schedule: "every 1 hour" };
+  await store.write(() => {
+    store.tick(now);
+    store.tick(ahead);
+    store.ping(1, { job: "shop", env: "production", state: "ok", isCheck: true }, ahead);
+    store.ping(1, { job: "nightly", env: "production", state: "ok", config }, ahead);
+  });
+  assert.equal(store.dueChecks(now + DAY).jobs.length, 0);
+  await store.write(() => store.tick(now + 1000));
+  assert.equal(store.dueChecks(now + 1000).jobs[0]?.id, id);
+  const nightly = () => store.jobs().find(({ name }) => name === "nightly")?.state;
+  assert.equal(nightly()?.due, now + 1000 + HOUR);
+  await store.write(() => {
+    for (let later = now; later < now + 1.2 * HOUR; later += 30_000) store.tick(later + 2000);
+  });
+  assert.equal(nightly()?.status, "late");
+
+  // Right after its own ping, a check just before its slot waits for the next one.
+  const slot = Math.ceil(now / DAY) * DAY + 9 * HOUR;
+  const daily = { schedule: "0 9 * * *" };
+  await add("daily", site("http://shop.example/"), daily);
+  await store.write(() => {
+    store.tick(slot - 30_000);
+    store.ping(1, { job: "daily", env: "production", state: "ok", isCheck: true }, slot - 30_000);
+    store.tick(slot - 30_001);
+  });
+  const { due } = store.jobs().find(({ name }) => name === "daily")?.state ?? {};
+  assert.equal(due, slot + DAY);
+});
+
 test(
   "a name server that never answers about IPv6 doesn't hold up a check",
   { timeout: 5000 },
@@ -451,6 +552,11 @@ test(
     const six = () =>
       new Promise<string[]>((resolve) => setTimeout(() => resolve(["2001:db8::1"]), 50));
     assert.deepEqual(await ask(four, six), ["192.0.2.1", "2001:db8::1"]);
+    // IPv4 may be the slower one, by more than the time that IPv6 gets.
+    const slowly = () =>
+      new Promise<string[]>((resolve) => setTimeout(() => resolve(["192.0.2.1"]), 500));
+    const quick = async () => ["2001:db8::1"];
+    assert.deepEqual(await ask(slowly, quick), ["2001:db8::1", "192.0.2.1"]);
     // One "no" is not an answer yet.
     assert.deepEqual(await ask(fails("ENODATA"), six), ["2001:db8::1"]);
     await assert.rejects(ask(fails("ENODATA"), fails("ENOTFOUND")), /was not found/);
@@ -459,17 +565,28 @@ test(
 );
 
 test("a slow address isn't given up for one that can't be reached", async (t) => {
-  let given: number | undefined;
+  let given: { autoSelectFamilyAttemptTimeout: number; lookup: Function } | undefined;
   const real = Reflect.get(Socket.prototype, "connect") as () => Socket;
   t.mock.method(Socket.prototype, "connect", function (this: Socket, ...sent: any[]) {
-    given = [sent].flat(2).find(Boolean)?.autoSelectFamilyAttemptTimeout;
+    given = [sent].flat(2).find(Boolean);
     return Reflect.apply(real, this, sent);
   });
   const url = new URL(await web(t, (_, response) => response.end("ok")));
   const both = async () => ["127.0.0.1", "::1"];
   const slow = site(`http://shop.example:${url.port}/`, { timeout: 9 });
   assert.equal((await attempt(slow, { allowPrivate: true, lookup: both })).problem, undefined);
-  assert.equal(given, 3000);
+  assert.equal(given?.autoSelectFamilyAttemptTimeout, 3000);
+
+  // With many addresses, some are left out, so that each gets a second at least.
+  const many = async () => ["::1", "fc00::1", "fc00::2", "127.0.0.1", "127.0.0.2", "127.0.0.3"];
+  const short = site(`http://shop.example:${url.port}/`, { timeout: 2 });
+  assert.equal((await attempt(short, { allowPrivate: true, lookup: many })).problem, undefined);
+  assert.equal(given?.autoSelectFamilyAttemptTimeout, 1000);
+  let tried: string[] = [];
+  given?.lookup("shop.example", {}, (_: null, all: { address: string }[]) => {
+    tried = all.map(({ address }) => address);
+  });
+  assert.deepEqual(tried, ["127.0.0.1", "127.0.0.2", "::1", "fc00::1"]);
 });
 
 test("a failure is tried again before it counts, and then alerts like any job", async (t) => {
