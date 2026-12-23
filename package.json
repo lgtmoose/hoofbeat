@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node server/src/main.ts",
     "format": "prettier --write .",
-    "check": "prettier --check . && oxlint --type-aware --deny-warnings . && pnpm -r typecheck && pnpm -r build && pnpm -r test && node scripts/size.mjs"
+    "check": "prettier --check . && oxlint --type-aware --deny-warnings . && pnpm -r typecheck && pnpm -r build && pnpm -r test && node --test \"scripts/*.test.mjs\" && node scripts/size.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
