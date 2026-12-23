@@ -94,6 +94,7 @@ const functionName = (name: string) =>
   name
     .replace(/^(?:async |new |Object\.|Module\.)+/, "")
     .replace(/\(.*$/, "")
+    .replace(/^(?:<?anonymous>?|<lambda>|\?)$/, "")
     .replace(/\d+/g, "");
 
 /** A message without the parts that differ each time. */
@@ -122,7 +123,9 @@ export function describe(event: Event): Problem {
     // A function that calls itself counts once, however deep it went.
     .filter((name, index, all) => name !== all[index - 1]);
   const message = event.message ?? "";
-  const usual = [event.type, ...(names.length ? names.slice(0, FRAMES) : [shape(message)])];
+  const usual = [event.type, ...names.slice(0, FRAMES)];
+  // A function without a name says too little: a file can hold many of them.
+  if (!names[0] || names[0].startsWith(" in ")) usual.push(shape(message));
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = (event.data as Fields | undefined)?.["fingerprint"];
   const parts: unknown[] =

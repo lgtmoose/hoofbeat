@@ -200,6 +200,13 @@ test("bad input is refused and changes nothing", async (t) => {
   const post = (path: string, body: string | Buffer, headers = {}) =>
     fetch(origin + path, { method: "POST", body, headers });
   const auth = { authorization: `Bearer ${key}`, "content-type": "application/json" };
+  const otlp = (count: number, name: string) => {
+    const attributes = [{ key: "service.name", value: { stringValue: name } }];
+    const logRecords = Array.from({ length: count }, () => ({}));
+    return JSON.stringify({
+      resourceLogs: [{ resource: { attributes }, scopeLogs: [{ logRecords }] }],
+    });
+  };
   const bomb = gzipSync(Buffer.alloc(50 * 1024 * 1024));
   for (const [expected, response] of [
     [401, await fetch(`${origin}/p/wrong/job`)],
@@ -207,7 +214,16 @@ test("bad input is refused and changes nothing", async (t) => {
     [400, await fetch(`${origin}/p/${key}/%E0%A4%A`)],
     [401, await fetch(`${origin}/api/v1/jobs`, { headers: auth })],
     [404, await fetch(`${origin}/nothing`)],
-    [413, await post(`/p/${key}/job`, "x".repeat(200_000))],
+    [413, await post(`/p/${key}/job`, "x".repeat(21 * 1024 * 1024))],
+    [413, await post("/v1/logs", otlp(10_001, "a"), auth)],
+    [413, await post("/v1/logs", otlp(3000, "a".repeat(10_000)), auth)],
+    [
+      413,
+      await post(
+        `/api/1/envelope/?sentry_key=${key}`,
+        "{}" + '\n{"type":"event"}\n{}'.repeat(10_001),
+      ),
+    ],
     [413, await post("/v1/logs", bomb, { ...auth, "content-encoding": "gzip" })],
     [415, await post("/v1/logs", "x", { ...auth, "content-type": "application/x-protobuf" })],
     [400, await post("/v1/logs", "{", auth)],
@@ -216,6 +232,74 @@ test("bad input is refused and changes nothing", async (t) => {
     assert.equal(response.status, expected, `${response.url} ${await response.text()}`);
   assert.deepEqual(store.jobs(), []);
   assert.equal(store.pending(), 0);
+});
+
+test("a failure counts however much it prints", async (t) => {
+  const { store, key, origin } = await start(t);
+  const body = "x".repeat(200_000);
+  const response = await fetch(`${origin}/p/${key}/job?state=fail`, { method: "POST", body });
+  assert.equal(response.status, 202);
+  assert.equal(store.jobs()[0]?.state.status, "failing");
+});
+
+test("a time that no calendar holds is ignored", async (t) => {
+  const { store, key, origin } = await start(t);
+  for (const setting of ["schedule=every+99999999999+days", "limit=1e300"]) {
+    const response = await fetch(`${origin}/p/${key}/job?${setting}`);
+    assert.match(await response.text(), /longer than 10 years/);
+  }
+  assert.equal(store.jobs()[0]?.config.schedule, undefined);
+});
+
+test("secrets in a structured log are removed by name", async (t) => {
+  const { store, key, origin } = await start(t);
+  const body = {
+    kvlistValue: {
+      values: [
+        { key: "cookie", value: { stringValue: "abcdef" } },
+        { key: "size", value: { intValue: 3 } },
+      ],
+    },
+  };
+  await fetch(`${origin}/v1/logs`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+    body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ body }] }] }] }),
+  });
+  await store.flush();
+  const [event] = await store.query("SELECT message FROM events");
+  assert.equal(event?.["message"], '{"cookie":"[cookie removed]","size":3}');
+});
+
+test("huge events are cut and moved a few at a time", async (t) => {
+  const { store } = await start(t);
+  const event = (length: number) => ({ time: 1, kind: "log" as const, data: "x".repeat(length) });
+  await store.write(() =>
+    store.addEvents(1, [event(2_000_000), ...Array.from({ length: 30 }, () => event(900_000))]),
+  );
+  await store.flush();
+  assert.equal(store.pending(), 0);
+  const [row] = await store.query(
+    "SELECT count(*)::INTEGER AS n, max(length(data::VARCHAR))::INTEGER AS longest FROM events",
+  );
+  assert.deepEqual(row, { n: 31, longest: 900_002 });
+});
+
+test("Hoofbeat starts after billions of events, and finishes deleting a project", async () => {
+  const path = folder();
+  let store = await Store.open(path);
+  await store.write(() => store.addProject("test"));
+  store.run("INSERT INTO sqlite_sequence VALUES ('pending', 3000000001)");
+  await store.query(
+    "INSERT INTO events (seq, project, kind, time) VALUES (3000000000, 1, 'log', now()), (3000000001, 7, 'log', now())",
+  );
+  await store.close();
+  store = await Store.open(path);
+  await store.write(() => store.addEvents(1, [{ time: Date.now(), kind: "log" }]));
+  await store.prune(90, Date.now());
+  const rows = await store.query("SELECT project FROM events");
+  assert.deepEqual(rows, [{ project: 1 }, { project: 1 }]);
+  await store.close();
 });
 
 test("data from a newer version is refused, not damaged", async () => {

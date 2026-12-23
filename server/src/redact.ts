@@ -11,7 +11,7 @@ const SECRET_NAME =
 const IP_NAME =
   /^(?:ip|ipaddress|clientip|remoteip|remoteaddr|clientaddress|xrealip|xforwardedfor)$/;
 
-const NAME = String.raw`(?:passw(?:or)?d|passphrase|secret|api[_-]?key|access[_-]?key|token)`;
+const NAME = String.raw`(?:passw(?:or)?d|passphrase|secret|credentials?|token|(?:api|access|secret|private)[_-]?key)`;
 const VALUE = String.raw`[^\s"'&,;<>()[\]{}]{4,}`;
 
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
@@ -29,13 +29,23 @@ const PATTERNS: [string, RegExp][] = [
   ["authorization", /(\b(?:Bearer|Basic) )[\w.~+/=-]{8,}/gi],
   // The password in https://user:password@host
   ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?=@)/g],
-  // password=..., "token": "...", then --api-key ...
-  ["secret", new RegExp(`(${NAME}["']?\\s?[=:]\\s?["']?)${VALUE}`, "gi")],
+  // "token": "...", up to the closing quote. In JSON inside a string, that is \".
+  [
+    "secret",
+    new RegExp(
+      String.raw`((?:${NAME}|cookie|authorization)(?:\\?["'])?\s?[=:]\s?(\\?["']))(?:(?!\2)(?:\\.|[^\n])){4,1000}`,
+      "gi",
+    ),
+  ],
+  // The rest of a header's line
+  ["header", /(\b(?:cookie|authorization)\s?[=:](?!\s?\\?["'])\s?)[^\r\n]{4,}/gi],
+  // password=..., then --api-key ...
+  ["secret", new RegExp(`(${NAME}["']?\\s?[=:]\\s?)${VALUE}`, "gi")],
   ["secret", new RegExp(`(\\s--[\\w-]{0,40}${NAME}\\s["']?)${VALUE}`, "gi")],
 ];
 const EMAIL = /[\w.+%-]{1,64}@(?=([\w-]{1,63}\.))\1(?:[\w-]{1,63}\.){0,4}[a-z]{2,24}\b/gi;
 const CARD = /(?<![\w.-])\d(?:[ -]?\d){12,18}(?![\w-])/g;
-const IPV4 = /(?<![\w.-]|\w\/)(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}(?![\w.-])/g;
+const IPV4 = /(?<![\w.-]|\w\/)(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}(?![\w-]|\.\w)/g;
 
 /** The checksum that every card number passes, and nine of ten other numbers don't. */
 function isCard(text: string): boolean {
@@ -58,17 +68,19 @@ export interface RedactOptions {
 }
 
 const plain = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+// Without empty names: the whole event has no name.
+const plainSet = (names: string[]) => new Set(names.map(plain).filter(Boolean));
 
 /** `salt` makes the codes that stand for email addresses differ between installations. */
 export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions = {}) {
-  const [removed, kept] = [new Set(remove.map(plain)), new Set(keep.map(plain))];
+  const [removed, kept] = [plainSet(remove), plainSet(keep)];
   // The same address always gets the same code, so people can still be counted.
   const person = (address: string) =>
     `[email ${createHmac("sha256", salt).update(address.toLowerCase()).digest("hex").slice(0, 10)}]`;
 
   function text(value: string): string {
     // Most strings are short names, which can't hold any of these.
-    if (value.length < 16 && !/[@=:.-]/.test(value)) return value;
+    if (value.length < 13 && !/[@=:.-]/.test(value)) return value;
     let clean = value;
     for (const [name, pattern] of PATTERNS)
       clean = clean.replace(
@@ -84,10 +96,11 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
   function clean<T>(value: T, name = "", depth = 0): T {
     const short = plain(name);
     if (value === null || value === undefined || value === "" || kept.has(short)) return value;
-    if (removed.has(short) || SECRET_NAME.test(short)) {
-      // A count of tokens is not a token.
-      const harmless = typeof value === "boolean" || typeof value === "number";
-      if (!harmless || removed.has(short)) return `[${name.slice(0, 50)} removed]` as T;
+    if (removed.has(short) || (SECRET_NAME.test(short) && typeof value !== "boolean"))
+      return `[${name.slice(0, 50)} removed]` as T;
+    if (typeof value === "number" && value > 1e12) {
+      const printed = text(String(value));
+      return (printed === String(value) ? value : printed) as T;
     }
     if (typeof value === "string") {
       const ip = IP_NAME.test(short) && value.includes(":") && !value.includes(".");

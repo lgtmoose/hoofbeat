@@ -123,7 +123,7 @@ function describe(error: unknown) {
   if (!(error instanceof Error)) {
     let message = "An unprintable value was thrown";
     try {
-      message = String(error);
+      message = String(error).slice(0, 10_000);
     } catch {} // eslint-disable-line no-empty
     return { type: "Error", message, stack: "" };
   }
@@ -131,7 +131,12 @@ function describe(error: unknown) {
   let { cause } = error;
   for (let depth = 0; cause instanceof Error && depth < 5; depth++, cause = cause.cause)
     stack += `\nCaused by: ${cause.stack}`;
-  return { type: error.name, message: error.message, stack };
+  // An error may hold a whole query or response. The server keeps this much of a message.
+  return {
+    type: error.name,
+    message: error.message.slice(0, 10_000),
+    stack: stack.slice(0, 100_000),
+  };
 }
 
 /** Reports an error, as an OpenTelemetry log record. */

@@ -23,6 +23,8 @@ interface Change {
   time: number;
   /** Set when this is an error, and `job` its title. */
   issue?: number;
+  /** Set when there is more than one project. */
+  project?: string | null;
 }
 
 export interface Message {
@@ -314,10 +316,12 @@ export class Alerts {
 
   /** The changes of an alert from `first` to `last`, or only the latest one of each job. */
   #changes(alert: number, first: number, last: number, latest = false): Change[] {
+    const named = `(SELECT name FROM projects
+      WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT name AS job, env, status, reason, time FROM changes JOIN jobs ON jobs.id = job
+      `SELECT jobs.name AS job, env, status, reason, time, ${named} FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""} ORDER BY changes.id`,
       alert,
       first,
@@ -326,7 +330,7 @@ export class Alerts {
     const issues = () =>
       this.#store.rows(
         `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-           last AS time, id AS issue FROM issues WHERE alert = ? ORDER BY id LIMIT ${MAX_SHOWN}`,
+           last AS time, id AS issue, ${named} FROM issues WHERE alert = ? ORDER BY id LIMIT ${MAX_SHOWN}`,
         alert,
       );
     return (changes.length ? changes : issues()) as unknown as Change[];
@@ -358,8 +362,12 @@ export class Alerts {
   /** Has a message been refused at least four times (over a minute)? */
   overdue(): boolean {
     return (
-      this.#store.rows("SELECT 1 FROM deliveries WHERE done IS NULL AND attempts > 3 LIMIT 1")
-        .length > 0
+      this.#store.rows(
+        `SELECT 1 FROM deliveries WHERE done IS NULL AND attempts > 3
+           AND channel IN (SELECT value FROM json_each(?)) LIMIT 1`,
+        // A channel that was removed since can't take its messages any more.
+        JSON.stringify(this.channels.map(({ name }) => name)),
+      ).length > 0
     );
   }
 
@@ -389,7 +397,10 @@ export class Alerts {
   }
 }
 
-export const label = ({ job, env }: Change) => (env === "production" ? job : `${job} (${env})`);
+export function label({ job, env, project }: Change): string {
+  const where = [project, env !== "production" && env].filter(Boolean).join(", ");
+  return where ? `${job} (${where})` : job;
+}
 
 export function title(jobs: Change[]): string {
   const broken = jobs.filter((job) => isBroken(job.status));

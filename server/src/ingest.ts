@@ -6,13 +6,17 @@ import {
   zstdDecompressSync,
   type InputType,
 } from "node:zlib";
-import { nextDue, DEFAULTS, type JobConfig, type PingState } from "./rules.ts";
+import { intervalSeconds, nextDue, DEFAULTS, type JobConfig, type PingState } from "./rules.ts";
 import type { Event, Ping } from "./store.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
 const MAX_MESSAGE = 10_000;
 const DAY = 86_400_000;
+/** The most events in one request. SDKs send a few hundred. */
+const MAX_EVENTS = 10_000;
+/** The longest schedule, in seconds. Longer ones end after the last date that exists. */
+const MAX_SECONDS = 10 * 366 * 86_400;
 
 export class BadInput extends Error {
   status: number;
@@ -21,6 +25,8 @@ export class BadInput extends Error {
     this.status = status;
   }
 }
+
+const tooMany = () => new BadInput("Too many events in one request.", 413);
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields =>
@@ -94,6 +100,11 @@ export function parseConfig(input: Fields): { config?: Partial<JobConfig>; warni
     // Both throw on a bad schedule or timezone. The ping still counts: it is proof of life.
     new Intl.DateTimeFormat("en", { timeZone: timezone });
     nextDue({ ...DEFAULTS, ...picked }, Date.now());
+    const longest = Math.max(
+      intervalSeconds(schedule ?? "") ?? 0,
+      ...Object.values(picked).filter((value) => typeof value === "number"),
+    );
+    if (longest > MAX_SECONDS) throw new Error("a time is longer than 10 years");
     return { config: picked };
   } catch (error) {
     return { warning: `Ignored the job's settings: ${(error as Error).message}` };
@@ -207,6 +218,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
       batch.pings.push(parsePing(text(input["monitor_slug"]) ?? "", input));
     } else if (type === "event") batch.events.push(sentryEvent(parseJson(payload), now));
     else batch.ignored.push(type);
+    if (batch.pings.length + batch.events.length > MAX_EVENTS) throw tooMany();
   }
   return batch;
 }
@@ -254,35 +266,45 @@ const attributes = (input: unknown): Fields =>
 
 /** OpenTelemetry logs (OTLP/HTTP JSON). A record with an exception is an error. */
 export function parseOtlpLogs(input: Fields, now: number): Event[] {
+  let [count, size] = [0, 0];
   return list(input["resourceLogs"])
     .map(fields)
     .flatMap((group) => {
       const resource = attributes(fields(group["resource"])["attributes"]);
-      return list(group["scopeLogs"])
-        .flatMap((scope) => list(fields(scope)["logRecords"]).map(fields))
-        .map((record): Event => {
-          const own = attributes(record["attributes"]);
-          const type = text(own["exception.type"]);
-          const problem = text(own["exception.message"], MAX_MESSAGE);
-          const body = otlpValue(record["body"]);
-          const time = Number(record["timeUnixNano"] ?? record["observedTimeUnixNano"]) / 1e6;
-          return {
-            time: plausible(time, now),
-            kind: type || problem ? "error" : "log",
-            env:
-              text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
-              "production",
-            service: text(resource["service.name"]),
-            release: text(resource["service.version"]),
-            level: text(record["severityText"])?.toLowerCase(),
-            type,
-            message:
-              problem ??
-              text(body && typeof body === "object" ? JSON.stringify(body) : body, MAX_MESSAGE),
-            trace: text(record["traceId"]),
-            span: text(record["spanId"]),
-            data: { format: "otlp", attributes: own, resource },
-          };
-        });
+      const records = list(group["scopeLogs"]).flatMap((scope) =>
+        list(fields(scope)["logRecords"]).map(fields),
+      );
+      // Each event keeps its own copy of the resource, so a small request could fill the disk.
+      count += records.length;
+      size += records.length * JSON.stringify(resource).length;
+      if (count > MAX_EVENTS || size > MAX_BODY) throw tooMany();
+      return records.map((record): Event => {
+        const own = attributes(record["attributes"]);
+        const type = text(own["exception.type"]);
+        const problem = text(own["exception.message"], MAX_MESSAGE);
+        const body = otlpValue(record["body"]);
+        const time = Number(record["timeUnixNano"] ?? record["observedTimeUnixNano"]) / 1e6;
+        return {
+          time: plausible(time, now),
+          kind: type || problem ? "error" : "log",
+          env:
+            text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
+            "production",
+          service: text(resource["service.name"]),
+          release: text(resource["service.version"]),
+          level: text(record["severityText"])?.toLowerCase(),
+          type,
+          message: problem ?? text(body, MAX_MESSAGE),
+          trace: text(record["traceId"]),
+          span: text(record["spanId"]),
+          data: {
+            format: "otlp",
+            attributes: own,
+            resource,
+            // Becomes the message once its secrets are removed, which needs the names in it.
+            ...(body && typeof body === "object" ? { body } : {}),
+          },
+        };
+      });
     });
 }

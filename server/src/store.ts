@@ -98,7 +98,11 @@ const MAX_JOBS = 1000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000;
 const MAX_RELEASES = 100;
+const MAX_ENVS = 50;
 const BATCH = 5000;
+/** The most of a batch that is in memory at once, and of what one event may hold, in characters. */
+const BATCH_SIZE = 20_000_000;
+const MAX_DATA = 1_000_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 const COLUMNS = {
@@ -117,6 +121,8 @@ const COLUMNS = {
   data: "JSON",
   issue: "INTEGER",
 };
+
+type Stored = Event & { seq: number; project: number };
 
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
@@ -195,6 +201,8 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
+  /** When the results of those checks last reached the disk. */
+  saved = Date.now();
   #db: DatabaseSync;
   #duck: DuckDBConnection;
   #instance: DuckDBInstance;
@@ -237,7 +245,7 @@ export class Store {
     await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
     await duck.run("ALTER TABLE events ADD COLUMN IF NOT EXISTS issue INTEGER");
     const store = new Store(folder, db, instance, duck, options);
-    const [row] = await store.query("SELECT coalesce(max(seq), 0)::INTEGER AS last FROM events");
+    const [row] = await store.query("SELECT coalesce(max(seq), 0) AS last FROM events");
     store.#last = Number(row?.["last"]);
     store.run("DELETE FROM pending WHERE seq <= ?", store.#last);
     return store;
@@ -281,6 +289,12 @@ export class Store {
     return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
+  /** The name of a project, when there is more than one to tell apart. */
+  projectName(id: number): string | undefined {
+    const names = this.rows("SELECT id, name FROM projects");
+    return names[1] && (names.find((row) => row["id"] === id)?.["name"] as string);
+  }
+
   projects(): Project[] {
     return this.rows("SELECT id, name FROM projects ORDER BY id").map((row) => ({
       ...(row as unknown as Project),
@@ -322,7 +336,13 @@ export class Store {
       this.run("DELETE FROM projects WHERE id = ?", id);
     });
     await this.flush();
-    await this.#duck.run("DELETE FROM events WHERE project = $1", [id]);
+    await this.#dropOrphans();
+  }
+
+  /** Deletes the events of projects that are gone. Also runs hourly, in case it was interrupted. */
+  #dropOrphans() {
+    const ids = this.projects().map(({ id }) => id);
+    return this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
   }
 
   addEvents(project: number, events: Event[]) {
@@ -335,7 +355,8 @@ export class Store {
 
   /** Counts an error under its issue, and opens the issue if it is new or came back. */
   #issue(project: number, event: Event): number {
-    const { time, service, release, env = "production" } = event;
+    const { time, service, release } = event;
+    let { env = "production" } = event;
     let { hash, title, place } = describe(event);
     const find = () =>
       this.rows(
@@ -346,11 +367,18 @@ export class Store {
       )[0] as unknown as Issue | undefined;
     let found = find();
     if (!found) {
-      const [row] = this.rows("SELECT count(*) AS n FROM issues WHERE project = ?", project);
-      if (Number(row?.["n"]) >= MAX_ISSUES) {
-        [hash, title, place] = ["other", `More than ${MAX_ISSUES} different errors`, ""];
-        found = find();
-      }
+      // Anyone can send with a public key, and each environment has alerts of its own.
+      const [row] = this.rows(
+        `SELECT count(*) AS n, count(DISTINCT env) AS envs, max(env = ?) AS known
+         FROM issues WHERE project = ?`,
+        env,
+        project,
+      );
+      const full = Number(row?.["n"]) >= MAX_ISSUES;
+      if (full) [hash, title, place] = ["other", `More than ${MAX_ISSUES} different errors`, ""];
+      if (full) env = "production";
+      else if (!row?.["known"] && Number(row?.["envs"]) >= MAX_ENVS) env = "other";
+      found = find();
     }
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
@@ -372,16 +400,17 @@ export class Store {
     }
     const releases = JSON.parse(found.releases) as string[];
     const known = !release || releases.includes(release);
-    if (!known) releases.push(release);
+    // After a fix, the old release keeps failing until it is replaced. That is not a return.
+    const fixed = found.status === "fixed" ? (found.changed ?? 0) : 0;
+    const back = release ? !known && time > fixed : time > fixed + 3_600_000;
+    // A release that is known can't bring the issue back, so one with a slow clock isn't noted.
+    if (!known && back) releases.push(release);
     this.run(
       "UPDATE issues SET count = count + 1, last = max(last, ?), releases = ? WHERE id = ?",
       time,
       JSON.stringify(releases.slice(-MAX_RELEASES)),
       found.id,
     );
-    // After a fix, the old release keeps failing until it is replaced. That is not a return.
-    const fixed = found.changed ?? 0;
-    const back = release ? !known && time > fixed : time > fixed + 3_600_000;
     if (found.status === "fixed" && back)
       this.run(
         "UPDATE issues SET status = 'open', told = 0, reason = ? WHERE id = ?",
@@ -426,19 +455,25 @@ export class Store {
            SELECT 1 FROM issues WHERE alert = alerts.id AND status = 'open')
          ELSE NOT EXISTS (
            SELECT 1 FROM changes JOIN jobs ON jobs.id = job
-           WHERE alert = alerts.id AND json_extract(state, '$.status') IN ('late', 'failing')) END`,
+           WHERE alert = alerts.id AND json_extract(state, '$.status') IN ('late', 'failing'))
+         -- A recovery that isn't grouped yet closes the alert itself, with a message.
+         AND NOT EXISTS (
+           SELECT 1 FROM changes WHERE grouped = 0
+             AND job IN (SELECT job FROM changes AS own WHERE own.alert = alerts.id)) END`,
       now,
     );
   }
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
   #clean<T extends Event>(event: T): T {
-    const { message, data } = event;
-    return {
-      ...event,
-      ...(message && { message: this.#redact.text(message) }),
-      ...(data !== undefined && { data: this.#redact.clean(data) }),
-    };
+    const data = this.#redact.clean(event.data);
+    const body = (data as { body?: unknown } | undefined)?.body;
+    const message = event.message
+      ? this.#redact.text(event.message)
+      : body && JSON.stringify(body).slice(0, 10_000);
+    const size = JSON.stringify(data)?.length ?? 0;
+    const tooBig = { removed: `This held ${size} characters. The most is ${MAX_DATA}.` };
+    return { ...event, ...(message ? { message } : {}), data: size > MAX_DATA ? tooBig : data };
   }
 
   /** Records a ping and updates its job, creating the job on its first ping. */
@@ -450,8 +485,16 @@ export class Store {
       ping.job,
       ping.env,
     ])[0];
-    if (!found && this.jobs().filter((job) => job.project === project).length >= MAX_JOBS)
-      throw new StoreError(`This project already has ${MAX_JOBS} jobs. Is an ID in the job name?`);
+    if (!found) {
+      const others = this.#jobs("WHERE project = ?", [project]);
+      if (others.length >= MAX_JOBS)
+        throw new StoreError(
+          `This project already has ${MAX_JOBS} jobs. Is an ID in the job name?`,
+        );
+      const envs = new Set(others.map(({ env }) => env));
+      if (envs.size >= MAX_ENVS && !envs.has(ping.env))
+        throw new StoreError(`This project already has ${MAX_ENVS} environments.`);
+    }
     const config = { ...(found?.config ?? DEFAULTS), ...ping.config };
     let before = found?.state ?? newJob(config, now);
     if (
@@ -523,7 +566,7 @@ export class Store {
 
   changes(limit = 100, { env, project }: Filter = {}) {
     return this.rows(
-      `SELECT changes.id, jobs.name AS job, env, time, previous, status, reason
+      `SELECT changes.id, jobs.name AS job, project, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job
        WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
        ORDER BY changes.id DESC LIMIT ?3`,
@@ -567,15 +610,16 @@ export class Store {
 
   async #flush() {
     for (;;) {
-      const rows = this.rows(
-        "SELECT seq, event FROM pending WHERE seq > ? ORDER BY seq LIMIT ?",
-        this.#last,
-        BATCH,
-      );
-      if (!rows.length) return;
-      await this.#insert(
-        rows.map((row) => ({ ...JSON.parse(String(row["event"])), seq: row["seq"] })),
-      );
+      const batch: Stored[] = [];
+      let size = 0;
+      const sql = "SELECT seq, event FROM pending WHERE seq > ? ORDER BY seq LIMIT ?";
+      for (const { seq, event } of this.#db.prepare(sql).iterate(this.#last, BATCH)) {
+        batch.push({ ...JSON.parse(String(event)), seq });
+        size += String(event).length;
+        if (size > BATCH_SIZE) break;
+      }
+      if (!batch.length) return;
+      await this.#insert(batch);
       await this.write(() => this.run("DELETE FROM pending WHERE seq <= ?", this.#last));
     }
   }
@@ -604,12 +648,13 @@ export class Store {
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();
     await this.#duck.run("DELETE FROM events WHERE time < epoch_ms($1::BIGINT)", [before]);
+    await this.#dropOrphans();
     // Makes the space free for new events. The file itself doesn't shrink.
     await this.#duck.run("CHECKPOINT");
   }
 
   /** One event that DuckDB refuses must not hold up the rest, so a refused batch is split. */
-  async #insert(events: (Event & { seq: number })[]): Promise<void> {
+  async #insert(events: Stored[]): Promise<void> {
     const names = Object.keys(COLUMNS);
     const values = names.map((name) => (name === "time" ? "epoch_ms(r.time)" : `r."${name}"`));
     const insert = (rows: unknown[]) =>
@@ -628,7 +673,8 @@ export class Store {
       }
       // If this fails too, DuckDB itself is the problem: keep everything and try again later.
       const data = { refused: String(error), event: JSON.stringify(events[0]) };
-      await insert(events.map(({ seq, kind }) => ({ seq, kind, time: Date.now(), data })));
+      const time = Date.now();
+      await insert(events.map(({ seq, kind, project }) => ({ seq, kind, project, time, data })));
     }
     this.#last = events.at(-1)?.seq ?? this.#last;
   }

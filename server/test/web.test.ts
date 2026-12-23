@@ -49,6 +49,8 @@ test("only a signed-in person sees the pages", async (t) => {
   const { ask, ping, login, cookie, time } = await start(t);
   await ping("secret-job", "fail");
   assert.equal(login.headers.get("location"), "/errors");
+  const elsewhere = await ask("/login", { token: "admin", next: "/.//evil.example/x?a=1" });
+  assert.equal(elsewhere.headers.get("location"), "/evil.example/x?a=1");
   assert.match(String(login.headers.get("set-cookie")), /HttpOnly; SameSite=Lax; .*; Secure$/);
   for (const path of [
     "/",

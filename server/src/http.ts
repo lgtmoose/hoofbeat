@@ -7,7 +7,7 @@ import { web, type Page } from "./web.ts";
 import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
-const MAX_PING_BODY = 100 * 1024;
+const MAX_FORM = 100 * 1024;
 
 const PING_PATHS = [
   // Hoofbeat and Cronitor
@@ -71,7 +71,8 @@ export function serve(
 
   async function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
-    const body = await read(request, MAX_PING_BODY);
+    // Only the start of a long output is kept, but a failure must count however much it prints.
+    const body = await read(request, ingest.MAX_BODY);
     const isJson = request.headers["content-type"]?.includes("json");
     const input = {
       ...(isJson && body.length ? ingest.parseJson(body) : { message: body.toString() }),
@@ -141,7 +142,7 @@ export function serve(
     if (pathname.startsWith("/api/v1/")) return api(request, url);
 
     // Pages never get the open CORS header below.
-    const page = await pages(request, url, () => read(request, MAX_PING_BODY));
+    const page = await pages(request, url, () => read(request, MAX_FORM));
     if (page) return page;
 
     // Browsers send from other sites. Sending is all that a project key allows.

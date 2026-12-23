@@ -289,6 +289,44 @@ test("email: replies stay in the first message's thread", async (t) => {
   assert.match(mails[1] ?? "", /a recovered/);
 });
 
+test("a recovery is told even when alerts are tidied up before it is grouped", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, store } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  await store.write(() => store.ping(1, { job: "a", env: "production", state: "ok" }, Date.now()));
+  await store.prune(90, Date.now());
+  await step({});
+  assert.deepEqual(
+    sent.map(([title]) => title),
+    ["a is failing", "a recovered"],
+  );
+});
+
+test("a channel that was removed doesn't make Hoofbeat unwell", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const { channel } = recorder();
+  channel.down = true;
+  const { step, alerts } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  for (let tries = 0; tries < 5; tries++) await alerts.deliver(Date.now() + 86_400_000);
+  assert.equal(alerts.overdue(), true);
+  alerts.channels = [];
+  assert.equal(alerts.overdue(), false);
+});
+
+test("a message names the project once there are several", async (t) => {
+  const { sent, channel } = recorder();
+  const { step, store } = await setup(t, [channel]);
+  await step({ a: "fail" });
+  await store.write(() => store.addProject("shop"));
+  await step({ a: "ok" });
+  await step({ b: "fail" }, SECOND, "boom", "staging");
+  assert.deepEqual(
+    sent.map(([title]) => title),
+    ["a is failing", "a (test) recovered", "b (test, staging) is failing"],
+  );
+});
+
 test("half a setup stops the start and names what is missing", () => {
   assert.deepEqual(channelsFrom({}), []);
   assert.throws(() => channelsFrom({ HOOFBEAT_SLACK_TOKEN: "x" }), /HOOFBEAT_SLACK_CHANNEL/);

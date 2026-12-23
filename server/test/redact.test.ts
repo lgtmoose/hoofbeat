@@ -11,7 +11,8 @@ test("secrets in text are removed, and the text around them stays", () => {
     [`push failed for ${fake("ghp_")}, retry`, "push failed for [key removed], retry"],
     [`Stripe: ${fake("sk_li" + "ve_")}`, "Stripe: [key removed]"],
     [`AWS ${"AKIA" + "ABCDEFGH12345678"}`, "AWS [key removed]"],
-    [`Authorization: Bearer ${fake("")}`, "Authorization: Bearer [authorization removed]"],
+    [`Authorization: Bearer ${fake("")}`, "Authorization: [header removed]"],
+    [`sent Bearer ${fake("")}`, "sent Bearer [authorization removed]"],
     [
       "connect postgres://app:hunter2@db:5432/x",
       "connect postgres://app:[password removed]@db:5432/x",
@@ -21,6 +22,17 @@ test("secrets in text are removed, and the text around them stays", () => {
     [`{"db_password":"hunter22"}`, `{"db_password":"[secret removed]"}`],
     ["mysql --password hunter22 -h db", "mysql --password [secret removed] -h db"],
     ["card 4242 4242 4242 4242 declined", "card [card number removed] declined"],
+    [`{"password":"Tr0ub4dor&3xyz","a":1}`, `{"password":"[secret removed]","a":1}`],
+    [`{"password":"a&b(cd\\"efgh"}`, `{"password":"[secret removed]"}`],
+    [
+      `"{\\"password\\":\\"a;bcd;e\\",\\"a\\":1}"`,
+      `"{\\"password\\":\\"[secret removed]\\",\\"a\\":1}"`,
+    ],
+    ["{ cookie: 'sid=abc; b=1', a: 1 }", "{ cookie: '[secret removed]', a: 1 }"],
+    ["> Set-Cookie: sid=abc; b=1\n> Host: x", "> Set-Cookie: [header removed]\n> Host: x"],
+    ["SECRET_KEY=abcdefgh", "SECRET_KEY=[secret removed]"],
+    ["378282246310005", "[card number removed]"],
+    ["refused by 203.0.113.9.", "refused by 203.0.113.0."],
     ["from 203.0.113.77 port 22", "from 203.0.113.0 port 22"],
     [
       "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nnext",
@@ -71,6 +83,7 @@ test("fields are removed by name, at any depth", () => {
       total_tokens: 12,
       author: "Kim",
       empty: { password: "" },
+      numbers: { cvv: 123, card: 4242424242424242, time: 1734950000000, auth: true },
     }),
     {
       request: {
@@ -85,6 +98,12 @@ test("fields are removed by name, at any depth", () => {
       total_tokens: 12,
       author: "Kim",
       empty: { password: "" },
+      numbers: {
+        cvv: "[cvv removed]",
+        card: "[card number removed]",
+        time: 1734950000000,
+        auth: true,
+      },
     },
   );
   const own = redactor("salt", { remove: ["Room-Number"], keep: ["csrf"] });
@@ -92,6 +111,9 @@ test("fields are removed by name, at any depth", () => {
     room_number: "[room_number removed]",
     csrf: "kept",
   });
+  // A trailing comma in a setting
+  const empty = redactor("salt", { remove: [""], keep: ["", " "] });
+  assert.deepEqual(empty.clean({ a: 1, pin: "1234" }), { a: 1, pin: "[pin removed]" });
 });
 
 test("a hostile text or depth doesn't hold up the server", () => {
@@ -110,6 +132,9 @@ test("a hostile text or depth doesn't hold up the server", () => {
     "Bearer ",
     "-",
     '"token":',
+    '"token":"',
+    "token='\\",
+    "cookie:",
   ])
     text(part.repeat(200_000 / part.length));
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);

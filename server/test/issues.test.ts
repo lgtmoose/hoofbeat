@@ -105,6 +105,9 @@ test("different problems are different groups", () => {
     traced("Range", "a", csharp(4)),
     traced("Error", "disk full", ""),
     traced("Error", "disk missing", ""),
+    traced("Error", "card declined", "Error: x\n    at /app/routes.js:12:5"),
+    traced("Error", "no such user", "Error: x\n    at /app/routes.js:40:5"),
+    traced("Error", "x failed", "Error: x\n    at Object.<anonymous> (/app/routes.js:50:5)"),
     sentry("A", "a", [], ["{{ default }}", "eu"]),
     sentry("A", "a", [], ["{{ default }}", "us"]),
   ];
@@ -194,12 +197,14 @@ test("a fixed error comes back only in a release that didn't have it", async (t)
   assert.equal(alerts.changes(1)[0]?.status, "ok");
   time.now += HOUR;
   assert.deepEqual(await step(["a"], HOUR, { release: "1.0" }), []);
+  // A browser with a slow clock says that it failed before the fix.
+  assert.deepEqual(await step(["a"], HOUR, { release: "1.2", time: time.now - 24 * HOUR }), []);
   assert.deepEqual(await step(["a"], HOUR, { release: "1.2" }), ["Came back: E: a"]);
   assert.match(String(store.issue(1)?.reason), /^Came back in 1\.2 after Sam marked it as fixed$/);
 
   await store.write(() => store.resolve(1, "ignored", "Sam", time.now));
   assert.deepEqual(await step(["a"], HOUR, { release: "2.0" }), []);
-  assert.equal(store.issue(1)?.count, 5);
+  assert.equal(store.issue(1)?.count, 6);
 
   assert.deepEqual(await step(["b"], HOUR), ["New error: E: b"]);
   await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
@@ -228,4 +233,16 @@ test("a flood of invented errors stops at one shared issue", async (t) => {
   const [row] = store.rows("SELECT count(*) AS n FROM issues");
   assert.equal(row?.["n"], 5001);
   assert.equal(store.issues("open")[0]?.project, 1);
+});
+
+test("a flood of invented environments ends in one shared environment", async (t) => {
+  const { store, alerts, step } = await setup(t);
+  for (let index = 0; index < 60; index++) await step(["a"], 1, { env: `env-${index}` });
+  assert.equal(alerts.open().length, 51);
+  assert.equal(store.issues("open").find(({ env }) => env === "other")?.count, 10);
+  const ping = (env: string) =>
+    store.write(() => store.ping(1, { job: "a", env, state: "ok" }, Date.now()));
+  for (let index = 0; index < 50; index++) await ping(`env-${index}`);
+  await assert.rejects(ping("env-50"), /50 environments/);
+  await ping("env-49");
 });
