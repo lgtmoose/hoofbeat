@@ -4,7 +4,7 @@ import { createHmac } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { title, type Alerts } from "./alerts.ts";
 import { isBroken } from "./rules.ts";
-import type { IssueStatus, Job, Store } from "./store.ts";
+import { StoreError, type IssueStatus, type Job, type Store } from "./store.ts";
 
 type Fields = Record<string, unknown>;
 type Id = string | number;
@@ -47,6 +47,20 @@ function text(value: unknown, name: string, most = 200): string {
   throw new Refused(`${name} is needed.`);
 }
 
+/** A setting that may be left out. */
+const maybe = (value: unknown, name: string) =>
+  value === undefined ? undefined : text(value, name);
+
+function when(value: unknown, name: string, usual: number): number {
+  if (value === undefined) return usual;
+  const given = text(value, name);
+  const time = Date.parse(given);
+  // Without a zone, it would be read in the server's own.
+  if (Number.isNaN(time) || !/(?:Z|[+-]\d\d:?\d\d)$/i.test(given))
+    throw new Refused(`${name} must be a time with a zone, such as 2026-01-31T09:30:00Z.`);
+  return time;
+}
+
 interface Tool {
   description: string;
   properties: Record<string, Fields>;
@@ -54,6 +68,13 @@ interface Tool {
   write?: boolean;
   run: (input: Fields) => unknown;
 }
+
+const KINDS = { error: "error", log: "log", run: "ping" } as const;
+/** How much of a message is repeated for each event of a search. */
+const MAX_SHORT = 300;
+const HOUR = 3_600_000;
+const TEXT = { type: "string" };
+const TIME = { type: "string", description: "ISO 8601, for example 2026-01-31T09:30:00Z" };
 
 const ID = { type: "integer", minimum: 1 };
 const BY = {
@@ -196,6 +217,102 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
         };
       },
     },
+    search_events: {
+      description:
+        "Searches everything that was sent: errors, logs and job runs, newest first. The last 24 hours unless you give `from`. Messages are cut. To go on, pass `next_before` as `before`.",
+      properties: {
+        text: { type: "string", description: "In the message, the error type or the job's name" },
+        kind: { enum: Object.keys(KINDS) },
+        project: { type: "string", description: "The project's name" },
+        env: TEXT,
+        service: TEXT,
+        level: {
+          type: "string",
+          description: "How the level starts, such as warn. Runs: ok, fail",
+        },
+        from: TIME,
+        to: TIME,
+        before: ID,
+        limit: { type: "integer", minimum: 1, maximum: MAX_LISTED },
+      },
+      required: [],
+      run: async (input) => {
+        const kind = maybe(input["kind"], "kind");
+        if (kind && !Object.hasOwn(KINDS, kind))
+          throw new Refused("kind must be error, log or run.");
+        const name = maybe(input["project"], "project");
+        const project = store.projects().find((one) => one.name === name)?.id;
+        if (name && !project) throw new Refused(`There is no project "${name}".`);
+        const to = when(input["to"], "to", clock() + HOUR);
+        const from = when(input["from"], "from", Math.min(to, clock()) - 24 * HOUR);
+        const limit =
+          input["limit"] === undefined ? 20 : whole(input["limit"], "limit", MAX_LISTED);
+        const before = input["before"] === undefined ? undefined : whole(input["before"], "before");
+        const found = await store.search(
+          {
+            from,
+            to,
+            project,
+            before,
+            kind: kind === undefined ? undefined : KINDS[kind as keyof typeof KINDS],
+            text: maybe(input["text"], "text"),
+            env: maybe(input["env"], "env"),
+            service: maybe(input["service"], "service"),
+            level: maybe(input["level"], "level"),
+          },
+          limit + 1,
+        );
+        const shown = found.slice(0, limit);
+        return {
+          from: iso(from),
+          events: shown.map((event) => ({
+            time: iso(event.time),
+            kind: event.kind === "ping" ? "run" : event.kind,
+            project: store.projectName(event.project),
+            env: event.env,
+            service: event.service ?? undefined,
+            release: event.release ?? undefined,
+            level: event.level,
+            [event.kind === "ping" ? "job" : "type"]: event.type ?? undefined,
+            message: event.message?.slice(0, MAX_SHORT),
+            issue: event.issue ?? undefined,
+            link: link("events", event.seq),
+          })),
+          next_before: found.length > limit ? shown.at(-1)?.seq : undefined,
+        };
+      },
+    },
+    recent_changes: {
+      description:
+        "What changed lately, newest first: jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
+      properties: { env: TEXT, hours: { type: "integer", minimum: 1, maximum: 168 } },
+      required: [],
+      run: (input) => {
+        const env = maybe(input["env"], "env");
+        const hours = input["hours"] === undefined ? 24 : whole(input["hours"], "hours", 168);
+        const since = clock() - hours * HOUR;
+        const jobs = store
+          .changes(MAX_LISTED + 1, { env })
+          .filter((change) => Number(change["time"]) > since);
+        const issues = store.movedIssues(since, MAX_LISTED + 1, env);
+        return {
+          since: iso(since),
+          jobs: jobs.slice(0, MAX_LISTED).map((change) => ({
+            time: iso(Number(change["time"])),
+            job: change["job"],
+            project: store.projectName(Number(change["project"])),
+            env: change["env"],
+            from: change["previous"],
+            to: change["status"],
+            reason: change["reason"],
+          })),
+          issues: issues
+            .slice(0, MAX_LISTED)
+            .map(({ id, moved }) => ({ time: iso(moved), ...issueOf(id) })),
+          more: [jobs, issues].some((list) => list.length > MAX_LISTED),
+        };
+      },
+    },
     acknowledge_alert: {
       description:
         "Tells the team that you are on it, in every alert channel, and stops the reminders. With `hours`, the reminder comes back after that long.",
@@ -237,7 +354,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     try {
       return { content: say(JSON.stringify(await tool.run((input ?? {}) as Fields), null, 1)) };
     } catch (error) {
-      if (!(error instanceof Refused)) throw error;
+      if (!(error instanceof Refused || error instanceof StoreError)) throw error;
       return { content: say(error.message), isError: true };
     }
   }

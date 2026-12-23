@@ -159,6 +159,11 @@ test("a tool explains what is wrong with its input, and changes nothing", async 
     ["get_issue", { id: "1" }, /^id must be/],
     ["get_issue", { id: 99 }, /no issue 99/],
     ["get_job", { id: 99 }, /no job 99/],
+    ["search_events", { kind: "toString" }, /error, log or run/],
+    ["search_events", { project: "nope" }, /no project "nope"/],
+    ["search_events", { from: "2026-01-31T09:30:00" }, /with a zone/],
+    ["search_events", { limit: 51 }, /from 1 to 50/],
+    ["recent_changes", { hours: 169 }, /from 1 to 168/],
     ["acknowledge_alert", { id: 1 }, /^by is needed/],
     ["acknowledge_alert", { id: 1, by: "Claude", hours: 1000 }, /from 1 to 168/],
     ["set_issue_status", { id: 1, by: "Claude", status: "done" }, /fixed, ignored or open/],
@@ -185,7 +190,7 @@ test("only an agent token gets in, and one that reads can't change anything", as
     const { result } = (await (await post(list, {}, token)).json()) as Record<string, any>;
     return result.tools.map((tool: { name: string }) => tool.name);
   };
-  const reads = ["list_problems", "get_issue", "list_jobs", "get_job"];
+  const reads = "list_problems get_issue list_jobs get_job search_events recent_changes".split(" ");
   assert.deepEqual(await names("read"), reads);
   assert.deepEqual(await names("write"), [...reads, "acknowledge_alert", "set_issue_status"]);
   const input = { id: 1, status: "ignored", by: "Claude" };
@@ -245,4 +250,71 @@ test("clients of older and newer versions are answered", async (t) => {
     headers: { authorization: `Bearer ${agentToken("admin", "read")}` },
   });
   assert.equal(get.status, 405);
+});
+
+test("an agent searches events and sees what changed, in short answers", async (t) => {
+  const { store, call, fail } = await start(t);
+  await store.write(() => store.addProject("shop"));
+  await fail("Payment refused");
+  await store.write(() =>
+    store.addEvents(
+      2,
+      Array.from({ length: 120 }, (_, n) => ({
+        time: Date.now(),
+        kind: "log" as const,
+        env: "staging",
+        service: "web",
+        level: "warn",
+        message: `${n} ${"long ".repeat(2000)}`,
+      })),
+    ),
+  );
+  await store.flush();
+  const first = await call("search_events", { project: "shop", limit: 50 }, "read");
+  assert.equal(first.events.length, 50);
+  assert.ok(JSON.stringify(first).length < 40_000);
+  assert.equal(first.events[0].project, "shop");
+  assert.match(first.events[0].time, /^\d{4}-.*Z$/);
+  assert.match(first.events[0].link, /^https:\/\/hoof\.example\/events\/\d+$/);
+  const input = { project: "shop", limit: 50, before: first.next_before };
+  const next = await call("search_events", input);
+  assert.match(next.events[0].message, /^69 /);
+  const [run] = (await call("search_events", { kind: "run", text: "REFUSED" })).events;
+  assert.deepEqual([run.kind, run.job, run.level], ["run", "backup", "fail"]);
+  const [error] = (await call("search_events", { kind: "error", env: "production" })).events;
+  assert.deepEqual([error.type, error.issue], ["PaymentError", 1]);
+  const past = { to: new Date(Date.now() - 3_600_000).toISOString() };
+  assert.deepEqual((await call("search_events", past)).events, []);
+
+  await call("set_issue_status", { id: 1, status: "fixed", by: "Claude" });
+  const { jobs, issues, more } = await call("recent_changes", {}, "read");
+  assert.deepEqual([jobs[0].job, jobs[0].from, jobs[0].to], ["backup", "new", "failing"]);
+  assert.equal(jobs[0].project, "test");
+  assert.deepEqual([issues[0].id, issues[0].reason], [1, "Marked by Claude"]);
+  assert.equal(more, false);
+  const elsewhere = await call("recent_changes", { env: "staging" });
+  assert.deepEqual([elsewhere.jobs, elsewhere.issues], [[], []]);
+});
+
+test("an issue that came back is a recent change", async (t) => {
+  const { store, alerts } = await start(t);
+  const now = Date.now();
+  const error = (time: number, release: string) => ({
+    time,
+    release,
+    kind: "error" as const,
+    env: "production",
+    type: "A",
+    message: "x",
+  });
+  await store.write(() => store.addEvents(1, [error(now - 1000, "1")]));
+  await store.write(() => alerts.group(now - 1000));
+  await store.write(() => {
+    store.resolve(1, "fixed", "Sam", now - 500);
+    store.addEvents(1, [error(now, "2")]);
+  });
+  // The first message was over five minutes ago.
+  await store.write(() => alerts.group(now + 400_000));
+  assert.equal(store.movedIssues(now + 300_000, 10)[0]?.status, "open");
+  assert.equal(store.movedIssues(now + 500_000, 10).length, 0);
 });

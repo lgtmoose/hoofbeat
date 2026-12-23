@@ -4,18 +4,18 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts } from "../src/alerts.ts";
+import { Alerts, type Channel } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { Store } from "../src/store.ts";
+import { Store, type Event } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
 
-async function start(t: TestContext) {
+async function start(t: TestContext, channels: Channel[] = []) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
   await store.write(() => store.addProject("test"));
-  const alerts = new Alerts(store, []);
+  const alerts = new Alerts(store, channels, { quiet: ["laptop"] });
   const time = { now: Date.now() };
   const url = new URL("https://hoof.example");
   const server = serve(store, alerts, "admin", url, () => time.now).listen(0, "127.0.0.1");
@@ -57,7 +57,10 @@ test("only a signed-in person sees the pages", async (t) => {
     "/jobs/1",
     "/errors",
     "/errors/1",
+    "/events?text=a",
+    "/events/1",
     "/projects",
+    "/alerts",
     "/alerts/1",
     "/alerts/1?key=wrong",
   ]) {
@@ -84,7 +87,7 @@ test("text from outside is never markup, and pages allow no script", async (t) =
   await store.write(() =>
     store.addEvents(1, [
       {
-        time: 1,
+        time: Date.now(),
         kind: "error",
         env: attack,
         service: attack,
@@ -103,6 +106,13 @@ test("text from outside is never markup, and pages allow no script", async (t) =
     "/alerts/1",
     "/errors",
     "/errors/1",
+    `/errors?text=${encodeURIComponent(attack)}`,
+    "/events",
+    `/events?${new URLSearchParams({ text: attack, env: attack, service: attack, to: attack }).toString()}`,
+    "/events/1",
+    "/events/2",
+    "/alerts",
+    "/projects",
     "/status",
     `/login?next=/${attack}`,
   ];
@@ -263,4 +273,230 @@ test("a count that looks like a card number doesn't break its job's page", async
   );
   await store.flush();
   assert.match(await see("/jobs/1"), /4242424242424242/);
+});
+
+const event = (more: Partial<Event>): Event => ({
+  time: Date.now(),
+  kind: "log",
+  env: "production",
+  data: {},
+  ...more,
+});
+
+test("everything that was sent can be searched, and opened", async (t) => {
+  const { store, ping, see, time } = await start(t);
+  await ping("backup", "fail", "production", "Disk 100% full");
+  await store.write(() => {
+    store.addProject("shop");
+    store.addEvents(1, [
+      event({
+        service: "web",
+        level: "warning",
+        message: "Slow QUERY\nsecond line",
+        data: { a: 7 },
+      }),
+      event({ kind: "error", service: "web", type: "TypeError", message: "no total" }),
+      event({ time: time.now - 3 * 24 * HOUR, message: "older one" }),
+    ]);
+    store.addEvents(2, [event({ env: "staging", message: "from shop" })]);
+  });
+  await store.flush();
+  const all = ["Slow QUERY", "no total", "Disk 100% full", "from shop", "older one"];
+  const cases: [string, string[]][] = [
+    ["", all.slice(0, 4)],
+    ["last=7d", all],
+    ["text=query", ["Slow QUERY"]],
+    ["text=100%25", ["Disk 100% full"]],
+    ["text=typeerr", ["no total"]],
+    ["text=second", ["Slow QUERY"]],
+    ["kind=ping", ["Disk 100% full"]],
+    ["kind=log&env=production", ["Slow QUERY"]],
+    ["project=2", ["from shop"]],
+    ["level=warn", ["Slow QUERY"]],
+    ["service=web", ["Slow QUERY", "no total"]],
+    ["before=2", ["Disk 100% full"]],
+    [
+      `last=1h&to=${new Date(time.now - 3 * 24 * HOUR + 60_000).toISOString().slice(0, 16)}`,
+      ["older one"],
+    ],
+    ["text=nothing-has-this", []],
+    ["text=%00%ED%A0%80&before=x&project=x&last=toString&to=9999999", []],
+  ];
+  for (const [query, expected] of cases) {
+    const text = await see(`/events?${query}`);
+    assert.match(text, /<h1>Events<\/h1>/, query);
+    if (!query.includes("%00"))
+      assert.deepEqual(
+        all.filter((words) => text.includes(`${words}</a`)),
+        expected,
+        query,
+      );
+  }
+  assert.match(await see("/events"), /href="\/errors\/1"[^]*href="\/jobs\/1"/);
+  assert.match(await see("/events/2"), /&quot;a&quot;: 7/);
+  assert.match(await see("/events/99"), /Not found/);
+});
+
+test("older events come by number, so new ones shift nothing", async (t) => {
+  const { store, see } = await start(t);
+  const add = (from: number, count: number) =>
+    store.write(() =>
+      store.addEvents(
+        1,
+        Array.from({ length: count }, (_, n) => event({ message: `line ${from + n}.` })),
+      ),
+    );
+  await add(1, 120);
+  await store.flush();
+  const read = async (path: string) => {
+    const text = await see(path);
+    const lines = [...text.matchAll(/line (\d+)\./g)].map((match) => Number(match[1]));
+    const older = /href="([^"]*)">Older/.exec(text)?.[1]?.replaceAll("&amp;", "&");
+    return { lines, older };
+  };
+  const first = await read("/events?text=line");
+  assert.deepEqual([first.lines[0], first.lines.length], [120, 50]);
+  await add(121, 10);
+  await store.flush();
+  const second = await read(String(first.older));
+  assert.deepEqual([second.lines[0], second.lines.length], [70, 50]);
+  const third = await read(String(second.older));
+  assert.deepEqual([third.lines[0], third.lines.length, third.older], [20, 20, undefined]);
+});
+
+test("an event shows what else happened around it", async (t) => {
+  const { store, see, ping, time } = await start(t);
+  const minute = 60_000;
+  await store.write(() =>
+    store.addEvents(1, [
+      event({ kind: "error", service: "web", message: "the error" }),
+      event({ time: time.now - 4 * minute, service: "web", message: "just before" }),
+      event({ time: time.now - 6 * minute, service: "web", message: "long before" }),
+      event({ service: "other", message: "other service" }),
+      event({ service: "web", env: "staging", message: "other place" }),
+    ]),
+  );
+  await ping("deploy", "ok", "production", "went out");
+  const found = (text: string) =>
+    ["just before", "long before", "other service", "other place", "went out"].filter((words) =>
+      text.includes(words),
+    );
+  const text = await see("/events/1");
+  assert.deepEqual(found(text), ["just before", "went out"]);
+  assert.match(text, /aria-current="true"[^]*the error/);
+  // A run has no service, so everything in its environment counts.
+  assert.deepEqual(found(await see("/events/6")), ["just before", "other service", "went out"]);
+  assert.match(await see("/errors/1"), /href="\/events\/1#around"/);
+  assert.match(await see("/jobs/1"), /href="\/events\/6#around"/);
+});
+
+test("a search that takes too long is stopped, and only a few may wait", async (t) => {
+  const { store, see, ping } = await start(t);
+  await store.query(
+    `INSERT INTO events (seq, time, project, kind, message)
+     SELECT -i, now()::TIMESTAMP, 1, 'log', repeat(md5(i::VARCHAR), 10) FROM range(300000) r(i)`,
+  );
+  const wanted = { from: 0, to: Date.now() + 24 * HOUR, text: "zzz" };
+  store.searchMs = 5;
+  const slow = store.search(wanted, 10);
+  const stopped = assert.rejects(slow, /took too long/);
+  await ping("a", "ok");
+  await stopped;
+  assert.match(await see("/events?text=zzz&last=90d"), /role="alert"[^]*took too long/);
+  store.searchMs = 5000;
+  const many = await Promise.allSettled(Array.from({ length: 8 }, () => store.search(wanted, 10)));
+  assert.equal(many.filter(({ status }) => status === "rejected").length, 3);
+  assert.deepEqual(await store.search(wanted, 10), []);
+});
+
+test("the pages say what became of each message, and home names a channel that fails", async (t) => {
+  let down = true;
+  const works: Channel = { name: "good-one", send: async () => "x" };
+  const fails: Channel = {
+    name: "bad-one",
+    send: async () => {
+      if (down) throw new Error("it answered <502>");
+      return "x";
+    },
+  };
+  const { ping, see, ask, alerts, time, act, store } = await start(t, [works, fails]);
+  await ping("a", "fail");
+  assert.match(await see("/alerts"), /good-one: waiting/);
+  assert.doesNotMatch(await see("/"), /Hoofbeat itself/);
+  await alerts.deliver(time.now);
+  const list = await see("/alerts");
+  assert.match(list, /Nobody has answered yet/);
+  assert.match(list, /good-one: sent/);
+  assert.match(list, /bad-one: refused 1 time<\/span>: it answered &lt;502&gt;\.\s+Trying again/);
+  assert.match(list, /Messages: 1\s+sent, 1 not sent/);
+  assert.match(await see("/"), /bad-one<\/strong> refuses alerts[^]*1 message is waiting/);
+  assert.match(await see("/alerts/1"), /bad-one: refused/);
+  const link = `/alerts/1?key=${alertKey("admin", 1)}`;
+  assert.doesNotMatch(await (await ask(link)).text(), /bad-one|good-one/);
+
+  await store.write(() => store.run("UPDATE deliveries SET created = 1 WHERE error IS NOT NULL"));
+  time.now += HOUR;
+  await alerts.deliver(time.now);
+  assert.match(await see("/alerts"), /bad-one: given up/);
+  assert.match(await see("/"), /bad-one<\/strong> refuses alerts/, "until it takes one again");
+  down = false;
+  await act("/alerts/1", { hours: "0" });
+  await alerts.deliver(time.now);
+  assert.doesNotMatch(await see("/"), /Hoofbeat itself/);
+  await ping("a", "ok");
+  const past = await see("/alerts");
+  assert.match(past, /Nothing is open[^]*over after[^]*<strong>Sam<\/strong>\s+is on it/);
+
+  await ping("b", "fail", "laptop");
+  assert.match(await see("/alerts/2"), /<strong>laptop<\/strong> is a quiet environment/);
+});
+
+test("an alert whose job was deleted is not shown as sent", async (t) => {
+  const { ping, act, alerts, time, see } = await start(t, [{ name: "one", send: async () => "x" }]);
+  await ping("a", "fail");
+  await act("/jobs/1", { action: "delete" });
+  await alerts.deliver(time.now);
+  assert.doesNotMatch(await see("/alerts/1"), /one: sent/);
+});
+
+test("past alerts are listed page by page", async (t) => {
+  const { ping, see, time } = await start(t);
+  for (let n = 1; n <= 33; n++) {
+    await ping(`job${n}x`, "fail");
+    await ping(`job${n}x`, "ok");
+    time.now += HOUR;
+  }
+  const first = await see("/alerts");
+  assert.ok(first.includes("job33x") && first.includes("job4x") && !first.includes("job3x"));
+  const older = await see(String(/href="(\/alerts\?before=\d+)"/.exec(first)?.[1]));
+  assert.ok(older.includes("job3x") && older.includes("job1x") && !older.includes("job4x"));
+});
+
+test("errors can be searched by their text", async (t) => {
+  const { store, see } = await start(t);
+  await store.write(() =>
+    store.addEvents(1, [
+      event({ kind: "error", type: "TypeError", message: "no 100% total" }),
+      event({ kind: "error", type: "KeyError", message: "customer", service: "billing" }),
+    ]),
+  );
+  for (const [text, type] of [
+    ["TOTAL", "TypeError"],
+    ["100%", "TypeError"],
+    ["bill", "KeyError"],
+  ]) {
+    const found = await see(`/errors?status=open&text=${encodeURIComponent(String(text))}`);
+    assert.deepEqual(
+      ["TypeError", "KeyError"].filter((name) => found.includes(`${name}:`)),
+      [type],
+    );
+  }
+  assert.match(await see("/errors?text=nope"), /No open error has this text/);
+});
+
+test("each key comes with a command that makes a first job", async (t) => {
+  const { see, ask, store } = await start(t);
+  const command = /curl "https:\/\/hoof\.example([^"]*)"/.exec(await see("/projects"));
+  assert.equal((await ask(String(command?.[1]))).status, 202);
+  assert.equal(store.jobs()[0]?.config.schedule, "every 1 day");
 });
