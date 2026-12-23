@@ -162,6 +162,39 @@ test("errors arrive from OpenTelemetry and from Sentry's SDKs", async (t) => {
   assert.equal((await read("/api/v1/events?kind=log"))["events"]?.[0].message, "plain log");
 });
 
+test("secrets reach neither database, whatever carries them", async (t) => {
+  const { store, key, origin } = await start(t);
+  const secret = "hunter2hunter2";
+  const line = `login with password=${secret} for sam@example.com`;
+  const post = (path: string, body: string, type = "text/plain") =>
+    fetch(origin + path, {
+      method: "POST",
+      headers: { "content-type": type, authorization: `Bearer ${key}` },
+      body,
+    });
+  await post(`/p/${key}/a?state=fail`, line);
+  const event = {
+    exception: { values: [{ type: "E", value: line }] },
+    request: { cookies: { session: secret }, data: { password: secret } },
+    user: { email: "sam@example.com" },
+  };
+  const envelope = `{}\n{"type":"event"}\n${JSON.stringify(event)}\n`;
+  await post(`/api/1/envelope/?sentry_key=${key}`, envelope);
+  const attributes = [
+    { key: "http.request.header.authorization", value: { stringValue: secret } },
+    { key: "exception.message", value: { stringValue: line } },
+  ];
+  const record = { body: { stringValue: line }, attributes };
+  const logs = { resourceLogs: [{ scopeLogs: [{ logRecords: [record] }] }] };
+  await post("/v1/logs", JSON.stringify(logs), "application/json");
+  assert.match(String(store.jobs()[0]?.state.reason), /password=\[secret removed\]/);
+  await store.flush();
+  const events = await store.query("SELECT * FROM events");
+  assert.equal(events.length, 3);
+  const kept = JSON.stringify([events, store.jobs(), store.changes()]);
+  assert.doesNotMatch(kept, /hunter2|sam@example/);
+});
+
 test("bad input is refused and changes nothing", async (t) => {
   const { store, key, origin } = await start(t);
   const post = (path: string, body: string | Buffer, headers = {}) =>

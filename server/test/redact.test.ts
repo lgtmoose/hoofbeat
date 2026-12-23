@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { redactor } from "../src/redact.ts";
+
+const { text, clean } = redactor("salt");
+// Made up, and put together here so that no scanner takes them for real ones.
+const fake = (prefix: string, length = 36) => prefix + "a1B2c3D4".repeat(10).slice(0, length);
+
+test("secrets in text are removed, and the text around them stays", () => {
+  const cases: [string, string][] = [
+    [`push failed for ${fake("ghp_")}, retry`, "push failed for [key removed], retry"],
+    [`Stripe: ${fake("sk_li" + "ve_")}`, "Stripe: [key removed]"],
+    [`AWS ${"AKIA" + "ABCDEFGH12345678"}`, "AWS [key removed]"],
+    [`Authorization: Bearer ${fake("")}`, "Authorization: Bearer [authorization removed]"],
+    [
+      "connect postgres://app:hunter2@db:5432/x",
+      "connect postgres://app:[password removed]@db:5432/x",
+    ],
+    ["login?user=1&password=hunter2&x=1", "login?user=1&password=[secret removed]&x=1"],
+    [`{"api_key": "hunter22"}`, `{"api_key": "[secret removed]"}`],
+    [`{"db_password":"hunter22"}`, `{"db_password":"[secret removed]"}`],
+    ["mysql --password hunter22 -h db", "mysql --password [secret removed] -h db"],
+    ["card 4242 4242 4242 4242 declined", "card [card number removed] declined"],
+    ["from 203.0.113.77 port 22", "from 203.0.113.0 port 22"],
+    [
+      "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nnext",
+      "[private key removed]\nnext",
+    ],
+  ];
+  for (const [input, expected] of cases) assert.equal(text(input), expected);
+});
+
+test("ordinary text is left alone", () => {
+  for (const input of [
+    "Unexpected token < in JSON at position 0",
+    "Invalid token",
+    "token expired after 3600 seconds",
+    "The secret is missing",
+    "Password must be longer",
+    "order 1234567890123456 not found",
+    "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+    "version 1.2.3",
+    "at priceOrder (/app/src/order.ts:42:17)",
+    "took 1734950000000 ms",
+    "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+    "@hoofbeat/server@1.0.0",
+  ])
+    assert.equal(text(input), input);
+});
+
+test("an email address becomes a code that is the same every time", () => {
+  const first = text("sent to Sam@example.com");
+  assert.match(first, /^sent to \[email [0-9a-f]{10}\]$/);
+  assert.equal(text("sent to sam@example.com"), first);
+  assert.notEqual(text("sent to kim@example.com"), first);
+  assert.notEqual(redactor("other").text("sent to sam@example.com"), first);
+});
+
+test("fields are removed by name, at any depth", () => {
+  assert.deepEqual(
+    clean({
+      request: {
+        headers: [
+          ["Cookie", "a=1"],
+          ["Accept", "text/html"],
+        ],
+        env: { DB_PASSWORD: "x", REMOTE_ADDR: "2001:db8:1:2::9" },
+      },
+      accessToken: { value: "x" },
+      tokens: 512,
+      total_tokens: 12,
+      author: "Kim",
+      empty: { password: "" },
+    }),
+    {
+      request: {
+        headers: [
+          ["Cookie", "[Cookie removed]"],
+          ["Accept", "text/html"],
+        ],
+        env: { DB_PASSWORD: "[DB_PASSWORD removed]", REMOTE_ADDR: "2001:db8:1::" },
+      },
+      accessToken: "[accessToken removed]",
+      tokens: 512,
+      total_tokens: 12,
+      author: "Kim",
+      empty: { password: "" },
+    },
+  );
+  const own = redactor("salt", { remove: ["Room-Number"], keep: ["csrf"] });
+  assert.deepEqual(own.clean({ room_number: 12, csrf: "kept" }), {
+    room_number: "[room_number removed]",
+    csrf: "kept",
+  });
+});
+
+test("a hostile text or depth doesn't hold up the server", () => {
+  const started = performance.now();
+  for (const part of [
+    "a",
+    "a@",
+    "a.",
+    "1 ",
+    "1.",
+    "password",
+    "password ",
+    "x://a:",
+    "eyJa",
+    "-----BEGIN PRIVATE KEY-----",
+    "Bearer ",
+    "-",
+    '"token":',
+  ])
+    text(part.repeat(200_000 / part.length));
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  let deep: unknown = "end";
+  for (let i = 0; i < 100_000; i++) deep = [deep];
+  assert.match(JSON.stringify(clean(deep)), /too deep/);
+});

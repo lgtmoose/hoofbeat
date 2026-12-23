@@ -5,6 +5,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
@@ -143,6 +144,7 @@ export class Store {
   #db: DatabaseSync;
   #duck: DuckDBConnection;
   #instance: DuckDBInstance;
+  #redact: ReturnType<typeof redactor>;
   #last = 0;
   #queue: { work: () => unknown; resolve: (value: never) => void; reject: (e: unknown) => void }[] =
     [];
@@ -153,14 +155,18 @@ export class Store {
     db: DatabaseSync,
     instance: DuckDBInstance,
     duck: DuckDBConnection,
+    options: RedactOptions,
   ) {
     this.folder = folder;
     this.#db = db;
     this.#instance = instance;
     this.#duck = duck;
+    const salt = this.meta("salt") ?? randomBytes(16).toString("hex");
+    this.meta("salt", salt);
+    this.#redact = redactor(salt, options);
   }
 
-  static async open(folder: string): Promise<Store> {
+  static async open(folder: string, options: RedactOptions = {}): Promise<Store> {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(join(folder, "state.db"));
     // FULL: a commit returns only after the log is on disk.
@@ -173,7 +179,7 @@ export class Store {
     const duck = await instance.connect();
     const columns = Object.entries({ ...COLUMNS, time: "TIMESTAMP" }).map((c) => c.join(" "));
     await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
-    const store = new Store(folder, db, instance, duck);
+    const store = new Store(folder, db, instance, duck, options);
     const [row] = await store.query("SELECT coalesce(max(seq), 0)::INTEGER AS last FROM events");
     store.#last = Number(row?.["last"]);
     store.run("DELETE FROM pending WHERE seq <= ?", store.#last);
@@ -229,11 +235,26 @@ export class Store {
 
   addEvents(project: number, events: Event[]) {
     for (const event of events)
-      this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event }));
+      this.run(
+        "INSERT INTO pending (event) VALUES (?)",
+        eventJson(this.#clean({ project, ...event })),
+      );
+  }
+
+  /** Everything that is stored comes through here. The name of a job or a release is kept. */
+  #clean<T extends Event>(event: T): T {
+    const { message, data } = event;
+    return {
+      ...event,
+      ...(message && { message: this.#redact.text(message) }),
+      ...(data !== undefined && { data: this.#redact.clean(data) }),
+    };
   }
 
   /** Records a ping and updates its job, creating the job on its first ping. */
-  ping(project: number, ping: Ping, now: number): Job {
+  ping(project: number, sent: Ping, now: number): Job {
+    // The message also ends up in the job's reason, and from there in alerts.
+    const ping = { ...sent, ...(sent.message && { message: this.#redact.text(sent.message) }) };
     const found = this.#jobs("WHERE project = ? AND name = ? AND env = ?", [
       project,
       ping.job,
