@@ -161,23 +161,41 @@ Run one process per data folder, on a local disk, not a network folder, and put 
 
 ### Back up and restore
 
-One request makes a copy of everything while Hoofbeat runs, and replaces the previous copy. Every event that was accepted before is in it. It needs as much free space as the data takes.
+**On AWS,** use the daily snapshots, and [restore one of those](deploy/aws/README.md#restore-a-snapshot). The commands below don't work there.
+
+Anywhere else, one request makes a copy of everything in `/data/backup` while Hoofbeat runs. Every event that was accepted before is in it. It needs as much free space as the data takes, and replaces the previous copy there. So take each one off the server, to a folder of its own.
+
+To restore one, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. The data that was there stays in a folder called `replaced-` and a number. A backup holds project keys and the admin token, so keep it as safe as those.
+
+**With `compose.yaml`,** in its folder:
 
 ```bash
-curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/backup
-docker cp hoofbeat:/data/backup ./backup
+# Back up
+curl -f -X POST -H "Authorization: Bearer <admin token>" https://<domain>/api/v1/backup &&
+  docker compose cp hoofbeat:/data/backup "backup-$(date +%F-%H%M%S)"
+
+# Restore
+docker compose stop hoofbeat
+docker run --rm --user root -v hoofbeat_hoofbeat:/data -v "$PWD/backup-<date>:/backup:ro" \
+  "$(docker compose config --images hoofbeat)" sh -c 'test -s /backup/state.db &&
+  mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
+docker compose start hoofbeat
 ```
 
-To restore it, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. The data that was there stays in a folder called `replaced-` and a number.
+**With `docker run`,** when the container, the volume and the image are all called `hoofbeat`:
 
 ```bash
+# Back up
+curl -f -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/backup &&
+  docker cp hoofbeat:/data/backup "backup-$(date +%F-%H%M%S)"
+
+# Restore
 docker stop hoofbeat
-docker run --rm --user root -v hoofbeat:/data -v "$PWD/backup:/backup:ro" hoofbeat sh -c \
-  'mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
+docker run --rm --user root -v hoofbeat:/data -v "$PWD/backup-<date>:/backup:ro" \
+  hoofbeat sh -c 'test -s /backup/state.db &&
+  mv /data/default "/data/replaced-$(date +%s)" && cp -r /backup /data/default && chown -R node:node /data/default'
 docker start hoofbeat
 ```
-
-Here the container, the volume and the image are all called `hoofbeat`. With `compose.yaml`, they are `hoofbeat-hoofbeat-1`, `hoofbeat_hoofbeat` and `ghcr.io/lgtmoose/hoofbeat:<version>`. A backup holds project keys and the admin token, so keep it as safe as those.
 
 ## Settings
 
