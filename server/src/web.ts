@@ -1128,18 +1128,24 @@ function strip(name: string, marks: Mark[]): Html {
   </svg>`;
 }
 
-/** The latest runs of a job in a list, newest on the right. */
+/** The latest runs of a job in a list, newest on the right. There can be a thousand lists on a page, so
+ * each kind of bar is one shape. */
 export function lately(runs: Recent[] = []): Html {
   const most = Math.max(...runs.map(({ seconds }) => seconds ?? 0));
-  const marks = Array.from({ length: RECENT }, (_, index) => {
+  const shapes = { none: "", ok: "", fail: "" };
+  for (let index = 0; index < RECENT; index++) {
     const run = runs[RECENT - 1 - index];
-    // There may have been more, before Hoofbeat kept them for this.
-    if (!run) return { look: "none", height: 0, words: "No run known" };
-    const words = `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.ok ? "ok" : "failed"} ${took(run.seconds)}`;
-    return { look: run.ok ? "ok" : "fail", height: most ? (run.seconds ?? 0) / most : 0.5, words };
-  });
+    const height = run && most ? (run.seconds ?? 0) / most : 0.5;
+    const tall = run ? Math.max(8, Math.round(height * 56)) : 8;
+    const look = run?.ok ? "ok" : "fail";
+    shapes[run ? look : "none"] += `M${index * 40 + 1} 56v-${tall}h38v${tall}z`;
+  }
   const failed = runs.filter(({ ok }) => !ok).length;
-  return strip(`${failed} of the last ${runs.length} finished runs failed`, marks);
+  const words = `${failed} of the last ${runs.length} finished runs failed`;
+  return html`<svg viewBox="0 0 960 56" preserveAspectRatio="none" role="img" aria-label="${words}">
+    <title>${words}</title>
+    ${Object.entries(shapes).map(([look, d]) => d && html`<path class="${look}" d="${d}" />`)}
+  </svg>`;
 }
 
 function bars(runs: Run[]): Html {
