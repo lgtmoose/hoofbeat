@@ -22,6 +22,7 @@ export type Kind = "job" | "check";
 export interface Who {
   by: string;
   now: number;
+  isAgent?: true;
 }
 
 /** Fewer seconds between two runs of a check are refused. */
@@ -74,7 +75,7 @@ const CONFIG: Record<keyof JobConfig, Field> = { schedule: SCHEDULE, ...SHARED, 
 const PUBLIC = { public: text(100, "Its name on the public status page. Null hides it") };
 
 /** Another setting of a check needs a line here, one in `Site`, and an input on its page. */
-export const SITE: Record<keyof Site, Field> = {
+export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
   url: { type: "string", maxLength: 2000, description: "Needed for a new check" },
   timeout: whole(1, 30, "Seconds before it gives up", 10),
   status: whole(200, 599, "The only right status. Null is any from 200 to 299"),
@@ -118,8 +119,12 @@ export const schemaOf = (properties: Shape | Record<string, Fields>, required: s
 
 /** A time that names its zone. Without one, it would be read in the server's own. */
 export function timeOf(value: string): number | undefined {
-  const time = /(?:Z|[+-]\d\d:?\d\d)$/i.test(value) ? Date.parse(value) : NaN;
-  return Number.isNaN(time) ? undefined : time;
+  const [, day = ""] =
+    /^(\d{4}-\d\d-\d\d)T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/i.exec(value) ?? [];
+  const time = Date.parse(value);
+  // 30 February would be read as 2 March.
+  const exists = day && new Date(Date.parse(day) || 0).toISOString().startsWith(day);
+  return exists && !Number.isNaN(time) ? time : undefined;
 }
 
 function wrong(field: Field, value: unknown): string | undefined {
@@ -206,6 +211,9 @@ export const USUAL = {
 
 function readUrl(address: string | undefined): string {
   if (!address) throw new BadInput("A new check needs a url.");
+  // An agent that sends back what it was shown would break the check.
+  if (/\[[\w ]+ removed\]/.test(address))
+    throw new BadInput("This url was shown without its secret. Leave it out to keep the old one.");
   const url = URL.canParse(address) ? new URL(address) : undefined;
   if (!url || !/^https?:$/.test(url.protocol))
     throw new BadInput("The address must start with https:// or http://.");
@@ -271,7 +279,12 @@ export function save(
     const was = old?.config ?? (isCheck ? { schedule: EVERY } : {});
     const config = merge<JobConfig>(CONFIG, was, settings);
     const site = isCheck ? merge<Site>(SITE, old?.site, settings) : null;
-    if (site) site.url = readUrl(site.url);
+    if (site) {
+      site.url = readUrl(site.url);
+      // Agents read what a failed check was sent. Only a person who sends the address lifts this.
+      const isKept = old?.site?.publicOnly && settings["url"] === undefined;
+      if (isKept || (who.isAgent && !isDeepStrictEqual(site, old?.site))) site.publicOnly = true;
+    }
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
     if (warning) throw new BadInput(warning);
     const shown = settings["public"] as string | null | undefined;

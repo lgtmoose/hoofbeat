@@ -1,6 +1,6 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
 import { duration } from "./rules.ts";
-import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
+import { check, fromText, refusal, save, SHAPES, SITE, USUAL, type Fields } from "./setup.ts";
 import type { Job, Store } from "./store.ts";
 import { html, LOOK, page, redirect, type Html, type Page } from "./web.ts";
 
@@ -26,8 +26,8 @@ export const aboutCheck = ({ id, site }: Job) =>
 /** `sent` is what was filled in before, when it was refused. */
 function fields(store: Store, job: Job | undefined, sent: URLSearchParams | undefined): Html {
   // The fields have the names that `Site` and `JobConfig` use.
-  const saved: Record<string, string | number> = { ...USUAL, ...job?.site, ...job?.config };
-  const value = (name: string) => sent?.get(name) ?? saved[name] ?? "";
+  const saved: Fields = { ...USUAL, ...job?.site, ...job?.config };
+  const value = (name: string) => sent?.get(name) ?? ((saved[name] ?? "") as string | number);
   const input = (name: string, words: string, extra = html``) =>
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
   const whole = (least: number, most: number) =>

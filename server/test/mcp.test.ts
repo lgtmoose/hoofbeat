@@ -7,6 +7,9 @@ import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
+import { DEFAULTS } from "../src/rules.ts";
+import { save } from "../src/setup.ts";
+import { attempt, type Site } from "../src/checks.ts";
 import { Store } from "../src/store.ts";
 
 const NOW = "2026-07-28";
@@ -350,6 +353,8 @@ test("an agent with the setup token sets up a job and a check, under its own nam
 
   for (const [name, input, expected] of [
     ["set_job", { name: "nightly", graec: 5 }, /Unknown field "graec"/],
+    ["set_job", { name: "nightly", public: "Buy now" }, /Unknown field "public"/],
+    ["set_check", { name: "shop", public: "Buy now" }, /Unknown field "public"/],
     ["set_job", { name: "nightly", by: " " }, /needs a by/],
     ["set_job", { name: "nightly", schedule: "sometimes" }, /settings/],
     ["set_job", { name: "shop" }, /belongs to a website check/],
@@ -368,4 +373,44 @@ test("an agent with the setup token sets up a job and a check, under its own nam
     `${by} paused the check shop`,
     `${by} resumed the check shop`,
   ]);
+});
+
+test("an agent's check never reads a private address, and a person can allow it", async (t) => {
+  const { store, call, origin } = await start(t);
+  const url = `${origin}/health`;
+  const agent = (input: object) => call("set_check", { by: "Claude", ...input }, "setup");
+  const person = (input: object) =>
+    save(store, "check", { ...input }, { by: "Sam", now: Date.now() });
+  const isRead = async (name: string) => {
+    const { site } = store.find(1, name, "production") ?? {};
+    return !(await attempt(site as Site, { allowPrivate: true })).problem;
+  };
+  await agent({ name: "one", url });
+  assert.equal(await isRead("one"), false);
+  await person({ name: "one", timeout: 5, public: "One" });
+  assert.equal(await isRead("one"), false, "nobody looked at the address");
+  await person({ name: "one", url });
+  assert.equal(await isRead("one"), true);
+  await agent({ name: "one", url, timeout: 5 });
+  assert.equal(await isRead("one"), true, "nothing changed");
+  // Such as to make it fail, and read what it got.
+  await agent({ name: "one", contains: "x" });
+  await agent({ name: "one", contains: null });
+  assert.equal(await isRead("one"), false);
+});
+
+test("agents don't see the secrets in a check's address", async (t) => {
+  const { store, call } = await start(t);
+  const site = {
+    url: "https://shop.example/health?token=s3cr3t-value&page=2",
+    timeout: 10,
+    certificateDays: 14,
+  };
+  const ping = { job: "shop", env: "production", state: "ok" as const, config: DEFAULTS };
+  const id = await store.write(() => store.addCheck(1, ping, site, Date.now()));
+  const { check } = await call("get_job", { id }, "read");
+  assert.equal(check.url, "https://shop.example/health?token=[secret removed]&page=2");
+  const back = { name: "shop", url: check.url, by: "Claude" };
+  assert.match(await call("set_check", back, "setup"), /shown without its secret/);
+  assert.equal(store.job(id)?.site?.url, site.url);
 });

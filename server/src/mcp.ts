@@ -107,16 +107,23 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
   const full = (job: Job) => ({
     ...brief(job),
     config: job.config,
-    ...(job.site && { check: job.site }),
+    ...(job.site && { check: store.redact(job.site) }),
     ...(job.public && { public: job.public }),
     ...(job.state.until && { paused_until: iso(job.state.until) }),
     next: iso(job.state.due),
   });
   /** Each tool that sets something up has its input checked before it runs. */
-  const who = (input: Fields) => ({ by: String(input["by"]).trim(), now: clock() });
+  const who = (input: Fields) => ({
+    by: String(input["by"]).trim(),
+    now: clock(),
+    isAgent: true as const,
+  });
   const setter = (kind: setup.Kind, description: string): Tool => ({
     description: `${description} It is known by its name, environment and project. What you leave out stays as it is, and null is the default.`,
-    properties: { ...setup.SHAPES[kind], by: BY },
+    // What the public sees is up to people.
+    properties: Object.fromEntries(
+      Object.entries({ ...setup.SHAPES[kind], by: BY }).filter(([name]) => name !== "public"),
+    ),
     required: ["name", "by"],
     needs: "setup",
     run: async ({ by, ...given }) => full((await setup.save(store, kind, given, who({ by }))).job),

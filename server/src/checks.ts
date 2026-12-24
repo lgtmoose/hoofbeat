@@ -25,6 +25,8 @@ export interface Site {
   slowest?: number;
   /** Days before its certificate expires to say so. 0 is never. */
   certificateDays: number;
+  /** Set by an agent, so it never asks a private address, whatever the settings say. */
+  publicOnly?: true;
 }
 
 const DAY = 86_400_000;
@@ -180,7 +182,8 @@ export interface CheckOptions {
 
 /** Tries a site once, and always says how that went. */
 export async function attempt(site: Site, options: CheckOptions = {}): Promise<Result> {
-  const { allowPrivate = false, lookup = lookUp } = options;
+  const { lookup = lookUp } = options;
+  const allowPrivate = Boolean(options.allowPrivate && !site.publicOnly);
   const started = performance.now();
   let isOver = false;
   let socket: Socket | undefined;
