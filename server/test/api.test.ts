@@ -229,7 +229,7 @@ test("projects and keys are managed", async (t) => {
   const [added, more] = await call("POST", "/projects/2/keys");
   assert.deepEqual([added, more.keys.length], [201, 2]);
   assert.equal(more.keys[0].dsn, first.dsn, "a DSN stays the same");
-  assert.notEqual(number(more.keys[1].dsn), number(first.dsn));
+  assert.equal(number(more.keys[1].dsn), number(first.dsn), "it is the project's");
   assert.equal((await call("DELETE", `/projects/1/keys/${first.key}`))[0], 404);
   assert.equal((await call("DELETE", `/projects/2/keys/${first.key}`))[0], 200);
   assert.deepEqual([await ping(first.key), await ping(more.keys[1].key)], [401, 202]);

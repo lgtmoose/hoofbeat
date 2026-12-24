@@ -1,6 +1,6 @@
 // What people, the API and coding agents can set up. All of them use the checks and functions here.
 // The fields are JSON Schemas, which the API and MCP also publish, so what they say is what counts.
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
@@ -288,11 +288,15 @@ export function withoutQuery(address: string): string {
 }
 
 /** Sentry's SDKs want a number at the end of a DSN. This one tells nothing about projects. */
-const numberOf = (key: string) => createHash("sha256").update(key).digest().readUIntBE(0, 6);
-export const dsnOf = (url: URL, key: string) =>
-  `${url.protocol}//${key}@${url.host}/${numberOf(key)}`;
+const numberOf = (store: Store, project: number) =>
+  createHmac("sha256", `dsn:${store.meta("salt")}`)
+    .update(String(project))
+    .digest()
+    .readUIntBE(0, 6);
+export const dsnOf = (store: Store, url: URL, project: number, key: string) =>
+  `${url.protocol}//${key}@${url.host}/${numberOf(store, project)}`;
 
-/** A project by its name or number, by the number of one of its DSNs, or the only one there is. */
+/** A project by its name or number, by the number in its DSNs, or the only one there is. */
 export function projectOf(store: Store, given: unknown): Project {
   const all = store.projects();
   if (given === undefined && all.length === 1) return all[0] as Project;
@@ -300,7 +304,7 @@ export function projectOf(store: Store, given: unknown): Project {
     all.find(({ name }) => name === given) ??
     all.find(({ id }) => String(id) === String(given)) ??
     // The command-line tool has only a DSN.
-    all.find(({ keys }) => keys.some(({ key }) => String(numberOf(key)) === String(given)));
+    all.find(({ id }) => String(numberOf(store, id)) === String(given));
   if (found) return found;
   const names = all.slice(0, 20).map(({ name }) => name);
   const start = given === undefined ? "This needs a project" : "There is no such project";

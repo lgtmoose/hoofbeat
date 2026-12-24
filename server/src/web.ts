@@ -745,7 +745,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               ${keys.map(
                 ({ key, created, used }) =>
                   html`<li>
-                    <pre>HOOFBEAT_DSN=${setup.dsnOf(base, key)}</pre>
+                    <pre>HOOFBEAT_DSN=${setup.dsnOf(store, base, id, key)}</pre>
                     <small>Or send the first ping of a job from any shell:</small>
                     <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
                     <form method="post" class="row">
