@@ -276,6 +276,49 @@ test("a pause that ends just after a run started early for its slot expects the 
   assert.equal(wake(config, pause(config, paused, "Sam", start), until).status, "paused");
 });
 
+test("a pause until the next slot expects the run of that slot", () => {
+  const config = { ...DEFAULTS, schedule: "0 2 * * *" };
+  const start = at("2026-01-05T01:00:00Z");
+  const until = at("2026-01-05T02:00:00Z");
+  const tomorrow = at("2026-01-06T02:00:00Z");
+  const paused = pause(config, newJob(config, start), "Sam", start, until);
+  const woken = wake(config, paused, until + 900);
+  assert.equal(woken.due, until);
+  assert.equal(onTick(config, woken, until + 301_000).status, "late");
+  assert.equal(onPing(config, paused, { state: "ok" }, until + 5000).due, tomorrow);
+  // It came a little early, so it is not missing.
+  const early = onPing(config, paused, { state: "ok" }, until - 5000);
+  assert.equal(wake(config, early, until).due, tomorrow);
+  // Hoofbeat was down when the pause ended, and can't know.
+  const up = until + 60 * MINUTE;
+  const back = onOutage(config, wake(config, paused, up), until - MINUTE, up);
+  assert.equal(back.due, tomorrow);
+  assert.equal(onTick(config, back, up).status, "new");
+});
+
+test("a pause keeps the history of a job, and forgets how it was judged", () => {
+  const failed = onPing(DEFAULTS, newJob(DEFAULTS, 0), { state: "fail", run: "a" }, MINUTE);
+  const paused = pause(DEFAULTS, failed, "Sam", 2 * MINUTE, 10 * MINUTE);
+  const good = onPing(DEFAULTS, paused, { state: "ok", run: "b" }, 5 * MINUTE);
+  const last = 10 * MINUTE - 5000;
+  const bad = onPing(DEFAULTS, good, { state: "fail", run: "c" }, last);
+  assert.deepEqual(
+    [bad.status, bad.reason, bad.since, bad.due, bad.until],
+    ["paused", paused.reason, paused.since, null, paused.until],
+  );
+  const now = 10 * MINUTE;
+  assert.deepEqual(wake(DEFAULTS, bad, now), {
+    ...newJob(DEFAULTS, now),
+    lastGood: 5 * MINUTE,
+    lastPing: last,
+    met: last,
+    done: { id: "c", state: "fail", at: last },
+  });
+  // The same ping again, just after the pause.
+  assert.equal(onPing(DEFAULTS, bad, { state: "fail", run: "c" }, now + 5000).status, "new");
+  assert.equal(onPing(DEFAULTS, bad, { state: "fail", run: "d" }, now + 5000).status, "failing");
+});
+
 test("a failure in the second in which a pause ends counts", () => {
   const until = at("2026-01-05T02:00:00Z");
   const paused = pause(DEFAULTS, newJob(DEFAULTS, until - MINUTE), "Sam", until - MINUTE, until);
