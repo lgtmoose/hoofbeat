@@ -251,7 +251,7 @@ The Events page searches everything that was sent: errors, logs and job runs, by
 
 ## API
 
-Everything under `/api/v1` takes the admin token and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request.
+Everything under `/api/v1` takes the admin token, or [a token of a person](#people-and-roles), and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request. It says which role each request needs.
 
 ```bash
 api=http://localhost:4417/api/v1
@@ -281,7 +281,7 @@ curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
 
-Not covered: alert channels, a limit on how often you may ask, and more tokens than the one.
+Not covered: people, alert channels, and a limit on how often you may ask.
 
 ## Coding agents
 
@@ -291,7 +291,9 @@ An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol
 claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
 ```
 
-The Projects page shows three tokens, and none of them can sign in, change projects or delete anything:
+Give it a token of your own from the Account page. What it does is then shown under your name, and it can do what you can, but not change projects or delete anything.
+
+For an agent that belongs to nobody, the Projects page shows admins three shared tokens, which can't sign in, change projects or delete anything either:
 
 | Token   | What an agent can do with it                                                     |
 | ------- | -------------------------------------------------------------------------------- |
@@ -299,7 +301,7 @@ The Projects page shows three tokens, and none of them can sign in, change proje
 | Writes  | Also acknowledge alerts and change issues                                        |
 | Sets up | Also add, change, pause and resume jobs and website checks, such as for new code |
 
-The team sees which agent did what, by the name it gives.
+With these, the team sees which agent did what by the name that it gives, which can be any.
 
 Agents can read the start of a wrong answer, so they get no way to a private address, also with `HOOFBEAT_CHECK_PRIVATE=true`:
 
@@ -312,11 +314,35 @@ Agents see the address of a check with every value after the `?` removed, and wi
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 
+## People and roles
+
+Until you add somebody, everybody signs in with the admin token and types a name. An admin adds people on the People page, with a name, an email address and a role:
+
+| Role     | What it can do                                                                 |
+| -------- | ------------------------------------------------------------------------------ |
+| `reader` | See everything, also the keys of projects, and change nothing                  |
+| `member` | Also change everything but people, projects and keys. Can't delete jobs either |
+| `admin`  | Everything, and only admins see the People page and the agents' shared tokens  |
+
+Hoofbeat looks up the person at every request, so a new role or a removal counts from the next one, also for open pages and tokens. A key only sends data, as it does in a browser, but whoever has one can send false data. The names on answers and changes are those of the accounts. When an admin leaves, [replace the admin token](#projects-and-keys) too, because the shared agent tokens don't end with the account.
+
+- **The admin token still signs in** as an admin with any name, so you can always get back in, also when no admin is left. Keep it with whoever runs the server.
+- **By mail:** set `HOOFBEAT_SMTP_URL` and `HOOFBEAT_EMAIL_FROM`, [as for alerts](#alerts). You can leave out `HOOFBEAT_EMAIL_TO` when another alert channel is set up. The sign-in page then mails a link that works once, for 15 minutes. Opening it shows a button, and only the button signs in, because mail scanners open links too. The link in an invitation works for 7 days. The page doesn't say whether it knows an address. One address gets at most 3 mails in 15 minutes, and all together 100.
+- **With GitHub:** [make an OAuth app](https://github.com/settings/developers) with the callback address `https://<your address>/login/github/callback`, and set `HOOFBEAT_GITHUB_ID` and `HOOFBEAT_GITHUB_SECRET`. It lets in only people whom you added, by an email address that GitHub has verified. Nobody is added by signing in.
+- **Links use `HOOFBEAT_URL`,** so set it to the address that people open.
+- **Tokens:** everybody makes their own on the Account page, for the API and for coding agents. A token only reads or has your role, and never more than your role is at that moment. It is shown once, and the page says when it was last used, up to an hour late.
+- **The link in an alert** still lets anybody who has it answer that alert, without signing in.
+- **A session** lasts 30 days. Signing out ends it only in that browser, so remove the person if one was stolen.
+
+Tested with a stand-in for GitHub and for a mail server, not with the real ones yet.
+
+Not covered: passkeys and codes from an app, single sign-on (SAML or OpenID Connect), an audit log of who signed in or changed people, and access to only some projects. Addresses with letters outside of ASCII can't be used. After you restore a backup, look at the People page: whoever was removed since then is back, with their tokens.
+
 ## Projects and keys
 
 Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key, with a command that makes a first job. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
 
-To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out, ends the links in old alerts, and changes the agent tokens.
+To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out, ends the links in old alerts, and changes the shared agent tokens. People and their own tokens stay, so if somebody else had the admin token, also look for people whom you didn't add.
 
 ## Environments
 
@@ -394,13 +420,15 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | Variable                 | Default                 | Meaning                                           |
 | ------------------------ | ----------------------- | ------------------------------------------------- |
 | `PORT`                   | `4417`                  | Port to listen on                                 |
-| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN                   |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN and in links      |
 | `HOOFBEAT_DATA`          | `data`                  | Folder for all data                               |
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off       |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                  |
-| `HOOFBEAT_TOKEN`         | made on first start     | Admin token                                       |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in                |
 | `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses  |
+| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in   |
+| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                 |
 
 ## Licence
 
