@@ -31,7 +31,7 @@ import { beat, capture } from "hoofbeat"; // reads HOOFBEAT_DSN
 await beat("payout-report", sendPayouts, { schedule: "0 2 * * *", timezone: "America/New_York" });
 ```
 
-If Hoofbeat is down, your job still runs.
+There are also SDKs for [Python](sdks/python/README.md) and [Go](sdks/go/README.md). They aren't published yet, so install them from this repository. If Hoofbeat is down, your job still runs.
 
 ## Command line
 

@@ -5,9 +5,9 @@ Every Hoofbeat SDK does the same few things, in its own language's style. `js/` 
 1. **No dependencies.** The language's own HTTP client and JSON are enough.
 2. **One setting:** `HOOFBEAT_DSN`, `https://<key>@<host>/<project>`. Without it, warn once and do nothing.
 3. **Three main calls:**
-   - `init(options)`: optional. Sets the DSN, environment, release and service, and reports uncaught errors.
+   - `init(options)`: optional. Sets the DSN, environment, release and service, and reports uncaught errors where the language has a way to see them. Go has none, so there only `beat` reports a panic.
    - `beat(job, work, options)`: runs `work` as a job and returns its result.
-   - `capture(error, attributes)`: reports an error.
+   - `capture(error, attributes)`: reports an error. Where it can't be awaited, it works in the background, `flush()` waits for it, and at most 100 reports are on their way at once.
 
    `ping(job, options)` and `flush()` cover jobs that can't be wrapped and programs that exit early.
 
@@ -30,4 +30,4 @@ Send JSON with `Authorization: Bearer <key>`.
 
 `beat` starts the job without waiting for the `run` request, but sends the end only after that request is done. Otherwise the two could arrive in the wrong order.
 
-**Errors:** `POST /v1/logs`, one OpenTelemetry log record in OTLP JSON, with `exception.type`, `exception.message` and `exception.stacktrace`. The stack trace is the language's usual text, causes included. The resource has `service.name`, `service.version` and `deployment.environment.name`. An error from a job also has `hoofbeat.job` and `hoofbeat.run`.
+**Errors:** `POST /v1/logs`, one OpenTelemetry log record in OTLP JSON, with `exception.type`, `exception.message` and `exception.stacktrace`. The stack trace is the language's usual text, causes included. An error that doesn't know where it was made, such as one that a Go job returns, has only its causes there: the SDK's own place would make all of them one issue. The resource has `service.name`, `service.version` and `deployment.environment.name`. An error from a job also has `hoofbeat.job` and `hoofbeat.run`.

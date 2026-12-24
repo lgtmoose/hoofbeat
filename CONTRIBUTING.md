@@ -1,6 +1,11 @@
 # Contributing
 
-`pnpm check` runs everything that CI runs, apart from the command-line tool: for that, run `gofmt -l . && go vet ./... && go test ./...` in `cli`.
+`pnpm check` runs everything that CI runs, apart from the parts that aren't in TypeScript:
+
+- The command-line tool and the Go SDK: `gofmt -l . && go vet ./... && go test ./...` in `cli` and in `sdks/go`.
+- The Python SDK: `pip install -e sdks/python && python -m unittest discover sdks/python/tests`.
+
+The SDKs' tests take about a minute, because they wait for servers that hang. They also start the real server, so run `pnpm install` first.
 
 - **Small on purpose.** The server stays under 10,000 lines, and CI checks it. Prefer deleting code to adding it, and discuss a new dependency first.
 - **Rules are pure.** `server/src/rules.ts` never reads a clock, a file or the network. Each rule has a test in plain times.
