@@ -1,6 +1,6 @@
 # Contributing
 
-`pnpm check` runs everything that CI runs, apart from the command-line tool: for that, run `gofmt -l . && go vet ./... && go test ./...` in `cli`. It doesn't try the SDK in a browser: `pnpm --filter hoofbeat test:browser` does, and needs Playwright. The BullMQ test is skipped without `redis-server`.
+`pnpm check` runs everything that CI runs, apart from the command-line tool: for that, run `gofmt -l . && go vet ./... && go test ./...` in `cli`, after `pnpm install`, because some of its tests start the real server. It doesn't try the SDK in a browser: `pnpm --filter hoofbeat test:browser` does, and needs Playwright. The BullMQ test is skipped without `redis-server`.
 
 - **Small on purpose.** The server stays under 10,000 lines, and CI checks it. Prefer deleting code to adding it, and discuss a new dependency first.
 - **Rules are pure.** `server/src/rules.ts` never reads a clock, a file or the network. Each rule has a test in plain times.
