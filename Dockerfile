@@ -3,6 +3,7 @@ WORKDIR /src
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY server/package.json server/
+COPY patches patches
 RUN pnpm install --frozen-lockfile --prod --filter @hoofbeat/server
 COPY server/src server/src
 

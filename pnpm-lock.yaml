@@ -4,6 +4,14 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  node-schedule>cron-parser: ^5.10.1
+
+patchedDependencies:
+  node-schedule@2.1.2:
+    hash: 99e17006b5faa45f2de2edd6ad68c702b3c7f18f7a50d282de657f10120b2c7d
+    path: patches/node-schedule@2.1.2.patch
+
 importers:
 
   .:
@@ -61,7 +69,7 @@ importers:
         version: 4.6.0
       node-schedule:
         specifier: ^2.1.2
-        version: 2.1.2
+        version: 2.1.2(patch_hash=99e17006b5faa45f2de2edd6ad68c702b3c7f18f7a50d282de657f10120b2c7d)
       react:
         specifier: ^19.3.1
         version: 19.3.1
@@ -680,11 +688,6 @@ packages:
   cors@2.8.6:
     resolution: {integrity: sha512-tJtZBBHA6vjIAaF6EnIaq6laBBP9aq/Y3ouVJjEfoHbRBcHBAHYcMh/w8LDrk2PvIMMq8gmopa5D4V8RmbrxGw==}
     engines: {node: '>= 0.10'}
-
-  cron-parser@4.9.0:
-    resolution: {integrity: sha512-p0SaNjrHOnQeR8/VnfGbmg9te2kfyYSQ7Sc/j/6DtPL3JQvKxmjO9TSjNFpujqV3vEYYBvNNvXSxzyksBWAx1Q==}
-    engines: {node: '>=12.0.0'}
-    deprecated: v4 is no longer maintained, upgrade to v5
 
   cron-parser@5.10.7:
     resolution: {integrity: sha512-ST6Y7vq40qyah/5sGTKpj2DpABiRL9khy8xC+amICUXbwAWXzzzWs11wxyV/hG+SVQHMLyUKRxBZpqElsJo8+Q==}
@@ -1751,10 +1754,6 @@ snapshots:
       object-assign: 4.1.1
       vary: 1.1.2
 
-  cron-parser@4.9.0:
-    dependencies:
-      luxon: 3.7.2
-
   cron-parser@5.10.7:
     dependencies:
       luxon: 3.7.2
@@ -2131,9 +2130,9 @@ snapshots:
       detect-libc: 2.1.2
     optional: true
 
-  node-schedule@2.1.2:
+  node-schedule@2.1.2(patch_hash=99e17006b5faa45f2de2edd6ad68c702b3c7f18f7a50d282de657f10120b2c7d):
     dependencies:
-      cron-parser: 4.9.0
+      cron-parser: 5.11.0
       long-timeout: 0.1.1
       sorted-array-functions: 1.3.0
 
