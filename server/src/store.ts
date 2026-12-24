@@ -20,6 +20,7 @@ import {
   onOutage,
   onPing,
   onTick,
+  wake,
   type JobConfig,
   type JobState,
   type PingInput,
@@ -260,6 +261,15 @@ const MIGRATIONS = [
    CREATE TABLE warnings (
      issue INTEGER PRIMARY KEY REFERENCES issues ON DELETE CASCADE, job INTEGER NOT NULL,
      host TEXT NOT NULL, expires INTEGER NOT NULL);`,
+  // AUTOINCREMENT: a request that is sent twice must not reach a newer job.
+  `CREATE TABLE new_jobs (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     name TEXT NOT NULL, env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL,
+     created INTEGER, public TEXT, site TEXT, UNIQUE (project, name, env));
+   INSERT INTO new_jobs
+     SELECT id, project, name, env, config, state, created, public, site FROM jobs;
+   DROP TABLE jobs;
+   ALTER TABLE new_jobs RENAME TO jobs;`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -293,6 +303,7 @@ export class Store {
   #instance: DuckDBInstance;
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
+  #redactSettings: ReturnType<typeof redactor>;
   #last = 0;
   #queue: { work: () => unknown; resolve: (value: never) => void; reject: (e: unknown) => void }[] =
     [];
@@ -314,6 +325,7 @@ export class Store {
     const salt = this.meta("salt") ?? randomBytes(16).toString("hex");
     this.meta("salt", salt);
     this.#redact = redactor(salt, options);
+    this.#redactSettings = redactor(salt, { ...options, keepIps: true });
   }
 
   static async open(folder: string, options: RedactOptions = {}): Promise<Store> {
@@ -399,8 +411,10 @@ export class Store {
     }));
   }
 
-  addProject(name: string) {
-    this.addKey(Number(this.run("INSERT INTO projects (name) VALUES (?)", name).lastInsertRowid));
+  addProject(name: string): number {
+    const id = Number(this.run("INSERT INTO projects (name) VALUES (?)", name).lastInsertRowid);
+    this.addKey(id);
+    return id;
   }
 
   addKey(project: number) {
@@ -677,6 +691,11 @@ export class Store {
     );
   }
 
+  /** Settings without the secrets that they may hold. The team's own servers are no secret. */
+  redact<T>(settings: T): T {
+    return this.#redactSettings.clean(settings);
+  }
+
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
   #clean<T extends Event>(event: T): T {
     // The numbers that a job reports are its own.
@@ -705,7 +724,7 @@ export class Store {
     ];
     const message = parts.filter(Boolean).join("\n").slice(0, MAX_MESSAGE);
     const ping = { ...sent, ...(message && { message }), ...(why && { why }) };
-    const found = this.#find(project, ping.job, ping.env);
+    const found = this.find(project, ping.job, ping.env);
     // The key may be public, and only Hoofbeat knows how its own checks went.
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
@@ -736,7 +755,7 @@ export class Store {
     return { ...job, config, state };
   }
 
-  #find(...place: [project: number, name: string, env: string]): Job | undefined {
+  find(...place: [project: number, name: string, env: string]): Job | undefined {
     return this.#jobs("WHERE project = ? AND name = ? AND env = ?", place)[0];
   }
 
@@ -752,17 +771,23 @@ export class Store {
   update(job: Job, config: JobConfig, state: JobState, now: number) {
     const moved =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
-    const due = state.status === "paused" ? null : nextDue(config, now);
-    this.#save(job, config, moved && state.due === job.state.due ? { ...state, due } : state, now);
+    const due = nextDue(config, now);
+    const next = state.status === "paused" ? { ...state, planned: due } : { ...state, due };
+    this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
+  }
+
+  /** Adds a job before its first ping. */
+  addJob(project: number, ping: Ping, now: number, due?: number): Job {
+    if (this.find(project, ping.job, ping.env))
+      throw new StoreError("This project already has a job with this name.");
+    const config = { ...DEFAULTS, ...ping.config };
+    const state = newJob(config, now);
+    return this.#createJob(project, ping, config, { ...state, due: due ?? state.due }, now);
   }
 
   /** Adds a website check, which runs at once. */
   addCheck(project: number, ping: Ping, site: Site, now: number): number {
-    if (this.#find(project, ping.job, ping.env))
-      throw new StoreError("This project already has a job with this name.");
-    const config = { ...DEFAULTS, ...ping.config };
-    const state = { ...newJob(config, now), due: now };
-    const { id } = this.#createJob(project, ping, config, state, now);
+    const { id } = this.addJob(project, ping, now, now);
     this.setSite(id, site);
     return id;
   }
@@ -855,7 +880,7 @@ export class Store {
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
-        let { state } = job;
+        let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;

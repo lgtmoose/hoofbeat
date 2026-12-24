@@ -61,7 +61,7 @@ Good to know:
 - `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
 - `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
 
-Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library and an API that can change jobs. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
 
 ## What it accepts
 
@@ -126,7 +126,7 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 
 - **One problem is one thread:** when it opens, when it changes and when it recovers. Jobs that break within 5 minutes of each other share it.
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
-- **No answer** means a reminder every 4 hours until someone answers or it recovers.
+- **No answer** means a reminder every 4 hours until someone answers or it recovers. Errors have no reminders, so nothing to snooze.
 - **Refused messages are tried again** for a day, in order. The Alerts page shows what happened to each and why, and the first page names a channel that refuses them. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
 - **PagerDuty** keeps one incident for each problem. An answer in Hoofbeat acknowledges it there, and it is resolved when the problem is over. PagerDuty calls nobody again about an acknowledged incident. So when a snooze ends, or another job breaks, Hoofbeat opens a new incident and resolves the old one. Answers given in PagerDuty don't come back to Hoofbeat: its reminders go on, but they call nobody after such an answer. If someone resolves it there while the problem goes on, the next message opens a new one. Deleting a job closes its incident, but deleting a project leaves its open incidents open, so resolve those by hand. Closing an incident is tried until its alert is deleted as old data, after the first day once an hour. If PagerDuty can't be reached until a problem is over or somebody answered, it calls nobody about it later. A test opens an incident and resolves it at once. If that fails three times, the answer says that the incident may still be open.
 - **Before you change the PagerDuty key or the Telegram chat,** resolve open incidents in PagerDuty by hand. Hoofbeat closes them only with the new key, which doesn't reach the old ones. In a new Telegram chat, messages about an open problem don't find the first one.
@@ -147,6 +147,8 @@ Errors with the same type, thrown at the same place in your own code, are one is
 
 The Errors page searches titles, places and services.
 
+Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
+
 Minified code can't be grouped well yet, because its names change with every build.
 
 ## Events
@@ -157,6 +159,38 @@ The Events page searches everything that was sent: errors, logs and job runs, by
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.
 - **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
+## API
+
+Everything under `/api/v1` takes the admin token and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request.
+
+```bash
+api=http://localhost:4417/api/v1
+auth="Authorization: Bearer <admin token>"
+
+# Add a job or a website check, or change the one with this name
+curl -X PUT -H "$auth" --json '{"name": "nightly-backup", "schedule": "0 2 * * *", "grace": 600}' $api/jobs
+curl -X PUT -H "$auth" --json '{"name": "shop", "url": "https://example.com/health"}' $api/checks
+
+# Pause a job, until a time or until you resume it, and delete it
+curl -H "$auth" --json '{"until": "<such as 2026-01-31T09:30:00Z>", "by": "Deploy"}' $api/jobs/1/pause
+curl -X POST -H "$auth" $api/jobs/1/resume
+curl -X DELETE -H "$auth" $api/jobs/1
+
+# Snooze an alert, and mark an issue as fixed
+curl -H "$auth" --json '{"hours": 4, "by": "Sam"}' $api/alerts/1/acknowledge
+curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
+```
+
+`--json` needs curl 7.82. With an older one, use `-d` and `-H "Content-Type: application/json"`.
+
+- **A job is known by its name, `env` and `project`.** Without `env` that is `production`. `project` is a name or a number, and is needed once there are several. The same request twice changes nothing.
+- **What you leave out stays as it is,** and `null` sets it back to its default. A field that Hoofbeat doesn't know is refused.
+- **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule sent with a ping still replaces the one you set.
+- **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
+- **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
+
+Not covered: alert channels, a limit on how often you may ask, and more tokens than the one.
+
 ## Coding agents
 
 An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol.io), read the stack trace or a job's output, search events, see what changed lately, tell the team it's on it, and mark an issue as fixed. In Claude Code, for example:
@@ -165,7 +199,24 @@ An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol
 claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
 ```
 
-The Projects page shows two tokens: one that only reads, and one that can also acknowledge alerts and change issues. Neither can sign in or change projects or jobs. The team sees which agent did what, by the name it gives.
+The Projects page shows three tokens, and none of them can sign in, change projects or delete anything:
+
+| Token   | What an agent can do with it                                                     |
+| ------- | -------------------------------------------------------------------------------- |
+| Reads   | Ask and search                                                                   |
+| Writes  | Also acknowledge alerts and change issues                                        |
+| Sets up | Also add, change, pause and resume jobs and website checks, such as for new code |
+
+The team sees which agent did what, by the name it gives.
+
+Agents can read the start of a wrong answer, so they get no way to a private address, also with `HOOFBEAT_CHECK_PRIVATE=true`:
+
+- **A check that an agent added, or whose address it set, never asks a private address.** Its page says so. That ends only when a person enters another address. To check the same one, delete the check and add it yourself.
+- **With `HOOFBEAT_CHECK_PRIVATE=true`, agents can't change what the other checks ask for or expect.** They can still change the schedule, the failures before an alert and the other alert settings, and pause a check.
+
+Names for the public status page can't be set by an agent either.
+
+Agents see the address of a check with every value after the `?` removed, and without the secrets that Hoofbeat knows by their form. Another secret in the path, such as a key in a webhook's address, is shown. IP addresses are shown whole.
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 

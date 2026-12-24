@@ -4,6 +4,7 @@ import { Alerts, channelsFrom } from "./alerts.ts";
 import { Checker } from "./checks.ts";
 import { heartbeat, VERSION } from "./health.ts";
 import { serve } from "./http.ts";
+import { dsnOf } from "./setup.ts";
 import { alertKey } from "./web.ts";
 import { Store } from "./store.ts";
 
@@ -48,11 +49,11 @@ const report = (error: unknown) => console.error("The job check failed:", error)
 await store.write(() => store.tick(Date.now())).catch(report);
 const allowPrivate = setting("HOOFBEAT_CHECK_PRIVATE") === "true";
 const checker = new Checker(store, { allowPrivate });
-const server = serve(store, alerts, token, url).listen(port, () => {
+const server = serve(store, alerts, token, url, Date.now, allowPrivate).listen(port, () => {
   console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
   for (const { id, name, keys } of store.projects())
     for (const { key } of keys)
-      console.log(`HOOFBEAT_DSN=${url.protocol}//${key}@${url.host}/${id}  (project: ${name})`);
+      console.log(`HOOFBEAT_DSN=${dsnOf(url, id, key)}  (project: ${name})`);
 });
 
 const timer = setInterval(() => {

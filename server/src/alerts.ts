@@ -280,11 +280,14 @@ export class Alerts {
     return this.#store.rows("SELECT * FROM alerts WHERE id = ?", id)[0] as Alert | undefined;
   }
 
-  /** Somebody is on it: no reminders, or none for some hours. Runs inside `write()`. */
+  /**
+   * Somebody is on it: no reminders, or none for some hours. Errors never have any, so there the
+   * hours don't count. Runs inside `write()`.
+   */
   acknowledge(id: number, by: string, hours: number | undefined, now: number) {
     const alert = this.get(id);
-    if (!alert || alert.closed || (alert.acked_by === by && !hours && !alert.remind)) return;
-    const until = hours ? now + hours * 3_600_000 : null;
+    const until = hours && alert?.kind !== "error" ? now + hours * 3_600_000 : null;
+    if (!alert || alert.closed || (alert.acked_by === by && !until && !alert.remind)) return;
     this.#store.run(
       "UPDATE alerts SET acked = ?, acked_by = ?, remind = ? WHERE id = ?",
       now,
@@ -293,7 +296,7 @@ export class Alerts {
       id,
     );
     const snoozed = `${by} snoozed this for ${duration((hours ?? 0) * 3600)}`;
-    const note = hours ? snoozed : `${by} is on it`;
+    const note = until ? snoozed : `${by} is on it`;
     this.#queue(id, "acknowledged", 0, Number.MAX_SAFE_INTEGER, now, note);
   }
 
