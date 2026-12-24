@@ -27,7 +27,8 @@ end
 - **Your job always runs.** If Hoofbeat is down or not set up, `beat` runs the job and only prints one warning. A request gets two tries of 2 seconds each, so a job takes 9 seconds longer at most.
 - **`capture` doesn't wait,** unless 20 errors are being sent already. They are sent before the program ends. Before `exit!`, call `Hoofbeat.flush`.
 - **An error that ends the program** is reported from the first call on. Call `Hoofbeat.init` when the program starts to have this from the beginning, or `Hoofbeat.init(uncaught: false)` to turn it off. An error that only ends a thread isn't reported.
-- **`exit`, `return` and `break`** in the block are fine. `exit 1`, Ctrl+C and a killed thread make the run fail, without an error on the Errors page.
+- **`exit`, `return` and `break`** in the block are fine. `exit 1`, Ctrl+C and a killed thread make the run fail, without an error on the Errors page. So does a `Timeout.timeout` around `beat`, but then its `Timeout::Error` is reported if nothing rescues it.
+- **If the program ends while a job runs in another thread,** that run fails. Ruby allows no new threads then, so the 2 seconds count for each step of the request, not for all of it, and not for DNS.
 - **After a fork,** as in Puma or Sidekiq, nothing needs to be set up again. A child that a job forks doesn't report the end of that job.
 - **For a job that can't be wrapped,** send the signals yourself: `Hoofbeat.ping("import", state: "ok")`.
 

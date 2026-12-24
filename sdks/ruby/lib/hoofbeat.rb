@@ -16,7 +16,9 @@ module Hoofbeat
   # More errors than this at once wait for each other.
   MAX_SENDING = 20
   MAX_ANSWER = 10_000
-  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :MAX_ANSWER
+  # What a method of a strange error or value may raise. Not what stops the program.
+  FAILURES = [StandardError, ScriptError, SystemStackError].freeze
+  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :MAX_ANSWER, :FAILURES
 
   # Errors that were reported, so one that nothing rescues after that is not reported again.
   @reported = ObjectSpace::WeakMap.new
@@ -68,7 +70,8 @@ module Hoofbeat
 
     # Reports an error, without waiting for it.
     def capture(error, attributes = {})
-      report(error, attributes)
+      sent = report(error, attributes)
+      wait(sent) if @finished
       nil
     end
 
@@ -106,9 +109,11 @@ module Hoofbeat
       nil # Nobody can read the warning.
     end
 
-    # Ending the program or stopping the job is no bug in it.
+    # Ending the program or stopping the job is no bug in it. The last one is how Timeout.timeout
+    # around a job stops it. Outside, that becomes a Timeout::Error, which can be reported.
     def bug?(error)
-      !(error.nil? || error.is_a?(SystemExit) || error.is_a?(SignalException))
+      !(error.nil? || error.is_a?(SystemExit) || error.is_a?(SignalException) ||
+        error.class.name == "Timeout::ExitException")
     end
 
     def ended(job, run, error)
@@ -126,6 +131,7 @@ module Hoofbeat
 
     def finish(error)
       report(error, { "hoofbeat.uncaught" => true }) if @uncaught && bug?(error) && !@reported.key?(error)
+      @finished = true # What other at_exit handlers still report has nobody else to wait for it.
       flush
     end
 
@@ -150,7 +156,7 @@ module Hoofbeat
                        "deployment.environment.name" => @settings[:env])
       logs = [{ resource: { attributes: resource }, scopeLogs: [{ logRecords: [record] }] }]
       post({ resourceLogs: logs }) { "/v1/logs" }
-    rescue StandardError => e
+    rescue *FAILURES => e
       warn_once(e.message)
     end
 
@@ -167,7 +173,7 @@ module Hoofbeat
     # An error can have a message of its own that fails.
     def message(error)
       text(error.message)
-    rescue StandardError
+    rescue *FAILURES
       "[unprintable]"
     end
 
@@ -185,7 +191,7 @@ module Hoofbeat
       string = String(value)
       string = string.dup.force_encoding(Encoding::UTF_8) if string.encoding == Encoding::BINARY
       string.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).scrub[0, max]
-    rescue StandardError
+    rescue *FAILURES
       "[unprintable]"
     end
 
@@ -212,13 +218,21 @@ module Hoofbeat
       thread = Thread.new { deliver(target, path, json) }
       thread[:hoofbeat] = true
       thread
+    rescue ThreadError
+      # Ruby is ending the program and kills its threads, this one too. It waits for this, but
+      # doesn't start another thread.
+      deliver(target, path, json, alone: true)
     rescue StandardError => e
       warn_once(e.message)
     end
 
-    def deliver(target, path, json)
+    def deliver(target, path, json, alone: false)
       tries ||= 0
-      status, answer = Timeout.timeout(TIMEOUT, nil, "no answer within #{TIMEOUT} seconds") { attempt(target, path, json) }
+      # Timeout needs a thread of its own.
+      limit = alone ? nil : TIMEOUT
+      status, answer = Timeout.timeout(limit, nil, "no answer within #{TIMEOUT} seconds") do
+        attempt(target, path, json, alone)
+      end
       raise "the server answered #{status}" if status >= 500
 
       # A redirect is never followed: it can turn a POST into a GET, which would mean "ok".
@@ -230,10 +244,13 @@ module Hoofbeat
       warn_once(e.message)
     end
 
-    def attempt(target, path, json)
+    def attempt(target, path, json, alone)
       headers = { "content-type" => "application/json", "authorization" => "Bearer #{target.user}",
                   "accept-encoding" => "identity" }
-      Net::HTTP.start(target.hostname, target.port, use_ssl: target.scheme == "https") do |http|
+      http = Net::HTTP.new(target.hostname, target.port)
+      http.use_ssl = target.scheme == "https"
+      limit_steps(http) if alone
+      http.start do
         http.request(Net::HTTP::Post.new(path, headers), json) do |response|
           answer = +""
           # Returning closes the connection, so an answer without an end is not read to the end.
@@ -241,6 +258,15 @@ module Hoofbeat
           return [response.code.to_i, answer]
         end
       end
+    end
+
+    # Without Timeout, each step gets the limit. Net::HTTP uses Timeout to connect, so that is tried
+    # before, and open_timeout is off. It would also be the limit of the TLS handshake.
+    def limit_steps(http)
+      Addrinfo.tcp(http.proxy_address || http.address, http.proxy_port || http.port).connect(timeout: TIMEOUT).close
+      http.open_timeout = nil
+      http.read_timeout = http.write_timeout = TIMEOUT
+      http.define_singleton_method(:ssl_socket_connect) { |socket, _| super(socket, TIMEOUT) }
     end
   end
 end

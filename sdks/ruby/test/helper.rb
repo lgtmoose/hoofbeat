@@ -35,7 +35,7 @@ class Receiver
   private
 
   def serve(socket)
-    path = socket.gets.split[1]
+    path = (socket.gets or return).split[1]
     length = 0
     while (line = socket.gets.chomp) != ""
       length = line[/\d+/].to_i if line.downcase.start_with?("content-length")

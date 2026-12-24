@@ -66,6 +66,7 @@ class SdkTest < Minitest::Test
     sleep 0.3
     thread.kill.join
     assert_equal %w[run fail] * 4, @server.states
+    assert_empty @server.errors
   end
 
   BAD_ANSWERS = {
@@ -150,6 +151,39 @@ class SdkTest < Minitest::Test
     assert_output(nil, /Hoofbeat/) { Hoofbeat.ping("job", grace: Float::NAN) }
     error = odd.new
     assert_same error, assert_raises(odd) { Hoofbeat.beat("job") { raise error } }
+  end
+
+  def test_an_error_whose_message_is_not_implemented_is_raised_unchanged
+    odd = Class.new(StandardError) { def message = raise(NotImplementedError) }
+    error = odd.new
+    assert_same error, assert_raises(odd) { Hoofbeat.beat("job") { raise error } }
+    assert_equal ["[unprintable]"], @server.errors.map { |sent| sent["exception.message"] }
+    Hoofbeat.capture("x", "a" => Class.new { def to_s = raise(NotImplementedError) }.new)
+    Hoofbeat.flush
+    assert_equal "[unprintable]", @server.errors.last["a"]
+  end
+
+  def test_a_timeout_around_a_job_is_one_error
+    program('Timeout.timeout(0.3) { Hoofbeat.beat("job") { sleep } }')
+    assert_equal %w[run fail], @server.states
+    assert_equal ["Timeout::Error"], @server.errors.map { |sent| sent["exception.type"] }
+  end
+
+  def test_what_is_captured_at_the_very_end_is_sent
+    program('at_exit { Hoofbeat.capture(RuntimeError.new("late")) }; Hoofbeat.init')
+    assert_equal ["late"], @server.errors.map { |sent| sent["exception.message"] }
+  end
+
+  def test_a_job_that_the_end_of_the_program_kills_has_failed
+    job = 'Thread.new { Hoofbeat.beat("job") { sleep } }; sleep 0.5'
+    program(job)
+    assert_equal %w[run fail], @server.states
+    [BAD_ANSWERS["silence"], BAD_ANSWERS["an error"]].each do |answer|
+      @server.answer = answer
+      start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      program(job)
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, :<, 10
+    end
   end
 
   def test_an_error_that_nothing_rescues_is_sent_once_and_ruby_ends_as_usual
