@@ -22,6 +22,16 @@ export interface JobOptions {
   limit?: number;
   /** Bad results in a row before you hear about it. */
   failures?: number;
+  /** What the numbers of a finished run must be, such as "rows > 0, duration < 600". */
+  rules?: string;
+}
+
+/** What a run did, by name, such as `{ rows: 1200 }`. */
+export type Numbers = Record<string, number | bigint>;
+
+export interface BeatOptions<T = unknown> extends JobOptions {
+  /** Makes the numbers of a finished run from what the job returned. */
+  numbers?: (result: T) => Numbers | Promise<Numbers>;
 }
 
 export interface PingOptions extends JobOptions {
@@ -29,6 +39,7 @@ export interface PingOptions extends JobOptions {
   run?: string;
   message?: string;
   count?: number;
+  numbers?: Numbers;
 }
 
 export type Attributes = Record<string, string | number | boolean | undefined>;
@@ -110,7 +121,10 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
   if (!target) return Promise.resolve();
   const { origin, key } = target;
   const attempt = async (mayOutlive: boolean) => {
-    const json = JSON.stringify(body);
+    // Databases count in bigint, which JSON doesn't have.
+    const json = JSON.stringify(body, (_, value: unknown) =>
+      typeof value === "bigint" ? Number(value) : value,
+    );
     const keepalive = mayOutlive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
     const response = await platform.fetch(origin + path(key), {
       method: "POST",
@@ -183,14 +197,14 @@ export async function ping(job: string, options: PingOptions = {}): Promise<void
 export const beat = <T>(
   job: string,
   work: () => T | Promise<T>,
-  options: JobOptions = {},
+  options: BeatOptions<T> = {},
 ): Promise<T> => withContext(() => runJob(job, work, options));
 
 /** A run that `isMoved` stays open, until one with the same `run` goes on with it. */
 export async function runJob<T>(
   job: string,
   work: () => T | Promise<T>,
-  options: JobOptions,
+  { numbers, ...options }: BeatOptions<T>,
   run: string = globalThis.crypto.randomUUID(),
   isMoved: (error: unknown) => boolean = () => false,
 ): Promise<T> {
@@ -198,8 +212,9 @@ export async function runJob<T>(
   const started = ping(job, { ...options, state: "run", run });
   try {
     const result = await work();
+    const sent = await count(numbers, result);
     await started;
-    await ping(job, { state: "ok", run });
+    await ping(job, { state: "ok", run, ...(sent && { numbers: sent }) });
     return result;
   } catch (error) {
     await started;
@@ -209,6 +224,16 @@ export async function runJob<T>(
       capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),
     ]);
     throw error;
+  }
+}
+
+/** The job is done, so what goes wrong here must not make it fail. */
+async function count<T>(numbers: BeatOptions<T>["numbers"], result: T) {
+  try {
+    return await numbers?.(result);
+  } catch (error) {
+    warn(`can't make the numbers of a job: ${describe(error).message}`);
+    return undefined;
   }
 }
 

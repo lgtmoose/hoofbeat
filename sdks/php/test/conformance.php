@@ -51,7 +51,8 @@ $api = static function (string $path) use ($port): array {
 
 ini_set('error_log', "$folder/warnings");
 Hoofbeat::init(dsn: $dsn, env: 'ci', release: '1.2.3', service: 'shop', uncaught: false);
-Hoofbeat::beat('good', static fn () => 1, ['schedule' => '0 2 * * *', 'timezone' => 'Europe/Amsterdam', 'grace' => 60]);
+$numbers = static fn (int $rows): array => ['rows' => $rows];
+Hoofbeat::beat('good', static fn () => 1, ['schedule' => '0 2 * * *', 'timezone' => 'Europe/Amsterdam', 'grace' => 60, 'rules' => 'rows >= 1', 'numbers' => $numbers]);
 $save = static fn () => throw new RuntimeException('no disk');
 foreach ([static fn () => Hoofbeat::beat('bad', $save), [new Shop(), 'total'], [new Shop(), 'total'], [new Shop(), 'refund'],
     static fn () => Hoofbeat::beat('files', 'import'), static fn () => Hoofbeat::beat('files', 'export')] as $work) {
@@ -67,7 +68,7 @@ same(false, @file_get_contents("$folder/warnings"), 'there are no warnings');
 $jobs = array_column($api('jobs')['jobs'], null, 'name');
 same(['ok', 'failing'], [$jobs['good']['state']['status'], $jobs['bad']['state']['status']], 'the jobs');
 $config = $jobs['good']['config'];
-same(['0 2 * * *', 'Europe/Amsterdam', 60], [$config['schedule'], $config['timezone'], $config['grace']], 'the settings');
+same(['0 2 * * *', 'Europe/Amsterdam', 60, 'rows >= 1'], [$config['schedule'], $config['timezone'], $config['grace'], $config['rules']], 'the settings');
 
 // Events can be searched about a second after they were stored.
 $events = static fn (string $kind, int $count): array => eventually(static function () use ($api, $kind, $count): ?array {
@@ -76,6 +77,7 @@ $events = static fn (string $kind, int $count): array => eventually(static funct
 }, "There aren't $count events of the kind $kind");
 $pings = $events('ping', 8);
 same(['run good', 'ok good', 'run bad', 'fail bad', 'run files', 'fail files', 'run files', 'fail files'], array_map(static fn ($e) => "$e[level] $e[type]", $pings), 'the pings');
+same(1, $pings[1]['data']['rows'], 'the numbers');
 
 $errors = $events('error', 6);
 $types = ['RuntimeException', ...array_fill(0, 3, 'InvalidArgumentException'), ...array_fill(0, 2, 'UnexpectedValueException')];

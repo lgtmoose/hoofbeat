@@ -69,11 +69,15 @@ final class Hoofbeat
 
     /**
      * Runs $work as the job: reports its start, its end, how long it took and any error.
-     * Options: schedule, timezone, grace, limit and failures.
+     * Options: schedule, timezone, grace, limit, failures and rules. 'numbers' is a function that
+     * gets the result, and returns the numbers of the run: fn ($result) => ['rows' => count($result)].
      */
     public static function beat(string $job, callable $work, array $options = []): mixed
     {
         $run = '';
+        $count = $options['numbers'] ?? null;
+        $numbers = null;
+        unset($options['numbers']);
         try {
             self::quietly(static function () use ($job, $options, &$run): void {
                 $id = vsprintf('%s%s-%s-4%.3s-a%.3s-%s%s%s', str_split(bin2hex(random_bytes(16)), 4));
@@ -86,17 +90,21 @@ final class Hoofbeat
             self::ended($run, $error);
             throw $error;
         }
-        self::ended($run);
+        // The job is done, so what goes wrong here must not make it fail.
+        $count && self::quietly(static function () use ($count, $result, &$numbers): void {
+            $numbers = $count($result);
+        });
+        self::ended($run, null, $numbers);
         return $result;
     }
 
-    private static function ended(string $run, ?\Throwable $error = null): void
+    private static function ended(string $run, ?\Throwable $error = null, mixed $numbers = null): void
     {
-        self::quietly(static function () use ($run, $error): void {
+        self::quietly(static function () use ($run, $error, $numbers): void {
             [$job, $process, $env] = self::$running[$run] ?? [null, null, null];
             // A child that the job forked doesn't speak for the job.
             if ($job !== null && $process === self::process()) {
-                $end = $error ? ['state' => 'fail', 'message' => $error->getMessage()] : ['state' => 'ok'];
+                $end = $error ? ['state' => 'fail', 'message' => $error->getMessage()] : ['state' => 'ok', 'numbers' => $numbers];
                 self::signal($job, $end + ['run' => $run, 'env' => $env]);
                 if ($error) {
                     self::report($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run], $env);
@@ -109,7 +117,7 @@ final class Hoofbeat
 
     /**
      * Sends one signal by hand, for a job that can't be wrapped in beat(). Options: state (run, ok,
-     * fail or log), run, message, count, and those of beat().
+     * fail or log), run, message, count, numbers (an array), and the settings of beat().
      */
     public static function ping(string $job, array $options = []): void
     {
@@ -120,11 +128,18 @@ final class Hoofbeat
     {
         self::$settings ?? self::init();
         $given = array_filter($options, static fn (mixed $value): bool => $value !== null);
-        $body = array_map(
-            static fn (mixed $value): mixed => is_int($value) || is_float($value) ? $value : self::text($value),
-            $given + ['state' => 'ok', 'env' => self::$settings['env']],
-        );
+        $numbers = $given['numbers'] ?? null;
+        $body = array_map(self::plain(...), $given + ['state' => 'ok', 'env' => self::$settings['env']]);
+        if (is_array($numbers)) {
+            $body['numbers'] = (object) array_map(self::plain(...), $numbers);
+        }
         self::post('/p/' . (self::$target['key'] ?? '') . '/' . rawurlencode($job), $body);
+    }
+
+    /** JSON has no NAN. As text, the server says that it isn't a number. */
+    private static function plain(mixed $value): mixed
+    {
+        return is_int($value) || (is_float($value) && is_finite($value)) ? $value : self::text($value);
     }
 
     /** Reports an error. Under PHP-FPM it is sent once the visitor has the answer. */

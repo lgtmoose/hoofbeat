@@ -150,6 +150,17 @@ func TestConformance(t *testing.T) {
 	}
 }
 
+func TestABrokenRule(t *testing.T) {
+	origin, dsn := serve(t)
+	hoofbeat.Init(hoofbeat.Options{DSN: dsn})
+	_ = hoofbeat.Beat(context.Background(), "import", hoofbeat.JobOptions{Rules: "rows > 0"}, func(ctx context.Context) error {
+		hoofbeat.SetNumber(ctx, "rows", 0)
+		return nil
+	})
+	state := read(t, origin+"/api/v1/jobs", "jobs", 1)[0]["state"].(body)
+	contains(t, state["reason"].(string), "rows is 0 and must be > 0")
+}
+
 func TestAJobNameThatIsNotValidText(t *testing.T) {
 	origin, dsn := serve(t)
 	hoofbeat.Init(hoofbeat.Options{DSN: dsn})

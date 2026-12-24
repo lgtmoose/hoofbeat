@@ -4,14 +4,12 @@ import type { Site } from "./checks.ts";
 import { may, type User } from "./people.ts";
 import { duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
-import type { Job, Run, Store } from "./store.ts";
-import { html, LOOK, page, redirect, took, type Html, type Page } from "./web.ts";
+import type { Job, Store } from "./store.ts";
+import { html, LOOK, page, redirect, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
   (seconds) => `every ${duration(seconds)}`,
 );
-/** How many runs the chart shows. */
-export const CHARTED = 300;
 /** What a refusal calls the fields. */
 const WORDS = {
   timeout: "The timeout",
@@ -37,54 +35,6 @@ const restricted = ({ publicOnly }: Site) =>
     An agent chose this address, so this check never asks a private address. To lift that, enter
     another address.
   </p>`;
-
-/** The response time of the good runs as a line, with a mark for each failed one. */
-export function chart(runs: Run[]): Html | false {
-  const all = runs.toReversed();
-  const good = all.flatMap(({ level, seconds }) => (level === "ok" && seconds ? [seconds] : []));
-  if (good.length < 2) return false;
-  const slowest = Math.max(...good);
-  const typical = good.toSorted((a, b) => a - b)[good.length >> 1] as number;
-  const at = (time: number) => `${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-  const width = 960 / all.length;
-  let line = "";
-  let isDrawn = false;
-  const marks = all.map(({ level, seconds, time }, index) => {
-    const x = ((index + 0.5) * width).toFixed(1);
-    const isGood = level === "ok" && Boolean(seconds);
-    // The line has a gap where a run failed. h0 is a dot, for a run that stands alone.
-    if (isGood)
-      line += `${isDrawn ? "L" : "M"}${x} ${(156 - ((seconds ?? 0) / slowest) * 148).toFixed(1)}h0`;
-    isDrawn = isGood;
-    const words = `${at(time)}: ${level} ${took(seconds)}`;
-    return html`<g>
-      <title>${words}</title>
-      <rect x="${(index * width).toFixed(1)}" y="0" width="${width.toFixed(1)}" height="160" />
-      ${level === "fail" && html`<path class="fail" d="M${x} 144V160" />`}
-    </g>`;
-  });
-  const [first, last] = [all[0]?.time ?? 0, all.at(-1)?.time ?? 0];
-  const hasFailed = all.some(({ level }) => level === "fail");
-  const words = `Typical ${took(typical)}, slowest ${took(slowest)}`;
-  return html`<h2>Response time</h2>
-    <p class="row"><span>${words}</span> <small>Top line: ${took(slowest)}</small></p>
-    <svg
-      class="chart"
-      viewBox="0 0 960 160"
-      preserveAspectRatio="none"
-      role="img"
-      aria-label="Response time of the last ${all.length} runs. ${words}."
-    >
-      <path class="grid" d="M0 8H960M0 82H960M0 156H960" />
-      ${marks}
-      <path class="line" d="${line}" />
-    </svg>
-    <p class="row">
-      <small>${at(first)}</small>
-      <small>${at(last)}</small>
-    </p>
-    ${hasFailed && html`<small>A gap with a red mark is a failed run.</small>`}`;
-}
 
 /** `sent` is what was filled in before, when it was refused. */
 function fields(store: Store, job: Job | undefined, sent: URLSearchParams | undefined): Html {

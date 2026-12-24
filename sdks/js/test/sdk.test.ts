@@ -80,6 +80,30 @@ test("a redirect is not followed: it would turn a failure into a success", async
   );
 });
 
+test("beat sends numbers that are made from the result", async () => {
+  const rows = ["a", "b"];
+  const numbers = (result: string[]) => ({ rows: result.length, bytes: 12n });
+  assert.equal(await beat("job", async () => rows, { numbers, rules: "rows > 0" }), rows);
+  const [start, end] = requests.map((r) => r.body);
+  assert.deepEqual([start.rules, start.numbers], ["rows > 0", undefined]);
+  assert.deepEqual([end.state, end.rules, end.numbers], ["ok", undefined, { rows: 2, bytes: 12 }]);
+
+  requests = [];
+  const work = () => Promise.reject(new Error("no disk"));
+  await assert.rejects(beat("job", work, { numbers: () => ({ rows: 1 }) }), /no disk/);
+  assert.equal(requests.find((r) => r.body.state === "fail")?.body.numbers, undefined);
+});
+
+test("a job whose numbers can't be made has still finished", async () => {
+  const numbers = (result: string[] | undefined) => ({ rows: (result as string[]).length });
+  assert.equal(await beat("job", () => undefined, { numbers }), undefined);
+  assert.deepEqual(
+    requests.map((r) => r.body.state),
+    ["run", "ok"],
+  );
+  assert.equal(requests[1]?.body.numbers, undefined);
+});
+
 test("odd values never throw", async () => {
   await capture(Object.create(null));
   await capture(undefined);
@@ -119,7 +143,8 @@ test("an error with an odd message is passed on unchanged", async () => {
 });
 
 test("a ping always says its state", async () => {
-  await ping("job", { schedule: "every 1 day" });
+  await ping("job", { schedule: "every 1 day", numbers: { rows: 5 } });
   assert.equal(requests[0]?.body.state, "ok");
+  assert.deepEqual(requests[0]?.body.numbers, { rows: 5 });
   assert.equal(requests[0]?.body.schedule, "every 1 day");
 });

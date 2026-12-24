@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { save } from "../src/setup.ts";
-import { Store, type Event } from "../src/store.ts";
+import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
@@ -540,6 +540,102 @@ test("each key comes with a command that makes a first job", async (t) => {
   const command = /curl "https:\/\/hoof\.example([^"]*)"/.exec(await see("/projects"));
   assert.equal((await ask(String(command?.[1]))).status, 202);
   assert.equal(store.jobs()[0]?.config.schedule, "every 1 day");
+});
+
+test("the page of a job charts its numbers, and refuses a bad rule", async (t) => {
+  const { store, see, act, time } = await start(t);
+  let at = time.now - 100 * HOUR;
+  const send = (job: string, more: Partial<Ping>) =>
+    store.write(() =>
+      store.ping(1, { job, env: "production", state: "ok", ...more }, (at += HOUR)),
+    );
+  const metrics = (rows: number) => ({ metrics: { rows } });
+  await send("import", { ...metrics(4000), duration: 30, config: { rules: "rows > 0, Rows > 1" } });
+  await send("import", { state: "fail", duration: 90 });
+  await send("import", { ...metrics(8000), duration: 60 });
+  await send("import", metrics(0));
+  await store.flush();
+  const text = await see("/jobs/1");
+  const [, duration = "", rows = ""] = text.split("<h3>");
+  assert.match(duration, /^Duration<[^]*Last 1 minute, from 30 seconds to 90 seconds/);
+  assert.match(duration, /<span>2 minutes<\/span>\s*<span>1 minute<\/span>\s*<span>0<\/span>/);
+  assert.match(rows, /^rows<[^]*Last 0, from 0 to 8,000\. Must be &gt; 0\./);
+  assert.match(rows, /<span>10,000<\/span>\s*<span>5,000<\/span>\s*<span>0<\/span>|<span>10K/);
+  // The failed run sent no rows, so there the line has a gap. The first run stands alone.
+  assert.match(rows, /class="line" d="M120\.0 [\d.]+h0M600\.0 [\d.]+h0L840\.0 156\.0h0"/);
+  assert.match(rows, /class="dots" d="M120\.0 [\d.]+h0"/);
+  assert.match(rows, /class="limit" d="M0 156\.0H960"/);
+  assert.equal(rows.match(/<path class="fail"/g)?.length, 2, "the failed run and the broken rule");
+  assert.match(rows, /<title>[^<]*UTC: 8,000<\/title>/);
+  assert.match(rows, /<title>[^<]*UTC: not sent, failed<\/title>/);
+  assert.match(rows, /<title>[^<]*UTC: 0, broke a rule<\/title>/);
+  // Without a mouse, the list has all of it.
+  assert.match(text, /It finished, but rows is 0 and must be &gt; 0\.[^]*rows: 8000/);
+  assert.match(text, /No finished run has sent <strong>Rows<\/strong>/);
+
+  const settings = { action: "settings", timezone: "UTC", grace: "1", limit: "9" };
+  const refused = await act("/jobs/1", { ...settings, rules: "rows > lots" });
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /&quot;rows &gt; lots&quot; is not a rule/);
+  assert.equal(store.job(1)?.config.rules, "rows > 0, Rows > 1");
+  // An input has one line, so a browser would run two rules together.
+  await send("import", { config: { rules: "rows > 0\r\nqueue < 5\n" } });
+  assert.match(await see("/jobs/1"), /value="rows &gt; 0, queue &lt; 5"/);
+  await act("/jobs/1", { ...settings, rules: "" });
+  assert.equal(store.job(1)?.config.rules, undefined);
+});
+
+test("odd and many numbers never break the page of a job", async (t) => {
+  const { store, see, time } = await start(t);
+  const max = Number.MAX_VALUE;
+  const cases: Record<string, number[]> = {
+    zero: [0, 0],
+    same: [7, 7, 7],
+    negative: [-5, -17],
+    both: [-3, 10],
+    one: [1],
+    huge: [max, -max, 1e300],
+    tiny: [1e-9, 5e-324],
+    big: [48e9, 51e9],
+  };
+  await store.write(() => {
+    for (const [job, values] of Object.entries(cases))
+      for (const n of values)
+        store.ping(1, { job, env: "production", state: "ok", metrics: { n } }, time.now);
+    // Other names in every run, as somebody with the public key could send.
+    for (let run = 0; run < 60; run++) {
+      const names = Array.from({ length: 29 }, (_, n) => [`${"x".repeat(44)}${run * 29 + n}`, max]);
+      const metrics = Object.fromEntries([["rows", run], ...names]);
+      store.ping(1, { job: "flood", env: "production", state: "ok", metrics }, time.now);
+    }
+  });
+  await store.flush();
+  const scales: Record<string, string[]> = {};
+  for (const { id, name } of store.jobs()) {
+    const text = await see(`/jobs/${id}`);
+    assert.doesNotMatch(text, /NaN|Infinity|undefined/, name);
+    const [scale = ""] = /<div class="plot">\s*<small>[^]*?<\/small>/.exec(text) ?? [];
+    scales[name] = [...scale.matchAll(/<span>(.*?)<\/span>/g)].map(([, value = ""]) => value);
+    if (name !== "flood") continue;
+    assert.equal(text.match(/class="plot"/g)?.length, 30);
+    assert.match(text, /<h3>rows</, "what most runs sent comes first");
+    assert.match(text, /These are 30 of 1741 numbers\./);
+    assert.ok(text.length < 700_000, String(text.length));
+  }
+  assert.deepEqual(
+    { ...scales, tiny: 0, flood: 0 },
+    {
+      zero: ["1", "0.5", "0"],
+      same: ["10", "5", "0"],
+      negative: ["0", "-10", "-20"],
+      both: ["10", "0", "-10"],
+      one: ["1", "0.5", "0"],
+      huge: ["1e+300", "0", "-1e+300"],
+      big: ["100B", "50B", "0"],
+      tiny: 0,
+      flood: 0,
+    },
+  );
 });
 
 test("the page of a job says that a file keeps it", async (t) => {

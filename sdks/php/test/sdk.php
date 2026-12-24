@@ -54,6 +54,24 @@ $tests['beat reports the start and the end, and returns the result'] = static fu
     same(['state' => 'ok', 'run' => $start[1]['run'], 'env' => 'test'], $end[1], 'the end');
 };
 
+$tests['beat sends numbers that are made from the result'] = static function () use ($requests, $dsn): void {
+    Hoofbeat::init(dsn: $dsn);
+    $numbers = static fn (array $rows): array => ['rows' => count($rows), 'share' => NAN];
+    same([1, 2], Hoofbeat::beat('job', static fn () => [1, 2], ['rules' => 'rows > 0', 'numbers' => $numbers]), 'the result');
+    [[, $start], [, $end]] = $requests();
+    same(['rows > 0', false], [$start['rules'], isset($start['numbers'])], 'the start');
+    same(['ok', false, ['rows' => 2, 'share' => 'NAN']], [$end['state'], isset($end['rules']), $end['numbers']], 'the end');
+    Hoofbeat::ping('job', ['numbers' => ['rows' => 5]]);
+    same(['rows' => 5], $requests()[0][1]['numbers'], 'a ping');
+};
+
+$tests['a job whose numbers cannot be made has still finished'] = static function () use ($requests, $states, $program): void {
+    [$code, $output, $warning] = $program('echo Hoofbeat::beat("job", fn () => 7, ["numbers" => fn (array $rows) => []]);');
+    same([0, '7'], [$code, $output], $warning);
+    check(str_contains($warning, 'Hoofbeat:'), $warning);
+    same(['run', 'ok'], $states($requests()), 'the states');
+};
+
 $tests['beat reports a failure, and throws the same error'] = static function () use ($requests, $states, $errors, $dsn): void {
     Hoofbeat::init(dsn: $dsn);
     $login = static function (string $password): void {

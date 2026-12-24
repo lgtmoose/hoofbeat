@@ -803,3 +803,101 @@ test("a state comes from the address or a field called state, and never from a g
     assert.match(await answer.text(), /Ignored the job's settings/);
   }
 });
+
+test("a ping can carry numbers and rules, in the address and in JSON", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = async (query: string, body?: object) => {
+    const response = await fetch(`${origin}/p/${key}/import?${query}`, {
+      ...(body && {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    });
+    assert.equal(response.status, 202);
+    return ((await response.json()) as { warnings?: string[] }).warnings?.join();
+  };
+  const job = () => store.jobs()[0] as Job;
+  const last = async () => {
+    await store.flush();
+    const [run] = await store.runs(job(), 1);
+    return Object.fromEntries(run?.numbers ?? []);
+  };
+  assert.equal(await send("rules=rows>0&rules=queue<500&metric=rows:5&count=2"), undefined);
+  assert.equal(job().config.rules, "rows>0, queue<500");
+  assert.deepEqual(await last(), { count: 2, rows: 5 });
+  assert.equal(
+    await send("", { state: "ok", rules: "rows > 9", numbers: { rows: "12", a: 1 } }),
+    undefined,
+  );
+  assert.deepEqual([job().config.rules, await last()], ["rows > 9", { rows: 12, a: 1 }]);
+  await send("", { state: "ok", numbers: { rows: 9, duration: 1.5 } });
+  assert.equal(job().state.status, "failing");
+  await store.flush();
+  const [run] = await store.runs(job(), 1);
+  assert.deepEqual(
+    [run?.level, run?.seconds, run?.broke],
+    ["ok", 1.5, "rows is 9 and must be > 9"],
+  );
+
+  assert.equal(await send("", { state: "log", rules: ["rows > 9", "a < 5"] }), undefined);
+  assert.equal(job().config.rules, "rows > 9, a < 5");
+  assert.match(String(await send("", { state: "log", rules: { rows: "> 0" } })), /is not a rule/);
+  await send("", { state: "log", rules: "rows > 9" });
+
+  // A bad rule changes no rules, and the rest of the settings still counts.
+  const warning = await send("schedule=every+1+hour&rules=rows+is+0&metric=rows:10");
+  assert.match(String(warning), /^Ignored the rules: "rows is 0" is not a rule\. Write/);
+  assert.deepEqual([job().config.rules, job().config.schedule], ["rows > 9", "every 1 hour"]);
+  await send("rules=");
+  assert.deepEqual([job().config.rules, job().config.schedule], [undefined, "every 1 hour"]);
+  for (const rules of [[], " ", ["", ""]]) {
+    await send("", { state: "log", rules: "rows > 9" });
+    assert.equal(await send("", { state: "log", rules }), undefined);
+    assert.equal(job().config.rules, undefined);
+  }
+  await send("rules=rows>9");
+  await send("rules=&rules=");
+  assert.equal(job().config.rules, undefined);
+
+  // The duration has a place of its own.
+  const many = Array.from({ length: 30 }, (_, n) => `metric=n${n}:1`).join("&");
+  assert.equal(await send(`${many}&metric=duration:900`), undefined);
+  await store.flush();
+  assert.equal((await store.runs(job(), 1))[0]?.seconds, 900);
+});
+
+test("names from outside are limited, and what is ignored is said", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = async (numbers: unknown) => {
+    const response = await fetch(`${origin}/p/${key}/import`, {
+      method: "POST",
+      body: JSON.stringify({ state: "ok", numbers }),
+    });
+    await store.flush();
+    const [run] = await store.runs(store.jobs()[0] as Job, 1);
+    const { warnings } = (await response.json()) as { warnings?: string[] };
+    return { warning: warnings?.join() ?? "", numbers: [...(run?.numbers ?? [])] };
+  };
+  const many = Object.fromEntries(Array.from({ length: 5000 }, (_, index) => [`n${index}`, index]));
+  const flood = await send(many);
+  assert.equal(flood.numbers.length, 30);
+  assert.match(
+    flood.warning,
+    /^Ignored 4970 numbers: "n30", "n31", "n32" and more\. A run can have 30/,
+  );
+  const odd = JSON.parse(
+    `{"__proto__": 1, "constructor": 2, "seconds": 3, "run": 4, "a b": 5, "${"x".repeat(51)}": 6,
+      "5xx": 1, "list": [7], "yes": true, "words": "many", "none": null, "<b>": 8, "ok": 9}`,
+  );
+  const { numbers, warning } = await send(odd);
+  assert.deepEqual(numbers, [
+    ["__proto__", 1],
+    ["constructor", 2],
+    ["5xx", 1],
+    ["ok", 9],
+  ]);
+  assert.match(warning, /^Ignored 8 numbers: "seconds", "run", "a b" and more/);
+  assert.ok(warning.length < 500);
+  assert.match((await send("rows:5")).warning, /sent as name:value/);
+});

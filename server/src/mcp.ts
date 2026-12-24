@@ -243,7 +243,8 @@ export function mcp(
       },
     },
     get_job: {
-      description: "One job: its schedule, when it runs next, and its last 10 runs with output.",
+      description:
+        "One job: its schedule, when it runs next, and its last 10 runs with output and numbers. `broke` is what was wrong with the numbers.",
       properties: { id: ID },
       required: ["id"],
       needs: "read",
@@ -253,10 +254,12 @@ export function mcp(
         const runs = await store.runs(job, 10);
         return {
           ...full(job),
-          runs: runs.map(({ time, level, message, seconds }) => ({
+          runs: runs.map(({ time, level, message, seconds, numbers, broke }) => ({
             time: iso(time),
             state: level,
             seconds,
+            ...(numbers.size && { numbers: Object.fromEntries(numbers) }),
+            broke,
             output: cut(message),
           })),
         };

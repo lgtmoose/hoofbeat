@@ -5,7 +5,7 @@ import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
-import { DEFAULTS, pause, resume, type JobConfig } from "./rules.ts";
+import { DEFAULTS, MAX_RULE_TEXT, pause, resume, type JobConfig } from "./rules.ts";
 import { StoreError, type Job, type Project, type Store } from "./store.ts";
 
 export type Fields = Record<string, unknown>;
@@ -80,7 +80,16 @@ const SHARED = {
   failures: whole(1, 1000, "Bad runs in a row before an alert", DEFAULTS.failures),
   recoveries: whole(1, 1000, "Good runs in a row to recover", DEFAULTS.recoveries),
 };
-const CONFIG: Record<keyof JobConfig, Field> = { schedule: SCHEDULE, ...SHARED, ...TIMES };
+const RULES = text(
+  MAX_RULE_TEXT,
+  'What the numbers of a finished run must be, such as "rows > 0, queue < 500", with > >= < <= or =. "count" and "duration", in seconds, are numbers too',
+);
+const CONFIG: Record<keyof JobConfig, Field> = {
+  schedule: SCHEDULE,
+  ...SHARED,
+  ...TIMES,
+  rules: RULES,
+};
 const PUBLIC = { public: text(100, "Its name on the public status page. Null hides it") };
 
 /** Another setting of a check needs a line here, one in `Site`, and an input on its page. */

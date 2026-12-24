@@ -6,6 +6,7 @@ import {
   onOutage,
   onPing,
   onTick,
+  parseRules,
   pause,
   resume,
   wake,
@@ -377,4 +378,135 @@ test("a finish or a log around a pause doesn't hide that the next run is missing
   // One that never finishes is no news: it may have been stopped on purpose.
   const next = onPing(config, resumed, { state: "run" }, two);
   assert.deepEqual([next.status, next.runs.length], ["new", 1]);
+});
+
+const HOUR = 60 * MINUTE;
+const ruled = (rules: string, more: Partial<JobConfig> = {}) => ({ ...DEFAULTS, ...more, rules });
+/** Finishes a run each minute with these numbers, and gives the state after each. */
+function finish(config: JobConfig, ...runs: (Record<string, number> | "fail")[]) {
+  let state = newJob(config, 0);
+  return runs.map((metrics, index) => {
+    const ping: PingInput = metrics === "fail" ? { state: "fail" } : { state: "ok", metrics };
+    return (state = onPing(config, state, ping, (index + 1) * MINUTE));
+  });
+}
+
+test("a finished run that breaks a rule fails, in plain words, and the next good one recovers", () => {
+  const [good, bad, worse, back] = finish(
+    ruled("rows > 0, queue<500"),
+    { rows: 3, queue: 499 },
+    { rows: 0, queue: 1 },
+    { rows: 0, queue: 500 },
+    { rows: 1, queue: 1 },
+  );
+  assert.equal(good?.status, "ok");
+  assert.equal(bad?.status, "failing");
+  const last = "Last good run: 1 Jan, 00:01 UTC.";
+  assert.equal(bad?.reason, `The run finished, but rows is 0 and must be > 0. ${last}`);
+  assert.equal(
+    worse?.reason,
+    `The run finished, but rows is 0 and must be > 0, queue is 500 and must be < 500. ${last}`,
+  );
+  assert.deepEqual([worse?.since, back?.status], [bad?.since, "ok"]);
+  assert.match(String(back?.reason), /^Recovered after/);
+});
+
+test("each operator means what it says", () => {
+  const cases: [string, number[], number[]][] = [
+    ["n > 5", [5.1], [5, 4]],
+    ["n >= 5", [5, 6], [4.9]],
+    ["n < -5", [-6], [-5, 0]],
+    ["n <= 1e3", [1000, 0], [1001]],
+    ["n = 0", [0, -0], [1, -1]],
+  ];
+  for (const [rule, right, wrong] of cases) {
+    for (const n of right)
+      assert.equal(finish(ruled(rule), { n })[0]?.status, "ok", `${n} ${rule}`);
+    for (const n of wrong)
+      assert.equal(finish(ruled(rule), { n })[0]?.status, "failing", `${n} ${rule}`);
+  }
+});
+
+test("a broken rule counts like any other bad run", () => {
+  const config = ruled("rows > 0", { failures: 2, recoveries: 2 });
+  const states = finish(
+    config,
+    { rows: 0 },
+    "fail",
+    { rows: 1 },
+    { rows: 0 },
+    { rows: 1 },
+    { rows: 1 },
+  );
+  assert.deepEqual(
+    states.map(({ status }) => status),
+    ["new", "failing", "failing", "failing", "failing", "ok"],
+  );
+  const paused = pause(config, states[5] as JobState, "Sam", HOUR);
+  const during = onPing(config, paused, { state: "ok", metrics: { rows: 0 } }, HOUR + 1);
+  assert.equal(during.status, "paused");
+  // The same finish, sent twice, is one bad run.
+  const once = onPing(
+    config,
+    newJob(config, 0),
+    { state: "ok", run: "a", metrics: { rows: 0 } },
+    1,
+  );
+  const twice = onPing(config, once, { state: "ok", run: "a", metrics: { rows: 0 } }, 2);
+  assert.deepEqual([twice.bad, twice.status], [1, "new"]);
+});
+
+test("a number is missed only when the job has sent it before, and until it is back", () => {
+  const config = ruled("rows > 0, constructor > 0");
+  const states = finish(config, {}, { rows: 1 }, "fail", { other: 1 }, {}, { rows: 1 });
+  assert.deepEqual(
+    states.map(({ status }) => status),
+    ["ok", "ok", "failing", "failing", "failing", "ok"],
+  );
+  assert.match(String(states[4]?.reason), /finished, but rows wasn't sent and must be > 0\./);
+  // Without its rule it is forgotten, so an old one isn't missed when the rule is back.
+  const without = onPing(DEFAULTS, states[5] as JobState, { state: "ok" }, HOUR);
+  assert.equal(onPing(config, without, { state: "ok" }, HOUR + 1).status, "ok");
+});
+
+test("the duration has rules too, and one that isn't known breaks none", () => {
+  const config = ruled("duration < 600");
+  const [first] = finish(config, {});
+  assert.equal(first?.status, "ok");
+  const slow = onPing(config, first as JobState, { state: "ok", duration: 754.2 }, HOUR);
+  assert.match(slow.reason, /but duration is 754\.2 seconds and must be < 600\./);
+  assert.equal(onPing(config, slow, { state: "ok" }, 2 * HOUR).status, "ok");
+});
+
+test("a reason names five broken rules at most", () => {
+  const names = Array.from({ length: 20 }, (_, index) => `${"n".repeat(48)}${index + 10}`);
+  const all = Object.fromEntries(names.map((name) => [name, -Number.MAX_VALUE]));
+  const [state] = finish(ruled(names.map((name) => `${name} > 0`).join(",")), all);
+  assert.match(String(state?.reason), /, and 15 more\.$/);
+  assert.ok(Number(state?.reason.length) < 700);
+});
+
+test("a rule that can't be read is refused with a message that names it", () => {
+  assert.deepEqual(parseRules(" rows>0 ,\r\n größe.max <= -1.5e3,, "), [
+    { name: "rows", is: ">", limit: 0 },
+    { name: "größe.max", is: "<=", limit: -1500 },
+  ]);
+  for (const bad of [
+    "rows",
+    "rows > many",
+    "rows => 1",
+    "rows == 1",
+    "rows != 1",
+    "> 5",
+    "a b > 1",
+  ])
+    assert.throws(() => parseRules(`ok > 1, ${bad}`), {
+      message: `"${bad}" is not a rule. Write a name, one of > >= < <= =, and a number, with a comma between two rules: "rows > 0, queue < 500"`,
+    });
+  assert.throws(() => parseRules("rows > 1,000"), /^Error: "000" is not a rule/);
+  assert.throws(() => parseRules("rows > 1e999"), /is not a rule/);
+  assert.throws(() => parseRules("seconds < 5"), /no number can be called "seconds".*"duration"/);
+  assert.throws(() => parseRules(`${"n".repeat(51)} > 5`), /is not a rule/);
+  assert.throws(() => parseRules("a > 1,".repeat(21)), /a job can have 20 rules/);
+  assert.throws(() => parseRules(`a > ${"0".repeat(3000)}`), /in 2000 characters/);
 });

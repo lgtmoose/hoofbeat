@@ -161,6 +161,15 @@ paused the job nightly report (staging), which isn't in the file any more
 	s.sync(0, "0 changed. The server is as in FILE.")
 }
 
+func TestSyncRules(t *testing.T) {
+	s := startServer(t)
+	s.write("source: shop\njobs:\n  - name: import\n    rules: rows > 0, errors < 5\n")
+	s.sync(0, "added the job import\n1 changed. The server is as in FILE.")
+	s.sync(0, "0 changed. The server is as in FILE.")
+	s.write("source: shop\njobs:\n  - name: import\n")
+	s.sync(0, "changed the job import: rules \"rows > 0, errors < 5\" → unset\n1 changed. The server is as in FILE.")
+}
+
 func (s *saved) id() string {
 	id, _ := json.Marshal(s.ID)
 	return string(id)

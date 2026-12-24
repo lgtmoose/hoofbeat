@@ -10,6 +10,7 @@ import {
   Alerts,
   channelsFrom,
   email,
+  lines,
   slack,
   webhook,
   type AlertOptions,
@@ -79,6 +80,30 @@ test("one problem is one thread, from the first failure to the recovery", async 
   await step({ a: "fail" });
   assert.deepEqual(sent[2], ["a is failing", undefined, ["a"]]);
   assert.equal(alerts.list(10).length, 2);
+});
+
+test("a broken rule is one thread with the other problems of its job", async (t) => {
+  const { sent, channel } = recorder();
+  const { store, alerts, step, now } = await setup(t, [channel]);
+  const config = { rules: "rows > 0", failures: 2 };
+  const finish = async (rows: number) => {
+    const ping = { job: "nightly-import", env: "production", state: "ok" as const };
+    await store.write(() => store.ping(1, { ...ping, config, metrics: { rows } }, now()));
+    await step({}, MINUTE);
+  };
+  await finish(5);
+  await finish(0);
+  assert.equal(sent.length, 0, "one bad run isn't enough for this job");
+  await finish(0);
+  assert.deepEqual(sent, [["nightly-import is failing", undefined, ["nightly-import"]]]);
+  const text = lines(alerts.changes(1));
+  assert.match(
+    text,
+    /^nightly-import: The run finished, but rows is 0 and must be > 0\. Last good/,
+  );
+  await step({ "nightly-import": "fail" });
+  await finish(7);
+  assert.deepEqual(sent.slice(1), [["nightly-import recovered", "thread-1", ["nightly-import"]]]);
 });
 
 test("jobs that break together share one message, and later ones join it", async (t) => {

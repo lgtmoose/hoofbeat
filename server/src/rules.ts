@@ -14,6 +14,8 @@ export interface JobConfig {
   failures: number;
   /** Good results in a row before it counts as recovered. */
   recoveries: number;
+  /** What the numbers of a finished run must be: "rows > 0, queue < 500". */
+  rules?: string | undefined;
 }
 
 export type Status = "new" | "ok" | "late" | "failing" | "paused";
@@ -43,6 +45,8 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
+  /** The numbers with a rule that a finished run has sent. Only those are missed. */
+  sent?: string[];
 }
 
 export const DEFAULTS: JobConfig = {
@@ -59,6 +63,69 @@ const MAX_OPEN_RUNS = 100;
 /** A ping of a run that ended this recently was sent twice, or arrived late. */
 const REPEAT_MS = 30_000;
 const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
+
+/** The most numbers that a run may have, and the most rules of a job. */
+export const MAX_NUMBERS = 30;
+const MAX_RULES = 20;
+export const MAX_RULE_TEXT = 2000;
+/** The most broken rules that a reason names. */
+const MAX_BROKEN = 5;
+/** What Hoofbeat itself stores next to the numbers of a run. */
+const TAKEN = ["run", "seconds", "broke"];
+export const isNumberName = (name: string) =>
+  /^[\p{L}\p{N}_.-]{1,50}$/u.test(name) && !TAKEN.includes(name);
+
+export interface Rule {
+  name: string;
+  is: string;
+  limit: number;
+}
+
+/** Throws when one of the rules can't be read. */
+export function parseRules(text = ""): Rule[] {
+  const given = text.split(/[,\n]/).flatMap((part) => part.trim() || []);
+  if (given.length > MAX_RULES || text.length > MAX_RULE_TEXT)
+    throw new Error(`a job can have ${MAX_RULES} rules, in ${MAX_RULE_TEXT} characters`);
+  return given.map((part) => {
+    const [, name = "", is = "", limit = "none"] =
+      /^([^\s<>=]+)\s*([<>]=?|=)\s*([-+.\de]+)$/i.exec(part) ?? [];
+    if (TAKEN.includes(name))
+      throw new Error(
+        `no number can be called "${name}". The seconds that a run took are "duration"`,
+      );
+    if (!isNumberName(name) || !Number.isFinite(Number(limit)))
+      throw new Error(
+        `"${part.slice(0, 60)}" is not a rule. Write a name, one of > >= < <= =, and a number, with a comma between two rules: "rows > 0, queue < 500"`,
+      );
+    return { name, is, limit: Number(limit) };
+  });
+}
+
+/** `is` can be both, as in >=. */
+const holds = (value: number, { is, limit }: Rule) =>
+  (is.includes(">") && value > limit) ||
+  (is.includes("<") && value < limit) ||
+  (is.includes("=") && value === limit);
+
+/** What is wrong with the numbers of a finished run, in words for people. */
+export function broken(config: JobConfig, state: JobState, ping: PingInput): string | undefined {
+  if (ping.state !== "ok") return undefined;
+  const all = parseRules(config.rules).flatMap((rule) => {
+    const { name, is, limit } = rule;
+    const isTime = name === "duration";
+    const value = isTime ? ping.duration : numberOf(ping, name);
+    // Hoofbeat measures the duration itself, so only a start that got lost can leave it out.
+    if (value === undefined && (isTime || !state.sent?.includes(name))) return [];
+    if (value !== undefined && holds(value, rule)) return [];
+    const found = value === undefined ? "wasn't sent" : `is ${value}${isTime ? " seconds" : ""}`;
+    return `${name} ${found} and must be ${is} ${limit}`;
+  });
+  const more = all.length > MAX_BROKEN ? `, and ${all.length - MAX_BROKEN} more` : "";
+  return all.slice(0, MAX_BROKEN).join(", ") + more || undefined;
+}
+
+const numberOf = ({ metrics = {} }: PingInput, name: string) =>
+  Object.hasOwn(metrics, name) ? metrics[name] : undefined;
 
 export function intervalSeconds(schedule: string): number | undefined {
   const match = /^every (\d+) (second|minute|hour|day|week)s?$/.exec(schedule.trim());
@@ -173,6 +240,10 @@ export interface PingInput {
   message?: string;
   /** The whole reason of a failure, in words for people. */
   why?: string;
+  /** Seconds that the run took. */
+  duration?: number;
+  /** The other numbers that the job sent. */
+  metrics?: Record<string, number>;
 }
 
 /** The open run that a ping finishes. A finish with no run ID belongs to the latest one. */
@@ -218,7 +289,15 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   state.runs = before.runs.filter((run) => run !== open);
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
-  if (ping.state === "ok") return good(config, state, now);
+  if (ping.state === "ok") {
+    const broke = broken(config, before, ping);
+    if (config.rules || before.sent)
+      state.sent = parseRules(config.rules)
+        .map(({ name }) => name)
+        .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
+    if (broke) return bad(config, state, "failing", `The run finished, but ${broke}.`, now);
+    return good(config, state, now);
+  }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";

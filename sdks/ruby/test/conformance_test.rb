@@ -47,7 +47,8 @@ class ConformanceTest < Minitest::Test
 
   def test_what_was_sent_can_be_read_back
     silent = capture_io do
-      Hoofbeat.beat("good", schedule: "0 2 * * *", timezone: "Europe/Amsterdam", grace: 60) { 1 }
+      settings = { schedule: "0 2 * * *", timezone: "Europe/Amsterdam", grace: 60, rules: "rows >= 1" }
+      Hoofbeat.beat("good", **settings, numbers: ->(rows) { { rows: rows } }) { 1 }
       assert_raises(IOError) { Hoofbeat.beat("bad") { raise IOError, "no disk" } }
       2.times { Shop.new.total rescue Hoofbeat.capture($!, "order.id" => 7) }
       Shop.new.refund rescue Hoofbeat.capture($!)
@@ -58,10 +59,12 @@ class ConformanceTest < Minitest::Test
     jobs = api("jobs")["jobs"].to_h { |job| [job["name"], job] }
     assert_equal %w[ok failing], [jobs["good"]["state"]["status"], jobs["bad"]["state"]["status"]]
     config = jobs["good"]["config"]
-    assert_equal ["0 2 * * *", "Europe/Amsterdam", 60], config.values_at("schedule", "timezone", "grace")
+    assert_equal ["0 2 * * *", "Europe/Amsterdam", 60, "rows >= 1"], config.values_at("schedule", "timezone", "grace", "rules")
 
     pings = events("ping", 4).reverse
     assert_equal ["run good", "ok good", "run bad", "fail bad"], pings.map { |e| "#{e['level']} #{e['type']}" }
+
+    assert_equal 1, pings[1]["data"]["rows"]
 
     events = events("error", 4)
     assert_equal [%w[ci shop 1.2.3]], events.map { |e| e.values_at("env", "service", "release") }.uniq

@@ -37,7 +37,19 @@ except PaymentError as error:
 - **`@beat` goes right above the function.** A decorator in between can hide that a function is async, and then the job seems done before it ran. You get a warning. Generators have the same problem: use `with` inside them, or `async with` in async ones.
 - **`sys.exit()`** counts as a success without a code or with 0, and as a failure otherwise. A generator that is closed before its end is a success too, but an async function that is closed halfway is a failure.
 
-`beat()` and `ping()` take `schedule` (five cron fields, or `every 5 minutes`), `timezone`, `grace` (seconds that a run may start late), `limit` (seconds that it may take) and `failures` (bad results in a row before you hear about it).
+`beat()` and `ping()` take `schedule` (five cron fields, or `every 5 minutes`), `timezone`, `grace` (seconds that a run may start late), `limit` (seconds that it may take), `failures` (bad results in a row before you hear about it) and `rules` (what the numbers of a run must be).
+
+A job can also report numbers. Hoofbeat draws them, and alerts when a run breaks one of the [rules](https://github.com/lgtmoose/hoofbeat#numbers-of-a-run). On a function, `numbers` gets what it returned. A `with` gives you a dictionary to put them in:
+
+```python
+@beat("import", rules="rows > 0, duration < 600", numbers=lambda rows: {"rows": len(rows)})
+def import_rows(): ...
+
+with beat("import", rules="rows > 0") as numbers:
+    numbers["rows"] = len(import_orders())
+```
+
+If the function for `numbers` raises an error, the run still counts as finished, without numbers. It gets the very thing that the function returned, so it must not read a generator or another iterator: your code would then find it empty. Use a `with` there. A failed run sends none. By hand it is `ping("import", "ok", numbers={"rows": 5})`.
 
 | Setting for `init()` | Variable           | Default               |
 | -------------------- | ------------------ | --------------------- |

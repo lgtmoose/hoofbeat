@@ -4,7 +4,8 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
-import { aboutCheck, chart, CHARTED, checksPage } from "./checks-page.ts";
+import { CHARTED, numberCharts, responseTime } from "./charts.ts";
+import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
@@ -12,7 +13,7 @@ import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
 import { may, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
-import { duration, isBroken, type Status } from "./rules.ts";
+import { duration, isBroken, MAX_RULE_TEXT, type Status } from "./rules.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
@@ -425,7 +426,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${!config.schedule && "No schedule. "}
         ${state.status !== "paused" && state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
       </p>
-      ${job.site && chart(charted)}
+      ${job.site ? responseTime(charted) : numberCharts(job, runs)}
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
       ${
@@ -443,15 +444,16 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               (run) =>
                 html`<li>
                   <div class="row">
-                    <span class="${run.level === "ok" ? "good" : "bad"}"
+                    <span class="${run.level === "ok" && !run.broke ? "good" : "bad"}"
                       >${run.level} ${ago(run.time, config.timezone)}</span
                     >
                     <small>
                       ${run.seconds !== null && `Took ${took(run.seconds)}.`}
-                      ${run.count !== null && `Count: ${run.count}.`}
                       <a href="/events/${run.seq}#around">Around this</a>
                     </small>
                   </div>
+                  ${run.broke && html`<p>It finished, but ${run.broke}.</p>`}
+                  ${run.numbers.size > 0 && html`<small>${[...run.numbers].map((one) => one.join(": ")).join(", ")}</small>`}
                   ${run.message && html`<pre>${run.message}</pre>`}
                 </li>`,
             )}
@@ -469,7 +471,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${
         !job.site &&
         html`<p class="muted">
-          A schedule sent with a ping, such as by beat(), replaces what you set here.
+          A schedule or rules sent with a ping, such as by beat(), replace what you set here.
         </p>`
       }
       <form method="post" class="fields">
@@ -482,6 +484,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         }
         ${field("failures", "Bad runs before an alert", config.failures, whole)}
         ${field("recoveries", "Good runs to recover", config.recoveries, whole)}
+        ${
+          !job.site &&
+          html`<div class="all">
+            ${field("rules", "Rules for the numbers of a run, such as: rows > 0, duration < 600", (config.rules ?? "").trim().replace(/\s*\n\s*/g, ", "), html`maxlength="${MAX_RULE_TEXT}"`)}
+          </div>`
+        }
         ${button("settings", "Save", "")}
       </form>
       <h2>Status page</h2>
@@ -995,7 +1003,7 @@ function bars(runs: Run[]): Html {
     words: "No run",
   }));
   const marks = runs.toReversed().map((run) => ({
-    look: run.level,
+    look: run.broke ? "fail" : run.level,
     height: longest ? (run.seconds ?? 0) / longest : 0.5,
     words: `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.level} ${took(run.seconds)}`,
   }));

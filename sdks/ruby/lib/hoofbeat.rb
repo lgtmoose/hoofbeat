@@ -42,25 +42,29 @@ module Hoofbeat
     end
 
     # Runs the block as the job: reports its start, its end, how long it took and any error.
-    # Options: schedule, timezone, grace, limit and failures.
-    def beat(job, **options)
+    # Options: schedule, timezone, grace, limit, failures and rules. `numbers` is called with the
+    # block's result, and returns the numbers of the run: ->(result) { { rows: result.size } }
+    def beat(job, numbers: nil, **options)
       run = SecureRandom.uuid
       pid = Process.pid
       begin
         # Not waited for: the job starts at once.
         started = signal(job, **options, state: "run", run: run)
-        yield
+        result = yield
+        found = count(numbers, result)
+        result
       rescue Exception => error
         raise
       ensure
         # Also reached by `return` and `break` in the block, which are not failures, and by a child
         # that the job forked, which doesn't speak for the job.
-        ended(job, run, error, options[:env], started) if Process.pid == pid
+        ended(job, run, error, options[:env], started, found) if Process.pid == pid
       end
     end
 
     # Sends one signal by hand, for a job that can't be wrapped in beat, and waits until it is sent.
-    # `state` is run, ok, fail or log. Other options: run, message, count, and those of beat.
+    # `state` is run, ok, fail or log. Other options: run, message, count, numbers (a hash), and
+    # the settings of beat.
     def ping(job, state: "ok", **options)
       wait(signal(job, **options, state: state))
     end
@@ -116,7 +120,7 @@ module Hoofbeat
     end
 
     # Everything is on its way before this waits, so nothing that stops the waiting can lose it.
-    def ended(job, run, error, env, started)
+    def ended(job, run, error, env, started, numbers)
       problem = case error
                 # A thread that is killed also gets here, without an error.
                 when nil then "The job's thread was stopped" if Thread.current.status == "aborting"
@@ -125,9 +129,16 @@ module Hoofbeat
                 else message(error)
                 end
       state = problem ? "fail" : "ok"
-      sent = [signal(job, after: started, state: state, run: run, message: problem, env: env)]
+      sent = [signal(job, after: started, state: state, run: run, message: problem, env: env, numbers: numbers)]
       sent << report(error, { "hoofbeat.job" => job, "hoofbeat.run" => run }, env) if bug?(error)
       sent.each { |thread| wait(thread) }
+    end
+
+    # The job is done, so what goes wrong here must not make it fail.
+    def count(numbers, result)
+      numbers&.call(result)
+    rescue *FAILURES => e
+      warn_once("can't make the numbers of a job: #{message(e)}")
     end
 
     def finish(error)
@@ -138,7 +149,11 @@ module Hoofbeat
 
     def signal(job, after: nil, **options)
       init unless @settings
-      body = { env: @settings[:env], **options.compact }.transform_values { |v| v.is_a?(Numeric) ? v : text(v) }
+      body = { env: @settings[:env], **options.compact }.to_h do |name, value|
+        # JSON has no NaN. As text, the server says that it isn't a number, and still counts the run.
+        plain = value.transform_values { |v| v.is_a?(Numeric) && v.finite? ? v : text(v) } if name == :numbers && value.is_a?(Hash)
+        [name, plain || (value.is_a?(Numeric) ? value : text(value))]
+      end
       post(body, after) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
     end
 

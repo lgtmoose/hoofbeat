@@ -24,6 +24,23 @@ class SdkTest < Minitest::Test
     assert_equal start[1]["run"], finish[1]["run"]
   end
 
+  def test_beat_sends_numbers_that_are_made_from_the_result
+    count = ->(rows) { { rows: rows.size, share: 0.0 / 0 } }
+    assert_equal [1, 2], Hoofbeat.beat("job", rules: "rows > 0", numbers: count) { [1, 2] }
+    start, finish = @server.pings.map(&:last)
+    assert_equal ["rows > 0", nil], start.values_at("rules", "numbers")
+    assert_equal ["ok", nil, { "rows" => 2, "share" => "NaN" }], finish.values_at("state", "rules", "numbers")
+    Hoofbeat.ping("job", numbers: { rows: 5 })
+    assert_equal({ "rows" => 5 }, @server.pings.last.last["numbers"])
+  end
+
+  def test_a_job_whose_numbers_cannot_be_made_has_still_finished
+    assert_output(nil, /can't make the numbers of a job: .*size/) do
+      assert_nil(Hoofbeat.beat("job", numbers: ->(rows) { { rows: rows.size } }) { nil })
+    end
+    assert_equal %w[run ok], @server.states
+  end
+
   def test_beat_reports_a_failure_and_raises_the_same_error
     error = nil
     raised = assert_raises(TypeError) do

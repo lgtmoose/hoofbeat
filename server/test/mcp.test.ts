@@ -10,7 +10,7 @@ import { agentToken } from "../src/mcp.ts";
 import { DEFAULTS } from "../src/rules.ts";
 import { save } from "../src/setup.ts";
 import { attempt, type Site } from "../src/checks.ts";
-import { Store } from "../src/store.ts";
+import { Store, type Job } from "../src/store.ts";
 
 const NOW = "2026-07-28";
 const VERSION = "io.modelcontextprotocol/protocolVersion";
@@ -493,4 +493,41 @@ test("agents don't see the secrets in a check's address", async (t) => {
   assert.equal(store.job(other)?.site?.contains, secret.contains);
   const all = { name: "ip\n", timeout: 5, by: "Claude" };
   assert.equal((await call("set_check", all, "setup")).id, other, "text is trimmed");
+});
+
+test("a broken rule is told in the same words to agents and on the pages", async (t) => {
+  const { store, alerts, call, origin } = await start(t);
+  const input = { by: "Claude, for Sam", name: "import", rules: "rows > 0" };
+  const { id, config } = await call("set_job", input, "setup");
+  assert.equal(config.rules, "rows > 0");
+  assert.match(await call("set_job", { ...input, rules: "rows" }, "setup"), /"rows" is not a rule/);
+  await store.write(() => {
+    const ping = { job: "import", env: "production", state: "ok" as const, metrics: { rows: 0 } };
+    store.ping(1, ping, Date.now());
+    store.publish(store.job(id) as Job, "Imports");
+  });
+  await store.write(() => alerts.group(Date.now()));
+  await store.flush();
+  const reason = "The run finished, but rows is 0 and must be > 0.";
+  const found = await call("list_problems");
+  assert.equal(found.broken_jobs[0].reason, reason);
+  assert.equal(found.alerts[0].about[0].reason, reason);
+  const job = await call("get_job", { id });
+  assert.deepEqual(
+    [job.reason, job.runs[0].numbers, job.runs[0].broke],
+    [reason, { rows: 0 }, "rows is 0 and must be > 0"],
+  );
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
+  const see = async (path: string) => (await fetch(origin + path, { headers: { cookie } })).text();
+  for (const path of ["/", `/jobs/${id}`, "/alerts", `/alerts/${found.alerts[0].id}`])
+    assert.ok((await see(path)).includes(reason.replace(">", "&gt;")), path);
+  // Everybody can see this one, so it has no reasons.
+  const status = await see("/status");
+  assert.match(status, /Imports[^]*Having problems/);
+  assert.doesNotMatch(status, /rows/);
 });

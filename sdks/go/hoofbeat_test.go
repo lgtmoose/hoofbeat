@@ -164,6 +164,47 @@ func TestSuccess(t *testing.T) {
 	})
 }
 
+func TestNumbers(t *testing.T) {
+	r := start(t)
+	options := hoofbeat.JobOptions{Rules: "rows > 0"}
+	work := func(failure error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			var all sync.WaitGroup
+			for _, name := range []string{"rows", "queue"} {
+				all.Add(1)
+				go func(name string) {
+					defer all.Done()
+					hoofbeat.SetNumber(ctx, name, 2)
+				}(name)
+			}
+			all.Wait()
+			hoofbeat.SetNumber(ctx, "share", math.NaN())
+			return failure
+		}
+	}
+	equal(t, hoofbeat.Beat(context.Background(), "job", options, work(nil)), nil)
+	run := r.bodies[0]["run"]
+	equal(t, r.bodies, []body{
+		{"env": "test", "state": "run", "run": run, "rules": "rows > 0"},
+		{"env": "test", "state": "ok", "run": run, "numbers": body{"rows": 2.0, "queue": 2.0, "share": "NaN"}},
+	})
+
+	r.set("202")
+	_ = hoofbeat.Beat(context.Background(), "job", options, work(errors.New("no disk")))
+	for _, sent := range r.bodies {
+		equal(t, sent["numbers"], nil)
+	}
+
+	r.set("202")
+	hoofbeat.Ping("job", hoofbeat.PingOptions{Numbers: map[string]float64{"rows": 0}})
+	equal(t, r.bodies[0]["numbers"], body{"rows": 0.0})
+	hoofbeat.SetNumber(context.Background(), "rows", 1) // Outside a job, it only warns.
+
+	var none context.Context
+	hoofbeat.SetNumber(none, "rows", 1)
+	equal(t, hoofbeat.Beat(none, "job", hoofbeat.JobOptions{}, succeed), nil)
+}
+
 func TestFailure(t *testing.T) {
 	r := start(t)
 	ctx, cancel := context.WithCancel(context.Background())

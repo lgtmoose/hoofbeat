@@ -168,14 +168,42 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 
 ## How a job is judged
 
-| Status    | Meaning                                                                         |
-| --------- | ------------------------------------------------------------------------------- |
-| `late`    | No run started within `grace` seconds (300) of its scheduled time               |
-| `failing` | The run reported a failure, took longer than `limit` (a day), or never finished |
-| `ok`      | The last run finished                                                           |
+| Status    | Meaning                                                                                                            |
+| --------- | ------------------------------------------------------------------------------------------------------------------ |
+| `late`    | No run started within `grace` seconds (300) of its scheduled time                                                  |
+| `failing` | The run reported a failure, broke a [rule](#numbers-of-a-run), took longer than `limit` (a day), or never finished |
+| `ok`      | The last run finished                                                                                              |
 
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
+
+## Numbers of a run
+
+A job can say what it did when it finishes: how many rows it imported, or how long the queue still is. Its page has a chart of the last 60 runs for the duration and for each number, and a list with every value.
+
+```bash
+curl "http://localhost:4417/p/<key>/nightly-import?state=ok&metric=rows:1200&metric=queue:3"
+```
+
+In JSON that is `{"state": "ok", "numbers": {"rows": 1200, "queue": 3}}`. `count=1200` is short for a number called `count`. All [SDKs](sdks) can send numbers too. In JavaScript, they are made from what the job returned:
+
+```ts
+await beat("nightly-import", importRows, {
+  rules: "rows > 0, duration < 600",
+  numbers: (rows) => ({ rows: rows.length }),
+});
+```
+
+**Rules** say what the numbers must be: a name, one of `>`, `>=`, `<`, `<=` and `=`, and a number, with a comma between two rules. `duration` is the seconds that the run took. Set them on the job's page, with `rules` in the [API](#api), through a coding agent, or with a ping, where they replace what was set before, as a schedule does. An empty `rules=` takes them away.
+
+A run that finished but broke a rule counts as a failed one: "The run finished, but rows is 0 and must be > 0." So the settings for bad and good runs in a row, pauses and grouped alerts work the same. The next good run recovers it.
+
+- **A number that wasn't sent breaks its rule only if a finished run sent it before,** since it got that rule. So a new rule, or one with a typing mistake, raises no alert, and the job's page says that no run has sent the number yet. A job that stops sending it does alert. If a job sends a number only sometimes, don't give it a rule, or send 0.
+- **`duration` is never missed.** Without a start there is none, and then its rule isn't checked.
+- **Only the numbers sent with the finish count,** not those with `run` or `log`. A failed run is already an alert, so its numbers aren't checked.
+- **A run can have 30 numbers and a job 20 rules.** A name has up to 50 letters, digits, `_`, `.` and `-`. `run`, `seconds` and `broke` are taken. What doesn't fit is ignored, and the answer to the ping says so. The page draws 30 numbers at most: those with a rule first, then those that most runs sent.
+
+Not covered: learning what is usual for a job, rules that compare with the run before, and numbers from the command line tool or from the wrappers for node-cron, node-schedule, BullMQ and Agenda.
 
 ## Website checks
 
@@ -258,7 +286,7 @@ api=http://localhost:4417/api/v1
 auth="Authorization: Bearer <admin token>"
 
 # Add a job or a website check, or change the one with this name
-curl -X PUT -H "$auth" --json '{"name": "nightly-backup", "schedule": "0 2 * * *", "grace": 600}' $api/jobs
+curl -X PUT -H "$auth" --json '{"name": "nightly-backup", "schedule": "0 2 * * *", "rules": "rows > 0"}' $api/jobs
 curl -X PUT -H "$auth" --json '{"name": "shop", "url": "https://example.com/health"}' $api/checks
 
 # Pause a job, until a time or until you resume it, and delete it
@@ -277,7 +305,7 @@ curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 - **What you leave out stays as it is,** and `null` sets it back to its default. A field that Hoofbeat doesn't know is refused.
 - **A check has all fields of its page,** such as `kind`, `method`, `headers`, `body` and `jsonPath`. `headers` replaces all of them: `{"Authorization": "Bearer abc"}`, with the value `(saved)` for one that stays. An answer has only their names, and `"body": true` when there is a body.
 - **`dryRun: true`** changes nothing. The answer is what the job would be, and `changed` names the settings that would differ, also when they are secret. **`source`** is the name of the file that keeps a job: a request with another one is refused, and `null` lets go of it. [`hoofbeat sync`](#jobs-and-checks-in-a-file) uses both.
-- **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule sent with a ping still replaces the one you set.
+- **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule or rules sent with a ping still replace those you set.
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
 
