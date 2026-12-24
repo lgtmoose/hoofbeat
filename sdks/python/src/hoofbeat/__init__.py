@@ -249,7 +249,10 @@ def capture(error: Any, attributes: dict[str, Any] | None = None) -> None:
     """Reports an error that you handle yourself. Doesn't wait: it is sent in the background."""
     if len(_sending) >= MAX_ERRORS:
         return _warn(f"more than {MAX_ERRORS} reports are waiting, so an error was dropped")
-    _capture(error, attributes or {})
+    try:
+        _capture(error, attributes or {})
+    except Exception as problem:  # Such as attributes that aren't a dictionary.
+        _warn(f"an error can't be reported: {_text(problem)}")
 
 
 def _report_uncaught(error: Any) -> None:

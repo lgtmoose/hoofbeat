@@ -291,6 +291,7 @@ class Trouble(Case):
             flush()
         self.assertEqual(len(self.server.errors()), 6)
         self.assertEqual(self.server.errors()[0]["3"], "true")
+        capture(ValueError("x"), "not a dictionary")
         ping("half an emoji \ud83d", grace=time)
         with self.assertRaises(Odd), beat(None):
             raise Odd
