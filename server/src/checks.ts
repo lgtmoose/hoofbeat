@@ -698,7 +698,8 @@ export class Checker {
 
   /** Tells something about a check that works, as an error. Returns its issue. */
   #warn({ project, env }: Job, now: number, message: string, fingerprint: string) {
-    const data = { format: "check", fingerprint: [fingerprint] };
+    // As it is, the numbers in it could be taken for a card's and removed.
+    const data = { format: "check", fingerprint: [digest(fingerprint)] };
     const event: Event = { time: now, kind: "error", env, level: "warning", message, data };
     const [issue] = this.#store.addEvents(project, [event], { isOwn: true });
     return this.#store.issue(issue ?? 0);

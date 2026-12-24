@@ -455,6 +455,78 @@ test("a certificate's issue is open for as long as its check knows that it expir
   assert.equal(store.rows("SELECT 1 FROM warnings WHERE job = ?", last).length, 0);
 });
 
+test("two checks never share an issue, also when their numbers look like a card's", async (t) => {
+  const now = Date.now();
+  const old = certificate("shop.example", now - DAY, now + 5.5 * DAY);
+  trust(old.cert);
+  const server = createSecure(old, (_, response) => response.end("ok"));
+  const url = `https://shop.example:${await listen(t, server)}/`;
+  const tools = await mcpServer(t, false);
+  const { store, add, run, sent } = await start(t);
+  const secrets = { headers: { Authorization: tools.state.key } };
+  await add("first", site("http://shop.example/"));
+  // The number of each check and the time when it was made pass as a card number together.
+  const checks: [id: number, created: number, one: Site][] = [
+    [2, 1_790_000_000_001, site(url)],
+    [3, 1_790_000_000_009, site(url)],
+    [4, 1_790_000_000_007, site(tools.url, { kind: "mcp" })],
+    [5, 1_790_000_000_004, site(tools.url, { kind: "mcp" })],
+  ];
+  for (const [id, created, one] of checks) {
+    const ping = { job: `check ${id}`, env: "production", state: "ok" as const };
+    assert.equal(await store.write(() => store.addCheck(1, ping, one, created, secrets)), id);
+    assert.equal(store.redact(`${id} ${created} x`), "[card number removed] x");
+  }
+  await store.write(() =>
+    store.run("INSERT INTO domains VALUES ('shop.example', ?, ?)", now, now + 5.5 * DAY),
+  );
+  tools.state.tools = [{ name: "find", inputSchema: {} }];
+  for (const id of [2, 3, 4, 5]) assert.equal((await run(id))?.status, "ok");
+  tools.state.tools = [];
+  for (const id of [4, 5]) await run(id);
+  const open = () =>
+    store.issues("open").map(({ title }) => title.split(" ").slice(0, 3).join(" "));
+  const expected = ["The MCP server", "The certificate of", "The domain name"];
+  assert.deepEqual(
+    open().toSorted(),
+    expected.flatMap((one) => [one, one]),
+  );
+  assert.deepEqual(
+    [2, 3].map((id) => store.warnings(id).length),
+    [2, 2],
+  );
+
+  // Issues from before an upgrade have another hash. They stay, and nobody is told again.
+  const before = sent.length;
+  await store.write(() => store.run("UPDATE issues SET hash = 'old ' || id"));
+  for (const id of [2, 3, 4, 5]) await run(id);
+  assert.equal(open().length, 6);
+  assert.equal(sent.length, before);
+  await store.write(() => store.closeWarnings(2, now));
+  assert.equal(open().length, 4);
+});
+
+test("a check knows after a pause what it knew before", async (t) => {
+  const { url, state } = await mcpServer(t, false);
+  const { store, add, run, sent } = await start(t);
+  const { post } = await browser(t, store);
+  const secrets = { headers: { Authorization: state.key } };
+  state.tools = [{ name: "find", inputSchema: {} }];
+  const id = await add("tools", site(url, { kind: "mcp", slowest: 9 }), {}, secrets);
+  await run(id);
+  const before = store.job(id);
+  await post(`/jobs/${id}`, { action: "pause" });
+  assert.equal(store.job(id)?.state.due, null);
+  state.tools = [];
+  await post(`/jobs/${id}`, { action: "resume" });
+  const after = store.job(id);
+  assert.ok(Number(after?.state.due) <= Date.now());
+  assert.equal(after?.state.lastGood, before?.state.lastGood);
+  assert.deepEqual([after?.site, store.secrets(id)], [before?.site, secrets]);
+  assert.equal((await run(id))?.status, "ok");
+  assert.match(String(sent[0]?.title), /no longer has 'find'/);
+});
+
 test("two ports of a host have certificates of their own", async (t) => {
   const now = Date.now();
   const old = certificate("shop.example", now - DAY, now + 5.5 * DAY);
