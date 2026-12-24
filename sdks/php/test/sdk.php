@@ -24,19 +24,18 @@ $states = static fn (array $all): array => array_values(array_filter(array_map(s
 $errors = static function (array $all): array {
     $found = [];
     foreach ($all as [$path, $body]) {
-        foreach ($body['resourceLogs'][0]['scopeLogs'][0]['logRecords'] ?? [] as $record) {
-            $found[] = array_map(static fn ($value) => $value['stringValue'], array_column($record['attributes'], 'value', 'key'));
+        foreach ($body['resourceLogs'] ?? [] as ['resource' => $resource, 'scopeLogs' => [['logRecords' => [$record]]]]) {
+            $all = [...$record['attributes'], ...$resource['attributes']];
+            $found[] = array_map(static fn ($value) => $value['stringValue'], array_column($all, 'value', 'key'));
         }
     }
     return $found;
 };
 $isWithCurl = function_exists('curl_exec');
 $php = [PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'log_errors=0', '-d', 'error_log='];
-if (!$isWithCurl) {
-    array_push($php, '-d', 'disable_functions=curl_exec');
-}
 /** Runs PHP code that has the SDK, in a program of its own. A file, as `php -r` ignores exception handlers. */
-$program = static function (string $code) use ($php, $dsn, $folder): array {
+$program = static function (string $code, string $without = '') use ($php, $dsn, $folder, $isWithCurl): array {
+    array_push($php, '-d', 'disable_functions=' . ($isWithCurl ? '' : 'curl_exec,') . $without);
     $load = 'require ' . var_export(realpath(__DIR__ . '/../src/Hoofbeat.php'), true) . '; use Hoofbeat\Hoofbeat; ';
     file_put_contents("$folder/program.php", '<?php ' . $load . $code);
     return run([...$php, "$folder/program.php"], ['HOOFBEAT_DSN' => $dsn]);
@@ -135,7 +134,7 @@ $tests['odd values never throw'] = static function () use ($requests, $errors, $
     }
     $all = $errors($requests());
     same(['', '[unprintable]', "half \u{FFFD}", '[1]', "half \u{FFFD}"], array_column($all, 'exception.message'), 'messages');
-    same(['query' => '[unprintable]', 'list' => '[1]', 'yes' => 'true', 7 => '7'], array_slice($all[0], 3, null, true), 'attributes');
+    same(['query' => '[unprintable]', 'list' => '[1]', 'yes' => 'true', 7 => '7'], array_slice($all[0], 3, -1, true), 'attributes');
 };
 
 $tests['an uncaught error is sent once, and PHP ends as it does without Hoofbeat'] = static function () use ($requests, $errors, $program): void {
@@ -182,6 +181,39 @@ $tests['a job that ends the program has not finished'] = static function () use 
     $all = $requests();
     same(['run', 'fail'], $states($all), 'the states');
     check(str_contains($all[1][1]['message'], 'memory size'), $all[1][1]['message']);
+
+    // The warning takes the place of the fatal error, so the message must be right for both.
+    $program('register_shutdown_function(fn () => @file_get_contents("/none"));
+        Hoofbeat::beat("job", function () { set_time_limit(1); while (true) {} });');
+    check(str_contains($requests()[1][1]['message'], 'or a fatal error stopped it'), 'the message');
+};
+
+$tests['an error after the last send is still sent'] = static function () use ($requests, $errors, $program): void {
+    $program('Hoofbeat::init(); register_shutdown_function(fn () => throw new Exception("at shutdown"));');
+    $program('Hoofbeat::init(); class A { function __destruct() { throw new Exception("in a destructor"); } } $a = new A();
+        function f() { static $kept; $kept = new A(); } f(); unset($GLOBALS["a"]);');
+    // Before PHP 8.3, no handler is called for an error in a shutdown function.
+    $expected = PHP_VERSION_ID < 80300 ? ['in a destructor'] : ['at shutdown', 'in a destructor'];
+    same($expected, array_column($errors($requests()), 'exception.message'), 'the errors');
+};
+
+$tests['an environment goes with all of a run'] = static function () use ($requests, $errors, $dsn): void {
+    Hoofbeat::init(dsn: $dsn, env: 'test');
+    try {
+        Hoofbeat::beat('job', static fn () => throw new DomainException('x'), ['env' => 'staging']);
+    } catch (DomainException) {
+    }
+    Hoofbeat::beat('job', static fn () => 1, ['env' => 'staging']);
+    $all = $requests();
+    same(['staging', 'staging', null, 'staging', 'staging'], array_map(static fn ($one) => $one[1]['env'] ?? null, $all), 'signals');
+    same('staging', $errors($all)[0]['deployment.environment.name'], 'the error');
+};
+
+$tests['the job runs and is reported where getmypid() is turned off'] = static function () use ($requests, $states, $program): void {
+    same([0, '7', ''], $program('echo Hoofbeat::beat("job", fn () => 7);', 'getmypid'), 'the program');
+    same(['run', 'ok'], $states($requests()), 'the states');
+    same([0, '7'], array_slice($program('echo Hoofbeat::beat("job", fn () => 7);', 'random_bytes'), 0, 2), 'another one');
+    $requests();
 };
 
 $tests['a fatal error in a job names the job'] = static function () use ($requests, $errors, $program): void {
@@ -215,6 +247,21 @@ if (function_exists('pcntl_fork')) {
             $all = $requests();
             same(['run', 'ok'], $states($all), $end);
             same($count, count($errors($all)), $end);
+        }
+    };
+
+    $tests['what a signal handler throws while something is sent is passed on'] = static function () use ($folder, $requests, $states, $errors, $program): void {
+        file_put_contents("$folder/answer", 'late'); // After 1.5 seconds.
+        $handler = 'pcntl_async_signals(true); pcntl_signal(SIGALRM, fn () => throw new RuntimeException("signal"));';
+        $ends = [
+            'pcntl_alarm(1); Hoofbeat::ping("job");' => [['ok'], 0],
+            'pcntl_alarm(1); Hoofbeat::beat("job", fn () => print("not reached"));' => [['run', 'fail'], 1],
+            'Hoofbeat::beat("job", fn () => pcntl_alarm(1));' => [['run', 'ok'], 0],
+        ];
+        foreach ($ends as $code => [$expected, $count]) {
+            $output = $program("$handler try { $code } catch (RuntimeException \$e) { echo \$e->getMessage(); }")[1];
+            $all = $requests();
+            same(['signal', $expected, $count], [$output, $states($all), count($errors($all))], $code);
         }
     };
 }

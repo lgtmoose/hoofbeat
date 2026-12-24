@@ -24,11 +24,13 @@ final class Hoofbeat
     private static ?\WeakMap $reported = null;
     /** Errors that wait to be sent. */
     private static array $waiting = [];
-    /** Jobs that have started, by run: the name, and the process that runs it. */
+    /** Jobs that have started, by run: the name, the process that runs it, and the environment. */
     private static array $running = [];
     /** Given back when the program ends, or there may be no memory to report that it ran out. */
     private static string $reserve = '';
     private static bool $isHandled = false;
+    /** The last send at shutdown is done, so nothing may wait any more. */
+    private static bool $isOver = false;
 
     /**
      * Optional. $dsn is https://<key>@<host>/<project>, and defaults to HOOFBEAT_DSN.
@@ -41,6 +43,11 @@ final class Hoofbeat
         ?string $service = null,
         bool $uncaught = true,
     ): void {
+        self::quietly(static fn () => self::start($dsn, $env, $release, $service, $uncaught));
+    }
+
+    private static function start(?string $dsn, ?string $env, ?string $release, ?string $service, bool $uncaught): void
+    {
         self::$settings = [
             'env' => $env ?? self::setting('HOOFBEAT_ENV') ?? self::appEnv(),
             'release' => $release ?? self::setting('HOOFBEAT_RELEASE'),
@@ -66,26 +73,38 @@ final class Hoofbeat
      */
     public static function beat(string $job, callable $work, array $options = []): mixed
     {
-        $run = vsprintf('%s%s-%s-4%.3s-a%.3s-%s%s%s', str_split(bin2hex(random_bytes(16)), 4));
-        $process = getmypid();
-        self::$running[$run] = [$job, $process];
-        self::ping($job, ['state' => 'run', 'run' => $run] + $options);
+        $run = '';
         try {
+            self::quietly(static function () use ($job, $options, &$run): void {
+                $id = vsprintf('%s%s-%s-4%.3s-a%.3s-%s%s%s', str_split(bin2hex(random_bytes(16)), 4));
+                self::$running[$id] = [$job, self::process(), $options['env'] ?? null];
+                $run = $id;
+                self::signal($job, ['state' => 'run', 'run' => $run] + $options);
+            });
             $result = $work();
-            // A child that the job forked doesn't speak for the job.
-            if ($process === getmypid()) {
-                self::ping($job, ['state' => 'ok', 'run' => $run]);
-            }
-            return $result;
         } catch (\Throwable $error) {
-            if ($process === getmypid()) {
-                self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $error->getMessage()]);
-                self::capture($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run]);
-            }
+            self::ended($run, $error);
             throw $error;
-        } finally {
-            unset(self::$running[$run]);
         }
+        self::ended($run);
+        return $result;
+    }
+
+    private static function ended(string $run, ?\Throwable $error = null): void
+    {
+        self::quietly(static function () use ($run, $error): void {
+            [$job, $process, $env] = self::$running[$run] ?? [null, null, null];
+            // A child that the job forked doesn't speak for the job.
+            if ($job !== null && $process === self::process()) {
+                $end = $error ? ['state' => 'fail', 'message' => $error->getMessage()] : ['state' => 'ok'];
+                self::signal($job, $end + ['run' => $run, 'env' => $env]);
+                if ($error) {
+                    self::report($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run], $env);
+                    self::sendIfDue();
+                }
+            }
+            unset(self::$running[$run]);
+        });
     }
 
     /**
@@ -93,6 +112,11 @@ final class Hoofbeat
      * fail or log), run, message, count, and those of beat().
      */
     public static function ping(string $job, array $options = []): void
+    {
+        self::quietly(static fn () => self::signal($job, $options));
+    }
+
+    private static function signal(string $job, array $options): void
     {
         self::$settings ?? self::init();
         $given = array_filter($options, static fn (mixed $value): bool => $value !== null);
@@ -106,34 +130,67 @@ final class Hoofbeat
     /** Reports an error. Under PHP-FPM it is sent once the visitor has the answer. */
     public static function capture(mixed $error, array $attributes = []): void
     {
-        self::$settings ?? self::init();
-        if ($error instanceof \Throwable) {
-            self::$reported[$error] = true;
-            self::add(self::name($error::class), $error->getMessage(), self::trace($error), $attributes);
-        } else {
-            self::add('Error', $error, '', $attributes);
-        }
-        // There, a visitor waits. Elsewhere, what waits could be lost when the program is stopped.
-        if (!self::canAnswerFirst() || count(self::$waiting) >= 20) {
-            self::flush();
-        }
+        self::quietly(static function () use ($error, $attributes): void {
+            self::report($error, $attributes);
+            self::sendIfDue();
+        });
     }
 
     /** Sends the errors that wait. Only useful under PHP-FPM, in a script that runs for long. */
     public static function flush(): void
     {
-        if (!$records = self::$waiting) {
-            return;
+        self::quietly(static function (): void {
+            if ($errors = self::$waiting) {
+                self::$waiting = [];
+                self::post('/v1/logs', ['resourceLogs' => $errors]);
+            }
+        });
+    }
+
+    /** Under PHP-FPM a visitor waits. Elsewhere, what waits could be lost when the program is stopped. */
+    private static function sendIfDue(): void
+    {
+        if (self::$isOver || !self::canAnswerFirst() || count(self::$waiting) >= 20) {
+            self::flush();
         }
-        self::$waiting = [];
-        $resource = self::pairs([
-            'service.name' => self::$settings['service'],
-            'service.version' => self::$settings['release'],
-            'deployment.environment.name' => self::$settings['env'],
-        ]);
-        self::post('/v1/logs', ['resourceLogs' => [
-            ['resource' => ['attributes' => $resource], 'scopeLogs' => [['logRecords' => $records]]],
-        ]]);
+    }
+
+    private static function report(mixed $error, array $attributes, mixed $env = null): void
+    {
+        self::$settings ?? self::init();
+        if ($error instanceof \Throwable) {
+            self::$reported[$error] = true;
+            self::add(self::name($error::class), $error->getMessage(), self::trace($error), $attributes, $env);
+        } else {
+            self::add('Error', $error, '', $attributes, $env);
+        }
+    }
+
+    /**
+     * Runs $work, and never throws what goes wrong in it. The program's error handler doesn't see it
+     * either. The program's signal handlers run after it, and what those throw is passed on.
+     */
+    private static function quietly(callable $work): void
+    {
+        $isAsync = function_exists('pcntl_async_signals') && pcntl_async_signals(false);
+        set_error_handler(static fn (): bool => true);
+        try {
+            $work();
+        } catch (\Throwable $error) {
+            self::warn($error->getMessage());
+        } finally {
+            restore_error_handler();
+        }
+        if ($isAsync) {
+            pcntl_async_signals(true);
+            pcntl_signal_dispatch();
+        }
+    }
+
+    /** A host can turn getmypid() off. Then a forked child can't be told from the job. */
+    private static function process(): int
+    {
+        return function_exists('getmypid') ? (int) getmypid() : 0;
     }
 
     private static function parse(string $dsn): ?array
@@ -163,7 +220,7 @@ final class Hoofbeat
 
     private static function warn(string $problem): void
     {
-        if (!self::$warned) {
+        if (!self::$warned && function_exists('error_log')) {
             self::$warned = true;
             error_log('Hoofbeat: ' . substr($problem, 0, 500) . ' (shown once)');
         }
@@ -174,13 +231,14 @@ final class Hoofbeat
     {
         self::$reserve = '';
         $last = error_get_last();
-        $problem = 'The job called exit() or die(). Return from it instead, or Hoofbeat can\'t tell if it worked';
+        // A warning in the shutdown function of others hides a fatal error.
+        $problem = 'The program ended before the job did: the job called exit() or die(), or a fatal error stopped it';
         $isFatal = $last && ($last['type'] & self::FATAL);
         if ($isFatal) {
             // First: the reserve isn't enough for a list of objects that must grow, as for a closure.
             function_exists('ini_set') && @ini_set('memory_limit', '-1');
         }
-        $jobs = array_filter(self::$running, static fn (array $one): bool => $one[1] === getmypid());
+        $jobs = array_filter(self::$running, static fn (array $one): bool => $one[1] === self::process());
         if ($isFatal) {
             // For an uncaught error, PHP puts the stack trace in the message.
             $problem = explode("\nStack trace:", $last['message'])[0];
@@ -188,15 +246,17 @@ final class Hoofbeat
                 // PHP has no trace of a fatal error. "?" is for a function that isn't known.
                 $trace = "$problem in {$last['file']}:{$last['line']}\nStack trace:\n#0 {$last['file']}({$last['line']}): ?()";
                 $run = array_key_last($jobs);
-                $job = $run ? ['hoofbeat.job' => $jobs[$run][0], 'hoofbeat.run' => $run] : [];
-                self::add('Fatal error', $problem, $trace, ['hoofbeat.uncaught' => true] + $job);
+                [$job, , $env] = $jobs[$run ?? ''] ?? [null, null, null];
+                $attributes = ['hoofbeat.uncaught' => true, 'hoofbeat.job' => $job, 'hoofbeat.run' => $run];
+                self::add('Fatal error', $problem, $trace, $attributes, $env);
             }
         }
         $send = static function () use ($problem, $jobs): void {
-            foreach ($jobs as $run => [$job]) {
-                self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem]);
+            foreach ($jobs as $run => [$job, , $env]) {
+                self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem, 'env' => $env]);
             }
             self::flush();
+            self::$isOver = true;
         };
         // Registered now, it runs after the shutdown functions of others, which may still print.
         self::canAnswerFirst() ? register_shutdown_function(static function () use ($send): void {
@@ -208,10 +268,13 @@ final class Hoofbeat
     private static function onUncaught(\Throwable $error): void
     {
         self::$isHandled = true;
-        if (self::$settings['uncaught'] && !isset(self::$reported[$error])) {
-            self::add(self::name($error::class), $error->getMessage(), self::trace($error), ['hoofbeat.uncaught' => true]);
-        }
         // It is sent at shutdown, so what the program or PHP prints comes first.
+        self::quietly(static function () use ($error): void {
+            if (self::$settings['uncaught'] && !isset(self::$reported[$error])) {
+                self::report($error, ['hoofbeat.uncaught' => true]);
+                self::$isOver && self::flush();
+            }
+        });
         if (self::$previous) {
             (self::$previous)($error);
         } else {
@@ -225,10 +288,10 @@ final class Hoofbeat
         return PHP_SAPI === 'fpm-fcgi' && function_exists('fastcgi_finish_request');
     }
 
-    private static function add(string $type, mixed $message, string $trace, array $attributes): void
+    private static function add(string $type, mixed $message, string $trace, array $attributes, mixed $env): void
     {
         $message = self::text($message);
-        self::$waiting[] = [
+        $record = [
             'timeUnixNano' => sprintf('%.0f000', microtime(true) * 1e6),
             'severityNumber' => 17,
             'severityText' => 'ERROR',
@@ -239,6 +302,12 @@ final class Hoofbeat
                 'exception.stacktrace' => $trace,
             ] + $attributes),
         ];
+        $resource = self::pairs([
+            'service.name' => self::$settings['service'],
+            'service.version' => self::$settings['release'],
+            'deployment.environment.name' => $env ?? self::$settings['env'],
+        ]);
+        self::$waiting[] = ['resource' => ['attributes' => $resource], 'scopeLogs' => [['logRecords' => [$record]]]];
     }
 
     private static function pairs(array $values): array
@@ -302,28 +371,20 @@ final class Hoofbeat
         if (!self::$target) {
             return;
         }
-        // The program's own handler must not see, or throw, what goes wrong here.
-        set_error_handler(static fn (): bool => true);
-        try {
-            $json = json_encode($body, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR
-                | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            $attempt = function_exists('curl_exec') ? self::withCurl(...) : self::withStream(...);
-            $problem = '';
-            for ($try = 0; $try < 2; $try++) {
-                [$status, $answer] = $attempt($path, (string) $json);
-                $problem = $status ? trim("the server answered $status $answer") : $answer;
-                if ($status && $status < 500) {
-                    break;
-                }
+        $json = json_encode($body, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR
+            | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $attempt = function_exists('curl_exec') ? self::withCurl(...) : self::withStream(...);
+        $problem = '';
+        for ($try = 0; $try < 2; $try++) {
+            [$status, $answer] = $attempt($path, (string) $json);
+            $problem = $status ? trim("the server answered $status $answer") : $answer;
+            if ($status && $status < 500) {
+                break;
             }
-            // A redirect is never followed: it can turn a POST into a GET, which would mean "ok".
-            if ($status < 200 || $status > 299 || str_contains($answer, '"warnings"')) {
-                self::warn($problem);
-            }
-        } catch (\Throwable $error) {
-            self::warn($error->getMessage());
-        } finally {
-            restore_error_handler();
+        }
+        // A redirect is never followed: it can turn a POST into a GET, which would mean "ok".
+        if ($status < 200 || $status > 299 || str_contains($answer, '"warnings"')) {
+            self::warn($problem);
         }
     }
 

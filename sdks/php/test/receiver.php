@@ -27,6 +27,10 @@ while (true) {
     $body = json_decode((string) stream_get_contents($socket, $length));
     $answer = file_get_contents("$folder/answer");
     file_put_contents("$folder/requests", json_encode([$path, $body, microtime(true)]) . "\n", FILE_APPEND);
+    if ($answer === 'late') {
+        usleep(1_500_000);
+        $answer = '202';
+    }
     if (is_numeric($answer)) {
         fwrite($socket, "HTTP/1.1 $answer X\r\nlocation: /moved\r\ncontent-length: 2\r\n\r\n{}");
     } elseif ($answer === 'rubbish') {
