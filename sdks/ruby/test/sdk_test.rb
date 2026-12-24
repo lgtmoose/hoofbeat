@@ -1,0 +1,185 @@
+# frozen_string_literal: true
+
+require_relative "helper"
+
+class SdkTest < Minitest::Test
+  def setup
+    @server = Receiver.new
+    Hoofbeat.init(dsn: @server.dsn, env: "test", uncaught: false)
+    Hoofbeat.instance_variable_set(:@warned, false)
+  end
+
+  # Runs a program of its own, as uncaught errors end it.
+  def program(code)
+    Open3.capture3({ "HOOFBEAT_DSN" => @server.dsn }, RbConfig.ruby, "-r", LIBRARY, "-e", code)
+  end
+
+  def test_beat_reports_the_start_and_the_end_and_returns_the_value
+    assert_equal 7, Hoofbeat.beat("nightly report/ü", schedule: "0 2 * * *", grace: 60) { 7 }
+    start, finish = @server.pings
+    assert_equal ["/p/key/nightly%20report%2F%C3%BC"] * 2, [start[0], finish[0]]
+    assert_equal %w[run ok], @server.states
+    assert_equal ["0 2 * * *", 60, "test"], start[1].values_at("schedule", "grace", "env")
+    assert_match(/\A\h{8}-/, start[1]["run"])
+    assert_equal start[1]["run"], finish[1]["run"]
+  end
+
+  def test_beat_reports_a_failure_and_raises_the_same_error
+    error = nil
+    raised = assert_raises(TypeError) do
+      Hoofbeat.beat("job") do
+        begin
+          raise "root"
+        rescue StandardError
+          raise error = TypeError.new("no disk")
+        end
+      end
+    end
+    assert_same error, raised
+    assert_equal %w[run fail], @server.states
+    assert_equal "no disk", @server.pings.last[1]["message"]
+    sent = @server.errors.fetch(0)
+    assert_equal ["TypeError", "no disk", "job"],
+                 sent.values_at("exception.type", "exception.message", "hoofbeat.job")
+    assert_equal @server.pings[0][1]["run"], sent["hoofbeat.run"]
+    refute_includes sent["exception.stacktrace"], "TypeError.new", "the source code is not sent"
+    assert_match(/sdk_test.rb:\d+:in .*no disk \(TypeError\)\n.*root \(RuntimeError\)/m, sent["exception.stacktrace"])
+  end
+
+  def return_early
+    Hoofbeat.beat("job") { return 1 }
+  end
+
+  def test_leaving_the_block_is_no_failure
+    assert_equal 1, return_early
+    assert_raises(SystemExit) { Hoofbeat.beat("job") { exit } }
+    assert_equal %w[run ok run ok], @server.states
+  end
+
+  def test_a_job_that_was_stopped_has_failed_but_is_no_error
+    assert_raises(SystemExit) { Hoofbeat.beat("job") { exit 3 } }
+    assert_raises(Interrupt) { Hoofbeat.beat("job") { raise Interrupt } }
+    assert_equal ["exit (exit code 3)", "Stopped by SIGINT"], @server.pings.filter_map { |_, body| body["message"] }
+    assert_empty @server.errors
+    assert_raises(Timeout::Error) { Timeout.timeout(0.3) { Hoofbeat.beat("job") { sleep } } }
+    thread = Thread.new { Hoofbeat.beat("job") { sleep } }
+    sleep 0.3
+    thread.kill.join
+    assert_equal %w[run fail] * 4, @server.states
+  end
+
+  BAD_ANSWERS = {
+    "an error" => ->(socket) { socket.write "HTTP/1.1 500 Oops\r\ncontent-length: 0\r\n\r\n" },
+    "nothing" => ->(_) {},
+    "rubbish" => ->(socket) { socket.write "\xFF\x00 not HTTP\r\n\r\n" },
+    "silence" => ->(_) { sleep 20 },
+    "one byte at a time" => ->(socket) { loop { socket.write("H") && sleep(0.2) } },
+    "a body one byte at a time" => lambda { |socket|
+      socket.write "HTTP/1.1 202 Accepted\r\ncontent-length: 1000\r\n\r\n"
+      loop { socket.write("a") && sleep(0.2) }
+    }
+  }.freeze
+
+  BAD_ANSWERS.each do |name, answer|
+    define_method("test_a_server_that_answers_#{name.tr(' ', '_')}_never_breaks_the_job") do
+      @server.answer = answer
+      start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      _, warning = capture_io { assert_equal 7, Hoofbeat.beat("job") { 7 } }
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, :<, 9
+      assert_equal %w[run run ok ok], @server.states, "each is tried twice, and the start comes first"
+      assert_equal 1, warning.scan("Hoofbeat:").size, warning
+    end
+  end
+
+  def test_an_answer_without_an_end_is_not_read_to_the_end
+    @server.answer = lambda { |socket|
+      socket.write "HTTP/1.1 202 Accepted\r\n\r\n"
+      loop { socket.write("a" * 100_000) }
+    }
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Hoofbeat.ping("job")
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, :<, 1
+  end
+
+  def test_a_server_that_is_gone_never_breaks_the_job
+    ["http://key@127.0.0.1:1/1", "http://key@no-such-host.invalid/1", "nonsense", "http://[", nil].each do |dsn|
+      Hoofbeat.instance_variable_set(:@warned, false)
+      _, warning = capture_io do
+        Hoofbeat.init(dsn: dsn, uncaught: false)
+        assert_equal 7, Hoofbeat.beat("job") { 7 }
+        assert_raises(KeyError) { Hoofbeat.beat("job") { raise KeyError } }
+      end
+      assert_equal 1, warning.scan("Hoofbeat:").size, warning
+    end
+  end
+
+  def test_a_redirect_is_not_followed_and_a_refusal_is_not_tried_again
+    [301, 307, 404].each do |status|
+      @server.requests.clear
+      @server.answer = ->(socket) { socket.write "HTTP/1.1 #{status} No\r\nlocation: /moved\r\ncontent-length: 0\r\n\r\n" }
+      Hoofbeat.instance_variable_set(:@warned, false)
+      assert_output(nil, /#{status}/) { Hoofbeat.ping("job", state: "fail") }
+      assert_equal [["/p/key/job", "fail"]], @server.requests.map { |path, body| [path, body["state"]] }
+    end
+  end
+
+  def test_capture_does_not_wait_and_flush_does
+    @server.answer = ->(_) { sleep 20 }
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    capture_io do
+      5.times { Hoofbeat.capture(RuntimeError.new("x"), "order.id" => 7) }
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, :<, 1
+      Hoofbeat.flush
+    end
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, :<, 5.5
+    assert_equal 10, @server.errors.size
+    assert_equal "7", @server.errors[0]["order.id"]
+  end
+
+  def test_odd_values_never_raise
+    odd = Class.new(StandardError) { def message = raise("no message") }
+    own = Class.new(StandardError) { def message = { code: 1 } }
+    [nil, BasicObject.new, "half \xFF", odd.new, own.new, RuntimeError.new("caf\xC3\xA9 \xFF".b)].each do |value|
+      Hoofbeat.capture(value, "query" => BasicObject.new, "x" => "\xFF")
+    end
+    Hoofbeat.capture(RuntimeError.new, nil)
+    Hoofbeat.flush
+    assert_equal 7, @server.errors.size
+    assert(@server.errors.any? { |sent| sent["exception.message"] == "café \uFFFD" })
+    Hoofbeat.ping("\xFF")
+    assert_output(nil, /Hoofbeat/) { Hoofbeat.ping("job", grace: Float::NAN) }
+    error = odd.new
+    assert_same error, assert_raises(odd) { Hoofbeat.beat("job") { raise error } }
+  end
+
+  def test_an_error_that_nothing_rescues_is_sent_once_and_ruby_ends_as_usual
+    code = 'at_exit { puts "mine" }; Hoofbeat.%s; at_exit { puts "later" }; %s'
+    out, problem, status = program(format(code, "init", 'raise RangeError, "lost"'))
+    assert_equal ["later\nmine\n", 1], [out, status.exitstatus]
+    assert_match(/lost \(RangeError\)/, problem)
+    assert_equal ["true"], @server.errors.map { |sent| sent["hoofbeat.uncaught"] }
+
+    program('Hoofbeat.beat("job") { raise RangeError, "lost" }')
+    assert_equal 2, @server.errors.size, "beat has reported it too"
+
+    program('Hoofbeat.init; Process.kill("TERM", $$); sleep')
+    assert_equal 4, program("Hoofbeat.init; exit 4").last.exitstatus
+    program("Hoofbeat.init(uncaught: false); raise 'mine'")
+    assert_equal 2, @server.errors.size
+  end
+
+  def test_a_fork_sends_its_own
+    _, problem, status = program(<<~RUBY)
+      Hoofbeat.capture(RuntimeError.new("parent"))
+      Hoofbeat.beat("job") do
+        Process.wait(fork { Hoofbeat.beat("child") { 1 }; raise "in the child" })
+        pid = fork or exit
+        Process.wait(pid)
+      end
+    RUBY
+    assert status.success?, problem
+    assert_equal ["parent", "in the child"].sort, @server.errors.map { |sent| sent["exception.message"] }.sort
+    states = @server.pings.group_by(&:first).transform_values { |sent| sent.map { |_, body| body["state"] } }
+    assert_equal({ "/p/key/job" => %w[run ok], "/p/key/child" => %w[run ok] }, states)
+  end
+end
