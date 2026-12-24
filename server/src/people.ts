@@ -93,19 +93,29 @@ export const addPerson = (store: Store, { name, email, role }: Fields, now: numb
     return personAt(store, address) as Person;
   });
 
+/** An admin may have kept a link that they made for somebody else. Without a person, for the token. */
+export function endHanded(store: Store, by?: number) {
+  if (!by || person(store, by)?.role === "admin") store.run("DELETE FROM links WHERE created = 0");
+}
+
 export const setRole = (store: Store, id: number, role: unknown) =>
   store.write(() => {
+    endHanded(store, id);
     if (!store.run("UPDATE people SET role = ? WHERE id = ?", String(role), id).changes)
       throw new BadInput("This person was removed.", 404);
   });
 
 /** Their links, tokens, passkeys and sessions go with them. */
 export const removePerson = (store: Store, id: number) =>
-  store.write(() => store.run("DELETE FROM people WHERE id = ?", id));
+  store.write(() => {
+    endHanded(store, id);
+    store.run("DELETE FROM people WHERE id = ?", id);
+  });
 
 /** Returns a link that signs somebody in, for an admin to hand over. The one before stops working. */
-export const makeLink = (store: Store, id: number, origin: string, now: number) =>
+export const makeLink = (store: Store, id: number, origin: string, now: number, session?: number) =>
   store.write(() => {
+    checkSession(store, session);
     if (!person(store, id)) throw new BadInput("This person was removed.", 404);
     store.run("UPDATE links SET expires = 0 WHERE person = ? AND created = 0", id);
     // Made at 0, so it doesn't count as a mail. It leads to where passkeys are added.
@@ -154,6 +164,7 @@ export const removeOwn = (store: Store, given: string, { id: owner }: User, id: 
 /** Ends all that somebody can sign in with, but for a new link, a mail and GitHub. */
 export const endAll = (store: Store, id: number) =>
   store.write(() => {
+    endHanded(store, id);
     for (const kind of [...OWN, "links"]) store.run(`DELETE FROM ${kind} WHERE person = ?`, id);
   });
 export const endOthers = (store: Store, { id, session = 0 }: User) =>

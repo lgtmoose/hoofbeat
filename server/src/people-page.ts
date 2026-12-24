@@ -106,7 +106,11 @@ export function peoplePages(
       if (action === "end") await people.endAll(store, id);
       if (action === "role") await people.setRole(store, id, read(["role"])["role"]);
       if (action === "link")
-        return list(user, undefined, await people.makeLink(store, id, origin, clock()));
+        return list(
+          user,
+          undefined,
+          await people.makeLink(store, id, origin, clock(), user.session),
+        );
       if (action === "add") {
         const added = await people.addPerson(store, read(["name", "email", "role"]), clock());
         let problem: string | undefined;
@@ -116,7 +120,11 @@ export function peoplePages(
           problem = `${added.name} was added, but got no invitation. ${people.mailError(error)}`;
         }
         if (!mail || problem)
-          return list(user, problem, await people.makeLink(store, added.id, origin, clock()));
+          return list(
+            user,
+            problem,
+            await people.makeLink(store, added.id, origin, clock(), user.session),
+          );
       }
     } catch (error) {
       return list(user, refusal(error));

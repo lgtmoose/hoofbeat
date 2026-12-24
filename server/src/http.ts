@@ -239,14 +239,10 @@ export function serve(
     throw new BadInput("Not found.", 404);
   }
 
-  // It counts for all ports, so not if others may be in use. Nor for other names, without HTTPS.
-  const isAlone = url.protocol === "https:" && !url.port;
-  const hsts = isAlone ? { "strict-transport-security": "max-age=31536000" } : undefined;
   // A body that never ends must not hold its memory for long.
   return createServer({ requestTimeout: 60_000 }, (request, response) => {
     const send = (body: unknown) => {
-      if (isPage(body))
-        return response.writeHead(body.status, { ...hsts, ...body.headers }).end(body.body);
+      if (isPage(body)) return response.writeHead(body.status, body.headers).end(body.body);
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify(body));
     };

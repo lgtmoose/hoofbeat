@@ -48,9 +48,10 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
   const secretOf = ({ headers }: IncomingMessage) =>
     /(?:^|; )hoofbeat=([\w-]{43})(?:;|$)/.exec(headers.cookie ?? "")?.[1] ?? "";
   const sign = (value: string) => createHmac("sha256", token).update(value).digest("base64url");
-  // Another admin token ends all sessions that the one before had started.
+  // Another admin token ends all sessions and links that the one before had made.
   if (store.meta("sessions") !== sign("sessions")) {
     store.run("DELETE FROM sessions WHERE person IS NULL");
+    people.endHanded(store);
     store.meta("sessions", sign("sessions"));
   }
 

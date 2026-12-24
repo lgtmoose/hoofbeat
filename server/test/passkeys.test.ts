@@ -432,21 +432,6 @@ test("a browser gets a short name", () => {
   assert.equal(browserOf(), "Another browser");
 });
 
-test("browsers are told to use HTTPS only where there is HTTPS", async (t) => {
-  const { ask } = await start(t);
-  for (const path of ["/login", "/", "/status"])
-    assert.equal(
-      (await ask(path)).headers.get("strict-transport-security"),
-      "max-age=31536000",
-      path,
-    );
-  // On another port, the same name may have other sites without HTTPS.
-  for (const url of ["http://hoof.example", "https://hoof.example:8443"]) {
-    const other = await start(t, { url });
-    assert.equal((await other.ask("/login")).headers.get("strict-transport-security"), null);
-  }
-});
-
 test("people, tokens and links stay when the version before this one is updated", async (t) => {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   t.after(() => rmSync(folder, { recursive: true }));
@@ -559,4 +544,31 @@ test("nothing starts or is added once all access was ended", async (t) => {
   assert.equal(store.rows("SELECT 1 FROM tokens").length, 0);
   assert.equal(store.rows("SELECT 1 FROM sessions").length, 0);
   assert.equal((await see(cookie))[0], 303);
+});
+
+test("a link that an admin made for somebody else ends with that admin", async (t) => {
+  const { store, run, ask, add: person, withToken, time } = await start(t);
+  const root = await withToken();
+  const kim = await person("kim");
+  const lee = await person("lee");
+  const make = async () => (await makeLink(store, kim.id, "", time.now)).split("=")[1] ?? "";
+  const open = async (token: string) => (await ask(`/login/link?token=${token}`)).status;
+  const change = (id: number, form: Record<string, string>) =>
+    ask("/people", { id: String(id), ...form }, { cookie: root });
+  const token = await make();
+  await change(lee.id, { action: "end" });
+  assert.equal(await open(token), 200, "a member can't have made it");
+  await change(lee.id, { action: "role", role: "admin" });
+  assert.equal(await open(token), 200);
+  await change(lee.id, { action: "role", role: "member" });
+  assert.equal(await open(token), 410);
+  for (const action of ["end", "remove"]) {
+    await change(lee.id, { action: "role", role: "admin" });
+    const next = await make();
+    await change(lee.id, { action });
+    assert.equal(await open(next), 410, action);
+  }
+  const last = await make();
+  await run("another");
+  assert.equal(await open(last), 410, "another admin token");
 });
