@@ -5,3 +5,10 @@ packages:
 # Don't resolve a package version until it has been published for 3 days (in minutes).
 # A malicious release is usually caught and pulled within that time.
 minimumReleaseAge: 4320
+
+# Only tests use node-schedule. It asks for cron-parser 4, whose security hole is only fixed in
+# 5.10.1. The patch makes it use the names of 5. Remove both when node-schedule does it itself.
+overrides:
+  node-schedule>cron-parser: ^5.10.1
+patchedDependencies:
+  node-schedule@2.1.2: patches/node-schedule@2.1.2.patch
