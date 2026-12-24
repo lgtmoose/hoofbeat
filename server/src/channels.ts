@@ -28,8 +28,12 @@ interface Facts {
   text: string;
   now: string;
   url: string;
-  /** Names the problem: the same in all of its messages. */
+  /** Names the problem: the same in all of its messages, until it needs a new incident. */
   key: string;
+  /** An incident that must not stay open: one that `key` replaces, or that may have been opened. */
+  stale: string | undefined;
+  /** Has somebody answered the incident called `key`? */
+  acknowledged: boolean;
   action: "open" | "acknowledge" | "close";
   isTest: boolean;
   /** Is this about something broken that nobody has answered? */
@@ -49,7 +53,8 @@ interface Service {
   name: string;
   /** What each variable must look like, and in words. One with a usual value can be left out. */
   settings: Record<string, [form: RegExp, words: string, usual?: string]>;
-  /** The first request is the message. If a later one fails, the message still counts as sent. */
+  /** The first request is the message. If a later one fails, the message still counts as sent,
+   * unless the service `closes`: then all of them are sent again, which must do no harm. */
   requests: (facts: Facts, ...settings: string[]) => Request[];
   /** Finds what later messages need to join the first one. */
   ref?: (answer: Answer, facts: Facts) => string | undefined;
@@ -85,16 +90,21 @@ function withParams(address: string, params: Record<string, string>, path = ""):
   return url.href;
 }
 
+/** What is remembered of an incident: its key, and whether it was acknowledged. */
+const incident = (_: Answer, { key, acknowledged }: Facts) =>
+  acknowledged ? `${key} acknowledged` : key;
+
 const SERVICES: Service[] = [
   {
     name: "pagerduty",
     settings: {
       HOOFBEAT_PAGERDUTY_KEY: [/^[a-z\d]{32}$/i, "the 32 letters and digits of an integration key"],
+      HOOFBEAT_PAGERDUTY_REGION: [/^(us|eu)$/, "us or eu", "us"],
     },
     closes: true,
-    requests({ key, action, title, text, url, isTest }, routing_key = "") {
+    requests({ key, stale, action, title, now, url, isTest }, routing_key = "", region) {
       const event = { routing_key, dedup_key: key };
-      const close = { ...event, event_action: "resolve" };
+      const close = (dedup_key: string) => ({ routing_key, dedup_key, event_action: "resolve" });
       const open = {
         ...event,
         event_action: "trigger",
@@ -105,16 +115,18 @@ const SERVICES: Service[] = [
           summary: title,
           source: "Hoofbeat",
           severity: "error",
-          custom_details: { details: text },
+          custom_details: { details: now },
         },
       };
-      const bodies = { open, acknowledge: { ...event, event_action: "acknowledge" }, close };
-      return (isTest ? [open, close] : [bodies[action]]).map((body) => ({
-        url: "https://events.pagerduty.com/v2/enqueue",
+      const acknowledge = { ...event, event_action: "acknowledge" };
+      const first = { open, acknowledge, close: close(key) }[action];
+      const over = isTest ? key : stale;
+      return [first, ...(over ? [close(over)] : [])].map((body) => ({
+        url: `https://events.${region === "eu" ? "eu." : ""}pagerduty.com/v2/enqueue`,
         body,
       }));
     },
-    ref: (_, { key }) => key,
+    ref: incident,
   },
   {
     name: "opsgenie",
@@ -123,21 +135,28 @@ const SERVICES: Service[] = [
       HOOFBEAT_OPSGENIE_REGION: [/^(us|eu)$/, "us or eu", "us"],
     },
     closes: true,
-    requests({ key, action, title, text, url, isTest }, apiKey, region) {
+    requests({ key, stale, action, title, now, url, isTest, thread }, apiKey, region) {
       const api = `https://api.${region === "eu" ? "eu." : ""}opsgenie.com/v2/alerts`;
       const headers = { authorization: `GenieKey ${apiKey}` };
-      const one = (verb: string) => ({
-        url: `${api}/${encodeURIComponent(key)}/${verb}?identifierType=alias`,
+      const one = (alias: string, verb: string, body: object = { note: title }) => ({
+        url: `${api}/${encodeURIComponent(alias)}/${verb}?identifierType=alias`,
         headers,
-        body: { source: "Hoofbeat", note: title },
+        body: { source: "Hoofbeat", ...body },
       });
-      const description = `${code(text)}\n${url}`;
+      const description = `${code(now)}\n${url}`;
       const alert = { message: cut(title, 130), alias: key, description, source: "Hoofbeat" };
       const open = { url: api, headers, body: alert };
-      if (isTest) return [open, one("close")];
-      return [action === "open" ? open : one(action)];
+      const requests = [action === "open" ? open : one(key, action)];
+      // It keeps the text of the first request for an alias.
+      if (action === "open" && thread && !stale)
+        requests.push(
+          one(key, "message", { message: alert.message }),
+          one(key, "description", { description }),
+        );
+      const over = isTest ? key : stale;
+      return over ? [...requests, one(over, "close")] : requests;
     },
-    ref: (_, { key }) => key,
+    ref: incident,
   },
   {
     name: "teams",
@@ -190,7 +209,7 @@ const SERVICES: Service[] = [
       const first = withParams(address, {}, `/messages/${encodeURIComponent(facts.thread)}`);
       return [post, { url: first, method: "PATCH", body: body(facts.now) }];
     },
-    ref: ({ id }) => id && String(id),
+    ref: ({ id }, { thread }) => thread ?? (id && String(id)),
   },
   {
     name: "google chat",
@@ -234,7 +253,7 @@ const SERVICES: Service[] = [
       };
       return [{ url: `https://api.telegram.org/bot${token}/sendMessage`, body }];
     },
-    ref: ({ result }) => result?.message_id?.toString(),
+    ref: ({ result }, { thread }) => thread ?? result?.message_id?.toString(),
   },
   {
     name: "ntfy",
@@ -278,7 +297,7 @@ const SERVICES: Service[] = [
 const cut = (text: string, most: number) =>
   (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
 
-function factsOf(message: Message, thread: string | undefined): Facts {
+function factsOf(message: Message, thread: string | undefined, opened: number): Facts {
   const broken = message.jobs.some((job) => isBroken(job.status));
   const isTest = message.event === "test";
   const title = cut(message.title.replace(/[\s\p{Cc}]+/gu, " ").trim(), MAX_TITLE);
@@ -290,19 +309,32 @@ function factsOf(message: Message, thread: string | undefined): Facts {
       MAX_TEXT,
     ) || title;
   let action: Facts["action"] = message.event === "acknowledged" ? "acknowledge" : "open";
-  if (message.event === "recovered" || !broken) action = "close";
+  if (message.event === "recovered" || (!broken && !isTest)) action = "close";
   // Without the path, which has a key. Two Hoofbeats can share a service.
   const host = message.url ? new URL(message.url).host : "hoofbeat";
+  // With the time, because the number comes again after a restore or with an empty data folder.
+  const base = `${host}-alert-${message.alert}-${opened}`;
+  const [current = base, answer] = thread?.split(" ") ?? [];
+  const urgent =
+    message.event !== "acknowledged" && message.changes.some((job) => isBroken(job.status));
+  // Nobody is called again about an acknowledged incident, so a new one takes its place. It has
+  // another key, because a service may handle "close" and "open" in any order. The same on every
+  // try, so if its answer was lost and the problem is over by then, it can still be closed.
+  const fresh = `${base}-${message.id}`;
+  const again = Boolean(answer) && urgent && action === "open";
+  const maybe = answer && action === "close" ? fresh : undefined;
   return {
     icon: broken ? "🔴" : "✅",
     title,
     text: say(message.changes),
     now: say(message.jobs),
     url: message.url,
-    key: thread ?? `${host}-alert-${isTest ? message.id : message.alert}`,
+    key: again || isTest ? fresh : current,
+    stale: again ? current : maybe,
+    acknowledged: action === "acknowledge" || (Boolean(answer) && !again),
     action,
     isTest,
-    urgent: message.event !== "acknowledged" && message.changes.some((job) => isBroken(job.status)),
+    urgent,
     thread,
   };
 }
@@ -372,13 +404,13 @@ export function servicesFrom(
     const channel: Channel = {
       name,
       closes,
-      async send(message, thread) {
-        const facts = factsOf(message, thread);
+      async send(message, thread, opened) {
+        const facts = factsOf(message, thread, opened);
         const [first, ...rest] = requests(facts, ...values) as [Request, ...Request[]];
         const answer = await send(first);
         for (const request of rest)
           await send(request).catch((error: unknown) => {
-            if (facts.isTest) throw error;
+            if (closes || facts.isTest) throw error;
             console.error(`${name} did not update the first message:`, String(error));
           });
         return ref?.(answer, facts);

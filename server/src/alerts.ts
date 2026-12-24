@@ -47,8 +47,9 @@ export interface Channel {
   name: string;
   /** Does it keep an incident open until it is told that the problem is over? */
   closes?: boolean;
-  /** Sends a message, into `thread` when there is one. A new thread's reference is returned. */
-  send(message: Message, thread: string | undefined): Promise<string | undefined>;
+  /** Sends a message, into `thread` when there is one, and returns what to remember as the thread.
+   * `opened` is when the alert began. */
+  send(message: Message, thread: string | undefined, opened: number): Promise<string | undefined>;
 }
 
 interface Delivery {
@@ -318,8 +319,13 @@ export class Alerts {
     // An incident is still closed when nothing is left of what it was about.
     const isOver = event === "recovered" && channel.closes;
     if (!jobs.length && !isOver) {
-      // Its jobs were deleted while it waited. It must not look as if it was sent.
-      await store.write(() => store.run("DELETE FROM deliveries WHERE id = ?", id));
+      // Its jobs were deleted while it waited. It must not look as if it was sent. But if it was
+      // tried, only the answer may have been lost, and then an incident is open.
+      const work =
+        channel.closes && delivery.attempts
+          ? "UPDATE deliveries SET event = 'recovered', note = NULL WHERE id = ?"
+          : "DELETE FROM deliveries WHERE id = ?";
+      await store.write(() => store.run(work, id));
       return;
     }
     const thread = store.rows(
@@ -352,11 +358,13 @@ export class Alerts {
     };
     try {
       const before = this.#unsaved.get(id);
-      const ref = before?.sent ? before.ref : await channel.send(message, thread);
+      const ref = before?.sent
+        ? before.ref
+        : await channel.send(message, thread, this.get(alert)?.opened ?? 0);
       const work = () => {
         store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
-        if (ref && !thread)
-          store.run("INSERT INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
+        if (ref && ref !== thread)
+          store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
         if (isOver) forget();
       };
       await save(work, true, ref);
@@ -490,7 +498,7 @@ export class Alerts {
     };
     const send = async (channel: Channel) => {
       try {
-        await channel.send(message, undefined);
+        await channel.send(message, undefined, time);
         return [channel.name, "sent"];
       } catch (error) {
         return [channel.name, String(error)];
