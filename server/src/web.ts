@@ -371,10 +371,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       return tile(count(one), one, LOOK[one], `/?${query.toString()}#jobs`, status === one);
     };
     const errorsOpen = store.countIssues(filter);
+    const place = new URLSearchParams(params);
+    place.delete("status");
     const body = html`${await ownProblems()}
       <nav class="tiles" aria-label="Overview">
         ${tally.map(byStatus)}
-        ${tile(errorsOpen, errorsOpen === 1 ? "open error" : "open errors", "bad", "/errors")}
+        ${tile(errorsOpen, errorsOpen === 1 ? "open error" : "open errors", "bad", `/errors?${place.toString()}`)}
       </nav>
       ${filters("/", params, names)}
       ${open.map(
@@ -453,14 +455,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const [newest] = runs;
     const isBad = isBroken(state.status);
     const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
-    const times = runs.flatMap(({ seconds }) => seconds ?? []).toSorted((one, two) => one - two);
+    const times = runs
+      .flatMap(({ level, seconds }) => (level === "ok" && seconds) || [])
+      .toSorted((one, two) => one - two);
     const fact = (name: string, value: Html | string) =>
       html`<div>
         <dt>${name}</dt>
         <dd>${value}</dd>
       </div>`;
     const running = state.status === "paused" ? [] : state.runs;
-    const body = html`<section class="card ${!isBad && "answered"}">
+    const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      <section class="card ${!isBad && "answered"}">
         <div class="row">
           <span
             ><strong class="${LOOK[state.status]}">${state.status}</strong> since
@@ -515,7 +520,6 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           </ul>
         </details>`
       }
-      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <details class="part" ${problem && html`open`}>
         <summary>Settings</summary>
         ${
@@ -976,7 +980,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const own = new URL(url);
     own.searchParams.delete("done");
     const found = await respond(request, own, read);
-    if (!found || !words) return found;
+    // A refused form is sent to the same address.
+    if (!words || request.method === "POST" || found?.status !== 200) return found;
     const said = `</h1><p role="status" class="good">${words}</p>`;
     return { ...found, body: found.body.replace("</h1>", said) };
   };

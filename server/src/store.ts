@@ -631,7 +631,7 @@ export class Store {
     });
   }
 
-  /** The latest runs of every job, newest first, by the job's number. */
+  /** The latest runs of every job, newest first, by the job's number. None if they can't be read. */
   async recentRuns(now: number): Promise<Map<number, Recent[]>> {
     const rows = await this.query(
       `SELECT project, type, env, list({'time': epoch_ms(time)::DOUBLE, 'ok': level = 'ok'
@@ -641,7 +641,11 @@ export class Store {
              QUALIFY row_number() OVER (PARTITION BY project, type, env ORDER BY seq DESC) <= ${RECENT})
        GROUP BY ALL`,
       [now - RECENT_TIME],
-    );
+    ).catch((error: unknown) => {
+      // The page must still say what is wrong.
+      console.error("The latest runs could not be read:", error);
+      return [];
+    });
     const name = (...parts: unknown[]) => JSON.stringify(parts.map(String));
     const found = new Map(
       rows.map(({ project, type, env, runs }) => [name(project, type, env), runs as string]),

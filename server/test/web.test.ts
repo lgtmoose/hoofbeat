@@ -655,13 +655,13 @@ test("the page of a job says that a file keeps it", async (t) => {
 });
 
 test("the first page shows each job's latest runs, and can be narrowed to a status", async (t) => {
-  const { store, see, time } = await start(t);
+  const { store, see, ask, cookie, time } = await start(t);
   const send = (job: string, more: Partial<Ping>, ago: number) =>
     store.write(() =>
       store.ping(1, { job, env: "production", state: "ok", ...more }, time.now - ago * HOUR),
     );
   await send("import", { duration: 600, config: { rules: "rows > 0" }, metrics: { rows: 5 } }, 40);
-  await send("import", { state: "fail" }, 39);
+  await send("import", { state: "fail", duration: 1 }, 39);
   await send("import", { metrics: { rows: 0 } }, 38);
   await send("mail", { state: "run" }, 2);
   await send("mail", { duration: 60 }, 1);
@@ -677,6 +677,11 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
   assert.match(failing, /href="\/\?#jobs" aria-current="page"/, "the same tile shows all again");
   assert.match(await see("/?status=nope"), /No job is like this/);
+  assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
+  assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
+  store.query = () => Promise.reject(new Error("no disk"));
+  for (const path of ["/", "/checks"])
+    assert.equal((await ask(path, undefined, { cookie })).status, 200);
 });
 
 test("many errors can be marked at once", async (t) => {
@@ -711,4 +716,9 @@ test("what was saved is said on the next page", async (t) => {
   const saved = await act("/jobs/1", { action: "publish", public: "Import" });
   assert.match(await see(String(saved.headers.get("location"))), /role="status"[^>]*>Saved\.</);
   assert.ok(!(await see("/jobs/1?done=constructor")).includes('role="status"'));
+  const refused = await act("/jobs/1?done=saved", { action: "settings", schedule: "sometimes" });
+  const text = await refused.text();
+  assert.equal(refused.status, 400);
+  assert.ok(!text.includes('role="status"'), "it was not saved");
+  assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
 });
