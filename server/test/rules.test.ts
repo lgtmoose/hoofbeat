@@ -270,7 +270,7 @@ test("a pause that ends just after a run started early for its slot expects the 
   assert.equal(wake(config, ran, until - 1), ran);
   assert.equal(wake(config, ran, until).due, at("2026-01-05T03:00:00Z"));
   // An older ping says nothing about the next slot.
-  const older = resume(config, { ...paused, met: start }, until);
+  const older = resume(config, onPing(config, paused, { state: "ok" }, start), until);
   assert.equal(older.due, at("2026-01-05T02:00:00Z"));
   // Paused again without a time, it stays so.
   assert.equal(wake(config, pause(config, paused, "Sam", start), until).status, "paused");
@@ -296,6 +296,32 @@ test("a pause until the next slot expects the run of that slot", () => {
   assert.equal(onTick(config, back, up).status, "new");
 });
 
+test("a job with an interval that is paused every day is still late when it stops", () => {
+  const config = { ...DEFAULTS, schedule: "every 1 day" };
+  const HOUR = 60 * MINUTE;
+  let state = onPing(config, newJob(config, 0), { state: "ok" }, 12 * HOUR);
+  /** Paused for an hour, every 6 hours. */
+  const run = (from: number, to: number) => {
+    for (let now = from; now < to; now += MINUTE) {
+      state = onTick(config, wake(config, state, now), now);
+      if (now % (6 * HOUR) === 0 && state.status !== "late")
+        state = pause(config, state, "Sam", now, now + HOUR);
+    }
+  };
+  run(13 * HOUR, 36 * HOUR);
+  assert.equal(state.due, 36 * HOUR, "a day after its last run");
+  // It was due in a pause, so it gets a whole day from the end of that one, and no more.
+  run(36 * HOUR, 60 * HOUR);
+  assert.deepEqual([state.status, state.due], ["new", 61 * HOUR]);
+  // That is also when the pause of the next day ends.
+  run(60 * HOUR, 62 * HOUR);
+  assert.equal(state.status, "late");
+  // A run during a pause moves it, and another schedule starts over.
+  const paused = pause(config, newJob(config, 0), "Sam", HOUR);
+  const ran = onPing(config, paused, { state: "ok" }, 2 * HOUR);
+  assert.equal(resume(config, ran, 3 * HOUR).due, 26 * HOUR);
+});
+
 test("a pause keeps the history of a job, and forgets how it was judged", () => {
   const failed = onPing(DEFAULTS, newJob(DEFAULTS, 0), { state: "fail", run: "a" }, MINUTE);
   const paused = pause(DEFAULTS, failed, "Sam", 2 * MINUTE, 10 * MINUTE);
@@ -311,7 +337,6 @@ test("a pause keeps the history of a job, and forgets how it was judged", () => 
     ...newJob(DEFAULTS, now),
     lastGood: 5 * MINUTE,
     lastPing: last,
-    met: last,
     done: { id: "c", state: "fail", at: last },
   });
   // The same ping again, just after the pause.

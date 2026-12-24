@@ -29,7 +29,7 @@ import {
 import { problems } from "../src/health.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
-import { check, save, SHAPES } from "../src/setup.ts";
+import { check, save, SHAPES, SITE } from "../src/setup.ts";
 import { Store } from "../src/store.ts";
 
 const DAY = 86_400_000;
@@ -1226,11 +1226,6 @@ test("the values of headers and the body are never shown again", async (t) => {
     const { check: shown } = JSON.parse(result.content[0].text) as { check: Site };
     assert.deepEqual([shown.headers, shown.body], [["Authorization", "X-Key"], true]);
   }
-  // An agent changed it, so a person has to send the private address again.
-  const asked = got.length;
-  assert.match(String((await run(1))?.reason), /is a private address/);
-  assert.equal(got.length, asked);
-  await call("PUT", "/api/v1/checks", { name: new URL(url).host, url: form.url });
   await run(1);
   assert.equal(got.at(-1), "zebra-9 walrus-9 ostrich-9");
   await store.flush();
@@ -1311,6 +1306,7 @@ async function nameServer(t: TestContext) {
     ],
     "www.example": [[5, name("a.example")]],
     "inside.example": [[1, Buffer.from([10, 0, 0, 1])]],
+    "also.example": [[1, Buffer.from([10, 0, 0, 2])]],
     "keys.example": [[1, Buffer.from([169, 254, 169, 254])]],
   };
   const server = createSocket("udp4");
@@ -1545,7 +1541,7 @@ test("the session of an MCP server that redirects is ended where it began", asyn
   assert.deepEqual(got, ["GET undefined", "GET undefined"]);
 });
 
-test("no kind of check that an agent changed reads a private address", async (t) => {
+test("agents can't reach a private address with any kind of check, or break one that asks it", async (t) => {
   const got: string[] = [];
   const page = await web(
     t,
@@ -1567,48 +1563,113 @@ test("no kind of check that an agent changed reads a private address", async (t)
   const resolver = await nameServer(t);
   const { store, run } = await start(t, { ...LOCAL, resolver });
   const now = Date.now();
-  const headers = { authorization: "k1" };
-  const kinds: [Record<string, unknown>, object[], () => number][] = [
-    [
-      { kind: "http", url: page, method: "POST", body: "b1", headers },
-      [{ timeout: 9 }, { method: "PUT" }, { body: "b2" }, { headers: { authorization: "k2" } }],
-      () => got.length,
-    ],
-    [{ kind: "tcp", url: `db.example:${port}` }, [{ timeout: 9 }], () => connected],
-    [{ kind: "dns", url: "inside.example" }, [{ recordValue: "10.0.0.1" }], () => 0],
-    [
-      { kind: "mcp", url: tools.url, headers },
-      [{ timeout: 9 }, { headers: { ...headers, "x-more": "1" } }],
-      () => tools.state.log.length,
-    ],
+  const headers = { authorization: "k1", "x-more": "1" };
+  const usual = [
+    { headers: { ...headers, authorization: "k2" } },
+    { headers: { authorization: "(saved)" } },
+    { headers: null },
+    { certificateDays: 0 },
+    { domainDays: 0 },
   ];
-  for (const [given, changes, asked] of kinds) {
+  interface Case {
+    given: Record<string, unknown>;
+    /** Another address of the same server. */
+    other: string;
+    changes: object[];
+    asked: () => number;
+  }
+  const cases: Case[] = [
+    {
+      given: { kind: "http", url: page, method: "POST", body: "b1", headers },
+      other: `${page}/?a=1`,
+      changes: [
+        ...usual,
+        { body: "b2" },
+        { body: null },
+        { method: "PUT" },
+        { status: 204 },
+        { contains: "x" },
+        { jsonPath: "a", jsonIs: "exists" },
+        { jsonPath: "a", jsonValue: "x" },
+        { headerName: "etag", headerIs: "exists" },
+        { headerName: "etag", headerValue: "x" },
+        { kind: "mcp" },
+      ],
+      asked: () => got.length,
+    },
+    {
+      given: { kind: "tcp", url: `db.example:${port}` },
+      other: `other.example:${port}`,
+      changes: [],
+      asked: () => connected,
+    },
+    {
+      given: { kind: "dns", url: "inside.example" },
+      other: "also.example",
+      changes: [{ record: "TXT" }, { recordValue: "10.0.0.1" }],
+      asked: () => 0,
+    },
+    {
+      given: { kind: "mcp", url: tools.url, headers },
+      other: `${tools.url}?a=1`,
+      changes: usual,
+      asked: () => tools.state.log.length,
+    },
+  ];
+  // Each setting is tried, also one that is added later.
+  const tried = new Set(cases.flatMap(({ changes }) => changes.flatMap(Object.keys)));
+  for (const name of ["url", "timeout", "slowest"]) tried.add(name);
+  assert.deepEqual([...tried].toSorted(), Object.keys(SITE).toSorted());
+
+  const { call } = await browser(t, store);
+  for (const { given, other, changes, asked } of cases) {
     const name = String(given["kind"]);
-    const change = async (input: object, isAgent?: true) => {
+    const change = async (input: object, who: object = {}) => {
       const all = check(SHAPES.check, ["name"], { name, ...input } as Record<string, unknown>);
-      return (await save(store, "check", all, { by: "Sam", now, ...(isAgent && { isAgent }) })).job;
+      return (await save(store, "check", all, { by: "Sam", now, ...who })).job;
     };
-    const { id } = await change(given, true);
-    const refused = async (what: object) => {
+    const agent = { isAgent: true, allowPrivate: true };
+    const { id } = await change(given, agent);
+    const refused = async (what: string) => {
       const before = asked();
-      const words = `${name} ${JSON.stringify(what)}`;
-      assert.match(String((await run(id))?.reason), /is a private address/, words);
-      assert.equal(asked(), before, words);
+      assert.match(String((await run(id))?.reason), /is a private address/, `${name}, ${what}`);
+      assert.equal(asked(), before, `${name}, ${what}`);
     };
-    await refused(given);
-    await change({ slowest: 9 });
-    await refused({ person: "without the address" });
-    for (const one of changes) {
-      await change(given);
-      assert.equal((await run(id))?.status, "ok", `${name}, saved by a person`);
-      await change(given, true);
-      assert.equal((await run(id))?.status, "ok", `${name}, nothing changed`);
-      await change(one, true);
-      await refused(one);
-    }
-    // What an agent was shown isn't an address.
-    for (const url of ["https://a.example/?token=[secret removed]", "[secret removed]:1"])
-      await assert.rejects(change({ url }), /shown without its secret/);
+    await refused("made by an agent");
+    await change({ timeout: 9 }, agent);
+    await refused("changed by an agent");
+    await change(given);
+    await refused("with the same address from a person");
+    await change({ ...given, url: other, timeout: null });
+    assert.equal((await run(id))?.status, "ok", `${name}, with another address from a person`);
+
+    const saved = () => [store.job(id)?.site, store.secrets(id)];
+    const before = saved();
+    await change({ ...given, url: other, schedule: "every 1 hour", failures: 3 }, agent);
+    assert.equal(store.job(id)?.config.failures, 3);
+    for (const one of [...changes, { timeout: 9 }, { slowest: 9 }, { url: given["url"] }])
+      await assert.rejects(change(one, agent), /Only a person can change/, JSON.stringify(one));
+    assert.deepEqual(saved(), before);
+    assert.equal((await run(id))?.status, "ok", name);
+
+    // What an agent sees of it.
+    const params = { name: "get_job", arguments: { id } };
+    const seen = await call("POST", "/mcp", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params,
+    });
+    const { result } = JSON.parse(seen) as { result: { content: [{ text: string }] } };
+    const { check: shown } = JSON.parse(result.content[0].text) as { check: Site };
+    const [site] = before as [Site];
+    assert.deepEqual(shown, { ...site, url: site.url.replace("a=1", "a=[value removed]") });
+    for (const url of [`${String(given["url"])}?a=[value removed]`, "[secret removed]:1"])
+      await assert.rejects(change({ url }, agent), /shown without its secret/);
+
+    // Where private addresses are refused, an agent can also choose the address.
+    await change({ url: given["url"], failures: null }, { isAgent: true });
+    await refused("moved by an agent");
   }
   assert.ok(got.includes("POST b1") && connected);
 
@@ -1620,7 +1681,12 @@ test("no kind of check that an agent changed reads a private address", async (t)
   for (const one of known) assert.deepEqual(store.redact(one), one);
   for (const name of ["recordValue", "body"])
     await assert.rejects(
-      save(store, "check", { name: "dns", [name]: "[secret removed]" }, { by: "Bot", now }),
+      save(
+        store,
+        "check",
+        { name: "dns", [name]: "[secret removed]" },
+        { by: "Bot", now, isAgent: true },
+      ),
       new RegExp(`This ${name} was shown without its secret`),
     );
 });

@@ -1,5 +1,6 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
 import { addressOf, KINDS, METHODS, RECORDS, RULES, SAVED } from "./check-fields.ts";
+import type { Site } from "./checks.ts";
 import { duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import type { Job, Run, Store } from "./store.ts";
@@ -24,8 +25,16 @@ const WORDS = {
 export const aboutCheck = ({ id, site }: Job) =>
   site &&
   html`<p>
-    ${KINDS[site.kind ?? "http"]}: ${site.method} <strong>${site.url}</strong>.
-    <a href="/checks/${id}">Change this check</a>
+      ${KINDS[site.kind ?? "http"]}: ${site.method} <strong>${site.url}</strong>.
+      <a href="/checks/${id}">Change this check</a>
+    </p>
+    ${restricted(site)}`;
+
+const restricted = ({ publicOnly }: Site) =>
+  publicOnly &&
+  html`<p>
+    An agent chose this address, so this check never asks a private address. To lift that, enter
+    another address.
   </p>`;
 
 /** The response time of the good runs as a line, with a mark for each failed one. */
@@ -170,7 +179,7 @@ function show(
   const wrong = problem && html`<p role="alert" class="bad">${problem}</p>`;
   const shared = { user, at: "/checks", status: problem ? 400 : 200 };
   if (job) {
-    const body = html`${wrong} ${fields(store, job, sent)}
+    const body = html`${wrong} ${job.site && restricted(job.site)} ${fields(store, job, sent)}
       <p><a href="/jobs/${job.id}">See how it is doing, pause it or delete it</a></p>`;
     return page({ heading: `Change ${job.name}`, body, ...shared });
   }

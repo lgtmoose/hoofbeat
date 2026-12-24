@@ -38,8 +38,8 @@ export interface JobState {
   /** How the last run with an ID ended, so a ping that was sent twice counts once. */
   done?: { id: string; state: PingState; at: number };
   lastPing: number | null;
-  /** When a ping last met a slot of the schedule. */
-  met?: number;
+  /** When a paused job would be due without the pause. */
+  planned?: number | null;
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
@@ -97,6 +97,8 @@ export function newJob(config: JobConfig, now: number): JobState {
   };
 }
 
+const plannedOf = ({ due, planned = null }: JobState) => due ?? planned;
+
 /** Stops the checks, and closes the job's open alert. Runs stay open, or their end looks like a start. */
 export function pause(
   config: JobConfig,
@@ -107,7 +109,8 @@ export function pause(
 ): JobState {
   const end = until ? ` until ${clock(config, until).slice(3)}` : "";
   const reason = `Paused by ${by}${end}.`;
-  const paused = { ...state, status: "paused" as const, reason, since: now, due: null };
+  const planned = plannedOf(state);
+  const paused = { ...state, status: "paused" as const, reason, since: now, due: null, planned };
   return until ? { ...paused, until } : paused;
 }
 
@@ -117,17 +120,18 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, ...state }: JobState,
+  { until, planned, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
-  // A run that is due when the pause ends by itself counts, also when this is noticed later.
-  const from = until && until <= now ? until - 1 : now;
+  // Also when the end is noticed later.
+  const end = until && until <= now ? until : now;
   const { status, reason, since, bad, good } = newJob(config, now);
-  const { met } = state;
-  let due = nextDue(config, from);
-  // The run for the next slot may have started a little early, during the pause.
-  if (due && met) due = Math.max(due, dueAfterPing(config, Math.min(met, now)) ?? 0);
+  // What was due during the pause may have been stopped on purpose. What is due later stays, or a job
+  // with an interval that is paused often would never be late.
+  const isInterval = intervalSeconds(config.schedule ?? "");
+  const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
+  const due = planned && planned >= end ? planned : next;
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
   return { ...state, status, reason, since, bad, good, runs, due: atOnce ? now : due };
@@ -180,13 +184,9 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (before.status === "paused") {
     // The history is kept up to date for resume(), and nothing is judged.
     const { status, reason, since } = before;
-    return {
-      ...onPing(config, { ...before, status: "ok" }, ping, now),
-      status,
-      reason,
-      since,
-      due: null,
-    };
+    const running = { ...before, status: "ok" as const, due: plannedOf(before) };
+    const { due: planned, ...next } = onPing(config, running, ping, now);
+    return { ...next, status, reason, since, due: null, planned };
   }
   let state: JobState = { ...before, lastPing: now };
   const open = matchRun(before, ping.run);
@@ -200,7 +200,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (ping.state === "log" || repeated) return state;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
-  if (startsSlot) state = { ...state, met: now, due: dueAfterPing(config, now) };
+  if (startsSlot) state = { ...state, due: dueAfterPing(config, now) };
 
   if (ping.state === "run") {
     const id = ping.run ?? "";

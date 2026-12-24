@@ -92,7 +92,13 @@ export interface McpRequest {
   access: Access;
 }
 
-export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number) {
+export function mcp(
+  store: Store,
+  alerts: Alerts,
+  url: URL,
+  clock: () => number,
+  allowPrivate: boolean,
+) {
   const link = (kind: string, id: number) => `${url.origin}/${kind}/${id}`;
   const brief = ({ id, project, name, env, state }: Job) => ({
     id,
@@ -109,7 +115,10 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     config: job.config,
     // The names of headers are no secrets, but a list of two looks like a name and its value.
     ...(job.site && {
-      check: { ...store.redact(job.site), ...(job.site.headers && { headers: job.site.headers }) },
+      check: {
+        ...store.redact({ ...job.site, url: setup.withoutQuery(job.site.url) }),
+        ...(job.site.headers && { headers: job.site.headers }),
+      },
     }),
     ...(job.public && { public: job.public }),
     ...(job.state.until && { paused_until: iso(job.state.until) }),
@@ -120,6 +129,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     by: String(input["by"]).trim(),
     now: clock(),
     isAgent: true as const,
+    allowPrivate,
   });
   const setter = (kind: setup.Kind, description: string): Tool => ({
     description: `${description} It is known by its name, environment and project. What you leave out stays as it is, and null is the default.`,
@@ -386,7 +396,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     ),
     set_check: setter(
       "check",
-      "Adds a check of a web page, an API, an MCP server, a TCP port or a DNS record, which Hoofbeat asks for itself, or changes one.",
+      "Adds a check of a web page, an API, an MCP server, a TCP port or a DNS record, which Hoofbeat asks for itself, or changes one. It only ever asks public addresses when you add it or set its address. Where checks may ask private addresses, you can't change what a person's check asks for or expects, but its schedule, failures and other alert settings you can.",
     ),
     pause_job: {
       description: "Pauses a job or a check: no alerts, and a check asks for nothing.",
