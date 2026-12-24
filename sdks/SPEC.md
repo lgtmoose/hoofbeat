@@ -15,7 +15,7 @@ Every Hoofbeat SDK does the same few things, in its own language's style. `js/` 
 5. **Send only what was given:** the error's type, message and stack trace, the caller's attributes, and the context below. No environment variables, host names, request bodies, cookies, query strings or header values.
 6. **Context belongs to one request or job:** `setUser(id)`, `setTag(name, value)` and `addStep(text)`. It never leaks into another that runs at the same time. A new one starts with the program's tags, and nothing else.
 7. **A web framework's error is reported only if its answer isn't 400 to 499.** The answer itself doesn't change.
-8. **A job library's schedule is read from the library.** Send the machine's own timezone when the library has none, because Hoofbeat's default is UTC. When a schedule can't be written as five cron fields or `every 5 minutes`, or ends by itself, send none and say so.
+8. **A job library's schedule is read from the library.** Send the machine's own timezone when the library has none, because Hoofbeat's default is UTC. When a schedule can't be written as five cron fields or `every 5 minutes`, or ends by itself, say so and send an empty one: `"schedule": ""`.
 
 ## Wire format
 
@@ -30,6 +30,8 @@ Send JSON with `Authorization: Bearer <key>`.
 | `env`                                                | On every ping                          |
 | `schedule`, `timezone`, `grace`, `limit`, `failures` | On `run`, when the caller gave them    |
 | `message`                                            | On `fail`: the error's message         |
+
+An empty `schedule` takes away the one that the server has, so the job can't be late any more. Without the field, the server keeps what it has.
 
 `beat` starts the job without waiting for the `run` request, but sends the end only after that request is done. Otherwise the two could arrive in the wrong order.
 

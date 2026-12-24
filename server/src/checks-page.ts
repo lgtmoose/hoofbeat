@@ -61,7 +61,11 @@ function read(form: URLSearchParams): { site: Site; config: Partial<JobConfig> }
 function fields(store: Store, job: Job | undefined, sent: URLSearchParams | undefined): Html {
   // The fields have the names that `Site` and `JobConfig` use.
   const usual = { schedule: "every 5 minutes", ...USUAL };
-  const saved: Record<string, string | number> = { ...usual, ...job?.site, ...job?.config };
+  const saved: Record<string, string | number | undefined> = {
+    ...usual,
+    ...job?.site,
+    ...job?.config,
+  };
   const value = (name: string) => sent?.get(name) ?? saved[name] ?? "";
   const input = (name: string, words: string, extra = html``) =>
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
