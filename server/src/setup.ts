@@ -143,7 +143,7 @@ function wrong(field: Field, value: unknown): string | undefined {
     return field.enum.includes(value as string)
       ? undefined
       : `must be one of: ${field.enum.join(", ")}.`;
-  if (typeof value !== "string" || !value.trim() || value.includes("\0") || !value.isWellFormed())
+  if (typeof value !== "string" || !value || value.includes("\0") || !value.isWellFormed())
     return "must be a text that isn't empty.";
   if (value.length > maxLength) return `can have ${maxLength} characters at most.`;
   if (field.format && timeOf(value) === undefined)
@@ -151,17 +151,21 @@ function wrong(field: Field, value: unknown): string | undefined {
   return undefined;
 }
 
-/** Refuses what isn't right. `words` are what a page calls the fields. */
+/** Refuses what isn't right, and trims text. `words` are what a page calls the fields. */
 export function check(
   shape: Shape,
   needed: string[],
   input: Fields,
   words: Record<string, string> = {},
 ): Fields {
-  const isEmpty = (value: unknown) =>
-    value === undefined || value === null || (typeof value === "string" && !value.trim());
-  const missing = needed.find((name) => isEmpty(input[name]));
-  for (const [name, value] of Object.entries(input)) {
+  const given: Fields = Object.fromEntries(
+    Object.entries(input).map(([name, value]) => [
+      name,
+      typeof value === "string" ? value.trim() : value,
+    ]),
+  );
+  const missing = needed.find((name) => (given[name] ?? "") === "");
+  for (const [name, value] of Object.entries(given)) {
     if (value === undefined) continue;
     const field = Object.hasOwn(shape, name) ? shape[name] : undefined;
     const known = Object.keys(shape).join(", ") || "none";
@@ -171,7 +175,7 @@ export function check(
     if (problem) throw new BadInput(`${words[name] ?? name} ${problem}`);
   }
   if (missing) throw new BadInput(`This needs a ${missing}.`);
-  return input;
+  return given;
 }
 
 /** The known fields of a form or a query, which hold only text. An empty one is null. */
@@ -275,6 +279,16 @@ export function save(
     if (old && !old.site !== (kind === "job"))
       throw new BadInput(`This name belongs to a ${old.site ? "website check" : "job"}.`, 409);
 
+    // An agent that sends back what it was shown would break the check.
+    if (who.isAgent && old?.site) {
+      const shown = store.redact<object>(old.site);
+      for (const [name, value] of Object.entries(old.site))
+        if (settings[name] === (shown as Fields)[name] && settings[name] !== value)
+          throw new BadInput(
+            `This ${name} was shown without its secret or the end of an address. Leave it out.`,
+          );
+    }
+
     const isCheck = kind === "check";
     const was = old?.config ?? (isCheck ? { schedule: EVERY } : {});
     const config = merge<JobConfig>(CONFIG, was, settings);
@@ -346,7 +360,7 @@ export function projectById(store: Store, id: number): Project {
 /** Adds a project with its first key, or renames the one with this `id`. */
 export const saveProject = (store: Store, given: Fields, id?: number) =>
   store.write(() => {
-    const name = String(given["name"]).trim();
+    const name = String(given["name"]);
     if (id !== undefined) projectById(store, id);
     if (store.projects().some((other) => other.name === name && other.id !== id))
       throw new BadInput("Another project already has this name.", 409);

@@ -97,7 +97,10 @@ test("an agent finds a problem, says it is on it, and marks it as fixed", async 
   const { id } = found.alerts.find((alert: any) => alert.about[0].issue);
   const acknowledged = await call("acknowledge_alert", { id, by: "Claude", hours: 2 });
   assert.equal(acknowledged.acknowledged_by, "Claude");
-  assert.ok(Date.parse(acknowledged.snoozed_until) > Date.now());
+  assert.equal(acknowledged.snoozed_until, null, "an error has no reminders");
+  const broken = found.alerts.find((alert: any) => alert.id !== id).id;
+  const snoozed = await call("acknowledge_alert", { id: broken, by: "Claude", hours: 2 });
+  assert.ok(Date.parse(snoozed.snoozed_until) > Date.now());
   assert.equal(alerts.get(id)?.acked_by, "Claude");
 
   const fixed = await call("set_issue_status", { id: issue.id, status: "fixed", by: "Claude" });
@@ -355,7 +358,7 @@ test("an agent with the setup token sets up a job and a check, under its own nam
     ["set_job", { name: "nightly", graec: 5 }, /Unknown field "graec"/],
     ["set_job", { name: "nightly", public: "Buy now" }, /Unknown field "public"/],
     ["set_check", { name: "shop", public: "Buy now" }, /Unknown field "public"/],
-    ["set_job", { name: "nightly", by: " " }, /needs a by/],
+    ["set_job", { name: "nightly", by: " \n" }, /needs a by/],
     ["set_job", { name: "nightly", schedule: "sometimes" }, /settings/],
     ["set_job", { name: "shop" }, /belongs to a website check/],
     ["set_check", { name: "new" }, /needs a url/],
@@ -413,4 +416,24 @@ test("agents don't see the secrets in a check's address", async (t) => {
   const back = { name: "shop", url: check.url, by: "Claude" };
   assert.match(await call("set_check", back, "setup"), /shown without its secret/);
   assert.equal(store.job(id)?.site?.url, site.url);
+
+  // Some of what is hidden still looks like a setting that is right.
+  const secret = { url: "https://203.0.113.7/", contains: "ops@shop.example" };
+  const made = await save(
+    store,
+    "check",
+    { name: "ip", ...secret },
+    { by: "Sam", now: Date.now() },
+  );
+  const other = made.job.id;
+  const shown = (await call("get_job", { id: other }, "read")).check;
+  assert.equal(shown.url, "https://203.0.113.0/");
+  for (const name of ["url", "contains"]) {
+    const sent = { name: "ip", [name]: shown[name], by: "Claude" };
+    assert.match(await call("set_check", sent, "setup"), /shown without its secret/, name);
+  }
+  assert.equal(store.job(other)?.site?.url, "https://203.0.113.7/");
+  assert.equal(store.job(other)?.site?.contains, "ops@shop.example");
+  const all = { name: "ip\n", timeout: 5, by: "Claude" };
+  assert.equal((await call("set_check", all, "setup")).id, other, "text is trimmed");
 });
