@@ -14,7 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { addPerson, addToken, makeLink, removePerson } from "../src/people.ts";
+import { addPerson, addToken, makeLink, removePerson, setRole } from "../src/people.ts";
 import { browserOf } from "../src/sign-in.ts";
 import { Store } from "../src/store.ts";
 
@@ -494,7 +494,7 @@ test("on a full disk, signing in says so, and open sessions go on", async (t) =>
   }
   assert.deepEqual([(await see(cookie))[0], (await see(root))[0]], [200, 200]);
   const left = await ask("/logout", {}, { cookie });
-  assert.equal(left.headers.get("location"), "/login");
+  assert.match(await left.text(), /could not be ended on the server/);
   assert.match(left.headers.getSetCookie().join(), /hoofbeat=;/);
   mock.restore();
   assert.equal((await ask("/login/link", { token })).status, 303, "the link was not used up");
@@ -546,6 +546,19 @@ test("nothing starts or is added once all access was ended", async (t) => {
   assert.equal(store.rows("SELECT 1 FROM tokens").length, 0);
   assert.equal(store.rows("SELECT 1 FROM sessions").length, 0);
   assert.equal((await see(cookie))[0], 303);
+});
+
+test("whoever is no admin any more makes no link", async (t) => {
+  const { store, add: person, time } = await start(t);
+  const { id } = await person("lee");
+  const session = Number(store.rows("SELECT id FROM sessions")[0]?.["id"]);
+  const make = () => makeLink(store, id, "", time.now, session);
+  await assert.rejects(make, /your role has changed/);
+  await setRole(store, id, "admin");
+  await make();
+  // Both land in the same group commit.
+  const [, late] = await Promise.allSettled([setRole(store, id, "member"), make()]);
+  assert.equal(late.status, "rejected");
 });
 
 test("a link that an admin made for somebody else ends with that admin", async (t) => {

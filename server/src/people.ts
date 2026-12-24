@@ -115,7 +115,7 @@ export const removePerson = (store: Store, id: number) =>
 /** Returns a link that signs somebody in, for an admin to hand over. The one before stops working. */
 export const makeLink = (store: Store, id: number, origin: string, now: number, session?: number) =>
   store.write(() => {
-    checkSession(store, session);
+    checkSession(store, session, "admin");
     if (!person(store, id)) throw new BadInput("This person was removed.", 404);
     store.run("UPDATE links SET expires = 0 WHERE person = ? AND created = 0", id);
     // Made at 0, so it doesn't count as a mail. It leads to where passkeys are added.
@@ -133,10 +133,15 @@ function addLink(store: Store, id: number, origin: string, made: number, end: nu
 export const ownOf = (store: Store, kind: Kind, { id }: { id?: number }) =>
   store.rows(`SELECT * FROM ${kind} WHERE person IS ? ORDER BY id`, id ?? null) as unknown as Own[];
 
-/** For the write that adds a token or a passkey: `endAll` may have come first. */
-export function checkSession(store: Store, id: number | undefined) {
-  if (id && !store.rows("SELECT 1 FROM sessions WHERE id = ?", id).length)
-    throw new BadInput("You were signed out.", 401);
+/** For the write that adds a way to sign in: `endAll` or `setRole` may have come first. */
+export function checkSession(store: Store, id: number | undefined, least: Role = "reader") {
+  const [found] = store.rows(
+    `SELECT CASE WHEN person IS NULL THEN 'admin' ELSE role END AS role
+     FROM sessions LEFT JOIN people ON people.id = person WHERE sessions.id = ?`,
+    id ?? 0,
+  );
+  if (id && !may(found as unknown as Caller | undefined, least))
+    throw new BadInput("You were signed out, or your role has changed.", 401);
 }
 
 /** Returns the token, which can't be shown again. */

@@ -287,10 +287,17 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
 
   async function leave(request: IncomingMessage): Promise<Page> {
     const mine = people.hash(secretOf(request));
-    await store
-      .write(() => store.run("DELETE FROM sessions WHERE hash = ?", mine))
-      .catch((error: unknown) => console.error("Can't end a session:", error));
-    return redirect("/login", { "set-cookie": cookie("hoofbeat", "", 0) });
+    const over = { "set-cookie": cookie("hoofbeat", "", 0) };
+    try {
+      await store.write(() => store.run("DELETE FROM sessions WHERE hash = ?", mine));
+      return redirect("/login", over);
+    } catch (error) {
+      console.error("Can't end a session:", error);
+      const problem =
+        "This browser is signed out, but the session could not be ended on the server.";
+      const { headers, ...rest } = login("/", `${problem} End it on the Account page later.`, 503);
+      return { ...rest, headers: { ...headers, ...over } };
+    }
   }
   return { session, answer, leave };
 }
