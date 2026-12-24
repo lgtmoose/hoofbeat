@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { dirname, join } from "node:path";
 import type { Alerts } from "./alerts.ts";
+import { api } from "./api.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { agentToken, mcp } from "./mcp.ts";
@@ -14,7 +14,6 @@ const MAX_FORM = 100 * 1024;
 const SMALL = 16 * 1024;
 /** The most that waits in memory, in bytes as sent. Small bodies may go over it. */
 const MAX_WAITING = 100 * 1024 * 1024;
-const MAX_ANSWER = 20_000_000;
 
 const PING_PATHS = [
   // Hoofbeat and Cronitor
@@ -43,9 +42,11 @@ export function serve(
   token: string,
   url: URL,
   clock = Date.now,
+  allowPrivate = false,
 ): Server {
   const pages = web(store, alerts, { token, url, clock });
-  const answer = mcp(store, alerts, url, clock);
+  const answer = mcp(store, alerts, url, clock, allowPrivate);
+  const answerApi = api(store, alerts, url, clock);
   const project = (key: string | null | undefined): number => {
     const found = store.owner(key ?? "", clock());
     if (!found) throw new BadInput("Unknown project key.", 401);
@@ -168,46 +169,19 @@ export function serve(
     });
   }
 
-  async function api(request: IncomingMessage, url: URL) {
-    if (!same(bearer(request), token)) throw new BadInput("Send the admin token.", 401);
-    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
-    const kind = url.searchParams.get("kind") ?? "error";
-    if (url.pathname === "/api/v1/jobs") return { jobs: store.jobs() };
-    if (url.pathname === "/api/v1/alerts") return { alerts: alerts.list(limit) };
-    if (url.pathname === "/api/v1/alerts/test" && request.method === "POST")
-      return { channels: await alerts.test() };
-    if (url.pathname === "/api/v1/backup" && request.method === "POST") {
-      const folder = join(dirname(store.folder), "backup");
-      await store.backup(folder);
-      return { folder };
-    }
-    if (url.pathname === "/api/v1/issues") return { issues: store.issues("open", {}, limit) };
-    if (url.pathname === "/api/v1/changes") return { changes: store.changes(limit) };
-    if (url.pathname === "/api/v1/events") {
-      const sql = `SELECT * EXCLUDE size FROM (
-          SELECT *, sum(length(data::VARCHAR)) OVER (ORDER BY seq DESC) AS size
-          FROM (SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2))
-        WHERE size IS NULL OR size < ${MAX_ANSWER} ORDER BY seq DESC`;
-      const rows = await store.query(sql, [kind, limit]);
-      return {
-        events: rows.map((row) => ({
-          ...row,
-          data: JSON.parse((row["data"] as string | null) ?? "null") as unknown,
-        })),
-      };
-    }
-    throw new BadInput("Not found.", 404);
+  /** A page of another site must not use a token, wherever it got one. */
+  function refuseOthers({ headers: { origin } }: IncomingMessage) {
+    if (origin && origin !== url.origin) throw new BadInput("Another site sent this.", 403);
   }
 
   async function agent(request: IncomingMessage) {
-    const { origin } = request.headers;
-    if (origin && origin !== url.origin) throw new BadInput("Another site sent this.", 403);
+    refuseOthers(request);
     const given = bearer(request);
-    const write = same(given, agentToken(token, "write"));
-    if (!write && !same(given, agentToken(token, "read")))
-      throw new BadInput("Send an agent token. The Projects page shows them.", 401);
+    const all = ["read", "write", "setup"] as const;
+    const access = all.find((one) => same(given, agentToken(token, one)));
+    if (!access) throw new BadInput("Send an agent token. The Projects page shows them.", 401);
     if (request.method !== "POST") throw new BadInput("Only POST is supported.", 405);
-    return read(request, MAX_FORM, (body) => answer({ headers: request.headers, body, write }));
+    return read(request, MAX_FORM, (body) => answer({ headers: request.headers, body, access }));
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<unknown> {
@@ -220,15 +194,21 @@ export function serve(
       if (stuck) response.statusCode = 503;
       return { ok: !found.length, version: VERSION, problems: found };
     }
-    if (pathname.startsWith("/api/v1/")) return api(request, url);
+    // For what is typed or written by hand, which is never packed.
+    const unpacked = async () => {
+      if (request.headers["content-encoding"]) throw new BadInput("Send it unpacked.", 415);
+      return read(request, MAX_FORM, (body) => body);
+    };
+    if (pathname.startsWith("/api/v1/")) {
+      refuseOthers(request);
+      // Only the token counts here. A session's cookie would let another site's form in.
+      if (!same(bearer(request), token)) throw new BadInput("Send the admin token.", 401);
+      return answerApi(request, url, unpacked);
+    }
     if (pathname === "/mcp") return agent(request);
 
     // Pages never get the open CORS header below.
-    const page = await pages(request, url, async () => {
-      // A browser never packs a form.
-      if (request.headers["content-encoding"]) throw new BadInput("Send the form unpacked.", 415);
-      return read(request, MAX_FORM, (body) => body);
-    });
+    const page = await pages(request, url, unpacked);
     if (page) return page;
 
     // Browsers send from other sites. Sending is all that a project key allows.

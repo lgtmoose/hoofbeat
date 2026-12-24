@@ -247,6 +247,21 @@ test("a job can be changed, paused, resumed and deleted", async (t) => {
   assert.equal(alerts.open().length, 0);
 });
 
+test("a job can be paused for a time, and its page says until when", async (t) => {
+  const { ping, act, see, store, time } = await start(t);
+  await ping("a", "ok");
+  assert.equal((await act("/jobs/1", { action: "pause", hours: "4" })).status, 303);
+  assert.equal(store.job(1)?.state.until, time.now + 4 * HOUR);
+  const text = await see("/jobs/1");
+  assert.match(text, /Paused by Sam until \d+ \w+(,| at) \d\d:\d\d UTC\./);
+  assert.match(text, /It resumes <time[^>]*>in 4 hours</);
+  assert.equal((await act("/jobs/1", { action: "pause", hours: "1e99" })).status, 400);
+  time.now += 4 * HOUR;
+  await store.write(() => store.tick(time.now));
+  assert.equal(store.job(1)?.state.status, "new");
+  assert.ok(!(await see("/jobs/1")).includes("It resumes"));
+});
+
 test("the status page is public and shows only what was chosen", async (t) => {
   const { ping, act, ask, time } = await start(t);
   await ping("internal-name", "ok");
