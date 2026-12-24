@@ -1,0 +1,292 @@
+// Hoofbeat's SDK: beat() watches a job, capture() reports an error. It must never break the
+// program it watches, so nothing here throws, and every request gives up after 2 seconds.
+// This part runs in Node and in browsers. index.ts and browser.ts add what only one of them has.
+
+export interface Options {
+  /** `https://<key>@<host>/<project>`. Defaults to the HOOFBEAT_DSN environment variable. */
+  dsn?: string | undefined;
+  env?: string | undefined;
+  release?: string | undefined;
+  service?: string | undefined;
+  /** Report errors that nothing catches, then exit as Node does. On by default, in Node only. */
+  uncaught?: boolean;
+}
+
+export interface JobOptions {
+  /** A cron expression, or "every 5 minutes". */
+  schedule?: string;
+  timezone?: string;
+  /** Seconds a run may start late. */
+  grace?: number;
+  /** Seconds a run may take. */
+  limit?: number;
+  /** Bad results in a row before you hear about it. */
+  failures?: number;
+}
+
+export interface PingOptions extends JobOptions {
+  state?: "run" | "ok" | "fail" | "log";
+  run?: string;
+  message?: string;
+  count?: number;
+}
+
+export type Attributes = Record<string, string | number | boolean | undefined>;
+
+/** What is known about one request or job. It goes along with each of its errors. */
+export interface Context {
+  user?: string | undefined;
+  tags: Map<string, string>;
+  steps: string[];
+}
+
+export const newContext = (tags?: Map<string, string>): Context => ({
+  tags: new Map(tags),
+  steps: [],
+});
+/** For everything outside a request or job. */
+const program = newContext();
+
+/** What Node and browsers do in their own way. */
+export const platform = {
+  storage: undefined as
+    { getStore(): Context | undefined; run<T>(context: Context, work: () => T): T } | undefined,
+  fetch: (url: string, options: RequestInit) => fetch(url, options),
+  /** Whether a request outlives its page. */
+  keepalive: false,
+  stack: (text: string) => text.slice(0, 100_000),
+  allows: (_type: string, _message: string, _stack: string) => true,
+};
+
+const TIMEOUT = 2000;
+/** A browser refuses more than 64 KB for requests that outlive the page. */
+const MAX_KEEPALIVE = 60_000;
+const node = typeof process === "object" ? process : undefined;
+let target: { origin: string; key: string } | undefined;
+let settings: Options = {};
+let ready = false;
+let warned = false;
+const sending = new Set<Promise<void>>();
+/** Bundlers such as Next.js's copy this file into each route, and these belong to all copies. */
+const shared = (name: string, make: () => unknown) =>
+  ((globalThis as Record<symbol, unknown>)[Symbol.for(`hoofbeat.${name}`)] ??= make());
+/** Errors that were reported, so one that nothing catches after that is not reported again. */
+export const reported = shared("reported", () => new WeakSet()) as WeakSet<object>;
+/** The request where an error came from, if it is reported somewhere else. */
+export const origins = shared("origins", () => new WeakMap()) as WeakMap<object, Context>;
+
+export function warn(problem: unknown) {
+  if (!warned) console.warn(`Hoofbeat: ${String(problem)} (shown once)`);
+  warned = true;
+}
+
+export function init(options: Options = {}): void {
+  const { env } = node ?? { env: {} as Record<string, string | undefined> };
+  settings = {
+    ...options,
+    env: options.env ?? env["HOOFBEAT_ENV"] ?? env["NODE_ENV"] ?? "production",
+    release: options.release ?? env["HOOFBEAT_RELEASE"],
+    service: options.service ?? env["HOOFBEAT_SERVICE"],
+  };
+  target = undefined;
+  const dsn = options.dsn ?? env["HOOFBEAT_DSN"];
+  try {
+    if (dsn) target = { origin: new URL(dsn).origin, key: new URL(dsn).username };
+    else warn("HOOFBEAT_DSN is not set, so nothing is sent");
+  } catch {
+    warn("HOOFBEAT_DSN is not a valid URL, so nothing is sent");
+  }
+  node?.removeListener?.("uncaughtException", onUncaught);
+  if (target && options.uncaught !== false) node?.on?.("uncaughtException", onUncaught);
+  ready = true;
+}
+
+function send(path: (key: string) => string, body: unknown): Promise<void> {
+  if (!ready) init();
+  if (!target) return Promise.resolve();
+  const { origin, key } = target;
+  const json = JSON.stringify(body);
+  const keepalive = platform.keepalive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
+  const attempt = async () => {
+    const response = await platform.fetch(origin + path(key), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: json,
+      ...(keepalive && { keepalive }),
+      signal: AbortSignal.timeout(TIMEOUT),
+      redirect: "manual", // Following one can turn a POST into a GET, which would mean "ok".
+    });
+    const answer = await response.text();
+    if (response.status >= 500) throw new Error(`the server answered ${response.status}`);
+    if (!response.ok || answer.includes('"warnings"'))
+      warn(answer || `the server answered ${response.status || "with a redirect"}`);
+  };
+  const request = attempt().catch(attempt).catch(warn);
+  sending.add(request);
+  return request.finally(() => sending.delete(request));
+}
+
+/** Waits until everything so far is sent. Call it before `process.exit()`. */
+export async function flush(): Promise<void> {
+  await Promise.all(sending);
+}
+
+/** Next.js doesn't say when a request starts, so there the program's would be everybody's. */
+export const currentContext = (): Context =>
+  platform.storage?.getStore() ?? (node?.env?.["NEXT_RUNTIME"] ? newContext() : program);
+
+/**
+ * Gives `work` a context of its own, as each request and job gets one. It starts with the
+ * program's tags, and never with those of the context around it: a timer that was started in a
+ * request would otherwise keep that request's user.
+ */
+export const withContext = <T>(work: () => T): T =>
+  platform.storage ? platform.storage.run(newContext(program.tags), work) : work();
+
+/** Who is affected by the errors that follow. Only an id: names and addresses are not needed. */
+export function setUser(id: string | number | null | undefined): void {
+  // Without types, somebody may pass the whole user.
+  const only: unknown = typeof id === "object" ? (id as { id?: unknown } | null)?.id : id;
+  currentContext().user = only === undefined || only === null ? undefined : print(only);
+}
+
+/** Sent with the errors that follow. `undefined` removes the tag. */
+export function setTag(name: string, value: string | number | boolean | undefined): void {
+  const { tags } = currentContext();
+  if (value === undefined) tags.delete(name);
+  else if (tags.has(name) || tags.size < 50) tags.set(name, print(value).slice(0, 200));
+}
+
+/** What happened before an error. The last 30 are sent with it. */
+export function addStep(text: string): void {
+  const { steps } = currentContext();
+  steps.push(
+    `${new Date().toISOString()} ${print(text).slice(0, 1000).replace(/\s+/g, " ").slice(0, 200)}`,
+  );
+  if (steps.length > 30) steps.shift();
+}
+
+/** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
+export async function ping(job: string, options: PingOptions = {}): Promise<void> {
+  if (!ready) init();
+  const body = { env: settings.env, ...options, state: options.state ?? "ok" };
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body);
+}
+
+/** Runs `work` as the job: reports its start, its end, how long it took and any error. */
+export const beat = <T>(
+  job: string,
+  work: () => T | Promise<T>,
+  options: JobOptions = {},
+): Promise<T> => withContext(() => watched(job, work, options));
+
+async function watched<T>(job: string, work: () => T | Promise<T>, options: JobOptions) {
+  const run = globalThis.crypto.randomUUID();
+  // Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
+  const started = ping(job, { ...options, state: "run", run });
+  try {
+    const result = await work();
+    await started;
+    await ping(job, { state: "ok", run });
+    return result;
+  } catch (error) {
+    await started;
+    await Promise.all([
+      ping(job, { state: "fail", run, message: describe(error).message }),
+      capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),
+    ]);
+    throw error;
+  }
+}
+
+/** An object without a prototype can't be turned into a string. */
+function print(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return "[unprintable]";
+  }
+}
+
+/** Next.js's edge runtime and iframes have an Error of their own. */
+const isError = (value: unknown): value is Error =>
+  value instanceof Error || Object.prototype.toString.call(value) === "[object Error]";
+
+function describe(error: unknown) {
+  let [type, message, stack] = ["Error", "An unprintable value was thrown", ""];
+  try {
+    if (isError(error)) {
+      type = String(error.name);
+      stack = String(error.stack ?? "");
+      let { cause } = error;
+      for (let depth = 0; isError(cause) && depth < 5; depth++, cause = cause.cause)
+        stack += `\nCaused by: ${cause.stack}`;
+    }
+    message = String(isError(error) ? error.message : error);
+  } catch {} // eslint-disable-line no-empty
+  // An error may hold a whole query or response. The server keeps this much of a message.
+  return { type, message: message.slice(0, 10_000), stack: platform.stack(stack) };
+}
+
+/** Reports an error, as an OpenTelemetry log record. */
+export async function capture(error: unknown, attributes: Attributes = {}): Promise<void> {
+  await report(error, attributes, currentContext());
+}
+
+export async function report(
+  error: unknown,
+  attributes: Attributes,
+  { user, tags, steps }: Context,
+): Promise<void> {
+  if (!ready) init();
+  if (error instanceof Error) reported.add(error);
+  const { type, message, stack } = describe(error);
+  if (!platform.allows(type, message, stack)) return;
+  const pairs = (values: Record<string, unknown>) =>
+    Object.entries(values)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => ({ key, value: { stringValue: print(value) } }));
+  const record = {
+    timeUnixNano: `${Date.now()}000000`,
+    severityNumber: 17,
+    severityText: "ERROR",
+    body: { stringValue: message },
+    attributes: [
+      ...pairs({
+        ...Object.fromEntries(tags),
+        "user.id": user,
+        ...attributes,
+        "exception.type": type,
+        "exception.message": message,
+        "exception.stacktrace": stack,
+      }),
+      ...(steps.length
+        ? [
+            {
+              key: "hoofbeat.steps",
+              value: { arrayValue: { values: steps.map((stringValue) => ({ stringValue })) } },
+            },
+          ]
+        : []),
+    ],
+  };
+  const resource = pairs({
+    "service.name": settings.service,
+    "service.version": settings.release,
+    "deployment.environment.name": settings.env,
+  });
+  await send(() => "/v1/logs", {
+    resourceLogs: [{ resource: { attributes: resource }, scopeLogs: [{ logRecords: [record] }] }],
+  });
+}
+
+function onUncaught(error: unknown): void {
+  const onlyUs = node?.listenerCount("uncaughtException") === 1;
+  if (onlyUs) console.error(error);
+  const known = error instanceof Error && reported.has(error);
+  void (known ? Promise.resolve() : capture(error, { "hoofbeat.uncaught": true }))
+    .then(flush)
+    .then(() => {
+      if (onlyUs) node?.exit(1);
+    });
+}

@@ -18,13 +18,92 @@
     "directory": "sdks/js"
   },
   "license": "Apache-2.0",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/index.js"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "browser": {
+        "import": "./dist/esm/core.js",
+        "default": "./dist/core.js"
+      },
       "default": "./dist/index.js"
+    },
+    "./browser": {
+      "import": {
+        "types": "./dist/esm/browser.d.ts",
+        "default": "./dist/esm/browser.js"
+      },
+      "default": {
+        "types": "./dist/browser.d.ts",
+        "default": "./dist/browser.js"
+      }
+    },
+    "./express": {
+      "types": "./dist/express.d.ts",
+      "default": "./dist/express.js"
+    },
+    "./fastify": {
+      "types": "./dist/fastify.d.ts",
+      "default": "./dist/fastify.js"
+    },
+    "./nestjs": {
+      "types": "./dist/nestjs.d.ts",
+      "default": "./dist/nestjs.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "default": "./dist/next.js"
+    },
+    "./node-schedule": {
+      "types": "./dist/node-schedule.d.ts",
+      "default": "./dist/node-schedule.js"
+    },
+    "./node-cron": {
+      "types": "./dist/node-cron.d.ts",
+      "default": "./dist/node-cron.js"
+    },
+    "./bullmq": {
+      "types": "./dist/bullmq.d.ts",
+      "default": "./dist/bullmq.js"
+    },
+    "./agenda": {
+      "types": "./dist/agenda.d.ts",
+      "default": "./dist/agenda.js"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "browser": [
+        "./dist/browser.d.ts"
+      ],
+      "express": [
+        "./dist/express.d.ts"
+      ],
+      "fastify": [
+        "./dist/fastify.d.ts"
+      ],
+      "nestjs": [
+        "./dist/nestjs.d.ts"
+      ],
+      "next": [
+        "./dist/next.d.ts"
+      ],
+      "node-schedule": [
+        "./dist/node-schedule.d.ts"
+      ],
+      "node-cron": [
+        "./dist/node-cron.d.ts"
+      ],
+      "bullmq": [
+        "./dist/bullmq.d.ts"
+      ],
+      "agenda": [
+        "./dist/agenda.d.ts"
+      ]
     }
   },
   "files": [
@@ -35,7 +114,26 @@
   },
   "scripts": {
     "typecheck": "tsc -p . --noEmit",
-    "build": "tsc -p .",
-    "test": "node --test \"test/*.test.ts\""
+    "build": "tsc -p . && tsc -p tsconfig.browser.json && node build.mjs",
+    "test": "node --test \"test/*.test.ts\"",
+    "test:browser": "pnpm build && node test/browser.mjs"
+  },
+  "devDependencies": {
+    "@nestjs/common": "^12.7.4",
+    "@nestjs/core": "^12.7.4",
+    "@nestjs/platform-express": "^12.7.4",
+    "@nestjs/platform-fastify": "^12.7.4",
+    "agenda": "^6.2.9",
+    "bullmq": "^6.9.0",
+    "express": "^5.3.0",
+    "express4": "npm:express@^4.22.3",
+    "fastify": "^5.12.10",
+    "ioredis": "^6.2.0",
+    "node-cron": "^4.6.0",
+    "node-schedule": "^2.1.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
   }
 }
