@@ -6,40 +6,35 @@ function field(value: any, add = 0): string {
   if (value === null || value === undefined) return "*";
   if (Array.isArray(value)) return value.map((one) => field(one, add)).join(",");
   if (typeof value !== "object") return String(Number(value) + add);
-  const { start, end, step } = value as { start: number; end: number; step: number };
-  if (step === 1) return `${start + add}-${end + add}`;
-  const count = Math.ceil((end - start) / step);
-  return Array.from({ length: count }, (_, index) => start + index * step + add).join(",");
+  // node-schedule leaves the end of a range out if it has steps.
+  const last = value.step === 1 ? value.end : value.end - 1;
+  return `${value.start + add}-${last + add}/${value.step}`;
 }
 
 function read(job: string, spec: any) {
   const rule = spec?.rule ?? spec;
-  // A date is one run, so there is no next one to wait for.
-  const isDate = typeof rule === "string" ? /:|^\d{4}-/.test(rule) : typeof rule !== "object";
-  if (isDate || rule instanceof Date) return {};
+  if (!rule || rule instanceof Date || /:|^\d{4}/.test(rule)) return {}; // A date: one run.
   if (typeof rule === "string") return options(job, rule, spec.tz, spec.end);
-  const { minute, hour, date, month, dayOfWeek, year } = rule;
+  const [date, day] = [field(rule.date), field(rule.dayOfWeek)];
+  const cron = [field(rule.minute), field(rule.hour), date, field(rule.month, 1), day].join(" ");
   // Cron can't name a year, and means "or" when it has both kinds of day.
-  const isCron = field(year) === "*" && (field(date) === "*" || field(dayOfWeek) === "*");
-  const cron = [field(minute), field(hour), field(date), field(month, 1), field(dayOfWeek)];
-  return options(job, isCron ? cron.join(" ") : JSON.stringify(rule), spec.tz, spec.end);
+  const isCron = field(rule.year) === "*" && (date === "*" || day === "*");
+  return options(job, isCron ? cron : JSON.stringify(rule), spec.tz, spec.end);
 }
 
 /** Watches each job that is made with what this returns: `const schedule = watch(nodeSchedule)`. */
 export function watch<T extends { scheduleJob: AnyFunction }>(library: T): T {
   const scheduleJob = (...input: any[]) => {
     const name = input.length >= 3 && typeof input[0] === "string" ? input.shift() : undefined;
-    const [spec, work, ...rest] = input;
-    const settings = name ? read(name, spec) : {};
-    const all = [...(name ? [name] : []), spec, watched(name, work, settings), ...rest];
-    const job = library.scheduleJob(...all);
+    const settings = name ? read(name, input[0]) : {};
+    input[1] = watched(name, input[1], settings);
+    const job = library.scheduleJob(...(name ? [name] : []), ...input);
     const { reschedule } = job ?? {};
-    if (name && reschedule)
-      job.reschedule = (next: unknown) => {
-        Object.assign(settings, { schedule: undefined }, read(name, next));
-        return reschedule.call(job, next);
-      };
-    return job;
+    const change = (next: unknown) => {
+      Object.assign(settings, { schedule: undefined }, read(name, next));
+      return reschedule.call(job, next);
+    };
+    return name && job ? Object.assign(job, { reschedule: change }) : job;
   };
   return { ...library, scheduleJob };
 }

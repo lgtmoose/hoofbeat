@@ -86,6 +86,7 @@ test("odd values never throw", async () => {
   await capture(new Error("x"), { query: Object.create(null) });
   await ping("half an emoji \ud83d");
   assert.equal(requests.length, 3);
+  assert.equal(await beat("job", () => 5, { grace: 5n as never }), 5);
 });
 
 test("an error that nothing catches is sent before the process exits", async () => {

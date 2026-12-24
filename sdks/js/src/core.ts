@@ -105,9 +105,10 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
   if (!ready) init();
   if (!target) return Promise.resolve();
   const { origin, key } = target;
-  const json = JSON.stringify(body);
-  const keepalive = platform.keepalive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
   const attempt = async () => {
+    const json = JSON.stringify(body);
+    const keepalive =
+      platform.keepalive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
     const response = await platform.fetch(origin + path(key), {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },

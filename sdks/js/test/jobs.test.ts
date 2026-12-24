@@ -73,7 +73,7 @@ test("node-schedule: every way to write a schedule", async () => {
   const cases: [string, any, string | undefined, string | undefined][] = [
     ["cron", "0 2 * * *", "0 2 * * *", own],
     ["seconds", "30 0 2 ? * 1", "0 2 * * 1", own],
-    ["rule", rule, "0,10,20,30 9-17 * 1 *", "Asia/Tokyo"],
+    ["rule", rule, "0,10-39/10 9-17/1 * 1 *", "Asia/Tokyo"],
     ["object", { hour: 14, minute: 30, dayOfWeek: 0 }, "30 14 * * 0", own],
     ["date", new Date(Date.now() + 60_000), undefined, undefined],
     ["text date", new Date(Date.now() + 60_000).toISOString(), undefined, undefined],
