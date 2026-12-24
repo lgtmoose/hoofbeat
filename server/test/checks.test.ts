@@ -1590,16 +1590,17 @@ test("no kind of check that an agent changed reads a private address", async (t)
   }
   assert.ok(got.includes("POST b1") && connected);
 
-  // The last part of an IP address isn't shown either.
-  const save1 = (input: object, isAgent?: true) =>
-    save(store, "check", { name: "ip", ...input }, { by: "Bot", now, ...(isAgent && { isAgent }) });
-  const saved = { url: "tcp://203.0.113.7:5432", kind: "tcp" };
-  const { job } = await save1(saved);
-  const { url } = store.redact(job.site as Site);
-  assert.equal(url, "tcp://203.0.113.0:5432");
-  await assert.rejects(save1({ url }, true), /shown without its secret/);
-  await save1({ url: "a.example", kind: "dns", recordValue: "8.8.8.8" });
-  await assert.rejects(save1({ recordValue: "8.8.8.0" }, true), /This recordValue was shown/);
+  // Agents see IP addresses whole, so these can be sent back.
+  const known: Site[] = [
+    site("tcp://203.0.113.7:5432", { kind: "tcp" }),
+    site("dns://a.example", { kind: "dns", record: "AAAA", recordValue: "2606:4700::1111" }),
+  ];
+  for (const one of known) assert.deepEqual(store.redact(one), one);
+  for (const name of ["recordValue", "body"])
+    await assert.rejects(
+      save(store, "check", { name: "dns", [name]: "[secret removed]" }, { by: "Bot", now }),
+      new RegExp(`This ${name} was shown without its secret`),
+    );
 });
 
 test(

@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
+import type { JobConfig } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
 
 const HOUR = 3_600_000;
@@ -228,6 +229,19 @@ test("spaces and line ends around text are dropped, so pings reach the job", asy
   await fetch(`${origin}/ping/${key}/nightly?env=staging`);
   assert.equal(store.jobs().length, 1);
   assert.equal(store.job(job.id)?.state.status, "ok");
+});
+
+test("a job that is paused expects nothing, also when a ping changes its schedule", async (t) => {
+  const { store, call } = await start(t);
+  const [, { id }] = await call("PUT", "/jobs", { name: "a", schedule: "0 2 * * *" });
+  await call("POST", `/jobs/${id}/pause`);
+  const config = { ...store.job(id)?.config, schedule: "30 4 * * *" } as JobConfig;
+  const ping = { job: "a", env: "production", state: "ok" as const, config };
+  await store.write(() => store.ping(1, ping, Date.now()));
+  const [, paused] = await call("GET", `/jobs/${id}`);
+  assert.deepEqual([paused.state.status, paused.state.due], ["paused", null]);
+  const [, resumed] = await call("POST", `/jobs/${id}/resume`);
+  assert.match(new Date(resumed.state.due).toISOString(), /T04:30:00/);
 });
 
 test("an alert is acknowledged and snoozed, and an issue is marked", async (t) => {

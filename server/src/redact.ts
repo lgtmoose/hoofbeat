@@ -112,6 +112,8 @@ export interface RedactOptions {
   remove?: string[];
   /** Names whose value is kept as it is. */
   keep?: string[];
+  /** Leaves IP addresses whole. */
+  keepIps?: boolean;
 }
 
 const plain = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -131,8 +133,12 @@ const ASSIGNED = new RegExp(
 /** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
 const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
 
+/** What stands for something that was removed, also in an address that was encoded. */
+export const MARKER =
+  /(?:\[|%5B)(?:[\w -]|%20){1,60}(?: |%20|\+)removed(?:\]|%5D)|(?:\[|%5B)email(?: |%20|\+)[\da-f]{10}(?:\]|%5D)/i;
+
 /** `salt` makes the codes that stand for email addresses differ between installations. */
-export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions = {}) {
+export function redactor(salt: string, { remove = [], keep = [], keepIps }: RedactOptions = {}) {
   const [removed, kept] = [plainSet(remove), plainSet(keep)];
   // The same address always gets the same code, so people can still be counted.
   const person = (address: string) =>
@@ -147,7 +153,7 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
         pattern,
         (_, before: unknown) => `${typeof before === "string" ? before : ""}[${name} removed]`,
       );
-    return clean
+    clean = clean
       .replace(EMAIL, person)
       .replace(CARD, (number) => (isCard(number) ? "[card number removed]" : number))
       .replace(ASSIGNED, (all, before: string, name: string) => {
@@ -155,7 +161,9 @@ export function redactor(salt: string, { remove = [], keep = [] }: RedactOptions
         const isGone =
           removed.has(short) || (isSecret(name) && !COMMON.test(short) && !kept.has(short));
         return isGone ? `${before}[secret removed]` : all;
-      })
+      });
+    if (keepIps) return clean;
+    return clean
       .replace(IPV4, "$1.0")
       .replace(IPV6, (address) => (isIPv6(address) ? network(address) : address));
   }

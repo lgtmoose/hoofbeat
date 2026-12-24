@@ -27,9 +27,6 @@ function hostOf(given: string): string | undefined {
 
 export function addressOf(kind: keyof typeof KINDS, given?: string): string {
   if (!given) throw new BadInput("A new check needs a url.");
-  // An agent that sends back what it was shown would break the check.
-  if (/\[[\w ]+ removed\]/.test(given))
-    throw new BadInput("This url was shown without its secret. Leave it out to keep the old one.");
   if (kind === "tcp") {
     const [, name = "", port = ""] = /^(?:tcp:\/\/)?(\[.+\]|[^:]+):(\d{1,5})$/i.exec(given) ?? [];
     const host = hostOf(name);

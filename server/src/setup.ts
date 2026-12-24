@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
+import { MARKER } from "./redact.ts";
 import { DEFAULTS, pause, resume, type JobConfig } from "./rules.ts";
 import { StoreError, type Job, type Project, type Store } from "./store.ts";
 
@@ -306,15 +307,12 @@ export function save(
     if (old && !old.site !== (kind === "job"))
       throw new BadInput(`This name belongs to a ${old.site ? "website check" : "job"}.`, 409);
 
-    // An agent that sends back what it was shown would break the check.
-    if (who.isAgent && old?.site) {
-      const shown = store.redact<object>(old.site);
-      for (const [name, value] of Object.entries(old.site))
-        if (settings[name] === (shown as Fields)[name] && settings[name] !== value)
-          throw new BadInput(
-            `This ${name} was shown without its secret or the end of an address. Leave it out.`,
-          );
-    }
+    // Agents are shown a check without its secrets. Sent back like that, it would break.
+    for (const [setting, value] of Object.entries(settings))
+      if (typeof value === "string" && MARKER.test(value))
+        throw new BadInput(
+          `This ${setting} was shown without its secret. Leave it out to keep the old one.`,
+        );
 
     const isCheck = kind === "check";
     const was = old?.config ?? (isCheck ? { schedule: EVERY } : {});
