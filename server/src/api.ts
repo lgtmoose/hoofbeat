@@ -13,6 +13,8 @@ import type { Page } from "./web.ts";
 const BASE = "/api/v1";
 const MAX_ANSWER = 20_000_000;
 const NOBODY = "the API";
+/** The command line looks for this name, to resume only what it paused itself. */
+const SYNC = "hoofbeat sync";
 
 const BY = {
   type: "string",
@@ -79,12 +81,12 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     },
     [`PUT /${path}`]: {
       summary: `Adds a ${kind}, or changes the one with this name, environment and project. What you leave out stays as it is, and null is the default`,
-      fields: setup.SHAPES[kind],
+      fields: { ...setup.SHAPES[kind], ...setup.SYNC },
       needed: ["name"],
       run: async ({ input, created, who }) => {
         const saved = await setup.save(store, kind, input, who());
         if (saved.created) created();
-        return saved.job;
+        return input["dryRun"] ? { ...saved.job, changed: saved.changed } : saved.job;
       },
     },
     [`GET /${path}/{id}`]: {
@@ -335,7 +337,10 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       id: Number(id),
       key,
       input: setup.check(fields, needed, input),
-      who: (by = NOBODY) => ({ by: caller.name ?? String(by), now: clock() }),
+      who: (by = NOBODY) => {
+        const name = caller.name && by === SYNC ? `${caller.name}, with ${SYNC}` : caller.name;
+        return { by: name ?? String(by), now: clock() };
+      },
       created,
     });
     return answer(result);

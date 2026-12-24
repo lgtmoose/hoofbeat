@@ -698,6 +698,9 @@ test("a person's token can't pose as somebody else, over the API or MCP", async 
   await call("resume_job", { id: 1, by: "Robot" }, shared);
   await call("pause_job", { id: 1, by: "Robot" }, shared);
   assert.match(store.job(1)?.state.reason ?? "", /^Paused by Robot/);
+  // The command line reads this, so that it can end its own pause.
+  await api(token, "POST", "/jobs/1/pause", { by: "hoofbeat sync" });
+  assert.equal(store.job(1)?.state.reason, "Paused by kim, with hoofbeat sync.");
 });
 
 test("the link in an alert answers it for anybody, also for a signed-in reader", async (t) => {

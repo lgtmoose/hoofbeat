@@ -460,6 +460,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       }
       <h2>Settings</h2>
       ${
+        job.source &&
+        html`<p class="muted">
+          The file of “${job.source.name}” keeps this. The next <code>hoofbeat sync</code> puts back
+          what you change here, if it is in that file.
+        </p>`
+      }
+      ${
         !job.site &&
         html`<p class="muted">
           A schedule sent with a ping, such as by beat(), replaces what you set here.
