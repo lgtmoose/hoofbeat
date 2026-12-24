@@ -31,7 +31,7 @@ import { beat, capture } from "hoofbeat"; // reads HOOFBEAT_DSN
 await beat("payout-report", sendPayouts, { schedule: "0 2 * * *", timezone: "America/New_York" });
 ```
 
-There are SDKs for [Ruby](sdks/ruby/README.md) and [PHP](sdks/php/README.md) too. They aren't published yet, so install them from this repo.
+There are SDKs for [Python](sdks/python/README.md), [Go](sdks/go/README.md), [Ruby](sdks/ruby/README.md) and [PHP](sdks/php/README.md) too. They aren't published yet, so install them from this repository.
 
 If Hoofbeat is down, your job still runs.
 
