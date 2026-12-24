@@ -3,6 +3,7 @@ import type { Alerts } from "./alerts.ts";
 import { api } from "./api.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
+import { guesses, TOO_MANY } from "./limits.ts";
 import { agentToken, mcp } from "./mcp.ts";
 import { callerOf, may, type Caller, type Ways } from "./people.ts";
 import { same } from "./sign-in.ts";
@@ -41,7 +42,8 @@ export function serve(
   allowPrivate = false,
   ways: Ways = {},
 ): Server {
-  const pages = web(store, alerts, { token, url, clock, ways });
+  const guessed = guesses(url, clock);
+  const pages = web(store, alerts, { token, url, clock, ways, guessed });
   const answer = mcp(store, alerts, url, clock, allowPrivate);
   const answerApi = api(store, alerts, url, clock);
   const project = (key: string | null | undefined): number => {
@@ -167,6 +169,15 @@ export function serve(
     });
   }
 
+  /** What a secret opened that everybody shares. A person's own token can't be guessed, so it is looked
+   * for first, and works while others are refused. */
+  function open<T>(request: IncomingMessage, opened: T | undefined | false, help: string): T {
+    if (guessed.isOver(request)) throw new BadInput(TOO_MANY, 429);
+    const found = bearer(request) ? guessed.check(request, opened) : undefined;
+    if (!found) throw new BadInput(help, 401);
+    return found;
+  }
+
   /** A page of another site must not use a token, wherever it got one. */
   function refuseOthers({ headers: { origin } }: IncomingMessage) {
     if (origin && origin !== url.origin) throw new BadInput("Another site sent this.", 403);
@@ -176,14 +187,12 @@ export function serve(
     refuseOthers(request);
     const given = bearer(request) ?? "";
     const all = ["read", "write", "setup"] as const;
+    const person = callerOf(store, given, clock());
+    const help =
+      "Send a token of your own, from the Account page, or an agent token, from the Projects page.";
     const shared = all.find((one) => same(given, agentToken(token, one)));
-    const person = shared ? undefined : callerOf(store, given, clock());
-    if (!shared && !person)
-      throw new BadInput(
-        "Send a token of your own, from the Account page, or an agent token, from the Projects page.",
-        401,
-      );
-    const access = shared ?? (may(person, "member") ? "setup" : "read");
+    const own = may(person, "member") ? "setup" : "read";
+    const access = person ? own : open(request, shared, help);
     if (request.method !== "POST") throw new BadInput("Only POST is supported.", 405);
     return read(request, MAX_FORM, (body) =>
       answer({ headers: request.headers, body, access, name: person?.name }),
@@ -209,11 +218,9 @@ export function serve(
       refuseOthers(request);
       // Only the token counts here. A session's cookie would let another site's form in.
       const given = bearer(request) ?? "";
-      const caller: Caller | undefined = same(given, token)
-        ? { role: "admin" }
-        : callerOf(store, given, clock());
-      if (!caller)
-        throw new BadInput("Send the admin token, or one of your own from the Account page.", 401);
+      const help = "Send the admin token, or one of your own from the Account page.";
+      const admin: Caller | false = same(given, token) && { role: "admin" };
+      const caller = callerOf(store, given, clock()) ?? open(request, admin, help);
       return answerApi(request, url, unpacked, caller);
     }
     if (pathname === "/mcp") return agent(request);
@@ -239,10 +246,14 @@ export function serve(
     throw new BadInput("Not found.", 404);
   }
 
+  // Without includeSubDomains: other names may have no HTTPS.
+  const hsts =
+    url.protocol === "https:" ? { "strict-transport-security": "max-age=31536000" } : undefined;
   // A body that never ends must not hold its memory for long.
   return createServer({ requestTimeout: 60_000 }, (request, response) => {
     const send = (body: unknown) => {
-      if (isPage(body)) return response.writeHead(body.status, body.headers).end(body.body);
+      if (isPage(body))
+        return response.writeHead(body.status, { ...hsts, ...body.headers }).end(body.body);
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify(body));
     };

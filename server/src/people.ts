@@ -18,27 +18,38 @@ export interface Caller {
 export interface User extends Caller {
   id?: number;
   name: string;
+  session?: number;
 }
 export interface Person extends User {
   id: number;
   email: string;
   created: number;
 }
-export interface Token {
+/** What somebody can have, and take away again. A session is named after the browser. */
+const OWN = ["sessions", "passkeys", "tokens"] as const;
+export type Kind = (typeof OWN)[number];
+export interface Own {
   id: number;
   name: string;
-  access: "read-only" | "role";
   created: number;
   used: number | null;
+  /** Of a token. */
+  access?: "read-only" | "role";
+  /** Of a session: who signed in, and with what. */
+  who?: string;
+  way?: string;
+  /** Of a passkey. */
+  credential?: string;
 }
 
 export const may = (caller: Caller | undefined, role: Role) =>
   caller !== undefined && ROLES.indexOf(caller.role) >= ROLES.indexOf(role);
 
 const MINUTE = 60_000;
-/** How long the links in mails work. */
+/** How long links work: those in mails, and one that an admin hands over. */
 const SIGN_IN = 15 * MINUTE;
 const INVITATION = 7 * 1440 * MINUTE;
+const HANDED = 1440 * MINUTE;
 /** The most mails to one person in 15 minutes. As their links work that long, somebody else who asks
  * for them can't leave this person without one. */
 export const MAX_MAILS = 3;
@@ -54,7 +65,7 @@ export const TOKEN: Shape = {
   access: { type: "string", enum: ["read-only", "role"] },
 };
 
-const hash = (secret: string) => createHash("sha256").update(secret).digest("hex");
+export const hash = (secret: string) => createHash("sha256").update(secret).digest("hex");
 
 /** One address, in lower case. Only plain ones: other letters can look the same, or become the same
  * in lower case, and a comma or a new line could add a receiver to a mail. */
@@ -88,15 +99,29 @@ export const setRole = (store: Store, id: number, role: unknown) =>
       throw new BadInput("This person was removed.", 404);
   });
 
-/** Their links and tokens go with them. */
+/** Their links, tokens, passkeys and sessions go with them. */
 export const removePerson = (store: Store, id: number) =>
   store.write(() => store.run("DELETE FROM people WHERE id = ?", id));
 
-export const tokensOf = (store: Store, owner: number) =>
-  store.rows(
-    "SELECT id, name, access, created, used FROM tokens WHERE person = ? ORDER BY id",
-    owner,
-  ) as unknown as Token[];
+/** Returns a link that signs somebody in, for an admin to hand over. The one before stops working. */
+export const makeLink = (store: Store, id: number, origin: string, now: number) =>
+  store.write(() => {
+    if (!person(store, id)) throw new BadInput("This person was removed.", 404);
+    store.run("UPDATE links SET expires = 0 WHERE person = ? AND created = 0", id);
+    // Made at 0, so it doesn't count as a mail. It leads to where passkeys are added.
+    return addLink(store, id, origin, 0, now + HANDED, "/account");
+  });
+
+function addLink(store: Store, id: number, origin: string, made: number, end: number, to: string) {
+  const secret = randomBytes(32).toString("base64url");
+  const sql = "INSERT INTO links (hash, person, created, expires, next) VALUES (?, ?, ?, ?, ?)";
+  store.run(sql, hash(secret), id, made, end, to);
+  return `${origin}/login/link?token=${secret}`;
+}
+
+/** Without an owner, the sessions with the admin token. */
+export const ownOf = (store: Store, kind: Kind, { id }: { id?: number }) =>
+  store.rows(`SELECT * FROM ${kind} WHERE person IS ? ORDER BY id`, id ?? null) as unknown as Own[];
 
 /** Returns the token, which can't be shown again. */
 export const addToken = (store: Store, owner: number, { name, access }: Fields, now: number) =>
@@ -107,8 +132,22 @@ export const addToken = (store: Store, owner: number, { name, access }: Fields, 
     return secret;
   });
 
-export const removeToken = (store: Store, owner: number, id: number) =>
-  store.write(() => store.run("DELETE FROM tokens WHERE id = ? AND person = ?", id, owner));
+/** Removes something of their own. */
+export const removeOwn = (store: Store, given: string, { id: owner }: User, id: number) =>
+  store.write(() => {
+    const kind = OWN.find((one) => one === given);
+    if (kind) store.run(`DELETE FROM ${kind} WHERE id = ? AND person IS ?`, id, owner ?? null);
+  });
+export const endOthers = (store: Store, { id, session = 0 }: User) =>
+  store.write(() =>
+    store.run("DELETE FROM sessions WHERE person IS ? AND id <> ?", id ?? null, session),
+  );
+
+/** Records the last use, without holding up what it is used for. */
+export const touch = (store: Store, table: "tokens" | "sessions", id: number, now: number) =>
+  store
+    .write(() => store.run(`UPDATE ${table} SET used = ? WHERE id = ?`, now, id))
+    .catch((error: unknown) => console.error("Can't record the last use:", error));
 
 /** Whose token this is, with the role of this moment, or only that of a reader. */
 export function callerOf(store: Store, secret: string, now: number): Required<Caller> | undefined {
@@ -119,9 +158,7 @@ export function callerOf(store: Store, secret: string, now: number): Required<Ca
   );
   if (!found) return undefined;
   if (Number(found["used"]) < now - 60 * MINUTE)
-    store
-      .write(() => store.run("UPDATE tokens SET used = ? WHERE id = ?", now, Number(found["id"])))
-      .catch((error: unknown) => console.error("Can't record the use of a token:", error));
+    void touch(store, "tokens", Number(found["id"]), now);
   const role = found["access"] === "role" ? (found["role"] as Role) : "reader";
   return { name: String(found["name"]), role };
 }
@@ -160,8 +197,7 @@ export async function sendLink(
   now: number,
   next?: string,
 ) {
-  const secret = randomBytes(32).toString("base64url");
-  await store.write(() => {
+  const link = await store.write(() => {
     const recent = now - SIGN_IN;
     // Used ones count too, so they stay for as long.
     store.run("DELETE FROM links WHERE created <= ? AND expires <= ?", recent, now);
@@ -173,10 +209,8 @@ export async function sendLink(
     if (Number(sent?.["own"]) >= MAX_MAILS || Number(sent?.["n"]) >= MAX_ALL_MAILS)
       throw new BadInput("Too many mails were sent in the last 15 minutes.");
     const until = now + (next === undefined ? INVITATION : SIGN_IN);
-    const sql = "INSERT INTO links (hash, person, created, expires, next) VALUES (?, ?, ?, ?, ?)";
-    store.run(sql, hash(secret), id, now, until, next ?? "/");
+    return addLink(store, id, origin, now, until, next ?? "/");
   });
-  const link = `${origin}/login/link?token=${secret}`;
   const [subject, start, end] =
     next === undefined
       ? [

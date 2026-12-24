@@ -402,7 +402,15 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     ALTER TABLE old_jobs RENAME TO jobs;
     PRAGMA user_version = 6;`);
   // The next steps make them.
-  for (const name of ["check_state", "domains", "links", "tokens", "people"])
+  for (const name of [
+    "check_state",
+    "domains",
+    "links",
+    "tokens",
+    "sessions",
+    "passkeys",
+    "people",
+  ])
     old.exec(`DROP TABLE ${name}`);
   old.close();
   assert.deepEqual(

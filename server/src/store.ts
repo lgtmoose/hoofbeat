@@ -148,6 +148,8 @@ const BATCH_SIZE = 20_000_000;
 const MAX_DATA = 1_000_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
+/** How long somebody stays signed in, at most and without a visit. */
+export const SESSION = { most: 30 * 86_400_000, idle: 14 * 86_400_000 };
 const COLUMNS = {
   seq: "BIGINT",
   time: "BIGINT",
@@ -290,6 +292,15 @@ const MIGRATIONS = [
      person INTEGER NOT NULL REFERENCES people ON DELETE CASCADE, name TEXT NOT NULL,
      access TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER);`,
   "ALTER TABLE jobs ADD COLUMN source TEXT;",
+  // A session without a person has the admin token. Of its secret only a hash is kept.
+  `CREATE TABLE sessions (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE,
+     person INTEGER REFERENCES people ON DELETE CASCADE, who TEXT NOT NULL, way TEXT NOT NULL,
+     name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER NOT NULL);
+   CREATE TABLE passkeys (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, credential TEXT NOT NULL UNIQUE,
+     person INTEGER NOT NULL REFERENCES people ON DELETE CASCADE, name TEXT NOT NULL,
+     key TEXT NOT NULL, count INTEGER NOT NULL, created INTEGER NOT NULL, used INTEGER);`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -980,6 +991,8 @@ export class Store {
       this.run(`UPDATE changes SET alert = NULL WHERE alert IN ${old}`, before);
       this.run(`UPDATE issues SET alert = NULL WHERE alert IN ${old}`, before);
       this.run("DELETE FROM alerts WHERE closed < ?", before);
+      const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
+      this.run(over, now - SESSION.most, now - SESSION.idle);
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

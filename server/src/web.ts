@@ -1,4 +1,4 @@
-// The web pages: plain HTML from the server, with no script in the browser.
+// The web pages: plain HTML from the server. The only script is for passkeys, on two pages.
 // Job names and errors come from outside, so `html` escapes every value it is given.
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -10,7 +10,9 @@ import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
 import { BadInput } from "./ingest.ts";
+import type { Guesses } from "./limits.ts";
 import { agentToken } from "./mcp.ts";
+import { passkeys } from "./passkeys.ts";
 import { may, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
 import { duration, isBroken, MAX_RULE_TEXT, type Status } from "./rules.ts";
@@ -34,6 +36,7 @@ const PAUSES = [1, 4, 24, 168];
 /** The most errors on one page. */
 const MAX_ISSUES = 200;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
+const SCRIPT = readFileSync(new URL("passkey.js", import.meta.url), "utf8");
 const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b0d10"/><path d="M4 17h6l3-9 6 16 3-7h6" fill="none" stroke="#c6f432" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 /** Text that is already safe to send. */
@@ -89,16 +92,18 @@ interface Layout {
   user?: User | undefined;
   at?: string;
   status?: number;
+  /** For passkeys. All other pages allow no script. */
+  script?: boolean;
 }
 
-export function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page {
+export function page({ heading, body, refresh, user, at, status = 200, script }: Layout): Page {
   const link = (to: string, name: string) =>
     html`<a href="${to}" ${at === to && html`aria-current="page"`}>${name}</a>`;
   const menu = html`<nav>
     ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
     ${link("/alerts", "Alerts")} ${link("/events", "Events")} ${link("/projects", "Projects")}
     ${link("/status", "Status page")} ${may(user, "admin") && link("/people", "People")}
-    ${user?.id && link("/account", "Account")}
+    ${link("/account", "Account")}
     <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
   </nav>`;
   const text = html`<!doctype html>
@@ -110,6 +115,7 @@ export function page({ heading, body, refresh, user, at, status = 200 }: Layout)
         <title>${heading.slice(0, 100)} · Hoofbeat</title>
         <link rel="icon" href="/icon.svg" />
         <link rel="stylesheet" href="/style.css" />
+        ${script && html`<script src="/passkey.js" defer></script>`}
       </head>
       <body>
         <a class="skip" href="#main">Skip to the content</a>
@@ -120,11 +126,9 @@ export function page({ heading, body, refresh, user, at, status = 200 }: Layout)
         </main>
       </body>
     </html>`;
-  return {
-    status,
-    headers: { ...HEADERS, "content-type": "text/html; charset=utf-8" },
-    body: text.text,
-  };
+  const headers = { ...HEADERS, "content-type": "text/html; charset=utf-8" };
+  if (script) headers["content-security-policy"] += "; script-src 'self'; connect-src 'self'";
+  return { status, headers, body: text.text };
 }
 
 export const LOOK: Record<Status, string> = {
@@ -163,8 +167,9 @@ const asset = (type: string, body: string): Page => ({
 export interface WebOptions {
   token: string;
   url: URL;
-  clock?: () => number;
-  ways?: Ways;
+  clock: () => number;
+  ways: Ways;
+  guessed: Guesses;
 }
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
@@ -174,14 +179,15 @@ export const alertKey = (token: string, alert: number) =>
 /** The role that a page or a form needs. A new form is for members until it is named here. */
 function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
   if (pathname === "/people") return "admin";
-  // Everybody has tokens of their own.
+  // Everybody has tokens and sessions of their own.
   if (!form || pathname === "/account") return "reader";
   return pathname === "/projects" || form.get("action") === "delete" ? "admin" : "member";
 }
 
 export function web(store: Store, alerts: Alerts, options: WebOptions) {
-  const { token, url: base, clock = Date.now, ways = {} } = options;
-  const { session, answer: signingIn, leave } = signIn(store, token, base, clock, ways);
+  const { token, url: base, clock, guessed } = options;
+  const keys = passkeys(store, base, clock);
+  const { session, answer: signingIn, leave } = signIn(store, options, keys);
 
   const ago = (time: number, timezone = "UTC") => {
     const seconds = Math.round((clock() - time) / 1000);
@@ -264,7 +270,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   const events = eventPages(store, clock, tags);
   const history = historyPages(alerts, clock, { ago, tags, answered });
-  const team = peoplePages(store, ways, base.origin, clock, ago);
+  const team = peoplePages(store, options.ways, base.origin, clock, ago, keys);
 
   /** What is wrong with Hoofbeat itself. An alert that can't be sent must be seen here. */
   async function ownProblems() {
@@ -882,6 +888,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!post && request.method !== "GET" && request.method !== "HEAD") return undefined;
     if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
     if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
+    if (pathname === "/passkey.js") return asset("text/javascript; charset=utf-8", SCRIPT);
     const [, kind, id] = /^\/(jobs|alerts|errors|events|checks)\/(\d{1,15})$/.exec(pathname) ?? [];
     if (
       !kind &&
@@ -890,6 +897,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         "/login",
         "/login/email",
         "/login/link",
+        "/login/passkey",
         "/login/github",
         "/login/github/callback",
         "/logout",
@@ -910,11 +918,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const user = session(request);
     if (pathname === "/status") return status(user);
     if (pathname.startsWith("/login")) return signingIn(request, url, form);
-    if (pathname === "/logout") return leave();
+    // A link on another site must not sign anybody out.
+    if (pathname === "/logout") return form ? leave(request) : redirect("/");
 
     // The link in an alert is enough to see it and to answer, whoever is signed in.
     const given = kind === "alerts" ? searchParams.get("key") : null;
-    const key = given && same(given, alertKey(token, Number(id))) ? given : null;
+    // Made from the admin token, so guessing here would be guessing that.
+    const isKey = given && guessed.check(request, same(given, alertKey(token, Number(id))));
+    const key = isKey ? given : null;
     // The only place that says no. The pages just leave out what somebody can't do.
     if (!key && user && !may(user, roleFor(pathname, form))) {
       const body = html`<p>Your role is ${user.role}. Ask an admin of Hoofbeat for more.</p>`;
@@ -931,7 +942,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
     if (pathname === "/") return home(user, searchParams);
     if (pathname === "/people") return team.people(user, form);
-    if (pathname === "/account") return team.account(user, form);
+    if (pathname === "/account") return team.account(user, request, form);
     if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors") return errors(user, searchParams);
     if (kind === "checks" || pathname === "/checks") {
