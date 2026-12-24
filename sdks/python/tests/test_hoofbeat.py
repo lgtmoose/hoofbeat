@@ -384,6 +384,20 @@ class Trouble(Case):
         flush()
         self.assertLess(time.monotonic() - begin, 9)
 
+    def test_an_answer_that_never_ends_does_not_keep_its_place(self):
+        self.server.mode = "drip-head"
+        for number in range(150):
+            capture(ValueError(number))
+        time.sleep(hoofbeat.REQUEST + 0.5)
+        self.server.mode = "ok"
+        self.server.requests.clear()
+        for number in range(150):
+            capture(ValueError(number))
+            time.sleep(0.02)
+        flush()
+        self.assertEqual(len(self.server.errors()), 150)
+        self.assertEqual(len(hoofbeat._free) + len(hoofbeat._taken), hoofbeat.MAX_ERRORS)
+
     def test_a_long_message(self):
         ping("job", "fail", message="x" * 2_000_000)
         with self.assertRaises(ValueError), beat("job"):

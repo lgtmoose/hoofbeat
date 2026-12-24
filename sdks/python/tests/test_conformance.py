@@ -1,5 +1,6 @@
 """Against the real server of this repository. Needs `node` (24) and `pnpm install`."""
 
+import asyncio
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from hoofbeat import beat, capture, flush, init
+from hoofbeat import beat, capture, flush, init, ping
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -107,6 +108,32 @@ class Conformance(unittest.TestCase):
                          {"KeyError": 1, "RuntimeError": 2})
         self.assertIn("total in test_conformance.py", issues["KeyError"]["place"])
         self.assertIn("pay in test_conformance.py", issues["RuntimeError"]["place"])
+
+    @unittest.skipUnless(hasattr(asyncio, "TaskGroup"), "needs Python 3.11")
+    def test_other_failures_in_a_task_group_are_other_issues(self):
+        async def read_stock():
+            return {}["sku"]
+
+        async def pay():
+            raise ValueError("refused")
+
+        async def main(work):
+            async with asyncio.TaskGroup() as group:
+                group.create_task(work())
+
+        for work in (read_stock, pay, pay):
+            try:
+                asyncio.run(main(work))
+            except Exception as error:
+                capture(error)
+                flush()
+        issues = self.read("issues")["issues"]
+        self.assertEqual({issue["place"].split(" ")[0]: issue["count"] for issue in issues},
+                         {"read_stock": 1, "pay": 2})
+
+    def test_a_job_name_that_is_not_valid_text(self):
+        ping("half \ud83d")
+        self.assertEqual([job["name"] for job in self.read("jobs")["jobs"]], ["half ?"])
 
 
 if __name__ == "__main__":

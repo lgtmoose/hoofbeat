@@ -40,6 +40,7 @@ _hooks: list[Any] = []
 # Taking the only item out works once, whichever thread is first. A lock could stay locked in a fork.
 _may_warn, _may_hook = [1], [1]
 _free = [1] * MAX_ERRORS
+_taken: dict[object, float] = {}  # A place for each error on its way, and when its time is up.
 _exiting: list[int] = []
 
 
@@ -282,16 +283,26 @@ def _capture(error: Any, attributes: dict[str, Any],
                  release=release)
 
 
+def _release(place: object) -> None:
+    if _taken.pop(place, None):  # Only once, also when its request ends after its time.
+        _free.append(1)
+
+
 def capture(error: Any, attributes: dict[str, Any] | None = None) -> None:
     """Reports an error that you handle yourself. Doesn't wait: it is sent in the background."""
+    now, place = time.monotonic(), object()
+    for one, end in list(_taken.items()):
+        if end < now:  # An answer that never ends must not keep its place for ever.
+            _release(one)
     try:
         _free.pop()
     except IndexError:
         return _warn(f"more than {MAX_ERRORS} reports are waiting, so an error was dropped")
+    _taken[place] = now + REQUEST
     try:
-        sent = _capture(error, attributes or {}, lambda: _free.append(1))
+        sent = _capture(error, attributes or {}, lambda: _release(place))
     except Exception as problem:  # Such as attributes that aren't a dictionary.
-        _free.append(1)
+        _release(place)
         return _warn(f"an error can't be reported: {_text(problem)}")
     if _exiting:  # Nothing may wait for it after this.
         wait([sent], REQUEST)
@@ -318,6 +329,7 @@ def _on_uncaught_in_thread(args: Any) -> None:
 
 def _forked() -> None:  # The parent's threads aren't in its child.
     _sending.clear()
+    _taken.clear()
     _free[:] = [1] * MAX_ERRORS
 
 

@@ -28,8 +28,9 @@ except PaymentError as error:
 ```
 
 - **Your job always runs.** If Hoofbeat is down or not set up, the job runs and you get only one warning. A request gets two tries of 2 seconds each. So a server that hangs adds 8 seconds at most to a job, after its work.
-- **`capture()` doesn't wait.** What is still on its way is sent before the program exits, in 8 seconds at most. Before `os._exit()`, call `flush()`. At most 100 reports wait at once, and errors after that are dropped.
+- **`capture()` doesn't wait.** What is still on its way is sent before the program exits, in 8 seconds at most. Before `os._exit()`, call `flush()`. At most 100 reports wait at once, and errors after that are dropped. An answer that trickles in without an end counts for 4 seconds, but its thread stays until the server hangs up.
 - **Celery** ends its worker processes without the usual exit, so the last errors from `capture()` can get lost. `beat` has no such problem, because it waits. Otherwise call `flush()` in a handler of Celery's `worker_process_shutdown` signal.
+- **A process that a signal ends** loses what is still on its way. `with multiprocessing.Pool()` ends its workers so when its block is left. Call `flush()` at the end of the task, or `close()` and `join()` on the pool before the block ends.
 - **Errors that nothing catches** are reported from the first call on, in the main thread and in others. Call `init()` when the program starts to have this from the beginning, or `init(uncaught=False)` to turn it off. Not reported: errors in asyncio tasks that nobody awaits, and in processes that `multiprocessing` starts. Use `beat` there.
 - **Make a new `beat()` for each `with`.** Threads and async tasks can share one, but generators that take turns in one thread would mix up their runs.
 - **For a job that can't be wrapped,** send the signals yourself: `ping("import", "ok")`.
