@@ -13,11 +13,12 @@ const EXTENSION = /(?:chrome|moz|safari|safari-web|ms-browser)-extension:\/\//;
 const HARMLESS = /^ResizeObserver loop/;
 
 /**
- * Without the query of an address, because a script in the page itself has the page's address. And
- * short: when a page is left, the browser limits what is still sent.
+ * Without the query of an address, because a script in the page itself has the page's address. A
+ * query can hold anything but a space, and the line may go on after it, so only the line's last
+ * numbers stay. And short: when a page is left, the browser limits what is still sent.
  */
 const shorten = (stack: string) =>
-  stack.slice(0, 20_000).replace(/(:\/\/[^\s?#)]+)[?#][^\s)]*?(?=(?::\d+){0,2}\)?$)/gm, "$1");
+  stack.slice(0, 20_000).replace(/(:\/\/[^\s?#]+)[?#].*?(?=(?::\d+){0,2}\)?$)/gm, "$1");
 
 let started = false;
 let recent: number[] = [];

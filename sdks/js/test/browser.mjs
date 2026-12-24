@@ -64,6 +64,9 @@ const html = `<!doctype html>
   function inline() {
     throw new Error("in the page");
   }
+  function evaluated() {
+    eval("throw new Error('in eval')");
+  }
 </script>`;
 const [site, port] = await listen((request, response) => {
   const { pathname } = new URL(request.url, "http://localhost");
@@ -157,6 +160,35 @@ await test("the page's own query isn't in the stack trace", async (page) => {
   await page.evaluate(() => void setTimeout(() => inline()));
   await wait(300);
   assert.match(errors()[0]["exception.stacktrace"], /at inline \(http:\/\/[^?]+\/shop:\d+:\d+\)/);
+  assert.doesNotMatch(got[0].body, /hidden/);
+
+  got.length = 0;
+  await page.evaluate(() => {
+    history.replaceState({}, "", "?token=(hidden):1:2:hidden");
+    const at = `${location.origin}/shop?a=(hidden):1:2:hidden`;
+    for (const line of [
+      `    at run (${at}:3:4)`,
+      `    at ${at}:3:4`,
+      `    at eval (eval at run (${at}:3:4), <anonymous>:3:4)`,
+      `run@${at} line 9 > eval:3:4`,
+      `run@${at} line 9 > Function line 1 > eval:3:4`,
+      `run@${location.origin}/shop#hidden:3:4`,
+    ])
+      void Promise.reject(Object.assign(new Error("x"), { stack: `Error\n${line}\nnext line` }));
+  });
+  await wait(300);
+  const stacks = errors().map((error) => error["exception.stacktrace"]);
+  assert.equal(stacks.length, 6);
+  for (const stack of stacks) assert.match(stack, /\/shop:3:4\)?\nnext line$/);
+  assert.doesNotMatch(stacks.join(), /hidden/);
+
+  // The same with what the browser itself writes.
+  got.length = 0;
+  await page.goto(`${base}/shop?token=(hidden):1:2:hidden`);
+  await page.evaluate(() => void setTimeout(() => evaluated()));
+  await wait(300);
+  const [real] = errors();
+  assert.match(real["exception.stacktrace"], /at eval \(eval at/);
   assert.doesNotMatch(got[0].body, /hidden/);
 });
 
