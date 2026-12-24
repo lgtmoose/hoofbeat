@@ -54,7 +54,10 @@ export function peoplePages(
           ${roles(role)} ${button("role", "Change")} ${button("link", "Make a sign-in link")}
           <details>
             <summary>End access</summary>
-            <p>Both sign ${name} out, and end their links, passkeys and tokens at once.</p>
+            <p>
+              Both sign ${name} out, and end their links, passkeys and tokens at once.
+              ${(mail ?? github) && "Only a removed person can't come back by mail or with GitHub."}
+            </p>
             ${button("end", "End all of these", "danger")}
             ${button("remove", "Remove the person", "danger")}
           </details>
@@ -203,10 +206,11 @@ export function peoplePages(
     if (!person) return redirect("/account");
     try {
       if (action === "passkey" && form.has("ask")) return keys.ask(person);
-      if (action === "passkey") await keys.add(request, form, person);
+      if (action === "passkey") await keys.add(request, form, person, user.session);
       if (action === "add") {
         const given = check(people.TOKEN, ["name", "access"], fromText(people.TOKEN, form));
-        return account(user, undefined, await people.addToken(store, person.id, given, clock()));
+        const added = await people.addToken(store, person.id, given, clock(), user.session);
+        return account(user, undefined, added);
       }
     } catch (error) {
       return account(user, refusal(error));

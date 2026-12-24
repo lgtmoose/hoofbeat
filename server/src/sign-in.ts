@@ -54,11 +54,13 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
     store.meta("sessions", sign("sessions"));
   }
 
-  /** Starts a session, and ends the one that this browser had. Returns the cookies. */
-  async function start(request: IncomingMessage, user: User, way: string): Promise<string> {
+  /** Starts a session, and ends the one that this browser had. Returns the cookie. `who` runs in the
+   * same write, so what was ended just before can't start one. */
+  async function start(request: IncomingMessage, who: () => User, way: string) {
     const [secret, now] = [randomBytes(32).toString("base64url"), clock()];
     const browser = browserOf(request.headers["user-agent"]);
     await store.write(() => {
+      const user = who();
       store.run("DELETE FROM sessions WHERE hash = ?", people.hash(secretOf(request)));
       const sql = `INSERT INTO sessions (hash, person, who, way, name, created, used)
         VALUES (?, ?, ?, ?, ?, ?, ?)`;
@@ -170,10 +172,9 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
 
   /** Mail scanners open links, so only the button signs in. */
   async function link(request: IncomingMessage, post: boolean, secret: string): Promise<Page> {
-    const found = await (post ? people.useLink : people.linkOf)(store, secret, clock());
-    if (!found) return login("/", "This link is too old or was used. Ask for a new one.", 410);
-    const { person, next } = found;
-    if (post) return redirect(next, { "set-cookie": await start(request, person, "a link") });
+    const { person, next } = people.linkOf(store, secret, clock());
+    const use = () => people.useLink(store, secret, clock());
+    if (post) return redirect(next, { "set-cookie": await start(request, use, "a link") });
     // Whoever is led here by a link of somebody else must see whose it is.
     const body = html`<p>You sign in as <strong>${person.name}</strong> (${person.email}).</p>
       <form method="post" action="/login/link">
@@ -238,7 +239,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
         "Nobody was invited with an email address that GitHub has verified for you.",
         403,
       );
-    return redirect(next, { "set-cookie": [await start(request, person, "GitHub"), over] });
+    return redirect(next, { "set-cookie": [await start(request, () => person, "GitHub"), over] });
   }
 
   /** Answers a request for a page under /login. */
@@ -251,7 +252,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
     try {
       return await open(request, url, form, next);
     } catch (error) {
-      if (error instanceof BadInput) throw error;
+      if (error instanceof BadInput) return login(next, error.message, error.status);
       console.error("Can't sign somebody in:", error);
       const problem = "Hoofbeat could not sign you in. Its log says why. Its disk may be full.";
       return login(next, problem, 503);
@@ -274,18 +275,13 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
     if (!same(form.get("token")?.trim(), token)) return login(next, "That token is not right.");
     const name = form.get("name")?.trim().slice(0, 60) || "Someone";
     const user = { name, role: "admin" as const };
-    return redirect(next, { "set-cookie": await start(request, user, "the admin token") });
+    return redirect(next, { "set-cookie": await start(request, () => user, "the admin token") });
   }
 
   async function passkey(request: IncomingMessage, form: URLSearchParams, next: string) {
     if (form.has("ask")) return keys.ask();
-    try {
-      const person = await keys.signIn(request, form);
-      return redirect(next, { "set-cookie": await start(request, person, "a passkey") });
-    } catch (error) {
-      if (error instanceof BadInput) return login(next, error.message, error.status);
-      throw error;
-    }
+    const who = keys.signIn(request, form);
+    return redirect(next, { "set-cookie": await start(request, who, "a passkey") });
   }
 
   async function leave(request: IncomingMessage): Promise<Page> {

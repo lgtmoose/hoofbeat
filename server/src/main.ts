@@ -21,6 +21,11 @@ const url = new URL(setting("HOOFBEAT_URL") ?? `http://localhost:${port}`);
 if (!/^https?:$/.test(url.protocol))
   throw new Error("HOOFBEAT_URL must start with https:// or http://.");
 const names = (name: string) => setting(name)?.split(",") ?? [];
+// Anybody can try tokens at the sign-in page, so a short one would be found. Checked before the data
+// is changed, so the version before can still run.
+const given = setting("HOOFBEAT_TOKEN");
+if (given && given.length < 16)
+  throw new Error("HOOFBEAT_TOKEN must have 16 characters or more, and be random.");
 const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default"), {
   remove: names("HOOFBEAT_REMOVE_FIELDS"),
   keep: names("HOOFBEAT_KEEP_FIELDS"),
@@ -28,13 +33,9 @@ const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default
 
 const keepDays = atLeast(1, "HOOFBEAT_KEEP_DAYS", 90);
 
-/** Anybody can try tokens at the sign-in page, so a short one would be found. */
-const MIN_TOKEN = 16;
 const token = await store.write(() => {
-  const saved = setting("HOOFBEAT_TOKEN") ?? store.meta("token");
+  const saved = given ?? store.meta("token");
   if (!store.projects().length) store.addProject("default");
-  if (saved && saved.length < MIN_TOKEN)
-    throw new Error(`HOOFBEAT_TOKEN must have ${MIN_TOKEN} characters or more, and be random.`);
   if (saved) return saved;
   const created = randomBytes(24).toString("hex");
   store.meta("token", created);

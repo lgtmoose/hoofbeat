@@ -123,9 +123,22 @@ function addLink(store: Store, id: number, origin: string, made: number, end: nu
 export const ownOf = (store: Store, kind: Kind, { id }: { id?: number }) =>
   store.rows(`SELECT * FROM ${kind} WHERE person IS ? ORDER BY id`, id ?? null) as unknown as Own[];
 
+/** For the write that adds a token or a passkey: `endAll` may have come first. */
+export function checkSession(store: Store, id: number | undefined) {
+  if (id && !store.rows("SELECT 1 FROM sessions WHERE id = ?", id).length)
+    throw new BadInput("You were signed out.", 401);
+}
+
 /** Returns the token, which can't be shown again. */
-export const addToken = (store: Store, owner: number, { name, access }: Fields, now: number) =>
+export const addToken = (
+  store: Store,
+  owner: number,
+  { name, access }: Fields,
+  now: number,
+  session?: number,
+) =>
   store.write(() => {
+    checkSession(store, session);
     const secret = `hoof_${randomBytes(24).toString("hex")}`;
     const sql = "INSERT INTO tokens (hash, person, name, access, created) VALUES (?, ?, ?, ?, ?)";
     store.run(sql, hash(secret), owner, String(name), String(access), now);
@@ -246,16 +259,16 @@ export function linkOf(store: Store, secret: string, now: number) {
     now,
   );
   const owner = found && person(store, Number(found["person"]));
-  return owner && { person: owner, next: String(found["next"]) };
+  if (!owner) throw new BadInput("This link is too old or was used. Ask for a new one.", 410);
+  return { person: owner, next: String(found["next"]) };
 }
 
 /** Ends all links of this person, so an invitation in an old mail doesn't stay open. */
-export const useLink = (store: Store, secret: string, now: number) =>
-  store.write(() => {
-    const found = linkOf(store, secret, now);
-    if (found) store.run("UPDATE links SET expires = 0 WHERE person = ?", found.person.id);
-    return found;
-  });
+export function useLink(store: Store, secret: string, now: number): Person {
+  const found = linkOf(store, secret, now);
+  store.run("UPDATE links SET expires = 0 WHERE person = ?", found.person.id);
+  return found.person;
+}
 
 /** The addresses that GitHub has verified for whoever got this `code`, the main one first. */
 export async function askGitHub(

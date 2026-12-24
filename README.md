@@ -363,7 +363,7 @@ Hoofbeat looks up the person at every request, so a new role or a removal counts
 - **Tokens:** everybody makes their own on the Account page, for the API and for coding agents. A token only reads or has your role, and never more than your role is at that moment. It is shown once, and the page says when it was last used, up to an hour late.
 - **The link in an alert** still lets anybody who has it answer that alert, without signing in.
 - **A session** ends after 30 days, or after 14 days without a visit. The Account page shows where you are signed in, and ends any of it at once. With the admin token, it shows all sessions of that token. If you update from a version without this list, everybody signs in once more.
-- **Ending somebody's access:** the People page shows how many sessions, passkeys and tokens each person has. "End all of these" ends them and their links at once, and keeps the person.
+- **Ending somebody's access:** the People page shows how many sessions, passkeys and tokens each person has. "End all of these" ends them and their links at once, and keeps the person, who can still sign in by mail or with GitHub. Remove the person to stop that too.
 
 Signing in needs room on the disk. When it is full, open sessions go on working.
 
@@ -406,7 +406,7 @@ Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat call
 
 Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. With HTTPS on the usual port, browsers are told to open this address only that way for a year. The log and `/health` show the version.
 
-**Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back.
+**Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back. A `HOOFBEAT_TOKEN` with fewer than 16 characters stops the start, before anything is changed.
 
 ### Back up and restore
 

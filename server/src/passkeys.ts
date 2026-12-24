@@ -4,7 +4,7 @@ import { createHash, createHmac, createPublicKey, randomBytes, verify } from "no
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
 import { BadInput } from "./ingest.ts";
-import { ownOf, person as personOf, TOKEN, type Person } from "./people.ts";
+import { checkSession, ownOf, person as personOf, TOKEN, type Person } from "./people.ts";
 import { check, fromText, type Shape } from "./setup.ts";
 import { cookieFor, same } from "./sign-in.ts";
 import type { Store } from "./store.ts";
@@ -108,7 +108,12 @@ export function passkeys(store: Store, base: URL, clock: () => number) {
     return { challenge, id, response, client, data, flags, count: data.readUInt32BE(33) };
   }
 
-  async function add(request: IncomingMessage, form: URLSearchParams, person: Person) {
+  async function add(
+    request: IncomingMessage,
+    form: URLSearchParams,
+    person: Person,
+    session: number | undefined,
+  ) {
     const { name } = check(NAME, ["name"], fromText(NAME, form));
     const sent = answerOf(request, form, "webauthn.create", person.id);
     const { data, response } = sent;
@@ -124,6 +129,7 @@ export function passkeys(store: Store, base: URL, clock: () => number) {
     const now = clock();
     const text = key.export({ format: "pem", type: "spki" });
     await store.write(() => {
+      checkSession(store, session);
       const sql = `INSERT INTO passkeys (credential, person, name, key, count, created)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`;
       if (!store.run(sql, id, person.id, String(name), text, sent.count, now).changes)
@@ -131,14 +137,14 @@ export function passkeys(store: Store, base: URL, clock: () => number) {
     });
   }
 
-  /** Whose passkey this is. */
-  async function signIn(request: IncomingMessage, form: URLSearchParams): Promise<Person> {
+  /** Returns what says whose passkey this is, for the write that starts the session. */
+  function signIn(request: IncomingMessage, form: URLSearchParams): () => Person {
     const sent = answerOf(request, form, "webauthn.get", 0);
     const { response, client, data, count } = sent;
     const [found] = store.rows("SELECT * FROM passkeys WHERE credential = ?", String(sent.id));
     const person = found && personOf(store, Number(found["person"]));
-    if (!person || !same(String(response.userHandle), handle(person.id)))
-      throw new BadInput("Nobody here has this passkey. It may have been removed.", 401);
+    const gone = new BadInput("Nobody here has this passkey. It may have been removed.", 401);
+    if (!person || !same(String(response.userHandle), handle(person.id))) throw gone;
     const key = createPublicKey(String(found["key"]));
     const digest = key.asymmetricKeyType === "ed25519" ? null : "sha256";
     const signed = Buffer.concat([data, sha256(client)]);
@@ -148,8 +154,10 @@ export function passkeys(store: Store, base: URL, clock: () => number) {
     if (count <= Number(found["count"]) && count + Number(found["count"]) > 0)
       throw new BadInput("This passkey may have been copied. Remove it, and add a new one.", 401);
     const sql = "UPDATE passkeys SET count = ?, used = ? WHERE id = ?";
-    await store.write(() => store.run(sql, count, clock(), Number(found["id"])));
-    return person;
+    return () => {
+      if (!store.run(sql, count, clock(), Number(found["id"])).changes) throw gone;
+      return person;
+    };
   }
 
   /** The script shows this where passkeys work, so nobody sees a button that does nothing. */

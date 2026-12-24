@@ -531,3 +531,32 @@ test("an admin sees what somebody can sign in with, and ends all of it", async (
   assert.equal((await ask("/login/link", { token })).status, 410);
   assert.equal((await see(lee.cookie, "/"))[0], 200, "nobody else is signed out");
 });
+
+test("nothing starts or is added once all access was ended", async (t) => {
+  const { store, ask, add: person, see, time } = await start(t);
+  const { id, cookie } = await person("kim");
+  const key = device();
+  await add(ask, cookie, key);
+  const token = (await makeLink(store, id, "", time.now)).split("=")[1] ?? "";
+  // It lands in the same group commit, just before what the request writes.
+  const write = store.write.bind(store);
+  let isNext = false;
+  t.mock.method(store, "write", (work: () => unknown) => {
+    if (isNext) {
+      isNext = false;
+      void write(() => {
+        for (const kind of ["sessions", "tokens", "links"]) store.run(`DELETE FROM ${kind}`);
+      });
+    }
+    return write(work);
+  });
+  isNext = true;
+  assert.equal((await ask("/login/link", { token })).status, 410);
+  const again = await person("lee");
+  isNext = true;
+  await ask("/account", { action: "add", name: "x", access: "role" }, { cookie: again.cookie });
+  assert.equal(isNext, false);
+  assert.equal(store.rows("SELECT 1 FROM tokens").length, 0);
+  assert.equal(store.rows("SELECT 1 FROM sessions").length, 0);
+  assert.equal((await see(cookie))[0], 303);
+});

@@ -41,11 +41,11 @@ $root = dirname(__DIR__, 3);
 $free = stream_socket_server('tcp://127.0.0.1:0');
 $port = explode(':', stream_socket_get_name($free, false))[1];
 fclose($free);
-$env = ['PORT' => $port, 'HOOFBEAT_DATA' => "$folder/data", 'HOOFBEAT_TOKEN' => 'test'];
+$env = ['PORT' => $port, 'HOOFBEAT_DATA' => "$folder/data", 'HOOFBEAT_TOKEN' => 'conformance-token'];
 $dsn = start(['node', 'server/src/main.ts'], $env, $root, "$folder/log", static fn () =>
     preg_match('/^HOOFBEAT_DSN=(\S+)/m', (string) @file_get_contents("$folder/log"), $found) ? $found[1] : null);
 $api = static function (string $path) use ($port): array {
-    $context = stream_context_create(['http' => ['header' => 'authorization: Bearer test']]);
+    $context = stream_context_create(['http' => ['header' => 'authorization: Bearer conformance-token']]);
     return json_decode(file_get_contents("http://127.0.0.1:$port/api/v1/$path", false, $context), true);
 };
 
