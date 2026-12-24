@@ -49,7 +49,7 @@ with beat("import", rules="rows > 0") as numbers:
     numbers["rows"] = len(import_orders())
 ```
 
-If the function for `numbers` raises an error, the run still counts as finished, without numbers. A failed run sends none. By hand it is `ping("import", "ok", numbers={"rows": 5})`.
+If the function for `numbers` raises an error, the run still counts as finished, without numbers. It gets the very thing that the function returned, so it must not read a generator or another iterator: your code would then find it empty. Use a `with` there. A failed run sends none. By hand it is `ping("import", "ok", numbers={"rows": 5})`.
 
 | Setting for `init()` | Variable           | Default               |
 | -------------------- | ------------------ | --------------------- |
