@@ -325,6 +325,8 @@ export async function attempt(
   let tools: Result["tools"];
   /** Ends the session with an MCP server. */
   let leave: (() => Promise<unknown>) | undefined;
+  /** Where the last right answer came from. */
+  let last = new URL(site.url);
   const certificates: Result["certificates"] = [];
   /** An answer may repeat what it was sent, whole or in part, so then it isn't kept. */
   const keep = (page: string) => (site.headers || site.body ? undefined : startOf(page));
@@ -425,6 +427,7 @@ export async function attempt(
       }
       if (isRight) {
         stuck = `The answer did not finish in ${duration(site.timeout)}`;
+        last = url;
         return response;
       }
       stuck = `Answered ${status}, expected ${site.status ?? "200 to 299"}`;
@@ -474,7 +477,10 @@ export async function attempt(
       const session = response.headers["mcp-session-id"];
       if (method === "initialize" && typeof session === "string") {
         headers["mcp-session-id"] = session;
-        leave = () => ask(new URL(site.url), { method: "DELETE", headers });
+        const from = last;
+        // Another site may have answered a GET, and must not get the headers.
+        if (from.origin === new URL(site.url).origin)
+          leave = () => ask(from, { method: "DELETE", headers });
       }
       if (!params) return {};
       const reply = await readReply(response, id);
@@ -485,14 +491,16 @@ export async function attempt(
     };
     const clientInfo = { name: "Hoofbeat", version: VERSION };
     const wanted = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo };
-    const { protocolVersion } = await call("initialize", wanted);
+    const { protocolVersion, capabilities } = await call("initialize", wanted);
     if (typeof protocolVersion !== "string" || !/^[\w.-]{1,40}$/.test(protocolVersion))
       throw new Failed("The answer to initialize is not from an MCP server");
     headers["mcp-protocol-version"] = protocolVersion;
     await call("notifications/initialized");
     const found = new Map<string, string>();
+    // A server may have only resources or prompts.
+    const hasTools = Boolean((capabilities as Fields | null | undefined)?.["tools"]);
     let cursor: unknown;
-    do {
+    while (hasTools) {
       const list = await call("tools/list", cursor ? { cursor } : {});
       if (!Array.isArray(list["tools"])) throw new Failed("The MCP server didn't list its tools");
       for (const tool of list["tools"] as (Fields | null)[])
@@ -501,7 +509,8 @@ export async function attempt(
       if (found.size > MAX_TOOLS)
         throw new Failed(`The MCP server has more than ${MAX_TOOLS} tools`);
       cursor = list["nextCursor"];
-    } while (cursor);
+      if (!cursor) break;
+    }
     tools = [...found];
   }
 

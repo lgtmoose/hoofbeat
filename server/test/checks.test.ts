@@ -1285,12 +1285,15 @@ interface Tool {
 /** An MCP server with sessions, whose answers are JSON or a stream that stays open. */
 async function mcpServer(t: TestContext, isStream: boolean) {
   const state = { tools: [] as Tool[], log: [] as string[], key: "Bearer zebra-1", wrong: "" };
+  const more = { capabilities: { tools: {} } as object, redirect: 0 };
   const url = await web(
     t,
     slowly(async (request, response) => {
       const { authorization, accept } = request.headers;
       const header = (name: string) => String(request.headers[name] ?? "-");
       const session = header("mcp-session-id");
+      if (more.redirect && request.url === "/mcp")
+        return response.writeHead(more.redirect, { location: "/mcp/" }).end();
       if (request.method === "DELETE") {
         state.log.push(`DELETE ${session}`);
         return response.writeHead(204).end();
@@ -1303,7 +1306,11 @@ async function mcpServer(t: TestContext, isStream: boolean) {
       if (id === undefined) return response.writeHead(202).end();
       const from = Number(params.cursor ?? 0);
       const results: Record<string, object> = {
-        initialize: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: {} },
+        initialize: {
+          protocolVersion: "2025-06-18",
+          capabilities: more.capabilities,
+          serverInfo: {},
+        },
         "tools/list": {
           tools: state.tools.slice(from, from + 2),
           ...(state.tools.length > from + 2 && { nextCursor: String(from + 2) }),
@@ -1329,7 +1336,7 @@ async function mcpServer(t: TestContext, isStream: boolean) {
       return setTimeout(() => response.write(bytes.subarray(cut)), 20);
     }),
   );
-  return { url: `${url.replace("127.0.0.1", "tools.example")}/mcp`, state };
+  return { url: `${url.replace("127.0.0.1", "tools.example")}/mcp`, state, more };
 }
 
 test("an MCP check lists the tools, and tells once when one is gone or changed", async (t) => {
@@ -1390,6 +1397,58 @@ test("an MCP check lists the tools, and tells once when one is gone or changed",
   const { url } = await mcpServer(t, false);
   const inside = await attempt(site(url, { kind: "mcp" }), { lookup: async () => ["127.0.0.1"] });
   assert.match(String(inside.problem), /is a private address/);
+});
+
+test("an MCP server without tools is healthy, and tells when it had some", async (t) => {
+  const { url, state, more } = await mcpServer(t, false);
+  state.key = "k1";
+  // Such a server refuses to list them.
+  state.wrong = "tools/list";
+  more.capabilities = { resources: {} };
+  const { add, run, sent } = await start(t);
+  const secrets = { headers: { Authorization: "k1" } };
+  const id = await add("docs", site(url, { kind: "mcp" }), {}, secrets);
+  assert.equal((await run(id))?.status, "ok");
+  assert.deepEqual(state.log, [
+    "initialize - -",
+    "notifications/initialized s1 2025-06-18",
+    "DELETE s1",
+  ]);
+  state.wrong = "";
+  state.tools = [{ name: "find", inputSchema: {} }];
+  more.capabilities = { tools: {} };
+  await run(id);
+  assert.equal(sent.length, 0);
+  more.capabilities = {};
+  assert.equal((await run(id))?.status, "ok");
+  assert.match(String(sent[0]?.title), /no longer has 'find'/);
+});
+
+test("the session of an MCP server that redirects is ended where it began", async (t) => {
+  const { url, state, more } = await mcpServer(t, false);
+  const secrets = { headers: { Authorization: "Bearer zebra-1" } };
+  const ask = (address: string) =>
+    attempt(site(address, { kind: "mcp", headers: ["Authorization"] }), LOCAL, secrets);
+  for (const status of [307, 308]) {
+    more.redirect = status;
+    state.log.length = 0;
+    assert.equal((await ask(url)).problem, undefined);
+    assert.equal(state.log.at(-1), "DELETE s1", String(status));
+  }
+
+  // After a 302 it is a GET, which goes to other sites, but never with the headers.
+  const got: string[] = [];
+  const result = { protocolVersion: "2025-06-18", capabilities: {} };
+  const other = await web(t, ({ method, headers }, response) => {
+    got.push(`${method} ${headers.authorization}`);
+    response.writeHead(200, { "mcp-session-id": "s2" });
+    response.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
+  });
+  const moved = await web(t, (_, response) => {
+    response.writeHead(302, { location: `${other}/` }).end();
+  });
+  await ask(moved);
+  assert.deepEqual(got, ["GET undefined", "GET undefined"]);
 });
 
 test("no kind of check that an agent changed reads a private address", async (t) => {
