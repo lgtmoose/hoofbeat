@@ -1,6 +1,7 @@
 """Against a real HTTP server that misbehaves. Run: python -m unittest discover tests"""
 
 import asyncio
+import gc
 import json
 import os
 import socket
@@ -245,6 +246,38 @@ class Jobs(Case):
         flush()
         self.assertEqual(self.server.states(), ["run", "fail"], "it never finished")
 
+    def test_an_async_function_that_is_destroyed_halfway(self):
+        async def in_async_with():
+            async with beat("job"):
+                await asyncio.sleep(9)
+
+        async def in_with():
+            with beat("job"):
+                await asyncio.sleep(9)
+
+        async def rows():
+            async with beat("job"):
+                yield 1
+                yield 2
+
+        async def close_early():
+            unfinished = rows()
+            await unfinished.__anext__()
+            await unfinished.aclose()
+
+        for work, state in ((in_async_with, "fail"), (in_with, "fail"), (close_early, "ok")):
+            self.server.requests.clear()
+            loop = asyncio.new_event_loop()
+            loop.set_exception_handler(lambda *_: None)  # "Task was destroyed but it is pending"
+            task = loop.create_task(work())
+            loop.call_later(0.2, loop.stop)
+            loop.run_forever()
+            loop.close()
+            del task
+            gc.collect()
+            flush()
+            self.assertEqual(self.server.states(), ["run", state], work.__name__)
+
     def test_exit_codes(self):
         for code, state in [(None, "ok"), (0, "ok"), (2, "fail"), ("no disk", "fail")]:
             self.server.requests.clear()
@@ -350,6 +383,21 @@ class Trouble(Case):
         self.assertLessEqual(len(hoofbeat._sending), hoofbeat.MAX_ERRORS)
         flush()
         self.assertLess(time.monotonic() - begin, 9)
+
+    def test_a_long_message(self):
+        ping("job", "fail", message="x" * 2_000_000)
+        with self.assertRaises(ValueError), beat("job"):
+            raise ValueError("x" * 2_000_000)
+        sent = [body["message"] for _, body in self.server.requests if "message" in body]
+        self.assertEqual([len(message) for message in sent], [10_000, 10_000])
+
+    def test_a_number_that_is_not_one(self):
+        for count in (float("nan"), float("inf"), 0):
+            ping("job", count=count)
+        self.assertEqual(
+            [body for _, body in self.server.requests],
+            [{"env": "test", "state": "ok", **more} for more in ({}, {}, {"count": 0})],
+        )
 
     def test_a_burst_of_errors_stays_under_the_limit(self):
         self.server.mode = "hang"
@@ -463,6 +511,26 @@ class Processes(Case):
         )
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertEqual(self.server.states(), ["ok"])
+        self.script(
+            "import atexit\n"  # Registered before the SDK's own, so it runs after that.
+            "atexit.register(lambda: hoofbeat.capture(ValueError('last')))\n"
+            "import hoofbeat, time\n"
+            "post = hoofbeat._post\n"  # A slow network, so that it can't arrive by luck.
+            "hoofbeat._post = lambda *all: (time.sleep(0.5), post(*all))\n"
+        )
+        self.assertEqual([error["exception.message"] for error in self.server.errors()], ["last"])
+
+    def test_a_cancelled_job_leaves_no_traceback(self):
+        self.server.run_delay = 0.5
+        done, _ = self.script(
+            "import asyncio, hoofbeat\n"
+            "async def main():\n"
+            "    task = asyncio.ensure_future(hoofbeat.beat('job')(asyncio.sleep)(9))\n"
+            "    await asyncio.sleep(0.1); task.cancel()\n"
+            "asyncio.run(main())"
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(self.server.states(), ["run", "fail"])
 
     def test_without_a_dsn_it_warns_once(self):
         done, _ = self.script(

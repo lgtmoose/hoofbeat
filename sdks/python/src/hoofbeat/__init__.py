@@ -5,7 +5,7 @@ It must never break the program it watches, so nothing here raises, and every wa
 
 from __future__ import annotations
 
-import asyncio, atexit, contextvars, functools, inspect, json, os, re, sys, threading, time, traceback, uuid
+import asyncio, atexit, contextvars, functools, inspect, json, math, os, re, sys, threading, time, traceback, uuid
 import encodings.idna  # noqa: F401 (Loaded by the first request otherwise, and a fork can break that.)
 import urllib.request
 from concurrent.futures import Future, wait
@@ -40,6 +40,7 @@ _hooks: list[Any] = []
 # Taking the only item out works once, whichever thread is first. A lock could stay locked in a fork.
 _may_warn, _may_hook = [1], [1]
 _free = [1] * MAX_ERRORS
+_exiting: list[int] = []
 
 
 def _text(value: Any) -> str:
@@ -157,7 +158,10 @@ def flush() -> None:
 
 
 def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None) -> Future[None]:
-    body = {key: value for key, value in fields.items() if value is not None}
+    body = {key: value for key, value in fields.items() if value is not None
+            and not (isinstance(value, float) and not math.isfinite(value))}
+    if "message" in body:  # The server refuses a very long one, and the signal with it.
+        body["message"] = _text(body["message"])[:10_000]
     path = "/p/{key}/" + quote(_text(job), safe="", errors="replace")
     return _send(path, {"env": _ready()["env"], **body}, after)
 
@@ -182,7 +186,6 @@ class beat:
         self._options = dict(schedule=schedule, timezone=timezone, grace=grace, limit=limit,
                              failures=failures)
         self._runs: list[Run] = []
-        self._may_close = True  # A generator that isn't read to its end is closed: no failure.
 
     def __enter__(self) -> None:
         run = str(uuid.uuid4())
@@ -191,7 +194,7 @@ class beat:
         self._runs.append((run, started))
         _open.set((*_open.get(), (run, started)))
 
-    def _end(self, error: BaseException | None) -> list[Future[None]]:
+    def _end(self, error: BaseException | None, trace: Any) -> list[Future[None]]:
         # This thread's or task's own run. A run may also end in another one than it started in.
         mine = [one for one in _open.get() if one in self._runs]
         try:
@@ -201,23 +204,27 @@ class beat:
             last = self._runs.pop()
         run, started = last
         _open.set(tuple(one for one in _open.get() if one != last))
-        if error is None or (isinstance(error, GeneratorExit) and self._may_close) or (
-                isinstance(error, SystemExit) and error.code in (None, 0)):
+        # A generator that isn't read to its end is closed, which is no failure. An async function
+        # that is closed didn't finish.
+        generator = inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
+        if error is None or (isinstance(error, SystemExit) and error.code in (None, 0)) or (
+                isinstance(error, GeneratorExit) and trace
+                and trace.tb_frame.f_code.co_flags & generator):
             return [_ping(self._job, {"state": "ok", "run": run}, started)]
-        message = (_text(error) or type(error).__name__)[:10_000]
+        message = _text(error) or type(error).__name__
         sent = [_ping(self._job, {"state": "fail", "run": run, "message": message}, started)]
         if isinstance(error, Exception):  # Not Ctrl+C, sys.exit() or a cancelled task.
             sent.append(_capture(error, {"hoofbeat.job": self._job, "hoofbeat.run": run}))
         return sent
 
-    def __exit__(self, _type: Any, error: BaseException | None, _trace: Any) -> None:
-        wait(self._end(error), END)
+    def __exit__(self, _type: Any, error: BaseException | None, trace: Any) -> None:
+        wait(self._end(error, trace), END)
 
     async def __aenter__(self) -> None:
         self.__enter__()
 
-    async def __aexit__(self, _type: Any, error: BaseException | None, _trace: Any) -> None:
-        sent = self._end(error)
+    async def __aexit__(self, _type: Any, error: BaseException | None, trace: Any) -> None:
+        sent = self._end(error, trace)
         if isinstance(error, GeneratorExit):
             return  # What is being closed must not wait. It is sent in the background.
         try:
@@ -228,9 +235,7 @@ class beat:
     def __call__(self, work: Work) -> Work:
         @functools.wraps(work)
         async def run_async(*args: Any, **named: Any) -> Any:
-            new = beat(self._job, **self._options)  # type: ignore[arg-type]
-            new._may_close = False  # An async function that is closed didn't finish.
-            async with new:
+            async with beat(self._job, **self._options):  # type: ignore[arg-type]
                 return await work(*args, **named)
 
         @functools.wraps(work)
@@ -284,10 +289,12 @@ def capture(error: Any, attributes: dict[str, Any] | None = None) -> None:
     except IndexError:
         return _warn(f"more than {MAX_ERRORS} reports are waiting, so an error was dropped")
     try:
-        _capture(error, attributes or {}, lambda: _free.append(1))
+        sent = _capture(error, attributes or {}, lambda: _free.append(1))
     except Exception as problem:  # Such as attributes that aren't a dictionary.
         _free.append(1)
-        _warn(f"an error can't be reported: {_text(problem)}")
+        return _warn(f"an error can't be reported: {_text(problem)}")
+    if _exiting:  # Nothing may wait for it after this.
+        wait([sent], REQUEST)
 
 
 def _report_uncaught(error: Any) -> None:
@@ -314,11 +321,16 @@ def _forked() -> None:  # The parent's threads aren't in its child.
     _free[:] = [1] * MAX_ERRORS
 
 
+def _exit() -> None:
+    _exiting.append(1)
+    flush()
+
+
 def _at_exit(_: Any = None) -> None:  # Older Pythons skip atexit in a child of multiprocessing.
-    processes.Finalize(None, flush, exitpriority=0)
+    processes.Finalize(None, _exit, exitpriority=0)
 
 
-atexit.register(flush)
+atexit.register(_exit)
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forked)
 _at_exit()  # For a child that imports this itself. One that gets it from its parent forgets it.
