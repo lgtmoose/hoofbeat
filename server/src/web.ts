@@ -456,9 +456,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const [newest] = runs;
     const isBad = isBroken(state.status);
     const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
-    const times = runs
-      .flatMap(({ level, seconds }) => (level === "ok" && seconds) || [])
-      .toSorted((one, two) => one - two);
+    const usual = usually(runs.filter(({ level }) => level === "ok"));
     const fact = (name: string, value: Html | string) =>
       html`<div>
         <dt>${name}</dt>
@@ -483,7 +481,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${fact("Last heard from", state.lastPing ? ago(state.lastPing, config.timezone) : "never")}
         ${state.until && fact("Resumes", ago(state.until, config.timezone))}
         ${state.due && fact("Next run", ago(state.due, config.timezone))}
-        ${times.length > 0 && fact("Usually takes", roughly(times[times.length >> 1] as number))}
+        ${usual && fact("Usually takes", usual)}
         ${runs.length > 0 && fact("Bad runs", `${failed} of the last ${runs.length}`)}
       </dl>
       ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
@@ -1088,9 +1086,12 @@ export const took = (seconds: number | null) => {
   return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : duration(Math.round(seconds));
 };
 
-/** In whole minutes, once there are some. */
-export const roughly = (seconds: number) =>
-  took(seconds < 120 ? seconds : Math.round(seconds / 60) * 60);
+/** The time in the middle, in whole minutes once there are some. */
+export function usually(runs: { seconds: number | null }[]): string {
+  const times = runs.flatMap(({ seconds }) => seconds ?? []).toSorted((a, b) => a - b);
+  const seconds = times[times.length >> 1] ?? null;
+  return took(seconds && seconds >= 120 ? Math.round(seconds / 60) * 60 : seconds);
+}
 
 interface Mark {
   look: string;

@@ -5,7 +5,7 @@ import { may, type User } from "./people.ts";
 import { duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import type { Job, Store } from "./store.ts";
-import { html, lately, LOOK, page, redirect, took, type Html, type Page } from "./web.ts";
+import { html, lately, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
   (seconds) => `every ${duration(seconds)}`,
@@ -147,9 +147,7 @@ async function show(
       ${checks.map(({ id, project, name, env, state, config, site }) => {
         const owner = store.projectName(project);
         const runs = recent.get(id) ?? [];
-        const good = runs
-          .flatMap(({ ok, seconds }) => (ok && seconds) || [])
-          .toSorted((a, b) => a - b);
+        const usual = usually(runs.filter(({ ok }) => ok));
         return html`<li class="job">
           <div>
             <a class="${LOOK[state.status]} short" href="/jobs/${id}">${name}</a>
@@ -160,7 +158,7 @@ async function show(
           </div>
           ${lately(runs)}
           <small>
-            ${state.status}${good.length > 0 && `, usually ${took(good[good.length >> 1] as number)}`}<br />
+            ${state.status}${usual && `, usually ${usual}`}<br />
             ${config.schedule} ${canChange && html`<a href="/checks/${id}">change</a>`}
           </small>
         </li>`;

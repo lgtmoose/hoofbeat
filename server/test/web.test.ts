@@ -662,6 +662,7 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
     );
   await send("import", { duration: 600, config: { rules: "rows > 0" }, metrics: { rows: 5 } }, 40);
   await send("import", { state: "fail", duration: 1 }, 39);
+  await send("quick", { duration: 0 }, 5);
   await send("import", { metrics: { rows: 0 } }, 38);
   await send("mail", { state: "run" }, 2);
   await send("mail", { duration: 60 }, 1);
@@ -679,7 +680,11 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.match(await see("/?status=nope"), /No job is like this/);
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
-  store.query = () => Promise.reject(new Error("no disk"));
+  assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
+  assert.equal(runsOf("import"), "2 of the last 3 runs failed");
+  time.now += 60_000;
+  // Too little time to read anything.
+  store.searchMs = 0;
   for (const path of ["/", "/checks"])
     assert.equal((await ask(path, undefined, { cookie })).status, 200);
 });
