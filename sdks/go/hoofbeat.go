@@ -281,6 +281,9 @@ func Beat(ctx context.Context, job string, options JobOptions, work func(context
 		fail(kind, message, stack()+causes)
 		panic(value)
 	}()
+	if ctx == nil { // It is a mistake, but WithValue would panic and the job wouldn't run.
+		ctx = context.Background()
+	}
 	found := &numbers{values: map[string]float64{}}
 	err = work(context.WithValue(ctx, numbersKey{}, found))
 	returned = true

@@ -199,6 +199,9 @@ func TestNumbers(t *testing.T) {
 	hoofbeat.Ping("job", hoofbeat.PingOptions{Numbers: map[string]float64{"rows": 0}})
 	equal(t, r.bodies[0]["numbers"], body{"rows": 0.0})
 	hoofbeat.SetNumber(context.Background(), "rows", 1) // Outside a job, it only warns.
+
+	var none context.Context
+	equal(t, hoofbeat.Beat(none, "job", hoofbeat.JobOptions{}, succeed), nil)
 }
 
 func TestFailure(t *testing.T) {
