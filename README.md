@@ -39,7 +39,7 @@ The same package has one line each for Express, Fastify, NestJS and Next.js, for
 
 ## Command line
 
-`hoofbeat` watches any command, in any language. It is one file without dependencies, for Linux, macOS and Windows:
+`hoofbeat` watches any command, in any language. It is one file that needs nothing else, for Linux, macOS and Windows:
 
 ```bash
 go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
@@ -404,4 +404,4 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 
 ## Licence
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). The command line contains [go.yaml.in/yaml](https://github.com/yaml/go-yaml), under the MIT licence and Apache-2.0. Each release has their text in `hoofbeat-licences.txt`.

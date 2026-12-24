@@ -78,6 +78,9 @@ jobs:
                 -o "../files/hoofbeat-$os-$arch$suffix" ./hoofbeat
             done
           done
+          # The tool has a YAML library in it, whose licences ask for their text and its notice.
+          yaml=$(go list -m -f '{{.Dir}}' go.yaml.in/yaml/v3)
+          cat ../LICENSE "$yaml/LICENSE" "$yaml/NOTICE" >../files/hoofbeat-licences.txt
           cp ../npm/*.tgz ../deploy/aws/hoofbeat.yaml ../deploy/compose.yaml ../files/
           cd ../files
           sha256sum -- * >checksums.txt
