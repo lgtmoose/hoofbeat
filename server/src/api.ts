@@ -66,12 +66,12 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     },
     [`PUT /${path}`]: {
       summary: `Adds a ${kind}, or changes the one with this name, environment and project. What you leave out stays as it is, and null is the default`,
-      fields: setup.SHAPES[kind],
+      fields: { ...setup.SHAPES[kind], ...setup.SYNC },
       needed: ["name"],
       run: async ({ input, created }) => {
         const saved = await setup.save(store, kind, input, who());
         if (saved.created) created();
-        return saved.job;
+        return input["dryRun"] ? { ...saved.job, changed: saved.changed } : saved.job;
       },
     },
     [`GET /${path}/{id}`]: {

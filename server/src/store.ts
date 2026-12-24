@@ -129,6 +129,8 @@ export interface Job {
   public: string | null;
   /** What to ask for, when this is a website check. */
   site: Site | null;
+  /** Which `.hoofbeat.yaml` keeps this job, and the settings that are in that file. */
+  source: { name: string; settings: string[] } | null;
 }
 
 const MAX_JOBS = 1000;
@@ -275,6 +277,7 @@ const MIGRATIONS = [
   `CREATE TABLE check_state (
      job INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE, secrets TEXT NOT NULL, tools TEXT);
    CREATE TABLE domains (name TEXT PRIMARY KEY, asked INTEGER NOT NULL, expires INTEGER);`,
+  "ALTER TABLE jobs ADD COLUMN source TEXT;",
 ];
 
 function migrate(db: DatabaseSync) {
@@ -1077,6 +1080,7 @@ export class Store {
       config: JSON.parse(String(row["config"])),
       state: JSON.parse(String(row["state"])),
       site: JSON.parse(String(row["site"])),
+      source: JSON.parse(String(row["source"])),
     }));
   }
 
@@ -1098,7 +1102,8 @@ export class Store {
     );
     const id = Number(lastInsertRowid);
     const { job: name, env } = ping;
-    return { id, project, name, env, config, state, created: now, public: null, site: null };
+    const none = { public: null, site: null, source: null };
+    return { id, project, name, env, config, state, created: now, ...none };
   }
 
   #save(job: Job, config: JobConfig, state: JobState, now: number) {

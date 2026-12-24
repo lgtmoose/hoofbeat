@@ -388,18 +388,19 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     rows: tables.map((name) => db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()),
     schema: db.prepare("SELECT name, sql FROM sqlite_schema WHERE name <> 'jobs' ORDER BY 1").all(),
   });
-  // The table as the steps before made it.
   const old = new DatabaseSync(join(path, "state.db"));
+  const before = read(old);
+  // The table as the steps before made it.
   old.exec(`PRAGMA foreign_keys = OFF;
     CREATE TABLE old_jobs (
       id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, name TEXT NOT NULL,
       env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, created INTEGER, public TEXT,
       site TEXT, UNIQUE (project, name, env));
-    INSERT INTO old_jobs SELECT * FROM jobs;
+    INSERT INTO old_jobs
+      SELECT id, project, name, env, config, state, created, public, site FROM jobs;
     DROP TABLE jobs;
     ALTER TABLE old_jobs RENAME TO jobs;
     PRAGMA user_version = 6;`);
-  const before = read(old);
   // The next step makes them.
   old.exec("DROP TABLE check_state; DROP TABLE domains;");
   old.close();
@@ -429,7 +430,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
   await assert.rejects(
     store.write(() =>
       store.run(
-        "INSERT INTO jobs SELECT 9, project, name, env, config, state, created, public, site FROM jobs WHERE id = 1",
+        "INSERT INTO jobs SELECT 9, project, name, env, config, state, created, public, site, source FROM jobs WHERE id = 1",
       ),
     ),
     /UNIQUE/,
