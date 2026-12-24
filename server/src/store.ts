@@ -13,6 +13,7 @@ import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
+  broken,
   isBroken,
   matchRun,
   newJob,
@@ -57,10 +58,7 @@ export interface Ping extends PingInput {
   env: string;
   /** What the job printed: text, or JSON. */
   output?: unknown;
-  /** Seconds, when the client measured it. */
-  duration?: number;
   config?: Partial<JobConfig>;
-  metrics?: Record<string, number>;
   /** Hoofbeat itself sends this, as the result of a website check. */
   isCheck?: true;
 }
@@ -91,7 +89,9 @@ export interface Run {
   level: "ok" | "fail";
   message: string | null;
   seconds: number | null;
-  count: number | null;
+  /** What was wrong with its numbers, by the rules of that time. */
+  broke?: string;
+  numbers: Map<string, number>;
 }
 
 /** Errors that are the same problem, in one environment. */
@@ -583,14 +583,21 @@ export class Store {
   /** The latest finished runs of a job, newest first. */
   async runs(job: Job, limit: number): Promise<Run[]> {
     const rows = await this.query(
-      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message,
-         TRY_CAST(data->>'seconds' AS DOUBLE) AS seconds,
-         TRY_CAST(data->>'count' AS DOUBLE) AS count
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message, data
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
          AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT $4`,
       [job.project, job.name, job.env, limit],
     );
-    return rows as unknown as Run[];
+    return rows.map(({ data, ...row }) => {
+      const {
+        run: _,
+        broke,
+        seconds = null,
+        ...sent
+      } = JSON.parse(String(data)) as Record<string, unknown>;
+      const numbers = Object.entries(sent).filter(([, value]) => typeof value === "number");
+      return { ...row, broke, seconds, numbers: new Map(numbers) } as unknown as Run;
+    });
   }
 
   /** Searches what was sent, the last to arrive first. */
@@ -741,10 +748,10 @@ export class Store {
     )
       before = { ...before, due: nextDue(config, now) };
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
+    if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
     const job = found ?? this.#createJob(project, ping, config, before, now);
     this.#save(job, config, state, now);
-    const seconds = ping.duration ?? (open && ping.state !== "log" ? (now - open.at) / 1000 : null);
     const run = ping.run ?? open?.id;
     this.addEvents(project, [
       {
@@ -754,7 +761,12 @@ export class Store {
         level: ping.state,
         type: ping.job,
         message: ping.message,
-        data: { ...ping.metrics, run: run && this.#redact.text(run), seconds },
+        data: {
+          ...ping.metrics,
+          run: run && this.#redact.text(run),
+          seconds: ping.duration ?? null,
+          broke: broken(config, before, ping),
+        },
       },
     ]);
     return { ...job, config, state };

@@ -9,8 +9,11 @@ import {
 import {
   duration,
   intervalSeconds,
+  isNumberName,
   nextDue,
+  parseRules,
   DEFAULTS,
+  MAX_NUMBERS,
   type JobConfig,
   type PingState,
 } from "./rules.ts";
@@ -126,7 +129,7 @@ const STATES = new Map<string, PingState>(
 const PING_FIELDS = new Set(
   (
     "state status env environment run series rid check_in_id message msg count duration " +
-    "schedule timezone grace limit failures recoveries monitor_config monitor_slug"
+    "numbers rules schedule timezone grace limit failures recoveries monitor_config monitor_slug"
   ).split(" "),
 );
 
@@ -227,7 +230,8 @@ export async function parseBody(
   if (!stateField || !(has(stateField) || has("monitor_config"))) return { sent: {}, output };
   // A form can repeat a field. The last one counts, and the others are kept.
   const repeated = Object.entries(sent).filter(
-    ([name, value]) => !looksJson && Array.isArray(value) && PING_FIELDS.has(name),
+    ([name, value]) =>
+      !looksJson && Array.isArray(value) && PING_FIELDS.has(name) && name !== "rules",
   );
   const last = repeated
     .filter(([name]) => !isMessage(name))
@@ -245,11 +249,32 @@ export async function parseBody(
   return { sent: fieldsUsed, ...(isMore && { output: Object.fromEntries(rest) }) };
 }
 
+interface Settings {
+  config?: Partial<JobConfig>;
+  warning?: string;
+}
+
+const join = (...warnings: (string | 0 | undefined)[]) => {
+  const warning = warnings.filter(Boolean).join(". ");
+  return warning ? { warning } : {};
+};
+
 /** `shortest` is the fewest seconds between two runs. */
-export function parseConfig(
-  input: Fields,
-  shortest = 60,
-): { config?: Partial<JobConfig>; warning?: string } {
+export function parseConfig(input: Fields, shortest?: number): Settings {
+  const { config, warning } = parseTimes(input, shortest);
+  const rules = [input["rules"] ?? []].flat().join(", ").trim();
+  let problem: string | undefined;
+  try {
+    parseRules(rules);
+  } catch (error) {
+    // The schedule still counts, or a job that never runs would go unnoticed.
+    problem = `Ignored the rules: ${(error as Error).message}`;
+  }
+  const all = { ...config, ...(rules && !problem && { rules }) };
+  return { ...(Object.keys(all).length && { config: all }), ...join(warning, problem) };
+}
+
+function parseTimes(input: Fields, shortest = 60): Settings {
   const picked: Partial<JobConfig> = {};
   const schedule = text(input["schedule"]);
   const timezone = text(input["timezone"]);
@@ -317,23 +342,39 @@ export function parsePing(
   else if (exit && ping.output === undefined) ping.message = `Exit code ${exit}`;
 
   const metrics = new Map<string, number>();
-  for (const [key, value] of [
-    ...metricList.map((m) => m.split(":", 2)),
+  const refused: string[] = [];
+  const numbers: [string, unknown][] = [
     ["count", input["count"]],
-  ]) {
-    const amount = number(value);
-    if (amount !== undefined && value !== undefined) metrics.set(String(key).slice(0, 50), amount);
+    ["duration", input["duration"]],
+    ...(typeof input["numbers"] === "object"
+      ? Object.entries(fields(input["numbers"]))
+      : [["numbers", input["numbers"]] as [string, unknown]]),
+    ...metricList.map((metric): [string, unknown] => {
+      const [name = "", value = metric] = metric.split(":", 2);
+      return [name, value];
+    }),
+  ];
+  for (const [name, value] of numbers) {
+    if (value === undefined || value === null || value === "") continue;
+    const amount = ["string", "number"].includes(typeof value) ? number(value) : undefined;
+    const isRoom = metrics.size < MAX_NUMBERS || metrics.has(name);
+    if (amount === undefined || !isRoom || !isNumberName(name)) refused.push(name);
+    else if (name !== "duration") metrics.set(name, amount);
+    else if (amount >= 0) ping.duration ??= amount;
   }
-  const seconds = number(input["duration"] ?? metrics.get("duration"));
-  if (seconds !== undefined) ping.duration = seconds;
-  metrics.delete("duration");
-  if (metrics.size) ping.metrics = Object.fromEntries([...metrics].slice(0, 20));
+  if (metrics.size) ping.metrics = Object.fromEntries(metrics);
+  const names = refused.slice(0, 3).map((name) => `"${name.slice(0, 50)}"`);
+  const ignored =
+    names.length &&
+    `Ignored ${refused.length === 1 ? "a number" : `${refused.length} numbers`}: ${names.join(", ")}${refused.length > 3 ? " and more" : ""}. A run can have ${MAX_NUMBERS}, sent as name:value. A name has up to 50 letters, digits, "_", "." and "-", starts with a letter, and isn't run, seconds or broke`;
 
   const settings = parseConfig({ ...input, ...sentryConfig(input["monitor_config"]) });
   if (settings.config) ping.config = settings.config;
   // Empty takes the job's schedule away: it no longer has one, or not one that can be said here.
-  if (input["schedule"] === "") ping.config = { ...ping.config, schedule: undefined };
-  return settings.warning ? { ping, warning: settings.warning } : { ping };
+  // The same goes for its rules.
+  for (const name of ["schedule", "rules"] as const)
+    if (input[name] === "") ping.config = { ...ping.config, [name]: undefined };
+  return { ping, ...join(settings.warning, ignored) };
 }
 
 function sentryConfig(value: unknown): Fields {

@@ -372,6 +372,16 @@ svg.chart rect {
 svg.chart g:hover rect {
   fill: var(--line-strong);
 }
+svg.chart .limit {
+  stroke: var(--muted);
+  stroke-dasharray: 6 4;
+  stroke-linecap: butt;
+  stroke-width: 1.5;
+}
+svg.chart .dots {
+  stroke: var(--link);
+  stroke-width: 8;
+}
 svg.chart .line {
   stroke: var(--link);
 }
@@ -381,6 +391,34 @@ svg.chart .fail {
 svg.chart .grid {
   stroke: var(--line);
   stroke-width: 1;
+}
+/* The values of the scale are next to its lines. */
+.plot {
+  display: grid;
+  grid-template-columns: minmax(32px, auto) minmax(0, 1fr);
+  gap: 0 8px;
+}
+.plot > small {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  text-align: right;
+}
+.plot > .row {
+  flex-wrap: nowrap;
+  grid-column: 2;
+  margin: 0;
+}
+.plot > .row > :last-child:not(:first-child) {
+  text-align: right;
+}
+.plots {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  gap: 0 32px;
 }
 svg g:hover {
   opacity: 0.6;

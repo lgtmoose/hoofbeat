@@ -135,6 +135,7 @@ export function serve(
     const input = {
       ...sent,
       ...Object.fromEntries(query),
+      ...(query.has("rules") && { rules: query.getAll("rules").join(", ") }),
       ...(match["state"] && { state: match["state"] === "start" ? "run" : match["state"] }),
     };
     let job: string;

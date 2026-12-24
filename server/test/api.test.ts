@@ -60,6 +60,19 @@ test("a job is made and changed by its name, and the same request twice changes 
   const [, free] = await call("PUT", "/jobs", { name: wanted.name, schedule: null, public: null });
   assert.deepEqual([free.config.schedule, free.state.due, free.public], [undefined, null, null]);
 
+  const rules = "rows > 0, duration < 600";
+  const [, ruled] = await call("PUT", "/jobs", { name: wanted.name, rules });
+  assert.equal(ruled.config.rules, rules);
+  const [status, refused] = await call("PUT", "/jobs", { name: wanted.name, rules: "rows > many" });
+  assert.equal(status, 400);
+  assert.match(refused.error, /"rows > many" is not a rule\. Write a name/);
+  assert.equal(store.job(job.id)?.config.rules, rules);
+  const [, unruled] = await call("PUT", "/jobs", { name: wanted.name, rules: null });
+  assert.equal(unruled.config.rules, undefined);
+  const [, { paths }] = await call("GET", "/openapi.json");
+  const { schema } = paths["/api/v1/jobs"].put.requestBody.content["application/json"];
+  assert.match(schema.properties.rules.description, /"rows > 0, queue < 500"/);
+
   const [, other] = await call("PUT", "/jobs", { name: wanted.name, env: "staging" });
   assert.notEqual(other.id, job.id);
   const [, listed] = await call("GET", `/jobs?name=${encodeURIComponent(wanted.name)}&env=staging`);
