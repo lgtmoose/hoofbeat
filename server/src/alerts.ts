@@ -675,9 +675,14 @@ export function webhook(url: string, secret: string): Channel {
   };
 }
 
-export function email(smtp: string, from: string, to: string): Channel {
+/** Sends mail, for alerts and to sign people in. */
+export function mailer(smtp: string, from: string) {
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
-  const transport = nodemailer.createTransport({ url: smtp, ...limits }, { from, to });
+  return nodemailer.createTransport({ url: smtp, ...limits }, { from });
+}
+
+export function email(smtp: string, from: string, to: string): Channel {
+  const transport = mailer(smtp, from);
   return {
     // By address, so a message that waits still finds its channel when the list changes.
     name: `email ${to}`,
@@ -693,6 +698,7 @@ export function email(smtp: string, from: string, to: string): Channel {
         references: first.id,
       };
       await transport.sendMail({
+        to,
         text,
         ...(thread ? reply : { subject: first.subject, messageId: first.id }),
       });
@@ -715,8 +721,10 @@ export function channelsFrom(
   const channels: Channel[] = [];
   const forSlack = all("HOOFBEAT_SLACK_TOKEN", "HOOFBEAT_SLACK_CHANNEL");
   if (forSlack) channels.push(slack(forSlack[0] as string, forSlack[1] as string));
-  const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", "HOOFBEAT_EMAIL_TO");
-  if (forEmail) {
+  // Without anyone to alert, mail only signs people in. See people.ts.
+  const to = env["HOOFBEAT_EMAIL_TO"] ? ["HOOFBEAT_EMAIL_TO"] : [];
+  const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", ...to);
+  if (forEmail && to.length) {
     const [smtp = "", from = "", list = ""] = forEmail;
     const people = addressparser(list, { flatten: true }).map((one) => one.address || one.name);
     // Each on its own, so an address that is refused is tried again and holds up no other.
@@ -735,5 +743,8 @@ export function channelsFrom(
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));
-  return [...channels, ...servicesFrom(env, via)];
+  channels.push(...servicesFrom(env, via));
+  if (forEmail && !channels.length)
+    throw new Error("Alerts are half set up. Also set HOOFBEAT_EMAIL_TO, or another channel.");
+  return channels;
 }

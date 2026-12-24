@@ -1,5 +1,6 @@
 // The page of open and past alerts, and what became of each message about them.
 import { title, type Alert, type Alerts, type Sent } from "./alerts.ts";
+import type { User } from "./people.ts";
 import { duration, isBroken } from "./rules.ts";
 import { html, page, type Html, type Page } from "./web.ts";
 
@@ -48,7 +49,7 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
     return html`<p>No message was sent.${alerts.isQuiet(alert.env) && quiet}</p>`;
   }
 
-  function list(user: string, params: URLSearchParams): Page {
+  function list(user: User, params: URLSearchParams): Page {
     const given = Number(params.get("before"));
     const before = Number.isSafeInteger(given) && given > 0 ? given : undefined;
     const open = before ? [] : alerts.list(PAGE + 1, { open: true });

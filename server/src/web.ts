@@ -1,6 +1,6 @@
 // The web pages: plain HTML from the server, with no script in the browser.
 // Job names and errors come from outside, so `html` escapes every value it is given.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
@@ -10,8 +10,11 @@ import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
 import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
+import { may, type Role, type User, type Ways } from "./people.ts";
+import { peoplePages } from "./people-page.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
 import * as setup from "./setup.ts";
+import { same, signIn } from "./sign-in.ts";
 import {
   STATUS_DAYS,
   type Filter,
@@ -29,7 +32,6 @@ const MAX_LINES = 5;
 const PAUSES = [1, 4, 24, 168];
 /** The most errors on one page. */
 const MAX_ISSUES = 200;
-const SESSION = 30 * DAY;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
 const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b0d10"/><path d="M4 17h6l3-9 6 16 3-7h6" fill="none" stroke="#c6f432" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
@@ -60,7 +62,7 @@ export const html = (parts: TemplateStringsArray, ...values: Value[]) =>
 
 export interface Page {
   status: number;
-  headers: Record<string, string>;
+  headers: Record<string, string | string[]>;
   body: string;
 }
 
@@ -83,7 +85,7 @@ interface Layout {
   body: Html;
   /** Seconds between automatic reloads. Never on a page where someone types. */
   refresh?: number;
-  user?: string | undefined;
+  user?: User | undefined;
   at?: string;
   status?: number;
 }
@@ -94,7 +96,8 @@ export function page({ heading, body, refresh, user, at, status = 200 }: Layout)
   const menu = html`<nav>
     ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
     ${link("/alerts", "Alerts")} ${link("/events", "Events")} ${link("/projects", "Projects")}
-    ${link("/status", "Status page")}
+    ${link("/status", "Status page")} ${may(user, "admin") && link("/people", "People")}
+    ${user?.id && link("/account", "Account")}
     <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
   </nav>`;
   const text = html`<!doctype html>
@@ -160,36 +163,24 @@ export interface WebOptions {
   token: string;
   url: URL;
   clock?: () => number;
+  ways?: Ways;
 }
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
 export const alertKey = (token: string, alert: number) =>
   createHmac("sha256", token).update(`alert:${alert}`).digest("hex").slice(0, 32);
 
-function same(given: string, expected: string): boolean {
-  const [a, b] = [Buffer.from(given), Buffer.from(expected)];
-  return a.length === b.length && timingSafeEqual(a, b);
+/** The role that a page or a form needs. A new form is for members until it is named here. */
+function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
+  if (pathname === "/people") return "admin";
+  // Everybody has tokens of their own.
+  if (!form || pathname === "/account") return "reader";
+  return pathname === "/projects" || form.get("action") === "delete" ? "admin" : "member";
 }
 
 export function web(store: Store, alerts: Alerts, options: WebOptions) {
-  const { token, url: base, clock = Date.now } = options;
-
-  const sign = (value: string) =>
-    createHmac("sha256", token).update(`session:${value}`).digest("base64url");
-  const signIn = (name: string) => {
-    const value = `${clock() + SESSION}.${Buffer.from(name).toString("base64url")}`;
-    return cookie(`${value}.${sign(value)}`, SESSION / 1000);
-  };
-  // Lax: a form on another site can't send it, and a link in an alert can.
-  const cookie = (value: string, seconds: number) => ({
-    "set-cookie": `hoofbeat=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${base.protocol === "https:" ? "; Secure" : ""}`,
-  });
-  function session(request: IncomingMessage): string | undefined {
-    const found = /(?:^|; )hoofbeat=(\d+)\.([\w-]+)\.([\w-]+)/.exec(request.headers.cookie ?? "");
-    const [, until = "", name = "", signature = ""] = found ?? [];
-    if (!same(signature, sign(`${until}.${name}`)) || Number(until) < clock()) return undefined;
-    return Buffer.from(name, "base64url").toString();
-  }
+  const { token, url: base, clock = Date.now, ways = {} } = options;
+  const { session, answer: signingIn, leave } = signIn(store, token, base, clock, ways);
 
   const ago = (time: number, timezone = "UTC") => {
     const seconds = Math.round((clock() - time) / 1000);
@@ -238,7 +229,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     project: Number(params.get("project")) || undefined,
   });
 
-  const answer = (alert: Alert, user: string | undefined, key: string | null) => {
+  const answer = (alert: Alert, user: User | undefined, key: string | null) => {
     const action = `/alerts/${alert.id}${key ? `?key=${key}` : ""}`;
     return html`<form method="post" action="${action}" class="actions">
       ${
@@ -272,6 +263,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   const events = eventPages(store, clock, tags);
   const history = historyPages(alerts, clock, { ago, tags, answered });
+  const team = peoplePages(store, ways, base.origin, clock, ago);
 
   /** What is wrong with Hoofbeat itself. An alert that can't be sent must be seen here. */
   async function ownProblems() {
@@ -297,7 +289,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     </section>`;
   }
 
-  async function home(user: string, params: URLSearchParams): Promise<Page> {
+  async function home(user: User, params: URLSearchParams): Promise<Page> {
     const filter = filterOf(params);
     const fits = (item: { env: string; project: number }) =>
       (!filter.env || item.env === filter.env) &&
@@ -370,7 +362,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               alert.jobs.filter((job) => isBroken(job.status)).length > MAX_LINES &&
               html`<p><a href="/alerts/${alert.id}">See all of them</a></p>`
             }
-            ${answered(alert)} ${alert.acked === null && answer(alert, user, null)}
+            ${answered(alert)}
+            ${alert.acked === null && may(user, "member") && answer(alert, user, null)}
           </section>`,
       )}
       <h2>Jobs</h2>
@@ -400,15 +393,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     });
   }
 
-  async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
+  async function jobPage(job: Job, user: User, problem?: string): Promise<Page> {
     const { config, state } = job;
     const charted = await store.runs(job, job.site ? CHARTED : 60);
     const runs = charted.slice(0, 60);
+    const canChange = may(user, "member");
     const field = (name: string, words: string, value: string | number, extra = html``) =>
-      html`<label>${words} <input name="${name}" value="${value}" ${extra} /></label>`;
+      html`<label
+        >${words} <input name="${name}" value="${value}" ${extra} ${!canChange && html`disabled`}
+      /></label>`;
     const whole = html`type="number" min="1" required`;
     const button = (action: string, words: string, look = "quiet") =>
-      html`<button name="action" value="${action}" class="${look}">${words}</button>`;
+      canChange && html`<button name="action" value="${action}" class="${look}">${words}</button>`;
     const [open] = store.rows(
       `SELECT alerts.id FROM changes JOIN alerts ON alerts.id = alert
        WHERE job = ? AND closed IS NULL LIMIT 1`,
@@ -422,7 +418,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <p>${state.reason}</p>
         ${open && html`<p><a href="/alerts/${Number(open["id"])}">See the alert, and who is on it</a></p>`}
       </section>
-      ${aboutCheck(job)} ${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      ${aboutCheck(job, canChange)} ${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <p class="muted">
         ${state.due && html`Next run ${ago(state.due, config.timezone)}. `}
         ${state.until && html`It resumes ${ago(state.until, config.timezone)}. `}
@@ -486,10 +482,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${field("public", "Public name (empty hides the job)", job.public ?? "", html`maxlength="100"`)}
         ${button("publish", "Save", "")}
       </form>
-      <h2>Pause or delete</h2>
+      ${canChange && html`<h2>Pause or delete</h2>`}
       <form method="post" class="actions">
         ${
-          state.status === "paused"
+          canChange &&
+          (state.status === "paused"
             ? button("resume", "Resume")
             : html`<label
                   >Pause for
@@ -498,21 +495,24 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                     ${PAUSES.map((hours) => html`<option value="${hours}">${duration(hours * 3600)}</option>`)}
                   </select></label
                 >
-                ${button("pause", "Pause")}`
+                ${button("pause", "Pause")}`)
         }
-        <details>
-          <summary>Delete this job</summary>
-          ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
-          ${button("delete", "Delete", "danger")}
-        </details>
+        ${
+          may(user, "admin") &&
+          html`<details>
+            <summary>Delete this job</summary>
+            ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
+            ${button("delete", "Delete", "danger")}
+          </details>`
+        }
       </form>`;
     return page({ heading: job.name, body, user, status: problem ? 400 : 200 });
   }
 
-  async function changeJob(job: Job, form: URLSearchParams, user: string): Promise<Page> {
+  async function changeJob(job: Job, form: URLSearchParams, user: User): Promise<Page> {
     const { id } = job;
     const kind = job.site ? "check" : "job";
-    const who = { by: user, now: clock() };
+    const who = { by: user.name, now: clock() };
     const action = form.get("action");
     try {
       if (action === "delete") {
@@ -535,14 +535,15 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return redirect(`/jobs/${id}`);
   }
 
-  function alertPage(alert: Alert, user: string | undefined, key: string | null): Page {
+  function alertPage(alert: Alert, user: User | undefined, key: string | null): Page {
     const jobs = alerts.changes(alert.id, true);
     const all = alerts.changes(alert.id);
     const body = html`<p class="muted">
         ${tags(alert)} Opened
         ${ago(alert.opened)}${alert.closed && html`, over ${ago(alert.closed)}`}.
       </p>
-      ${answered(alert)} ${!alert.closed && answer(alert, user, key)}
+      ${answered(alert)}
+      ${!alert.closed && (key || may(user, "member")) && answer(alert, user, key)}
       <h2>What happened</h2>
       <ul>
         ${
@@ -575,7 +576,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     });
   }
 
-  function errors(user: string, params: URLSearchParams): Page {
+  function errors(user: User, params: URLSearchParams): Page {
     const status = STATUSES.find((name) => name === params.get("status")) ?? "open";
     const text = params.get("text")?.trim().slice(0, 200) ?? "";
     const issues = store.issues(status, { ...filterOf(params), text }, MAX_ISSUES);
@@ -618,7 +619,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: "Errors", body, user, at: "/errors" });
   }
 
-  async function errorPage(issue: Issue, user: string): Promise<Page> {
+  async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
     const since = Math.floor(now / DAY) * DAY - 29 * DAY;
     const [samples, counts] = await Promise.all([
@@ -645,13 +646,16 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${tags(issue)}
         ${issue.status === "open" ? `${issue.reason}.` : html`by ${issue.changed_by} ${issue.changed && ago(issue.changed)}`}
       </p>
-      <form method="post" class="actions">
-        ${
-          issue.status === "open"
-            ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignore", "quiet")}`
-            : button("open", "Open again", "quiet")
-        }
-      </form>
+      ${
+        may(user, "member") &&
+        html`<form method="post" class="actions">
+          ${
+            issue.status === "open"
+              ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignore", "quiet")}`
+              : button("open", "Open again", "quiet")
+          }
+        </form>`
+      }
       ${issue.alert && html`<p><a href="/alerts/${issue.alert}">See its alert</a></p>`}
       <p class="muted">
         ${times(issue.count)}. First ${ago(issue.first)}, last ${ago(issue.last)}.
@@ -688,10 +692,31 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: issue.title, body, user });
   }
 
-  function projectsPage(user: string, problem?: string): Page {
+  function projectsPage(user: User, problem?: string): Page {
     const projects = store.projects();
+    const isAdmin = may(user, "admin");
     const button = (action: string, words: string, look = "quiet") =>
-      html`<button name="action" value="${action}" class="${look}">${words}</button>`;
+      isAdmin && html`<button name="action" value="${action}" class="${look}">${words}</button>`;
+    // Whoever saw the shared tokens could still use them after being removed.
+    const forAdmins = html`<h2>New project</h2>
+      <form method="post" class="fields">
+        <label>Name <input name="name" required maxlength="60" /></label>
+        ${button("add", "Add", "")}
+      </form>
+      <h2>Coding agents</h2>
+      <p>
+        An agent connects to <code>${base.origin}/mcp</code> with one of these bearer tokens. None
+        of them can sign in or change projects. Keep them secret.
+      </p>
+      <details>
+        <summary>Show the tokens</summary>
+        <p>Does all of the below, and also adds, changes and pauses jobs and website checks:</p>
+        <pre>${agentToken(token, "setup")}</pre>
+        <p>Reads problems, acknowledges alerts and marks issues as fixed:</p>
+        <pre>${agentToken(token, "write")}</pre>
+        <p>Only reads:</p>
+        <pre>${agentToken(token, "read")}</pre>
+      </details>`;
     const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <p>
         A key only sends data, so it may be public. To replace one, add a second key, change your
@@ -721,47 +746,32 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               )}
             </ul>
             ${!keys.length && html`<p>This project has no key, so nothing can send to it.</p>`}
-            <form method="post" class="fields">
-              <input type="hidden" name="id" value="${id}" />
-              <label>Name <input name="name" value="${name}" maxlength="60" /></label>
-              ${button("rename", "Rename")} ${button("add-key", "Add a key")}
-            </form>
-            <details>
-              <summary>Delete this project</summary>
-              <form method="post" class="fields">
-                <input type="hidden" name="id" value="${id}" />
-                <label
-                  >Type ${name} to delete it and all of its data
-                  <input name="name" autocomplete="off"
-                /></label>
-                ${button("delete", "Delete", "danger")}
-              </form>
-            </details>
+            ${
+              isAdmin &&
+              html`<form method="post" class="fields">
+                  <input type="hidden" name="id" value="${id}" />
+                  <label>Name <input name="name" value="${name}" maxlength="60" /></label>
+                  ${button("rename", "Rename")} ${button("add-key", "Add a key")}
+                </form>
+                <details>
+                  <summary>Delete this project</summary>
+                  <form method="post" class="fields">
+                    <input type="hidden" name="id" value="${id}" />
+                    <label
+                      >Type ${name} to delete it and all of its data
+                      <input name="name" autocomplete="off"
+                    /></label>
+                    ${button("delete", "Delete", "danger")}
+                  </form>
+                </details>`
+            }
           </section>`,
       )}
-      <h2>New project</h2>
-      <form method="post" class="fields">
-        <label>Name <input name="name" required maxlength="60" /></label>
-        ${button("add", "Add", "")}
-      </form>
-      <h2>Coding agents</h2>
-      <p>
-        An agent connects to <code>${base.origin}/mcp</code> with one of these bearer tokens. None
-        of them can sign in or change projects. Keep them secret.
-      </p>
-      <details>
-        <summary>Show the tokens</summary>
-        <p>Does all of the below, and also adds, changes and pauses jobs and website checks:</p>
-        <pre>${agentToken(token, "setup")}</pre>
-        <p>Reads problems, acknowledges alerts and marks issues as fixed:</p>
-        <pre>${agentToken(token, "write")}</pre>
-        <p>Only reads:</p>
-        <pre>${agentToken(token, "read")}</pre>
-      </details>`;
+      ${isAdmin && forAdmins}`;
     return page({ heading: "Projects", body, user, at: "/projects", status: problem ? 400 : 200 });
   }
 
-  async function changeProject(form: URLSearchParams, user: string): Promise<Page> {
+  async function changeProject(form: URLSearchParams, user: User): Promise<Page> {
     const action = form.get("action");
     const id = Number(form.get("id"));
     try {
@@ -783,7 +793,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   /** Public. It shows only the names chosen for it: no reasons, errors or environments. */
-  function status(user: string | undefined): Page {
+  function status(user: User | undefined): Page {
     const now = clock();
     const jobs = store.jobs().filter((job) => job.public);
     const broken = jobs.filter((job) => isBroken(job.state.status)).length;
@@ -836,18 +846,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     });
   }
 
-  function login(next: string, problem?: string): Page {
-    const body = html`<p>Use the admin token that Hoofbeat printed when it first started.</p>
-      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
-      <form method="post" action="/login" class="fields">
-        <input type="hidden" name="next" value="${next}" />
-        <label>Your name <input name="name" required maxlength="60" autocomplete="name" /></label>
-        <label
-          >Admin token <input name="token" type="password" required autocomplete="current-password"
-        /></label>
-        <button>Sign in</button>
-      </form>`;
-    return page({ heading: "Sign in to Hoofbeat", body, status: problem ? 401 : 200 });
+  /** A form of another site must not act for whoever is signed in, or sign them in as somebody. */
+  function refuseOthers({ headers }: IncomingMessage) {
+    const { "sec-fetch-site": from, origin = "", host } = headers;
+    // Browsers say `from` only over HTTPS. A proxy may have changed the host.
+    const isOwn = from
+      ? from === "same-origin"
+      : !origin || [host, base.host].includes(origin.replace(/^\w+:\/\//, ""));
+    if (!isOwn) throw new BadInput("This form was sent from another site.", 403);
   }
 
   /** Answers a request for a page. `undefined` means that it is not one. */
@@ -867,7 +873,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ![
         "/",
         "/login",
+        "/login/email",
+        "/login/link",
+        "/login/github",
+        "/login/github/callback",
         "/logout",
+        "/people",
+        "/account",
         "/errors",
         "/checks",
         "/alerts",
@@ -878,42 +890,37 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     )
       return undefined;
 
-    const from = request.headers["sec-fetch-site"];
-    if (post && from && from !== "same-origin")
-      throw new BadInput("This form was sent from another site.", 403);
-    const form = new URLSearchParams(post ? (await read()).toString() : "");
+    if (post) refuseOthers(request);
+    const form = post ? new URLSearchParams((await read()).toString()) : undefined;
     const user = session(request);
     if (pathname === "/status") return status(user);
-    if (pathname === "/login") {
-      const target = new URL(form.get("next") ?? searchParams.get("next") ?? "/", "http://here");
-      // A path that starts with // is an address on another site.
-      const path = target.pathname.replace(/^\/+/, "/");
-      const next = target.host === "here" ? path + target.search : "/";
-      if (!post) return login(next);
-      if (!same(form.get("token")?.trim() ?? "", token))
-        return login(next, "That token is not right.");
-      return redirect(next, signIn(form.get("name")?.trim().slice(0, 60) || "Someone"));
-    }
-    if (pathname === "/logout") return redirect("/login", cookie("", 0));
+    if (pathname.startsWith("/login")) return signingIn(request, url, form);
+    if (pathname === "/logout") return leave();
 
-    if (kind === "alerts") {
-      const key = searchParams.get("key");
-      const allowed = user ?? same(key ?? "", alertKey(token, Number(id)));
-      const alert = allowed ? alerts.get(Number(id)) : undefined;
-      if (alert && post) {
-        const by = user ?? (form.get("by")?.trim().slice(0, 60) || "Someone");
-        const hours = Math.min(Number(form.get("hours")) || 0, 168);
-        await store.write(() => alerts.acknowledge(alert.id, by, Math.max(hours, 0), clock()));
-        return redirect(pathname + (user ? "" : url.search));
-      }
-      if (alert) return alertPage(alert, user, user ? null : key);
+    // The link in an alert is enough to see it and to answer, whoever is signed in.
+    const given = kind === "alerts" ? searchParams.get("key") : null;
+    const key = given && same(given, alertKey(token, Number(id))) ? given : null;
+    // The only place that says no. The pages just leave out what somebody can't do.
+    if (!key && user && !may(user, roleFor(pathname, form))) {
+      const body = html`<p>Your role is ${user.role}. Ask an admin of Hoofbeat for more.</p>`;
+      return page({ heading: "You can't do this", body, user, status: 403 });
     }
+    const alert = kind === "alerts" && (key || user) ? alerts.get(Number(id)) : undefined;
+    if (alert && form) {
+      const by = user?.name ?? (form.get("by")?.trim().slice(0, 60) || "Someone");
+      const hours = Math.min(Number(form.get("hours")) || 0, 168);
+      await store.write(() => alerts.acknowledge(alert.id, by, Math.max(hours, 0), clock()));
+      return redirect(pathname + (key ? url.search : ""));
+    }
+    if (alert) return alertPage(alert, user, key);
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
     if (pathname === "/") return home(user, searchParams);
-    if (pathname === "/projects") return post ? changeProject(form, user) : projectsPage(user);
+    if (pathname === "/people") return team.people(user, form);
+    if (pathname === "/account") return team.account(user, form);
+    if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors") return errors(user, searchParams);
     if (kind === "checks" || pathname === "/checks") {
-      const found = await checksPage(store, user, Number(id), post ? form : undefined, clock());
+      const found = await checksPage(store, user, Number(id), form, clock());
       if (found) return found;
     }
     if (pathname === "/alerts") return history.list(user, searchParams);
@@ -921,14 +928,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const event = kind === "events" && (await events.one(user, Number(id)));
     if (event) return event;
     const issue = kind === "errors" ? store.issue(Number(id)) : undefined;
-    if (issue && post) {
+    if (issue && form) {
       const status = STATUSES.find((name) => name === form.get("status"));
-      if (status) await store.write(() => store.resolve(issue.id, status, user, clock()));
+      if (status) await store.write(() => store.resolve(issue.id, status, user.name, clock()));
       return redirect(pathname);
     }
     if (issue) return errorPage(issue, user);
     const job = kind === "jobs" ? store.job(Number(id)) : undefined;
-    if (job) return post ? changeJob(job, form, user) : jobPage(job, user);
+    if (job) return form ? changeJob(job, form, user) : jobPage(job, user);
     return page({
       heading: "Not found",
       body: html`<p>It may have been deleted.</p>`,

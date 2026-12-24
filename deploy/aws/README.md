@@ -107,7 +107,9 @@ aws ssm put-parameter --overwrite --type SecureString --name /hoofbeat/HOOFBEAT_
 aws ssm put-parameter --overwrite --type SecureString --name /hoofbeat/HOOFBEAT_SLACK_CHANNEL --value "#alerts"
 ```
 
-For email, set `HOOFBEAT_SMTP_URL` (for SES, `smtps://<user>:<password>@email-smtp.<region>.amazonaws.com`, with `/`, `+` and `=` in the password written as `%2F`, `%2B` and `%3D`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`.
+For email, set `HOOFBEAT_SMTP_URL` (for SES, `smtps://<user>:<password>@email-smtp.<region>.amazonaws.com`, with `/`, `+` and `=` in the password written as `%2F`, `%2B` and `%3D`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`. The first two also let you [invite people](../../README.md#people-and-roles), who then sign in with a link in a mail. In its sandbox, SES sends only to addresses that you verified there.
+
+To let them sign in with GitHub, set `HOOFBEAT_GITHUB_ID` and `HOOFBEAT_GITHUB_SECRET`. The callback address of the OAuth app is `https://hoofbeat.example.com/login/github/callback`.
 
 Set all the parameters of a channel first, because Hoofbeat doesn't start with half of them. Then run `sudo hoofbeat restart` in [a shell](#open-a-shell). It says what is wrong if Hoofbeat doesn't start. To remove a setting, use `aws ssm delete-parameter` and restart.
 

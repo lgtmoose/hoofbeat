@@ -9,6 +9,7 @@ const fake = (prefix: string, length = 36) => prefix + "a1B2c3D4".repeat(10).sli
 test("secrets in text are removed, and the text around them stays", () => {
   const cases: [string, string][] = [
     [`push failed for ${fake("ghp_")}, retry`, "push failed for [key removed], retry"],
+    [`lost ${fake("hoof_")}`, "lost [key removed]"],
     [`Stripe: ${fake("sk_li" + "ve_")}`, "Stripe: [key removed]"],
     [`AWS ${"AKIA" + "ABCDEFGH12345678"}`, "AWS [key removed]"],
     [`Authorization: Bearer ${fake("")}`, "Authorization: [header removed]"],
