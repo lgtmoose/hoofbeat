@@ -41,6 +41,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile # The tests of sync start the real server.
+        working-directory: .
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
