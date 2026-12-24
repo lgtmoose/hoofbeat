@@ -9,6 +9,16 @@ use Hoofbeat\Hoofbeat;
 
 require __DIR__ . '/helper.php';
 
+function import(): never
+{
+    throw new UnexpectedValueException('no file');
+}
+
+function export(): never
+{
+    throw new UnexpectedValueException('no room');
+}
+
 final class Shop
 {
     public function total(): never
@@ -23,6 +33,10 @@ final class Shop
 }
 
 $folder = folder();
+// Where Composer puts it. Hoofbeat leaves out what is in there when it groups errors.
+mkdir("$folder/vendor");
+copy(__DIR__ . '/../src/Hoofbeat.php', "$folder/vendor/Hoofbeat.php");
+require "$folder/vendor/Hoofbeat.php";
 $root = dirname(__DIR__, 3);
 $free = stream_socket_server('tcp://127.0.0.1:0');
 $port = explode(':', stream_socket_get_name($free, false))[1];
@@ -39,7 +53,8 @@ ini_set('error_log', "$folder/warnings");
 Hoofbeat::init(dsn: $dsn, env: 'ci', release: '1.2.3', service: 'shop', uncaught: false);
 Hoofbeat::beat('good', static fn () => 1, ['schedule' => '0 2 * * *', 'timezone' => 'Europe/Amsterdam', 'grace' => 60]);
 $save = static fn () => throw new RuntimeException('no disk');
-foreach ([static fn () => Hoofbeat::beat('bad', $save), [new Shop(), 'total'], [new Shop(), 'total'], [new Shop(), 'refund']] as $work) {
+foreach ([static fn () => Hoofbeat::beat('bad', $save), [new Shop(), 'total'], [new Shop(), 'total'], [new Shop(), 'refund'],
+    static fn () => Hoofbeat::beat('files', 'import'), static fn () => Hoofbeat::beat('files', 'export')] as $work) {
     try {
         $work();
     } catch (InvalidArgumentException $error) {
@@ -55,15 +70,15 @@ $config = $jobs['good']['config'];
 same(['0 2 * * *', 'Europe/Amsterdam', 60], [$config['schedule'], $config['timezone'], $config['grace']], 'the settings');
 
 // Events can be searched about a second after they were stored.
-$events = static fn (string $kind): array => eventually(static function () use ($api, $kind): ?array {
+$events = static fn (string $kind, int $count): array => eventually(static function () use ($api, $kind, $count): ?array {
     $found = $api("events?kind=$kind")['events'];
-    return count($found) >= 4 ? array_reverse($found) : null;
-}, "There aren't 4 events of the kind $kind");
-$pings = $events('ping');
-same(['run good', 'ok good', 'run bad', 'fail bad'], array_map(static fn ($e) => "$e[level] $e[type]", $pings), 'the pings');
+    return count($found) >= $count ? array_reverse($found) : null;
+}, "There aren't $count events of the kind $kind");
+$pings = $events('ping', 8);
+same(['run good', 'ok good', 'run bad', 'fail bad', 'run files', 'fail files', 'run files', 'fail files'], array_map(static fn ($e) => "$e[level] $e[type]", $pings), 'the pings');
 
-$errors = $events('error');
-$types = ['RuntimeException', ...array_fill(0, 3, 'InvalidArgumentException')];
+$errors = $events('error', 6);
+$types = ['RuntimeException', ...array_fill(0, 3, 'InvalidArgumentException'), ...array_fill(0, 2, 'UnexpectedValueException')];
 same($types, array_column($errors, 'type'), 'the errors');
 foreach ($errors as $error) {
     same(['ci', 'shop', '1.2.3'], [$error['env'], $error['service'], $error['release']], 'where it happened');
@@ -74,6 +89,8 @@ same('7', $errors[1]['data']['attributes']['order.id'], 'an attribute');
 
 // The same error twice is one issue, and another error is another.
 $issues = array_column($api('issues')['issues'], 'count', 'place');
-same([1, 1, 2], [min($issues), $issues['Shop->refund in conformance.php'], $issues['Shop->total in conformance.php']], json_encode($issues));
-same(3, count($issues), json_encode($issues));
+foreach (['Shop->total' => 2, 'Shop->refund' => 1, 'import' => 1, 'export' => 1] as $function => $count) {
+    same($count, $issues["$function in conformance.php"] ?? 0, "$function " . json_encode($issues));
+}
+same(5, count($issues), json_encode($issues));
 echo "ok: what was sent can be read back\n";

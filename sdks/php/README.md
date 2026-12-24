@@ -55,6 +55,8 @@ try {
 | `release`            | `HOOFBEAT_RELEASE` | None                      |
 | `service`            | `HOOFBEAT_SERVICE` | None                      |
 
+`APP_ENV` is used as `development` when it is `local` or `dev`, and as `test` when it is `testing`, because Hoofbeat sends no alerts for those two.
+
 Tested on Linux with PHP 8.1, 8.3 and 8.5, and with PHP-FPM 8.3, not inside Laravel or Symfony.
 
 ## Licence

@@ -42,7 +42,7 @@ final class Hoofbeat
         bool $uncaught = true,
     ): void {
         self::$settings = [
-            'env' => $env ?? self::setting('HOOFBEAT_ENV') ?? self::setting('APP_ENV') ?? 'production',
+            'env' => $env ?? self::setting('HOOFBEAT_ENV') ?? self::appEnv(),
             'release' => $release ?? self::setting('HOOFBEAT_RELEASE'),
             'service' => $service ?? self::setting('HOOFBEAT_SERVICE'),
             'uncaught' => $uncaught,
@@ -67,15 +67,21 @@ final class Hoofbeat
     public static function beat(string $job, callable $work, array $options = []): mixed
     {
         $run = vsprintf('%s%s-%s-4%.3s-a%.3s-%s%s%s', str_split(bin2hex(random_bytes(16)), 4));
-        self::$running[$run] = [$job, getmypid()];
+        $process = getmypid();
+        self::$running[$run] = [$job, $process];
         self::ping($job, ['state' => 'run', 'run' => $run] + $options);
         try {
             $result = $work();
-            self::ping($job, ['state' => 'ok', 'run' => $run]);
+            // A child that the job forked doesn't speak for the job.
+            if ($process === getmypid()) {
+                self::ping($job, ['state' => 'ok', 'run' => $run]);
+            }
             return $result;
         } catch (\Throwable $error) {
-            self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => self::text($error->getMessage())]);
-            self::capture($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run]);
+            if ($process === getmypid()) {
+                self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $error->getMessage()]);
+                self::capture($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run]);
+            }
             throw $error;
         } finally {
             unset(self::$running[$run]);
@@ -89,7 +95,11 @@ final class Hoofbeat
     public static function ping(string $job, array $options = []): void
     {
         self::$settings ?? self::init();
-        $body = $options + ['state' => 'ok', 'env' => self::$settings['env']];
+        $given = array_filter($options, static fn (mixed $value): bool => $value !== null);
+        $body = array_map(
+            static fn (mixed $value): mixed => is_int($value) || is_float($value) ? $value : self::text($value),
+            $given + ['state' => 'ok', 'env' => self::$settings['env']],
+        );
         self::post('/p/' . (self::$target['key'] ?? '') . '/' . rawurlencode($job), $body);
     }
 
@@ -144,6 +154,13 @@ final class Hoofbeat
         return is_string($value) && trim($value) !== '' ? trim($value) : null;
     }
 
+    /** Hoofbeat sends no alerts for development and test. Laravel and Symfony call those otherwise. */
+    private static function appEnv(): string
+    {
+        $env = self::setting('APP_ENV') ?? 'production';
+        return ['local' => 'development', 'dev' => 'development', 'testing' => 'test'][$env] ?? $env;
+    }
+
     private static function warn(string $problem): void
     {
         if (!self::$warned) {
@@ -158,23 +175,26 @@ final class Hoofbeat
         self::$reserve = '';
         $last = error_get_last();
         $problem = 'The job called exit() or die(). Return from it instead, or Hoofbeat can\'t tell if it worked';
-        if ($last && ($last['type'] & self::FATAL)) {
-            // The reserve isn't enough for a list of objects that must grow, but the limit can be fixed.
+        $isFatal = $last && ($last['type'] & self::FATAL);
+        if ($isFatal) {
+            // First: the reserve isn't enough for a list of objects that must grow, as for a closure.
             function_exists('ini_set') && @ini_set('memory_limit', '-1');
+        }
+        $jobs = array_filter(self::$running, static fn (array $one): bool => $one[1] === getmypid());
+        if ($isFatal) {
             // For an uncaught error, PHP puts the stack trace in the message.
             $problem = explode("\nStack trace:", $last['message'])[0];
             if (self::$settings['uncaught'] && !self::$isHandled) {
                 // PHP has no trace of a fatal error. "?" is for a function that isn't known.
                 $trace = "$problem in {$last['file']}:{$last['line']}\nStack trace:\n#0 {$last['file']}({$last['line']}): ?()";
-                self::add('Fatal error', $problem, $trace, ['hoofbeat.uncaught' => true]);
+                $run = array_key_last($jobs);
+                $job = $run ? ['hoofbeat.job' => $jobs[$run][0], 'hoofbeat.run' => $run] : [];
+                self::add('Fatal error', $problem, $trace, ['hoofbeat.uncaught' => true] + $job);
             }
         }
-        $send = static function () use ($problem): void {
-            foreach (self::$running as $run => [$job, $process]) {
-                // A child that the job forked doesn't speak for the job.
-                if ($process === getmypid()) {
-                    self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem]);
-                }
+        $send = static function () use ($problem, $jobs): void {
+            foreach ($jobs as $run => [$job]) {
+                self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem]);
             }
             self::flush();
         };
@@ -248,20 +268,31 @@ final class Hoofbeat
         return explode("\0", $name)[0];
     }
 
-    /** As PHP prints it, but without arguments, which can be passwords, and with the causes last. */
+    /**
+     * As PHP prints it, but without arguments, which can be passwords, and with the causes last.
+     * PHP puts a function on the line that called it. For a job that is a line in here, where nobody
+     * would look for it, so the job's function gets the line that called beat().
+     */
     private static function trace(\Throwable $error): string
     {
         $text = '';
         for ($depth = 0; $error && $depth < 6; $depth++, $error = $error->getPrevious()) {
             $text .= ($depth ? "\nCaused by: " : '') . self::name($error::class) . ': ' . self::text($error->getMessage())
                 . " in {$error->getFile()}:{$error->getLine()}\nStack trace:";
-            $frames = $error->getTrace();
-            foreach (array_slice($frames, 0, 500) as $index => $frame) {
-                $place = isset($frame['file']) ? "{$frame['file']}({$frame['line']})" : '[internal function]';
+            $frames = array_slice($error->getTrace(), 0, 500);
+            $isOurs = static fn (int $index): bool => ($frames[$index]['file'] ?? '') === __FILE__;
+            $count = 0;
+            foreach ($frames as $index => $frame) {
+                if ($isOurs($index - 1)) {
+                    continue; // This is beat().
+                }
+                $caller = $isOurs($index) ? $frames[$index + 1] ?? [] : $frame;
+                $place = isset($caller['file']) ? "{$caller['file']}({$caller['line']})" : '[internal function]';
                 $class = isset($frame['class']) ? self::name($frame['class']) . $frame['type'] : '';
-                $text .= "\n#$index $place: $class" . self::name($frame['function']) . '()';
+                $text .= "\n#$count $place: $class" . self::name($frame['function']) . '()';
+                $count++;
             }
-            $text .= "\n#" . count($frames) . ' {main}';
+            $text .= "\n#$count {main}";
         }
         return $text;
     }

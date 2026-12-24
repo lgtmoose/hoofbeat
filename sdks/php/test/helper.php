@@ -3,8 +3,6 @@
 declare(strict_types=1);
 
 ini_set('display_errors', 'stderr');
-require __DIR__ . '/../src/Hoofbeat.php';
-
 function same(mixed $expected, mixed $actual, string $about): void
 {
     if ($expected !== $actual) {
@@ -21,6 +19,8 @@ function check(bool $isTrue, string $about): void
 function run(array $command, array $env = [], ?string $folder = null): array
 {
     $files = [tmpfile(), tmpfile()];
+    // Xdebug adds the memory in use to PHP's error messages, and that differs each time.
+    $env += ['XDEBUG_MODE' => 'off'];
     $process = proc_open($command, [1 => $files[0], 2 => $files[1]], $pipes, $folder, $env + getenv());
     $code = proc_close($process);
     return [$code, ...array_map(static function ($file): string {

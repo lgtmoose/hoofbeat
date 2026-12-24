@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 use Hoofbeat\Hoofbeat;
 
+require __DIR__ . '/../src/Hoofbeat.php';
 require __DIR__ . '/helper.php';
 
 $folder = folder();
@@ -78,7 +79,7 @@ $tests['beat reports a failure, and throws the same error'] = static function ()
     same(['LogicException', 'no disk', 'job', $all[0][1]['run']], [$sent['exception.type'], $sent['exception.message'],
         $sent['hoofbeat.job'], $sent['hoofbeat.run']], 'the error');
     $trace = $sent['exception.stacktrace'];
-    check(preg_match('/^LogicException: no disk in .+sdk.php:\d+\nStack trace:\n#0 .+Hoofbeat.php\(\d+\): .*closure.*\(\)\n/', $trace) === 1, $trace);
+    check(preg_match('/^LogicException: no disk in .+sdk.php:\d+\nStack trace:\n#0 .+sdk.php\(\d+\): .*closure.*\(\)\n/', $trace) === 1, $trace);
     check(preg_match('/\n#\d {main}\nCaused by: RuntimeException: root in .+sdk.php:\d+\n/', $trace) === 1, $trace);
     check(!str_contains($trace, 'hunter2'), 'arguments are not sent');
 };
@@ -183,10 +184,38 @@ $tests['a job that ends the program has not finished'] = static function () use 
     check(str_contains($all[1][1]['message'], 'memory size'), $all[1][1]['message']);
 };
 
+$tests['a fatal error in a job names the job'] = static function () use ($requests, $errors, $program): void {
+    $program('Hoofbeat::beat("job", function () { set_time_limit(1); while (true) {} });');
+    $all = $requests();
+    $sent = $errors($all)[0];
+    same(['job', $all[0][1]['run']], [$sent['hoofbeat.job'] ?? null, $sent['hoofbeat.run'] ?? null], 'the job and the run');
+};
+
+$tests['a long text is cut, so the signal is not refused'] = static function () use ($requests, $dsn): void {
+    Hoofbeat::init(dsn: $dsn);
+    Hoofbeat::ping('job', ['state' => 'fail', 'message' => str_repeat('x', 2_000_000), 'count' => 3, 'grace' => null]);
+    [[, $body]] = $requests();
+    same([10_000, 3, false], [strlen($body['message']), $body['count'], array_key_exists('grace', $body)], 'what is sent');
+};
+
+$tests['a laptop with Laravel or Symfony is quiet'] = static function () use ($requests, $program): void {
+    $names = ['local' => 'development', 'dev' => 'development', 'testing' => 'test', 'staging' => 'staging'];
+    foreach ($names as $name => $env) {
+        $program("putenv('APP_ENV=$name'); Hoofbeat::ping('job');");
+        same($env, $requests()[0][1]['env'], $name);
+    }
+    $program("putenv('APP_ENV=dev'); putenv('HOOFBEAT_ENV=local'); Hoofbeat::ping('job');");
+    same('local', $requests()[0][1]['env'], 'HOOFBEAT_ENV is used as it is');
+};
+
 if (function_exists('pcntl_fork')) {
-    $tests['a child that a job forks does not speak for the job'] = static function () use ($requests, $states, $program): void {
-        $program('Hoofbeat::beat("job", function () { if (!pcntl_fork()) { exit(0); } pcntl_wait($status); });');
-        same(['run', 'ok'], $states($requests()), 'the states');
+    $tests['a child that a job forks does not speak for the job'] = static function () use ($requests, $states, $errors, $program): void {
+        foreach (['exit(0);' => 0, 'return;' => 0, 'throw new Exception("in the child");' => 1] as $end => $count) {
+            $program('Hoofbeat::beat("job", function () { if (!pcntl_fork()) { ' . $end . ' } pcntl_wait($status); });');
+            $all = $requests();
+            same(['run', 'ok'], $states($all), $end);
+            same($count, count($errors($all)), $end);
+        }
     };
 }
 
