@@ -712,6 +712,9 @@ test("many errors can be marked at once", async (t) => {
   await mark("/errors?status=fixed", ["3"], "ignored");
   const late = await mark("/errors?status=fixed", ["3"], "open");
   assert.equal(store.issue(3)?.status, "ignored", "somebody was faster");
+  await mark("/errors?status=ignored", ["3"], "open");
+  await mark("/errors?status=other", ["3"], "ignored");
+  assert.equal(store.issue(3)?.status, "ignored", "an unknown status lists the open ones");
   assert.equal(late.headers.get("location"), "/errors?status=fixed");
   assert.equal((await mark("/errors", [], "fixed")).headers.get("location"), "/errors?");
 });

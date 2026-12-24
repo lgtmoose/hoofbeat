@@ -153,6 +153,9 @@ export const LOOK: Record<Status, string> = {
 };
 
 const STATUSES: IssueStatus[] = ["open", "fixed", "ignored"];
+/** The status that a list of errors is for. */
+const statusIn = (params: URLSearchParams) =>
+  STATUSES.find((name) => name === params.get("status")) ?? "open";
 const times = (count: number) => (count === 1 ? "once" : `${count.toLocaleString("en")} times`);
 
 const PUBLIC: Record<Status, string> = {
@@ -653,7 +656,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   function errors(user: User, params: URLSearchParams): Page {
-    const status = STATUSES.find((name) => name === params.get("status")) ?? "open";
+    const status = statusIn(params);
     const text = params.get("text")?.trim().slice(0, 200) ?? "";
     const issues = store.issues(status, { ...filterOf(params), text }, MAX_ISSUES);
     const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
@@ -1046,7 +1049,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/errors" && form) {
       const to = STATUSES.find((name) => name === form.get("status"));
       const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
-      const from = searchParams.get("status") ?? "open";
+      const from = statusIn(searchParams);
       // Somebody else may have marked one since the list was shown.
       const mark = () => {
         const left = ids.filter((one) => store.issue(one)?.status === from);
