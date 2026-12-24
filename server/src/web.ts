@@ -17,11 +17,13 @@ import { duration, isBroken, MAX_RULE_TEXT, type Status } from "./rules.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
+  RECENT,
   STATUS_DAYS,
   type Filter,
   type Issue,
   type IssueStatus,
   type Job,
+  type Recent,
   type Run,
   type Store,
 } from "./store.ts";
@@ -89,18 +91,34 @@ interface Layout {
   user?: User | undefined;
   at?: string;
   status?: number;
+  /** A small page in the middle, for whoever isn't inside yet. */
+  isDoor?: boolean;
 }
 
-export function page({ heading, body, refresh, user, at, status = 200 }: Layout): Page {
+/** What a form did, said on the page that comes after it. The address holds only the word. */
+const DONE = new Map([
+  ["saved", "Saved."],
+  ["deleted", "Deleted."],
+  ["marked", "Marked."],
+]);
+
+export function page(layout: Layout): Page {
+  const { heading, body, refresh, user, at, status = 200, isDoor } = layout;
   const link = (to: string, name: string) =>
     html`<a href="${to}" ${at === to && html`aria-current="page"`}>${name}</a>`;
-  const menu = html`<nav>
-    ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
-    ${link("/alerts", "Alerts")} ${link("/events", "Events")} ${link("/projects", "Projects")}
-    ${link("/status", "Status page")} ${may(user, "admin") && link("/people", "People")}
-    ${user?.id && link("/account", "Account")}
-    <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
-  </nav>`;
+  const brand = html`<a class="home" href="/">hoofbeat</a>`;
+  const menu = html`<nav aria-label="Main">
+      ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
+      ${link("/alerts", "Alerts")} ${link("/events", "Events")}
+    </nav>
+    <details class="menu">
+      <summary>${user?.name}</summary>
+      <nav aria-label="More">
+        ${link("/projects", "Projects and keys")} ${may(user, "admin") && link("/people", "People")}
+        ${link("/status", "Status page")} ${user?.id && link("/account", "Account")}
+        <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
+      </nav>
+    </details>`;
   const text = html`<!doctype html>
     <html lang="en">
       <head>
@@ -113,8 +131,9 @@ export function page({ heading, body, refresh, user, at, status = 200 }: Layout)
       </head>
       <body>
         <a class="skip" href="#main">Skip to the content</a>
-        ${user && html`<header><a class="home" href="/">hoofbeat</a>${menu}</header>`}
-        <main id="main">
+        ${user && html`<header>${brand}${menu}</header>`}
+        <main id="main" ${isDoor && html`class="door"`}>
+          ${isDoor && brand}
           <h1>${heading}</h1>
           ${body}
         </main>
@@ -310,23 +329,26 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
-    const none = html`<p>No jobs yet. Errors are on <a href="/errors">their own page</a>.</p>`;
     const heading = broken.length
       ? `${broken.length} of ${jobs.length} jobs ${broken.length === 1 ? "needs" : "need"} attention`
       : `${jobs.length === 1 ? "Your job is" : `All ${jobs.length} jobs are`} fine`;
+    const status = params.get("status");
+    const listed = [...broken, ...jobs.filter((job) => !broken.includes(job))].filter(
+      ({ state }) => !status || state.status === status,
+    );
+    const recent = await store.recentRuns(clock());
     const line = (job: Job) =>
-      html`<li>
-        <div class="row">
+      html`<li class="job">
+        <div>
           <a class="${LOOK[job.state.status]} short" href="/jobs/${job.id}">${job.name}</a>
-          <span class="muted">
-            ${tags(job)}
-            ${job.state.status}${
-              job.state.lastPing &&
-              html`, heard from ${ago(job.state.lastPing, job.config.timezone)}`
-            }
-          </span>
+          <small>${tags(job)}</small>
         </div>
-        ${LOOK[job.state.status] === "idle" && html`<small>${job.state.reason}</small>`}
+        ${lately(recent.get(job.id))}
+        <small>
+          ${job.state.status}${
+            job.state.lastPing && html`, heard from ${ago(job.state.lastPing, job.config.timezone)}`
+          }<br />${LOOK[job.state.status] === "idle" ? job.state.reason : (job.config.schedule ?? "no schedule")}
+        </small>
       </li>`;
     const changes = store.changes(10, filter) as unknown as {
       job: string;
@@ -336,12 +358,24 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       time: number;
       status: Status;
     }[];
-    const count = (status: Status) => jobs.filter((job) => job.state.status === status).length;
+    const tile = (value: number, words: string, look: string, to: string, here = false) =>
+      html`<a class="tile" href="${to}" ${here && html`aria-current="page"`}
+        ><strong class="${value > 0 && look}">${value}</strong> ${words}</a
+      > `;
+    const count = (one: Status) => jobs.filter((job) => job.state.status === one).length;
     const tally = (["failing", "late", "ok", "paused", "new"] as Status[]).filter(count);
+    const byStatus = (one: Status) => {
+      const query = new URLSearchParams(params);
+      if (status === one) query.delete("status");
+      else query.set("status", one);
+      return tile(count(one), one, LOOK[one], `/?${query.toString()}#jobs`, status === one);
+    };
+    const errorsOpen = store.countIssues(filter);
     const body = html`${await ownProblems()}
-      <p class="tally">
-        ${tally.map((status) => html`<span class="${LOOK[status]}">${count(status)} ${status}</span> `)}
-      </p>
+      <nav class="tiles" aria-label="Overview">
+        ${tally.map(byStatus)}
+        ${tile(errorsOpen, errorsOpen === 1 ? "open error" : "open errors", "bad", "/errors")}
+      </nav>
       ${filters("/", params, names)}
       ${open.map(
         (alert) =>
@@ -367,10 +401,15 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             ${alert.acked === null && may(user, "member") && answer(alert, user, null)}
           </section>`,
       )}
-      <h2>Jobs</h2>
-      ${!jobs.length && none}
+      <h2 id="jobs">Jobs</h2>
+      ${!jobs.length && html`<p>No jobs yet. Errors are on <a href="/errors">their own page</a>.</p>`}
+      ${
+        jobs.length > 0 &&
+        !listed.length &&
+        html`<p>No job is like this. <a href="/#jobs">Show all of them</a></p>`
+      }
       <ul>
-        ${[...broken, ...jobs.filter((job) => !broken.includes(job))].map(line)}
+        ${listed.map(line)}
       </ul>
       ${
         changes.length > 0 &&
@@ -413,19 +452,35 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     );
     const [newest] = runs;
     const isBad = isBroken(state.status);
-    const body = html`<section class="${isBad && "card"}">
-        <span class="${LOOK[state.status]}">${state.status}</span>
-        ${tags(job)} since ${ago(state.since, config.timezone)}
+    const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
+    const times = runs.flatMap(({ seconds }) => seconds ?? []).toSorted((one, two) => one - two);
+    const fact = (name: string, value: Html | string) =>
+      html`<div>
+        <dt>${name}</dt>
+        <dd>${value}</dd>
+      </div>`;
+    const running = state.status === "paused" ? [] : state.runs;
+    const body = html`<section class="card ${!isBad && "answered"}">
+        <div class="row">
+          <span
+            ><strong class="${LOOK[state.status]}">${state.status}</strong> since
+            ${ago(state.since, config.timezone)}</span
+          >
+          <span>${tags(job)}</span>
+        </div>
         <p>${state.reason}</p>
         ${open && html`<p><a href="/alerts/${Number(open["id"])}">See the alert, and who is on it</a></p>`}
       </section>
-      ${aboutCheck(job, canChange)} ${problem && html`<p role="alert" class="bad">${problem}</p>`}
-      <p class="muted">
-        ${state.due && html`Next run ${ago(state.due, config.timezone)}. `}
-        ${state.until && html`It resumes ${ago(state.until, config.timezone)}. `}
-        ${!config.schedule && "No schedule. "}
-        ${state.status !== "paused" && state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
-      </p>
+      ${aboutCheck(job, canChange)}
+      <dl class="facts">
+        ${fact("Schedule", config.schedule ?? "none")}
+        ${fact("Last heard from", state.lastPing ? ago(state.lastPing, config.timezone) : "never")}
+        ${state.until && fact("Resumes", ago(state.until, config.timezone))}
+        ${state.due && fact("Next run", ago(state.due, config.timezone))}
+        ${times.length > 0 && fact("Usually takes", roughly(times[times.length >> 1] as number))}
+        ${runs.length > 0 && fact("Bad runs", `${failed} of the last ${runs.length}`)}
+      </dl>
+      ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
       ${job.site ? responseTime(charted) : numberCharts(job, runs)}
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
@@ -460,44 +515,48 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           </ul>
         </details>`
       }
-      <h2>Settings</h2>
-      ${
-        job.source &&
-        html`<p class="muted">
-          The file of “${job.source.name}” keeps this. The next <code>hoofbeat sync</code> puts back
-          what you change here, if it is in that file.
-        </p>`
-      }
-      ${
-        !job.site &&
-        html`<p class="muted">
-          A schedule or rules sent with a ping, such as by beat(), replace what you set here.
-        </p>`
-      }
-      <form method="post" class="fields">
-        ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes" ${job.site && html`required`}`)}
-        ${field("timezone", "Time zone", config.timezone, html`required`)}
+      ${problem && html`<p role="alert" class="bad">${problem}</p>`}
+      <details class="part" ${problem && html`open`}>
+        <summary>Settings</summary>
+        ${
+          job.source &&
+          html`<p class="muted">
+            The file of “${job.source.name}” keeps this. The next <code>hoofbeat sync</code> puts
+            back what you change here, if it is in that file.
+          </p>`
+        }
         ${
           !job.site &&
-          html`${field("grace", "May start late by (seconds)", config.grace, html`type="number" min="0" required`)}
-          ${field("limit", "May run for (seconds)", config.limit, whole)}`
+          html`<p class="muted">
+            A schedule or rules sent with a ping, such as by beat(), replace what you set here.
+          </p>`
         }
-        ${field("failures", "Bad runs before an alert", config.failures, whole)}
-        ${field("recoveries", "Good runs to recover", config.recoveries, whole)}
-        ${
-          !job.site &&
-          html`<div class="all">
-            ${field("rules", "Rules for the numbers of a run, such as: rows > 0, duration < 600", (config.rules ?? "").trim().replace(/\s*\n\s*/g, ", "), html`maxlength="${MAX_RULE_TEXT}"`)}
-          </div>`
-        }
-        ${button("settings", "Save", "")}
-      </form>
-      <h2>Status page</h2>
-      <form method="post" class="fields">
-        ${field("public", "Public name (empty hides the job)", job.public ?? "", html`maxlength="100"`)}
-        ${button("publish", "Save", "")}
-      </form>
-      ${canChange && html`<h2>Pause or delete</h2>`}
+        <form method="post" class="fields">
+          ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes" ${job.site && html`required`}`)}
+          ${field("timezone", "Time zone", config.timezone, html`required`)}
+          ${
+            !job.site &&
+            html`${field("grace", "May start late by (seconds)", config.grace, html`type="number" min="0" required`)}
+            ${field("limit", "May run for (seconds)", config.limit, whole)}`
+          }
+          ${field("failures", "Bad runs before an alert", config.failures, whole)}
+          ${field("recoveries", "Good runs to recover", config.recoveries, whole)}
+          ${
+            !job.site &&
+            html`<div class="all">
+              ${field("rules", "Rules for the numbers of a run, such as: rows > 0, duration < 600", (config.rules ?? "").trim().replace(/\s*\n\s*/g, ", "), html`maxlength="${MAX_RULE_TEXT}"`)}
+            </div>`
+          }
+          ${button("settings", "Save", "")}
+        </form>
+      </details>
+      <details class="part">
+        <summary>Status page: ${job.public ? `shown as ${job.public}` : "not shown"}</summary>
+        <form method="post" class="fields">
+          ${field("public", "Public name (empty hides the job)", job.public ?? "", html`maxlength="100"`)}
+          ${button("publish", "Save", "")}
+        </form>
+      </details>
       <form method="post" class="actions">
         ${
           canChange &&
@@ -547,7 +606,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     } catch (error) {
       return jobPage(job, user, setup.refusal(error));
     }
-    return redirect(`/jobs/${id}`);
+    return redirect(
+      `/jobs/${id}${action === "settings" || action === "publish" ? "?done=saved" : ""}`,
+    );
   }
 
   function alertPage(alert: Alert, user: User | undefined, key: string | null): Page {
@@ -606,6 +667,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       > `;
     };
     const kept = [...params].filter(([name]) => name !== "text");
+    const canChange = may(user, "member");
     const body = html`<form class="fields" role="search">
         ${kept.map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`)}
         <label>Text <input name="text" value="${text}" /></label>
@@ -619,26 +681,54 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       <nav aria-label="Status">${STATUSES.map(link)}</nav>
       ${!issues.length && html`<p>${text ? `No ${status} error has this text.` : `No ${status} errors.`}</p>`}
       ${issues.length === MAX_ISSUES && html`<p class="muted">These are the latest ${MAX_ISSUES}.</p>`}
-      <ul>
-        ${issues.map(
-          (issue) =>
-            html`<li>
-              <div class="row">
-                <a class="short" href="/errors/${issue.id}"><strong>${issue.title}</strong></a>
-                <small>${times(issue.count)}, last ${ago(issue.last)} ${tags(issue)}</small>
-              </div>
-              <small>${issue.place} ${issue.service && `from ${issue.service}`}</small>
-            </li>`,
-        )}
-      </ul>`;
+      <form method="post">
+        <ul>
+          ${issues.map(
+            (issue) =>
+              html`<li class="issue">
+                ${
+                  canChange &&
+                  html`<input
+                    type="checkbox"
+                    name="id"
+                    value="${issue.id}"
+                    aria-label="Choose ${issue.title}"
+                  />`
+                }
+                <div>
+                  <a class="short" href="/errors/${issue.id}"><strong>${issue.title}</strong></a>
+                  <small
+                    >${tags(issue)} ${issue.place}
+                    ${issue.service && `from ${issue.service}`}</small
+                  >
+                </div>
+                <small>${times(issue.count)}<br />last ${ago(issue.last)}</small>
+              </li>`,
+          )}
+        </ul>
+        ${
+          canChange &&
+          issues.length > 0 &&
+          html`<div class="actions bulk"><span>Mark as:</span> ${marks(status)}</div>`
+        }
+      </form>`;
     return page({ heading: "Errors", body, user, at: "/errors" });
   }
+
+  /** The buttons that change errors with this status. */
+  const marks = (status: IssueStatus) => {
+    const button = (to: IssueStatus, words: string, look: string) =>
+      html`<button name="status" value="${to}" class="${look}">${words}</button>`;
+    return status === "open"
+      ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignored", "quiet")}`
+      : button("open", "Open again", "quiet");
+  };
 
   async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
     const since = Math.floor(now / DAY) * DAY - 29 * DAY;
     const [samples, counts] = await Promise.all([
-      store.samples(issue.id, 20),
+      store.samples(issue.id, 10),
       store.query(
         `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
          FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
@@ -654,8 +744,6 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     });
     const releases = JSON.parse(issue.releases) as string[];
     const [newest] = samples;
-    const button = (status: IssueStatus, words: string, look: string) =>
-      html`<button name="status" value="${status}" class="${look}">${words}</button>`;
     const body = html`<p>
         <span class="${issue.status === "open" ? "bad" : "idle"}">${issue.status}</span>
         ${tags(issue)}
@@ -664,11 +752,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${
         may(user, "member") &&
         html`<form method="post" class="actions">
-          ${
-            issue.status === "open"
-              ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignore", "quiet")}`
-              : button("open", "Open again", "quiet")
-          }
+          ${issue.status === "open" && html`<span class="muted">Mark as:</span>`}
+          ${marks(issue.status)}
         </form>`
       }
       ${issue.alert && html`<p><a href="/alerts/${issue.alert}">See its alert</a></p>`}
@@ -700,7 +785,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               <small
                 >${ago(row.time)} ${row.service} ${row.release}
                 <a href="/events/${row.seq}#around">Around this</a></small
-              ><br /><span class="short">${row.message}</span>
+              >${row.message !== newest?.message && html`<br /><span class="short">${row.message}</span>`}
             </li>`,
         )}
       </ul>`;
@@ -709,6 +794,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   function projectsPage(user: User, problem?: string): Page {
     const projects = store.projects();
+    const jobs = store.jobs();
     const isAdmin = may(user, "admin");
     const button = (action: string, words: string, look = "quiet") =>
       isAdmin && html`<button name="action" value="${action}" class="${look}">${words}</button>`;
@@ -739,15 +825,27 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </p>
       ${projects.map(
         ({ id, name, keys }) =>
-          html`<section>
-            <h2>${name}</h2>
+          html`<section class="card answered">
+            <div class="row">
+              <h2>${name}</h2>
+              <small>
+                <a href="/?project=${id}"
+                  >Jobs: ${jobs.filter(({ project }) => project === id).length}</a
+                >,
+                <a href="/errors?project=${id}"
+                  >open errors: ${store.countIssues({ project: id })}</a
+                >
+              </small>
+            </div>
             <ul>
               ${keys.map(
                 ({ key, created, used }) =>
                   html`<li>
                     <pre>HOOFBEAT_DSN=${setup.dsnOf(base, id, key)}</pre>
-                    <small>Or send the first ping of a job from any shell:</small>
-                    <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
+                    <details>
+                      <summary>Send the first ping of a job from any shell</summary>
+                      <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
+                    </details>
                     <form method="post" class="row">
                       <input type="hidden" name="id" value="${id}" />
                       <input type="hidden" name="key" value="${key}" />
@@ -763,22 +861,22 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             ${!keys.length && html`<p>This project has no key, so nothing can send to it.</p>`}
             ${
               isAdmin &&
-              html`<form method="post" class="fields">
+              html`<details>
+                <summary>Rename it, add a key or delete it</summary>
+                <form method="post" class="actions">
                   <input type="hidden" name="id" value="${id}" />
                   <label>Name <input name="name" value="${name}" maxlength="60" /></label>
                   ${button("rename", "Rename")} ${button("add-key", "Add a key")}
                 </form>
-                <details>
-                  <summary>Delete this project</summary>
-                  <form method="post" class="fields">
-                    <input type="hidden" name="id" value="${id}" />
-                    <label
-                      >Type ${name} to delete it and all of its data
-                      <input name="name" autocomplete="off"
-                    /></label>
-                    ${button("delete", "Delete", "danger")}
-                  </form>
-                </details>`
+                <form method="post" class="fields">
+                  <input type="hidden" name="id" value="${id}" />
+                  <label
+                    >Type ${name} to delete it and all of its data
+                    <input name="name" autocomplete="off"
+                  /></label>
+                  ${button("delete", "Delete", "danger")}
+                </form>
+              </details>`
             }
           </section>`,
       )}
@@ -804,7 +902,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     } catch (error) {
       return projectsPage(user, setup.refusal(error));
     }
-    return redirect("/projects");
+    return redirect(`/projects?done=${action?.startsWith("delete") ? "deleted" : "saved"}`);
   }
 
   /** Public. It shows only the names chosen for it: no reasons, errors or environments. */
@@ -872,11 +970,22 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   /** Answers a request for a page. `undefined` means that it is not one. */
-  return async (
+  return async (request: IncomingMessage, url: URL, read: () => Promise<Buffer>) => {
+    const words = DONE.get(url.searchParams.get("done") ?? "");
+    // The links and forms of the page don't take it along.
+    const own = new URL(url);
+    own.searchParams.delete("done");
+    const found = await respond(request, own, read);
+    if (!found || !words) return found;
+    const said = `</h1><p role="status" class="good">${words}</p>`;
+    return { ...found, body: found.body.replace("</h1>", said) };
+  };
+
+  async function respond(
     request: IncomingMessage,
     url: URL,
     read: () => Promise<Buffer>,
-  ): Promise<Page | undefined> => {
+  ): Promise<Page | undefined> {
     const { pathname, searchParams } = url;
     const post = request.method === "POST";
     if (!post && request.method !== "GET" && request.method !== "HEAD") return undefined;
@@ -933,6 +1042,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/people") return team.people(user, form);
     if (pathname === "/account") return team.account(user, form);
     if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);
+    if (pathname === "/errors" && form) {
+      const to = STATUSES.find((name) => name === form.get("status"));
+      const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
+      if (to)
+        await store.write(() => ids.forEach((one) => store.resolve(one, to, user.name, clock())));
+      if (to && ids.length) searchParams.set("done", "marked");
+      return redirect(`/errors?${searchParams.toString()}`);
+    }
     if (pathname === "/errors") return errors(user, searchParams);
     if (kind === "checks" || pathname === "/checks") {
       const found = await checksPage(store, user, Number(id), form, clock());
@@ -957,13 +1074,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       user,
       status: 404,
     });
-  };
+  }
 }
 
 export const took = (seconds: number | null) => {
   if (seconds === null) return "";
   return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : duration(Math.round(seconds));
 };
+
+/** In whole minutes, once there are some. */
+export const roughly = (seconds: number) =>
+  took(seconds < 120 ? seconds : Math.round(seconds / 60) * 60);
 
 interface Mark {
   look: string;
@@ -993,6 +1114,19 @@ function strip(name: string, marks: Mark[]): Html {
       </g>`;
     })}
   </svg>`;
+}
+
+/** The latest runs of a job in a list, newest on the right. */
+export function lately(runs: Recent[] = []): Html {
+  const most = Math.max(...runs.map(({ seconds }) => seconds ?? 0));
+  const marks = Array.from({ length: RECENT }, (_, index) => {
+    const run = runs[RECENT - 1 - index];
+    if (!run) return { look: "none", height: 0, words: "No run" };
+    const words = `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.ok ? "ok" : "failed"} ${took(run.seconds)}`;
+    return { look: run.ok ? "ok" : "fail", height: most ? (run.seconds ?? 0) / most : 0.5, words };
+  });
+  const failed = runs.filter(({ ok }) => !ok).length;
+  return strip(`${failed} of the last ${runs.length} runs failed`, marks);
 }
 
 function bars(runs: Run[]): Html {

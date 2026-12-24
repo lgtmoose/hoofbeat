@@ -33,7 +33,11 @@ async function start(t: TestContext, channels: Channel[] = []) {
     await store.write(() => alerts.group(time.now));
     await store.flush();
   };
-  const ask = (path: string, form?: Record<string, string>, headers: Record<string, string> = {}) =>
+  const ask = (
+    path: string,
+    form?: Record<string, string> | [string, string][],
+    headers: Record<string, string> = {},
+  ) =>
     fetch(origin + path, {
       redirect: "manual",
       headers,
@@ -42,7 +46,8 @@ async function start(t: TestContext, channels: Channel[] = []) {
   const login = await ask("/login", { name: "Sam", token: "admin", next: "/errors" });
   const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
   const see = async (path: string) => (await ask(path, undefined, { cookie })).text();
-  const act = (path: string, form: Record<string, string>) => ask(path, form, { cookie });
+  const act = (path: string, form: Record<string, string> | [string, string][]) =>
+    ask(path, form, { cookie });
   return { store, alerts, time, ping, ask, see, act, login, cookie };
 }
 
@@ -255,12 +260,12 @@ test("a job can be paused for a time, and its page says until when", async (t) =
   assert.equal(store.job(1)?.state.until, time.now + 4 * HOUR);
   const text = await see("/jobs/1");
   assert.match(text, /Paused by Sam until \d+ \w+(,| at) \d\d:\d\d UTC\./);
-  assert.match(text, /It resumes <time[^>]*>in 4 hours</);
+  assert.match(text, /Resumes<[^]*?<time[^>]*>in 4 hours</);
   assert.equal((await act("/jobs/1", { action: "pause", hours: "1e99" })).status, 400);
   time.now += 4 * HOUR;
   await store.write(() => store.tick(time.now));
   assert.equal(store.job(1)?.state.status, "new");
-  assert.ok(!(await see("/jobs/1")).includes("It resumes"));
+  assert.ok(!(await see("/jobs/1")).includes("Resumes<"));
 });
 
 test("the status page is public and shows only what was chosen", async (t) => {
@@ -647,4 +652,63 @@ test("the page of a job says that a file keeps it", async (t) => {
   assert.match(await see("/jobs/1"), /The file of “&lt;shop&gt;” keeps this/);
   await act("/jobs/1", { action: "settings", limit: "90" });
   assert.deepEqual(store.job(1)?.source, { name: "<shop>", settings: ["limit"] });
+});
+
+test("the first page shows each job's latest runs, and can be narrowed to a status", async (t) => {
+  const { store, see, time } = await start(t);
+  const send = (job: string, more: Partial<Ping>, ago: number) =>
+    store.write(() =>
+      store.ping(1, { job, env: "production", state: "ok", ...more }, time.now - ago * HOUR),
+    );
+  await send("import", { duration: 600, config: { rules: "rows > 0" }, metrics: { rows: 5 } }, 40);
+  await send("import", { state: "fail" }, 39);
+  await send("import", { metrics: { rows: 0 } }, 38);
+  await send("mail", { state: "run" }, 2);
+  await send("mail", { duration: 60 }, 1);
+  await send("old", {}, 24 * 40);
+  await store.flush();
+  const text = await see("/");
+  const runsOf = (job: string) =>
+    new RegExp(`>${job}</a[^]*?aria-label="([^"]*)"`).exec(text)?.[1] ?? "";
+  assert.equal(runsOf("import"), "2 of the last 3 runs failed");
+  assert.equal(runsOf("mail"), "0 of the last 1 runs failed", "a start is not a run");
+  assert.equal(runsOf("old"), "0 of the last 0 runs failed", "too long ago");
+  const failing = await see("/?status=failing");
+  assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
+  assert.match(failing, /href="\/\?#jobs" aria-current="page"/, "the same tile shows all again");
+  assert.match(await see("/?status=nope"), /No job is like this/);
+});
+
+test("many errors can be marked at once", async (t) => {
+  const { store, see, act } = await start(t);
+  const types = ["One", "Two", "Three"];
+  await store.write(() =>
+    store.addEvents(
+      1,
+      types.map((type) => event({ kind: "error", type })),
+    ),
+  );
+  const mark = (path: string, ids: string[], status: string) =>
+    act(path, [...ids.map((id): [string, string] => ["id", id]), ["status", status]]);
+  const answer = await mark("/errors?status=open&project=1", ["1", "3", "99", "x"], "fixed");
+  assert.equal(answer.headers.get("location"), "/errors?status=open&project=1&done=marked");
+  const left = await see(String(answer.headers.get("location")));
+  assert.match(left, /role="status"[^>]*>Marked\.</);
+  assert.ok(left.includes("Two") && !left.includes("One") && !left.includes("Three"));
+  assert.ok(!left.includes("done="), "the links of the page don't say it again");
+  assert.deepEqual(
+    [1, 2, 3].map((id) => store.issue(id)?.status),
+    ["fixed", "open", "fixed"],
+  );
+  await mark("/errors?status=fixed", ["1"], "open");
+  assert.equal(store.issue(1)?.status, "open");
+  assert.equal((await mark("/errors", [], "fixed")).headers.get("location"), "/errors?");
+});
+
+test("what was saved is said on the next page", async (t) => {
+  const { ping, see, act } = await start(t);
+  await ping("import", "ok");
+  const saved = await act("/jobs/1", { action: "publish", public: "Import" });
+  assert.match(await see(String(saved.headers.get("location"))), /role="status"[^>]*>Saved\.</);
+  assert.ok(!(await see("/jobs/1?done=constructor")).includes('role="status"'));
 });
