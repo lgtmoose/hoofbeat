@@ -55,7 +55,7 @@ const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways).li
   console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
   for (const { id, name, keys } of store.projects())
     for (const { key } of keys)
-      console.log(`HOOFBEAT_DSN=${dsnOf(url, id, key)}  (project: ${name})`);
+      console.log(`HOOFBEAT_DSN=${dsnOf(store, url, id, key)}  (project: ${name})`);
 });
 
 const timer = setInterval(() => {
