@@ -170,10 +170,11 @@ export function serve(
   }
 
   /** What a secret opened that everybody shares. A person's own token can't be guessed, so it is looked
-   * for first, and works while others are refused. */
+   * for first, works while others are refused, and is no guess once it was revoked. */
   function open<T>(request: IncomingMessage, opened: T | undefined | false, help: string): T {
-    if (guessed.isOver(request)) throw new BadInput(TOO_MANY, 429);
-    const found = bearer(request) ? guessed.check(request, opened) : undefined;
+    const isOwn = !opened && /^hoof_[0-9a-f]{48}$/.test(bearer(request) ?? "");
+    if (!isOwn && guessed.isOver(request)) throw new BadInput(TOO_MANY, 429);
+    const found = bearer(request) && !isOwn ? guessed.check(request, opened) : undefined;
     if (!found) throw new BadInput(help, 401);
     return found;
   }
@@ -246,9 +247,9 @@ export function serve(
     throw new BadInput("Not found.", 404);
   }
 
-  // Without includeSubDomains: other names may have no HTTPS.
-  const hsts =
-    url.protocol === "https:" ? { "strict-transport-security": "max-age=31536000" } : undefined;
+  // It counts for all ports, so not if others may be in use. Nor for other names, without HTTPS.
+  const isAlone = url.protocol === "https:" && !url.port;
+  const hsts = isAlone ? { "strict-transport-security": "max-age=31536000" } : undefined;
   // A body that never ends must not hold its memory for long.
   return createServer({ requestTimeout: 60_000 }, (request, response) => {
     const send = (body: unknown) => {

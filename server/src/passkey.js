@@ -21,9 +21,15 @@ if (form && Passkey?.parseCreationOptionsFromJSON && location.origin === form.da
   form.parentElement.hidden = false;
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    use().catch(({ name }) => {
+    // A second click would end the challenge of the first.
+    const button = form.querySelector("button");
+    button.disabled = true;
+    const say = ({ name }) => {
       form.nextElementSibling.className = "bad";
       form.nextElementSibling.textContent = WORDS[name] ?? "This didn't work. Load the page again.";
-    });
+    };
+    use()
+      .catch(say)
+      .finally(() => (button.disabled = false));
   });
 }

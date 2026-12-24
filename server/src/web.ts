@@ -1036,9 +1036,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
     // The link in an alert is enough to see it and to answer, whoever is signed in.
     const given = kind === "alerts" ? searchParams.get("key") : null;
-    // Made from the admin token, so guessing here would be guessing that.
-    const isKey = given && guessed.check(request, same(given, alertKey(token, Number(id))));
-    const key = isKey ? given : null;
+    const isKey = given && same(given, alertKey(token, Number(id)));
+    // Made from the admin token, so guessing here would be guessing that. An old link is no guess.
+    const key = given && (user ? isKey : guessed.check(request, isKey)) ? given : null;
     // The only place that says no. The pages just leave out what somebody can't do.
     if (!key && user && !may(user, roleFor(pathname, form))) {
       const body = html`<p>Your role is ${user.role}. Ask an admin of Hoofbeat for more.</p>`;

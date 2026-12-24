@@ -402,7 +402,7 @@ Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat call
 - **On AWS:** [one CloudFormation template](deploy/aws/README.md) with HTTPS, daily snapshots, upgrades and rollbacks, for about $19 a month.
 - **On any server with Docker:** [`deploy/compose.yaml`](deploy/compose.yaml) runs Hoofbeat with automatic HTTPS.
 
-Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. That proxy has to be on a private address and add the visitor's address to `X-Forwarded-For`, as Caddy does. Otherwise [the limit on wrong guesses](#people-and-roles) counts all visitors as one. With HTTPS, browsers are told to open this address only that way for a year. The log and `/health` show the version.
+Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. That proxy has to be on a private address and add the visitor's address to `X-Forwarded-For`, as Caddy does. Otherwise [the limit on wrong guesses](#people-and-roles) counts all visitors as one. In Docker, visitors with IPv6 can also count as one, unless [its network has IPv6](https://docs.docker.com/engine/daemon/ipv6/). With HTTPS on the usual port, browsers are told to open this address only that way for a year. The log and `/health` show the version.
 
 **Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back.
 

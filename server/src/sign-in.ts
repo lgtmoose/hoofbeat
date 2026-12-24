@@ -55,32 +55,40 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
     store.meta("sessions", sign("sessions"));
   }
 
+  /** The admin token has to work on a full disk too. This session ends at a restart. */
+  let spare: { hash: string; user: User } | undefined;
+
   /** Starts a session, and ends the one that this browser had. Returns the cookies. */
   async function start(request: IncomingMessage, user: User, way: string): Promise<string> {
     const [secret, now] = [randomBytes(32).toString("base64url"), clock()];
     const browser = browserOf(request.headers["user-agent"]);
-    await store.write(() => {
+    const save = () => {
       store.run("DELETE FROM sessions WHERE hash = ?", people.hash(secretOf(request)));
       const sql = `INSERT INTO sessions (hash, person, who, way, name, created, used)
         VALUES (?, ?, ?, ?, ?, ?, ?)`;
       store.run(sql, people.hash(secret), user.id ?? null, user.name, way, browser, now, now);
+    };
+    await store.write(save).catch((error: unknown) => {
+      if (user.id) throw error;
+      console.error("Can't store a session:", error);
+      spare = { hash: people.hash(secret), user };
     });
     return cookie("hoofbeat", secret, SESSION.most / 1000);
   }
 
   /** Who is signed in. The role is always read again. */
   function session(request: IncomingMessage): User | undefined {
-    const now = clock();
+    const [hash, now] = [people.hash(secretOf(request)), clock()];
     const [found] = store.rows(
       `SELECT sessions.id AS session, person AS id, used, coalesce(people.name, who) AS name,
          CASE WHEN person IS NULL THEN 'admin' ELSE role END AS role
        FROM sessions LEFT JOIN people ON people.id = person
        WHERE hash = ? AND sessions.created > ? AND used > ?`,
-      people.hash(secretOf(request)),
+      hash,
       now - SESSION.most,
       now - SESSION.idle,
     );
-    if (!found) return undefined;
+    if (!found) return spare?.hash === hash ? spare.user : undefined;
     const { id, used, ...user } = found as unknown as User & { session: number; used: number };
     if (used < now - USED) void people.touch(store, "sessions", user.session, now);
     return { ...user, ...(id && { id }) };
@@ -171,10 +179,9 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
 
   /** Mail scanners open links, so only the button signs in. */
   async function link(request: IncomingMessage, post: boolean, secret: string): Promise<Page> {
-    const found = guessed.check(
-      request,
-      post ? await people.useLink(store, secret, clock()) : people.linkOf(store, secret, clock()),
-    );
+    const found =
+      (await (post ? people.useLink : people.linkOf)(store, secret, clock())) ??
+      guessed.check(request, undefined);
     if (!found) return login("/", "This link is too old or was used. Ask for a new one.", 410);
     const { person, next } = found;
     if (post) return redirect(next, { "set-cookie": await start(request, person, "a link") });
@@ -281,6 +288,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
 
   async function leave(request: IncomingMessage): Promise<Page> {
     const mine = people.hash(secretOf(request));
+    if (spare?.hash === mine) spare = undefined;
     await store.write(() => store.run("DELETE FROM sessions WHERE hash = ?", mine));
     return redirect("/login", { "set-cookie": cookie("hoofbeat", "", 0) });
   }

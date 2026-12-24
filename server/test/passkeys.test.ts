@@ -500,6 +500,11 @@ test("a network of IPv6 is one address, and without a proxy the header says noth
   for (let n = 0; n < 10; n++) await login(`2001:db8:1:2:${n}::1`);
   assert.equal(await login("2001:db8:1:2:ffff::9", "admin"), 429);
   assert.equal(await login("2001:db8:1:3::1", "admin"), 303);
+  for (let n = 0; n < 5; n++) {
+    await login(`2001:db8:5::${n}`);
+    await login(`2001:db8:5:0:a:b:c:${n}`);
+  }
+  assert.equal(await login("2001:db8:5::9", "admin"), 429, "zeros can be left out");
   // No address at all: the one of the connection counts.
   for (let n = 0; n < 10; n++) await login(`nonsense${n}`);
   assert.equal(await login("more", "admin"), 429);
@@ -533,8 +538,11 @@ test("browsers are told to use HTTPS only where there is HTTPS", async (t) => {
       "max-age=31536000",
       path,
     );
-  const plain = await start(t, { url: "http://hoof.example" });
-  assert.equal((await plain.ask("/login")).headers.get("strict-transport-security"), null);
+  // On another port, the same name may have other sites without HTTPS.
+  for (const url of ["http://hoof.example", "https://hoof.example:8443"]) {
+    const other = await start(t, { url });
+    assert.equal((await other.ask("/login")).headers.get("strict-transport-security"), null);
+  }
 });
 
 test("people, tokens and links stay when the version before this one is updated", async (t) => {
@@ -578,4 +586,51 @@ test("people, tokens and links stay when the version before this one is updated"
   const cookie = cookieOf(done);
   assert.equal((await see(cookie))[0], 200);
   assert.equal((await add(ask, cookie, device())).status, 303);
+});
+
+test("what was right once is no guess", async (t) => {
+  const { store, ask, add: person, withToken, time } = await start(t);
+  const kim = await person("kim");
+  const old = await addToken(store, kim.id, { name: "x", access: "role" }, time.now);
+  await removePerson(store, kim.id);
+  const root = await withToken();
+  const authorization = `Bearer ${old}`;
+  for (let n = 0; n < 6; n++) {
+    assert.equal((await ask("/api/v1/jobs", undefined, { authorization })).status, 401);
+    assert.equal((await ask("/mcp", {}, { authorization })).status, 401);
+    await ask(`/alerts/1?key=${alertKey("before", 1)}`, undefined, { cookie: root });
+    await ask(`/alerts/1?key=${alertKey("before", 1)}`, undefined, { cookie: root });
+  }
+  assert.equal((await ask("/login", { name: "x", token: "admin" })).status, 303);
+});
+
+test("a link that was used up signs in, whatever is guessed at the same time", async (t) => {
+  const { store, ask, add: person, time } = await start(t);
+  const { id } = await person("kim");
+  for (let n = 0; n < 9; n++) await ask("/login", { name: "x", token: "wrong" });
+  const token = (await makeLink(store, id, "", time.now)).split("=")[1] ?? "";
+  const write = store.write.bind(store);
+  store.write = async (work) => {
+    store.write = write;
+    await ask("/login", { name: "x", token: "wrong" });
+    return write(work);
+  };
+  assert.equal((await ask("/login/link", { token })).status, 303);
+  assert.equal((await ask("/login", { name: "x", token: "admin" })).status, 429);
+});
+
+test("the admin token signs in when nothing can be stored", async (t) => {
+  const { store, ask, add: person, withToken, see, time } = await start(t);
+  const { id } = await person("kim");
+  const token = (await makeLink(store, id, "", time.now)).split("=")[1] ?? "";
+  t.mock.method(console, "error", () => {});
+  const { mock } = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
+  const cookie = await withToken();
+  assert.equal((await see(cookie, "/"))[0], 200);
+  assert.match((await see(cookie))[1], /Root/);
+  assert.equal((await see("hoofbeat=" + "x".repeat(43), "/"))[0], 303);
+  assert.equal((await ask("/login/link", { token })).status, 500, "a person has to wait");
+  await ask("/logout", {}, { cookie });
+  assert.equal((await see(cookie, "/"))[0], 303);
+  mock.restore();
 });

@@ -20,7 +20,11 @@ export function addressOf({ socket, headers }: IncomingMessage, base: URL): stri
   const sent = plain(String(headers["x-forwarded-for"]).split(",").at(-1));
   const isProxy = base.protocol === "https:" && !isAllowed(peer, false);
   const [start = ""] = (isProxy && isIP(sent) ? sent : peer).split("::");
-  return start.split(":").slice(0, 4).join(":");
+  return start
+    .split(":")
+    .slice(0, 4)
+    .join(":")
+    .replace(/(:0)+$/, "");
 }
 
 export function guesses(base: URL, clock: () => number) {
