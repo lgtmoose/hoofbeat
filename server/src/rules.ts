@@ -46,7 +46,7 @@ export interface JobState {
   bad: number;
   good: number;
   runs: OpenRun[];
-  /** The latest finished runs, newest first, for lists of jobs. */
+  /** The latest runs that finished or never did, newest first, for lists of jobs. */
   last?: Recent[];
   /** How the last run with an ID ended, so a ping that was sent twice counts once. */
   done?: { id: string; state: PingState; at: number };
@@ -261,6 +261,9 @@ export interface PingInput {
 export const matchRun = (state: JobState, run: string | undefined) =>
   run === undefined ? state.runs.at(-1) : state.runs.find((open) => open.id === run);
 
+const remember = ({ last = [] }: JobState, time: number, ok: boolean, seconds?: number) =>
+  [{ time, ok, seconds: seconds ?? null }, ...last].slice(0, RECENT);
+
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
   if (before.status === "paused") {
@@ -290,6 +293,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     if (same && id) return state;
     if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
+      state.last = remember(state, same.at, false);
       state = bad(config, state, "failing", reason, now);
     }
     state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
@@ -299,8 +303,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
   state.runs = before.runs.filter((run) => run !== open);
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
-  const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
-  state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
+  state.last = remember(before, now, ping.state === "ok" && !broke, ping.duration);
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
@@ -325,7 +328,9 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!run.unsure) state = bad(config, state, "failing", reason, now);
+    if (run.unsure) continue;
+    state.last = remember(state, run.at, false);
+    state = bad(config, state, "failing", reason, now);
   }
   if (state.due !== null && now > state.due + config.grace * 1000) {
     const heard =
