@@ -261,6 +261,15 @@ const MIGRATIONS = [
    CREATE TABLE warnings (
      issue INTEGER PRIMARY KEY REFERENCES issues ON DELETE CASCADE, job INTEGER NOT NULL,
      host TEXT NOT NULL, expires INTEGER NOT NULL);`,
+  // AUTOINCREMENT: a request that is sent twice must not reach a newer job.
+  `CREATE TABLE new_jobs (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     name TEXT NOT NULL, env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL,
+     created INTEGER, public TEXT, site TEXT, UNIQUE (project, name, env));
+   INSERT INTO new_jobs
+     SELECT id, project, name, env, config, state, created, public, site FROM jobs;
+   DROP TABLE jobs;
+   ALTER TABLE new_jobs RENAME TO jobs;`,
   // What a check sends and nobody sees again, and the tools that its MCP server had. Then when
   // domain names expire.
   `CREATE TABLE check_state (
@@ -683,6 +692,11 @@ export class Store {
              AND job IN (SELECT job FROM changes AS own WHERE own.alert = alerts.id)) END`,
       now,
     );
+  }
+
+  /** Without the secrets that it may hold. */
+  redact<T>(value: T): T {
+    return this.#redact.clean(value);
   }
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */

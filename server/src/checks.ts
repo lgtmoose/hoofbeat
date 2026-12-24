@@ -50,6 +50,8 @@ export interface Site {
   /** For DNS: the type of the record, and what one of them must be. */
   record?: string;
   recordValue?: string;
+  /** Set by an agent, so it never asks a private address, whatever the settings say. */
+  publicOnly?: true;
 }
 /** What a check sends that is never shown, logged or kept with its runs. */
 export interface Secrets {
@@ -314,7 +316,8 @@ export async function attempt(
   /** Gets the page of a right answer. */
   use?: (page: string) => void,
 ): Promise<Result> {
-  const { allowPrivate = false, lookup = lookUp } = options;
+  const { lookup = lookUp } = options;
+  const allowPrivate = Boolean(options.allowPrivate && !site.publicOnly);
   const started = performance.now();
   let isOver = false;
   let socket: Socket | undefined;

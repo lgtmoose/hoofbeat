@@ -66,6 +66,9 @@ test("a job is made and changed by its name, and the same request twice changes 
   assert.deepEqual(await call("GET", `/jobs/${other.id}`), [200, other]);
   assert.deepEqual(await call("DELETE", `/jobs/${other.id}`), [200, {}]);
   assert.equal((await call("GET", `/jobs/${other.id}`))[0], 404);
+  const [, newer] = await call("PUT", "/jobs", { name: "newer" });
+  assert.equal(newer.id, other.id + 1, "a number is never used twice");
+  assert.equal((await call("DELETE", `/jobs/${other.id}`))[0], 404);
 });
 
 test("a check is made and changed, and stays apart from jobs", async (t) => {
@@ -141,7 +144,16 @@ test("bad input is refused, by name, and changes nothing", async (t) => {
   await call("POST", "/projects", { name: "shop" });
   assert.match((await call("PUT", "/jobs", { name: "a" }))[1].error, /needs a project.*test, shop/);
   assert.equal((await call("PUT", "/jobs", { name: "a", project: "shop" }))[1].project, 2);
-  for (const until of ["soon", "2099-01-01T00:00:00", "2000-01-01T00:00:00Z", "2999-01-01T00:00Z"])
+  for (const until of [
+    "soon",
+    "06-30-2027",
+    "Jan-2027",
+    "2027-06-30Z",
+    "2027-02-30T00:00:00Z",
+    "2099-01-01T00:00:00",
+    "2000-01-01T00:00:00Z",
+    "2999-01-01T00:00Z",
+  ])
     assert.match((await call("POST", "/jobs/1/pause", { until }))[1].error, /^until must be/);
   assert.equal(store.job(1)?.state.status, "new");
 });

@@ -25,6 +25,7 @@ export type Kind = "job" | "check";
 export interface Who {
   by: string;
   now: number;
+  isAgent?: true;
 }
 
 /** Fewer seconds between two runs of a check are refused. */
@@ -80,7 +81,7 @@ const CONFIG: Record<keyof JobConfig, Field> = { schedule: SCHEDULE, ...SHARED, 
 const PUBLIC = { public: text(100, "Its name on the public status page. Null hides it") };
 
 /** Another setting of a check needs a line here, one in `Site`, and an input on its page. */
-export const SITE: Record<keyof Site, Field> = {
+export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
   url: {
     type: "string",
     maxLength: 2000,
@@ -151,8 +152,12 @@ export const schemaOf = (properties: Shape | Record<string, Fields>, required: s
 
 /** A time that names its zone. Without one, it would be read in the server's own. */
 export function timeOf(value: string): number | undefined {
-  const time = /(?:Z|[+-]\d\d:?\d\d)$/i.test(value) ? Date.parse(value) : NaN;
-  return Number.isNaN(time) ? undefined : time;
+  const [, day = ""] =
+    /^(\d{4}-\d\d-\d\d)T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/i.exec(value) ?? [];
+  const time = Date.parse(value);
+  // 30 February would be read as 2 March.
+  const exists = day && new Date(Date.parse(day) || 0).toISOString().startsWith(day);
+  return exists && !Number.isNaN(time) ? time : undefined;
 }
 
 function wrong(field: Field, value: unknown): string | undefined {
@@ -297,6 +302,16 @@ export function save(
     if (old && !old.site !== (kind === "job"))
       throw new BadInput(`This name belongs to a ${old.site ? "website check" : "job"}.`, 409);
 
+    // An agent that sends back what it was shown would break the check.
+    if (who.isAgent && old?.site) {
+      const shown = store.redact<object>(old.site);
+      for (const [name, value] of Object.entries(old.site))
+        if (settings[name] === (shown as Fields)[name] && settings[name] !== value)
+          throw new BadInput(
+            `This ${name} was shown without its secret or the end of an address. Leave it out.`,
+          );
+    }
+
     const isCheck = kind === "check";
     const was = old?.config ?? (isCheck ? { schedule: EVERY } : {});
     const config = merge<JobConfig>(CONFIG, was, settings);
@@ -304,6 +319,10 @@ export function save(
     const { site, secrets } = isCheck
       ? fields.readSite(merge<Site>(SITE, old?.site, settings), settings, known)
       : { site: null };
+    // Agents read what a failed check was sent. Only a person who sends the address lifts this.
+    const isKept = old?.site?.publicOnly && settings["url"] === undefined;
+    const isOther = !isDeepStrictEqual([site, secrets], [old?.site, known?.secrets]);
+    if (site && (isKept || (who.isAgent && isOther))) site.publicOnly = true;
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
     if (warning) throw new BadInput(warning);
     const shown = settings["public"] as string | null | undefined;
@@ -329,7 +348,7 @@ export function save(
     const { headers, body, ...safe } = settings;
     record(store, job, old ? "changed" : "added", who, {
       ...safe,
-      ...(headers !== undefined && { headers: site?.headers ?? [] }),
+      ...(headers !== undefined && { headers: (site?.headers ?? []).join(", ") }),
       ...(body !== undefined && { body: site?.body ?? false }),
     });
     return { job, created: !old };

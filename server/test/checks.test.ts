@@ -1126,6 +1126,17 @@ test("the values of headers and the body are never shown again", async (t) => {
     method: "tools/call",
     params: read1,
   });
+  // The names of headers stay as they are, although one of them stands for a secret.
+  for (const text of [told, seen]) {
+    const { result } = JSON.parse(text) as { result: { content: [{ text: string }] } };
+    const { check: shown } = JSON.parse(result.content[0].text) as { check: Site };
+    assert.deepEqual([shown.headers, shown.body], [["X-Key", "Authorization"], true]);
+  }
+  // An agent changed it, so a person has to send the private address again.
+  const asked = got.length;
+  assert.match(String((await run(1))?.reason), /is a private address/);
+  assert.equal(got.length, asked);
+  await call("PUT", "/api/v1/checks", { name: new URL(url).host, url: form.url });
   await run(1);
   assert.equal(got.at(-1), "zebra-9 walrus-9 ostrich-9");
   await store.flush();
@@ -1379,6 +1390,85 @@ test("an MCP check lists the tools, and tells once when one is gone or changed",
   const { url } = await mcpServer(t, false);
   const inside = await attempt(site(url, { kind: "mcp" }), { lookup: async () => ["127.0.0.1"] });
   assert.match(String(inside.problem), /is a private address/);
+});
+
+test("no kind of check that an agent changed reads a private address", async (t) => {
+  const got: string[] = [];
+  const page = await web(
+    t,
+    slowly(async (request, response) => {
+      got.push(`${request.method} ${await read(request)}`);
+      response.end("ok");
+    }),
+  );
+  let connected = 0;
+  const port = await listen(
+    t,
+    createRaw((socket) => {
+      connected++;
+      socket.on("error", () => undefined);
+    }),
+  );
+  const tools = await mcpServer(t, false);
+  tools.state.key = "k1";
+  const resolver = await nameServer(t);
+  const { store, run } = await start(t, { ...LOCAL, resolver });
+  const now = Date.now();
+  const headers = { authorization: "k1" };
+  const kinds: [Record<string, unknown>, object[], () => number][] = [
+    [
+      { kind: "http", url: page, method: "POST", body: "b1", headers },
+      [{ timeout: 9 }, { method: "PUT" }, { body: "b2" }, { headers: { authorization: "k2" } }],
+      () => got.length,
+    ],
+    [{ kind: "tcp", url: `db.example:${port}` }, [{ timeout: 9 }], () => connected],
+    [{ kind: "dns", url: "inside.example" }, [{ recordValue: "10.0.0.1" }], () => 0],
+    [
+      { kind: "mcp", url: tools.url, headers },
+      [{ timeout: 9 }, { headers: { ...headers, "x-more": "1" } }],
+      () => tools.state.log.length,
+    ],
+  ];
+  for (const [given, changes, asked] of kinds) {
+    const name = String(given["kind"]);
+    const change = async (input: object, isAgent?: true) => {
+      const all = check(SHAPES.check, ["name"], { name, ...input } as Record<string, unknown>);
+      return (await save(store, "check", all, { by: "Sam", now, ...(isAgent && { isAgent }) })).job;
+    };
+    const { id } = await change(given, true);
+    const refused = async (what: object) => {
+      const before = asked();
+      const words = `${name} ${JSON.stringify(what)}`;
+      assert.match(String((await run(id))?.reason), /is a private address/, words);
+      assert.equal(asked(), before, words);
+    };
+    await refused(given);
+    await change({ slowest: 9 });
+    await refused({ person: "without the address" });
+    for (const one of changes) {
+      await change(given);
+      assert.equal((await run(id))?.status, "ok", `${name}, saved by a person`);
+      await change(given, true);
+      assert.equal((await run(id))?.status, "ok", `${name}, nothing changed`);
+      await change(one, true);
+      await refused(one);
+    }
+    // What an agent was shown isn't an address.
+    for (const url of ["https://a.example/?token=[secret removed]", "[secret removed]:1"])
+      await assert.rejects(change({ url }), /shown without its secret/);
+  }
+  assert.ok(got.includes("POST b1") && connected);
+
+  // The last part of an IP address isn't shown either.
+  const save1 = (input: object, isAgent?: true) =>
+    save(store, "check", { name: "ip", ...input }, { by: "Bot", now, ...(isAgent && { isAgent }) });
+  const saved = { url: "tcp://203.0.113.7:5432", kind: "tcp" };
+  const { job } = await save1(saved);
+  const { url } = store.redact(job.site as Site);
+  assert.equal(url, "tcp://203.0.113.0:5432");
+  await assert.rejects(save1({ url }, true), /shown without its secret/);
+  await save1({ url: "a.example", kind: "dns", recordValue: "8.8.8.8" });
+  await assert.rejects(save1({ recordValue: "8.8.8.0" }, true), /This recordValue was shown/);
 });
 
 test(
