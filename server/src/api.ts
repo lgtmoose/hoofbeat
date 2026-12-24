@@ -139,7 +139,8 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       run: ({ input }) => ({ alerts: alerts.list(Number(input["limit"] ?? 100)) }),
     },
     "POST /alerts/{id}/acknowledge": {
-      summary: "Says that somebody is on it. With hours, the reminder comes back after that long",
+      summary:
+        "Says that somebody is on it. With hours, the reminder of a job comes back after that long; errors have none",
       fields: { hours: { type: "integer", minimum: 1, maximum: 168 }, by: BY },
       run: ({ id, input: { by, hours } }) =>
         store.write(() => {
