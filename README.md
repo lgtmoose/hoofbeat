@@ -106,11 +106,22 @@ Not covered: checks from more than one place, TCP and DNS checks, steps in a bro
 
 Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
 
-| Channel        | Variables                                                                                                 |
-| -------------- | --------------------------------------------------------------------------------------------------------- |
-| Slack          | `HOOFBEAT_SLACK_TOKEN` (a bot token with `chat:write`) and `HOOFBEAT_SLACK_CHANNEL`. Invite the bot first |
-| Email          | `HOOFBEAT_SMTP_URL` (`smtps://user:password@host`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`         |
-| Signed webhook | `HOOFBEAT_WEBHOOK_URL` and `HOOFBEAT_WEBHOOK_SECRET`                                                      |
+| Channel         | Variables                                                                                                              |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Slack           | `HOOFBEAT_SLACK_TOKEN` (a bot token with `chat:write`) and `HOOFBEAT_SLACK_CHANNEL`. Invite the bot first              |
+| Email           | `HOOFBEAT_SMTP_URL` (`smtps://user:password@host`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`                      |
+| Signed webhook  | `HOOFBEAT_WEBHOOK_URL` and `HOOFBEAT_WEBHOOK_SECRET`                                                                   |
+| PagerDuty       | `HOOFBEAT_PAGERDUTY_KEY`, the integration key of an "Events API v2" integration                                        |
+| Opsgenie        | `HOOFBEAT_OPSGENIE_KEY`, the key of an API integration, and `HOOFBEAT_OPSGENIE_REGION=eu` if your account is in the EU |
+| Microsoft Teams | `HOOFBEAT_TEAMS_URL`, from the Workflows template "Send webhook alerts to a channel"                                   |
+| Discord         | `HOOFBEAT_DISCORD_URL`, the address of a webhook                                                                       |
+| Google Chat     | `HOOFBEAT_GOOGLE_CHAT_URL`, the address of a webhook                                                                   |
+| Telegram        | `HOOFBEAT_TELEGRAM_TOKEN` (from @BotFather) and `HOOFBEAT_TELEGRAM_CHAT`, the chat's number or a channel's `@name`     |
+| ntfy            | `HOOFBEAT_NTFY_URL` (`https://ntfy.sh/<topic>` or your own server), and `HOOFBEAT_NTFY_TOKEN` if the topic needs one   |
+| Pushover        | `HOOFBEAT_PUSHOVER_TOKEN` (an app's) and `HOOFBEAT_PUSHOVER_USER` (a user or group)                                    |
+
+> [!NOTE]
+> The channels from PagerDuty to Pushover were written from each service's public documentation and tested with a local stand-in. None was tried against the real service yet, so send a test first. The addresses of webhooks and the ntfy topic are secrets too.
 
 Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
 
@@ -118,6 +129,11 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
 - **No answer** means a reminder every 4 hours until someone answers or it recovers.
 - **Refused messages are tried again** for a day, in order. The Alerts page shows what happened to each and why, and the first page names a channel that refuses them. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
+- **PagerDuty and Opsgenie** keep one incident for each problem. An answer in Hoofbeat acknowledges it there, and it is resolved when the problem is over. Answers given there don't come back to Hoofbeat. While an incident is acknowledged, PagerDuty calls nobody about it again, even if another job joins the same alert. If someone resolves it there while the problem goes on, the next message opens a new one. Deleting a project leaves its open incidents open. A test opens an incident and resolves it at once. Atlassian shuts Opsgenie down on December 15, 2027.
+- **Threads:** Slack, email, Google Chat and Telegram keep a problem together. A Discord webhook can't reply, so its first message is updated and later ones are new messages. Teams, ntfy and Pushover get a new message each time.
+- **ntfy and Pushover** are urgent when something breaks and in reminders, and normal for the rest. Urgent goes past Pushover's quiet hours.
+- **Teams and Opsgenie** only say that they took a message, not that it was shown.
+- **Long errors are cut** to 1,000 characters in these channels. The link leads to the rest. Text from jobs can't mention anyone or hide a link behind other words, but an app may still make an address that is written out in an error clickable.
 - **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
 
 ## Errors
