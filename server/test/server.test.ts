@@ -285,6 +285,19 @@ test("an empty schedule takes the job's schedule away, and other settings don't"
   assert.equal(job?.state.due, null, "so it can't be late");
 });
 
+test("a run that starts again under its ID keeps an alert open until it ends well", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = (state: string, run: string) =>
+    fetch(`${origin}/p/${key}/job?state=${state}&run=${run}`).then((response) => response.text());
+  await send("fail", "0:6");
+  for (let index = 0; index < 2; index++) await send("run", "0:7");
+  assert.equal(store.jobs()[0]?.state.status, "failing");
+  assert.equal(store.jobs()[0]?.state.runs.length, 1);
+  await send("ok", "0:7");
+  assert.deepEqual(store.jobs()[0]?.state.runs, []);
+  assert.equal(store.jobs()[0]?.state.status, "ok");
+});
+
 test("events sent after a restore are stored", async () => {
   const path = folder();
   let store = await Store.open(path);

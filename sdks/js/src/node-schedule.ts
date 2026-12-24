@@ -1,5 +1,4 @@
-import { options, watched } from "./jobs.ts";
-import type { AnyFunction } from "./jobs.ts";
+import { ALL_DAYS, options, watched, type AnyFunction } from "./jobs.ts";
 
 /** One field of a rule as cron writes it. Months count from 0 in a rule, and from 1 in cron. */
 function field(value: any, add = 0): string {
@@ -14,7 +13,7 @@ function field(value: any, add = 0): string {
 function read(job: string, spec: any) {
   const rule = spec?.rule ?? spec;
   if (!rule || rule instanceof Date || /:|^\d{4}/.test(rule)) return { schedule: "" }; // A date: one run.
-  if (typeof rule === "string") return options(job, rule, spec.tz, spec.end);
+  if (rule.replace) return options(job, rule.replace(ALL_DAYS, " *"), spec.tz, spec.end);
   const [date, day] = [field(rule.date), field(rule.dayOfWeek)];
   const cron = [field(rule.minute), field(rule.hour), date, field(rule.month, 1), day].join(" ");
   // Cron can't name a year, and means "or" when it has both kinds of day.
@@ -29,12 +28,13 @@ export function watch<T extends { scheduleJob: AnyFunction }>(library: T): T {
     const settings = name ? read(name, input[0]) : {};
     input[1] = watched(name, input[1], settings);
     const job = library.scheduleJob(...(name ? [name] : []), ...input);
-    const { reschedule } = job ?? {};
-    const change = (next: unknown) => {
+    if (!name || !job) return job;
+    const { reschedule } = job;
+    job.reschedule = (next: unknown) => {
       Object.assign(settings, read(name, next));
       return reschedule.call(job, next);
     };
-    return name && job ? Object.assign(job, { reschedule: change }) : job;
+    return job;
   };
   return { ...library, scheduleJob };
 }

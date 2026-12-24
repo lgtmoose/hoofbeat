@@ -110,7 +110,7 @@ cron.schedule("0 2 * * *", sendPayouts, { name: "payout-report" });
 
 | Library       | The line                                                                    | Tested with |
 | ------------- | --------------------------------------------------------------------------- | ----------- |
-| node-cron     | `const cron = watch(nodeCron)`                                              | 3 and 4     |
+| node-cron     | `const cron = watch(nodeCron)`                                              | 4           |
 | node-schedule | `const schedule = watch(nodeSchedule)`, from `hoofbeat/node-schedule`       | 2.1         |
 | BullMQ        | `new Worker("mail", watch(async (job) => { ... }))`, from `hoofbeat/bullmq` | 6.9         |
 | Agenda        | `watch(agenda)` before `agenda.start()`, from `hoofbeat/agenda`             | 6.2         |
@@ -120,6 +120,8 @@ cron.schedule("0 2 * * *", sendPayouts, { name: "payout-report" });
 - **Schedules that can't be used** are those with more than one run a minute, Agenda's `repeatAt` and long texts such as `3 days and 4 hours`, rules with a year or with both kinds of day, a few rare cron forms such as `*/90` or `22-2/2`, and any schedule that ends or skips days. You get a warning, and then only hear about a job that fails or takes too long. A schedule that you set for such a job on its page in Hoofbeat is taken away by its next run.
 - **node-cron's `maxRandomDelay`** is added to the usual 300 seconds that a run may start late. With both kinds of day, node-cron runs only when both are right, so Hoofbeat shows the second one with a `+`: `0 2 1 * +1`.
 - **BullMQ and Agenda jobs without a schedule,** such as an email to send, aren't watched as jobs. Their errors are reported, each try separately. In BullMQ a job is called after its queue and its scheduler: `mail/nightly`.
+- **A BullMQ job that is put back,** because it was delayed, rate limited or waits for others, stays one open run until it is really done. The time counts from its first start.
+- **Agenda jobs that share a definition** but repeat separately, such as one for each customer, are one job in Hoofbeat. If only one of them stops, you don't hear about it. Give each its own `define()` for that.
 - **Not covered:** BullMQ workers in a file of their own, Agenda jobs that run in a process of their own, node-cron tasks in a file, and `new Job()` in node-schedule.
 
 ## Browsers

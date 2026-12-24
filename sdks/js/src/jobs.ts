@@ -66,6 +66,9 @@ function cron(schedule: string): string {
   return all.length === 5 && all.every(Boolean) && text.length <= 200 ? text : "";
 }
 
+/** What node-schedule takes for a star, so that only the other kind of day counts. Not 0-6. */
+export const ALL_DAYS = /\s1-31(?=\s+\S+\s+\S+\s*$)|\s[01]-7\s*$/g;
+
 /**
  * A library's schedule in Hoofbeat's words. `ends` is set when the library stops or skips days by
  * itself, because Hoofbeat would then wait for a run that never comes.
@@ -103,12 +106,16 @@ export function watched(name: string | undefined, work: unknown, settings: JobOp
 }
 
 /** Runs work that has no schedule: only its errors are reported. */
-export const once = <T>(job: string, work: () => T | Promise<T>): Promise<T> =>
+export const once = <T>(
+  job: string,
+  work: () => T | Promise<T>,
+  isMoved: (error: unknown) => boolean = () => false,
+): Promise<T> =>
   withContext(async () => {
     try {
       return await work();
     } catch (error) {
-      await reportFailure(error, { "hoofbeat.job": job }, currentContext());
+      if (!isMoved(error)) await reportFailure(error, { "hoofbeat.job": job }, currentContext());
       throw error;
     }
   });

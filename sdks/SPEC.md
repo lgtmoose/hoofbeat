@@ -26,7 +26,7 @@ Send JSON with `Authorization: Bearer <key>`.
 | Field                                                | When                                   |
 | ---------------------------------------------------- | -------------------------------------- |
 | `state`                                              | Always: `run`, `ok`, `fail` or `log`   |
-| `run`                                                | Always from `beat`: a new UUID per run |
+| `run`                                                | Always from `beat`: an ID for each run |
 | `env`                                                | On every ping                          |
 | `schedule`, `timezone`, `grace`, `limit`, `failures` | On `run`, when the caller gave them    |
 | `message`                                            | On `fail`: the error's message         |
@@ -34,6 +34,8 @@ Send JSON with `Authorization: Bearer <key>`.
 An empty `schedule` takes away the one that the server has, so the job can't be late any more. Without the field, the server keeps what it has.
 
 `beat` starts the job without waiting for the `run` request, but sends the end only after that request is done. Otherwise the two could arrive in the wrong order.
+
+A job that its library puts back in the queue, because it isn't done yet, sends no end. When it is picked up again it sends `run` with the same ID, so the server sees one run. That ID comes from the library, with the number of the try.
 
 **Errors:** `POST /v1/logs`, one OpenTelemetry log record in OTLP JSON, with `exception.type`, `exception.message` and `exception.stacktrace`. The stack trace is the language's usual text, causes included. The resource has `service.name`, `service.version` and `deployment.environment.name`. An error from a job also has `hoofbeat.job` and `hoofbeat.run`.
 

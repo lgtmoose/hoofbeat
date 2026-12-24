@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Agenda } from "agenda";
-import { Queue, Worker } from "bullmq";
+import { DelayedError, Queue, Worker } from "bullmq";
 import nodeCron from "node-cron";
 import nodeSchedule from "node-schedule";
 import { DEFAULTS, nextDue } from "../../../server/src/rules.ts";
@@ -111,7 +111,8 @@ test("the server expects each run when the library starts it", async () => {
   const cron = watchCron(nodeCron);
   const all =
     "0/15 * * * *|5/10 8-18/2 * * *|0 2 1/10 * *|0 2 * 2/5 *|0 2 * * 1/2|0 2 * * fri-7|0 2 * * 5L|@daily";
-  const both = "0 2 1 * 1|0 2 31 1-3 0,3|0 2 * * 1#2|0 2 L * *";
+  const both =
+    "0 2 1 * 1|0 2 31 1-3 0,3|0 2 1-31 * 1|0 2 1 * 1-7|0 2 1 * 0-6|0 2 * * 1#2|0 2 L * *";
   const own =
     "0 2 * * Monday-Friday|0 2 * november,December *|*/20 22-2 * * *|0 2 * * fri-mon|0 2 */2 * *";
   const next = async (at: Date | null | undefined) => {
@@ -218,6 +219,34 @@ test("node-cron: a job runs with its result, schedule and timezone", async () =>
   ]);
 });
 
+test("node-cron: a task in a file of its own is found as without Hoofbeat", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat cron-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  writeFileSync(join(folder, "task.mjs"), 'export const task = () => "from the file";');
+  const load = (name: string) => JSON.stringify(import.meta.resolve(name));
+  const code = `
+    import cron from ${load("node-cron")};
+    import { watch } from ${load("../src/node-cron.ts")};
+    const task = watch(cron).createTask("0 2 * * *", "./task.mjs", { name: "file" });
+    await task.start();
+    console.log(await task.execute());
+    await task.destroy();
+    process.exit();`;
+  writeFileSync(join(folder, "main.mjs"), code);
+  const { stdout, stderr } = spawnSync(process.execPath, [join(folder, "main.mjs")], {
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  assert.equal(stdout.trim(), "from the file", stderr);
+  assert.match(stderr, /file: not watched/);
+});
+
+test("node-cron 3 is not supported: it says so, and changes nothing", async () => {
+  const old = { schedule: () => 7, validate: () => true };
+  const text = await printed(() => assert.equal(watchCron(old), old));
+  assert.match(text, /only version 4 is supported/);
+});
+
 /** Keeps the jobs in memory, as Agenda's own backends keep them in a database. */
 function memory() {
   const jobs = new Map<string, any>();
@@ -311,8 +340,13 @@ test(
     const ended: string[] = [];
     const worker = new Worker(
       "mail",
-      watchWorker(async (job) => {
+      watchWorker(async (job, token) => {
         if (job.name === "report") return "done";
+        if (job.name === "later") {
+          if (job.attemptsStarted > 1) return "done";
+          await job.moveToDelayed(Date.now() + 50, token);
+          throw new DelayedError();
+        }
         setUser(job.data.user);
         await sleep(Math.random() * 20);
         addStep(`step ${job.data.user}`);
@@ -329,18 +363,27 @@ test(
       { pattern: "* * * * *", tz: "Asia/Tokyo" },
       { name: "report" },
     );
+    await queue.upsertJobScheduler("put back", { every: 180_000 }, { name: "later" });
     const [waiting] = (await queue.getDelayed()).filter((job) => job.repeatJobKey === "secondly");
     await waiting?.promote();
     await queue.addBulk(
       Array.from({ length: 50 }, (_, user) => ({ name: "welcome", data: { user } })),
     );
-    await until(() => ended.length >= 52);
+    await until(() => ended.length >= 53);
     const runs = (await pings()).filter(({ state }) => state === "run");
     const found = runs.map(({ job, schedule, timezone }) => `${job}: ${schedule} ${timezone}`);
     assert.deepEqual(found.sort(), [
       `mail/nightly: every 2 minutes ${own}`,
+      `mail/put back: every 3 minutes ${own}`,
+      `mail/put back: every 3 minutes ${own}`,
       "mail/secondly: * * * * * Asia/Tokyo",
     ]);
+    const back = (await pings()).filter(({ job }) => job === "mail/put back");
+    assert.deepEqual(
+      back.map(({ state }) => state),
+      ["run", "run", "ok"],
+    );
+    assert.equal(new Set(back.map(({ run }) => run)).size, 1, "all of them are one run");
     const all = await errors();
     assert.equal(all.length, 50);
     for (const error of all) {
@@ -370,11 +413,30 @@ test("BullMQ: a job that goes back to the queue is no error", async () => {
       );
   });
   assert.deepEqual(await errors(), []);
-  assert.deepEqual(await states(), [
-    ["mail/x", "run"],
-    ["mail/x", "ok"],
-  ]);
+  assert.deepEqual(await states(), [["mail/x", "run"]], "nothing succeeded yet");
   assert.match(text, /its schedule ends/);
+
+  requests.length = 0;
+  const repeat2 = { repeat: { pattern: "0 2 * * *" } };
+  let tries = 0;
+  const later = watchWorker(async (_job: object) => {
+    if (++tries === 1) throw new DelayedError();
+    if (tries === 2) throw new Error("no disk");
+  });
+  for (const attemptsMade of [0, 0, 1])
+    await later({ queueName: "mail", name: "x", opts: repeat2, id: "7", attemptsMade }).catch(
+      () => {},
+    );
+  assert.deepEqual(
+    (await pings()).map(({ state, run }) => [state, run]),
+    [
+      ["run", "0:7"],
+      ["run", "0:7"],
+      ["fail", "0:7"],
+      ["run", "1:7"],
+      ["ok", "1:7"],
+    ],
+  );
 });
 
 test("BullMQ: only its own errors mean that a job goes back", async () => {
@@ -387,7 +449,7 @@ test("BullMQ: only its own errors mean that a job goes back", async () => {
   const own = Worker.RateLimitError();
   await assert.rejects(run(own), (error) => error === own);
   await assert.rejects(run(own, {}), (error) => error === own);
-  assert.deepEqual((await states()).at(-1), ["mail/x", "ok"]);
+  assert.deepEqual((await states()).at(-1), ["mail/x", "run"]);
   assert.deepEqual(await errors(), []);
 
   // Other libraries have an error with this name, and some errors have a message that is no text.
