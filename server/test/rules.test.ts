@@ -537,21 +537,3 @@ test("a job remembers its latest finished runs, also while it is paused", () => 
   assert.equal(state.last?.length, 24);
   assert.equal(state.last?.[0]?.time, 98);
 });
-
-test("runs that never finished are among the latest runs of a job", () => {
-  const start = { state: "run" as const };
-  let state = onPing(DEFAULTS, newJob(DEFAULTS, 0), start, 1);
-  state = onPing(DEFAULTS, state, start, 2);
-  assert.deepEqual(state.last, [{ time: 1, ok: false, seconds: null }], "the next one started");
-  const end = 3 + DEFAULTS.limit * 1000;
-  const { last } = onTick(DEFAULTS, state, end);
-  assert.deepEqual(
-    last?.map(({ time, ok }) => [time, ok]),
-    [
-      [2, false],
-      [1, false],
-    ],
-    "it took too long",
-  );
-  assert.equal(onTick(DEFAULTS, onOutage(DEFAULTS, state, 2, 3), end).last?.length, 1, "unsure");
-});

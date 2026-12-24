@@ -670,8 +670,8 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   const text = await see("/");
   const runsOf = (job: string) =>
     new RegExp(`>${job}</a[^]*?aria-label="([^"]*)"`).exec(text)?.[1] ?? "";
-  assert.equal(runsOf("import"), "2 of the last 3 runs failed");
-  assert.equal(runsOf("mail"), "0 of the last 1 runs failed", "a start is not a run");
+  assert.equal(runsOf("import"), "2 of the last 3 finished runs failed");
+  assert.equal(runsOf("mail"), "0 of the last 1 finished runs failed", "a start is not a run");
   const failing = await see("/?status=failing");
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
   assert.match(failing, /href="\/\?" aria-current="page"/, "the same tile shows all again");

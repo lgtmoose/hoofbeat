@@ -1139,7 +1139,7 @@ export function lately(runs: Recent[] = []): Html {
     return { look: run.ok ? "ok" : "fail", height: most ? (run.seconds ?? 0) / most : 0.5, words };
   });
   const failed = runs.filter(({ ok }) => !ok).length;
-  return strip(`${failed} of the last ${runs.length} runs failed`, marks);
+  return strip(`${failed} of the last ${runs.length} finished runs failed`, marks);
 }
 
 function bars(runs: Run[]): Html {
