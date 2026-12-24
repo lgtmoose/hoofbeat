@@ -579,7 +579,7 @@ test("on a full disk people are still called, and the incident is closed later",
   t.mock.method(console, "error", () => undefined);
   const kit = await setup(t, env("pagerduty", "ntfy"));
   const { step, store, alerts, now } = kit;
-  const actions = () => kit.take().map(({ body }) => body.event_action ?? "ntfy");
+  const actions = () => kit.take().map(({ body }) => String(body.event_action ?? "ntfy"));
   const fill = () =>
     t.mock.method(store, "write", () => Promise.reject(new Error("disk is full"))).mock;
   /** Queues what is new, and then has no room to say what was sent. */
