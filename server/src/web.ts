@@ -4,13 +4,14 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
-import { aboutCheck, checksPage, SHORTEST } from "./checks-page.ts";
+import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
-import { BadInput, parseConfig } from "./ingest.ts";
-import { duration, isBroken, pause, resume, type JobConfig, type Status } from "./rules.ts";
+import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
+import { duration, isBroken, type Status } from "./rules.ts";
+import * as setup from "./setup.ts";
 import {
   STATUS_DAYS,
   type Filter,
@@ -24,6 +25,8 @@ import {
 const DAY = 86_400_000;
 /** The most jobs or errors that one alert names on the home page. */
 const MAX_LINES = 5;
+/** How long a job can be paused for on its page, in hours. */
+const PAUSES = [1, 4, 24, 168];
 /** The most errors on one page. */
 const MAX_ISSUES = 200;
 const SESSION = 30 * DAY;
@@ -420,7 +423,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </section>
       ${aboutCheck(job)} ${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <p class="muted">
-        ${state.due ? html`Next run ${ago(state.due, config.timezone)}. ` : "No schedule. "}
+        ${state.due && html`Next run ${ago(state.due, config.timezone)}. `}
+        ${state.until && html`It resumes ${ago(state.until, config.timezone)}. `}
+        ${!config.schedule && "No schedule. "}
         ${state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
       </p>
       <h2>Last ${runs.length} runs</h2>
@@ -456,18 +461,20 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </details>`
       }
       <h2>Settings</h2>
-      <p class="muted">
-        ${
-          job.site
-            ? "The two times in seconds below don't matter for a website check."
-            : "A schedule sent with a ping, such as by beat(), replaces what you set here."
-        }
-      </p>
+      ${
+        !job.site &&
+        html`<p class="muted">
+          A schedule sent with a ping, such as by beat(), replaces what you set here.
+        </p>`
+      }
       <form method="post" class="fields">
-        ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes"`)}
+        ${field("schedule", "Schedule", config.schedule ?? "", html`placeholder="0 2 * * * or every 5 minutes" ${job.site && html`required`}`)}
         ${field("timezone", "Time zone", config.timezone, html`required`)}
-        ${field("grace", "May start late by (seconds)", config.grace, html`type="number" min="0" required`)}
-        ${field("limit", "May run for (seconds)", config.limit, whole)}
+        ${
+          !job.site &&
+          html`${field("grace", "May start late by (seconds)", config.grace, html`type="number" min="0" required`)}
+          ${field("limit", "May run for (seconds)", config.limit, whole)}`
+        }
         ${field("failures", "Bad runs before an alert", config.failures, whole)}
         ${field("recoveries", "Good runs to recover", config.recoveries, whole)}
         ${button("settings", "Save", "")}
@@ -479,7 +486,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </form>
       <h2>Pause or delete</h2>
       <form method="post" class="actions">
-        ${state.status === "paused" ? button("resume", "Resume") : button("pause", "Pause")}
+        ${
+          state.status === "paused"
+            ? button("resume", "Resume")
+            : html`<label
+                  >Pause for
+                  <select name="hours">
+                    <option value="">Until I resume it</option>
+                    ${PAUSES.map((hours) => html`<option value="${hours}">${duration(hours * 3600)}</option>`)}
+                  </select></label
+                >
+                ${button("pause", "Pause")}`
+        }
         <details>
           <summary>Delete this job</summary>
           ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
@@ -490,35 +508,29 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   async function changeJob(job: Job, form: URLSearchParams, user: string): Promise<Page> {
-    const now = clock();
+    const { id } = job;
+    const kind = job.site ? "check" : "job";
+    const who = { by: user, now: clock() };
     const action = form.get("action");
-    const back = redirect(`/jobs/${job.id}`);
-    if (action === "delete") {
-      await store.write(() => store.remove(job, now));
-      return redirect("/");
+    try {
+      if (action === "delete") {
+        await setup.removeJob(store, kind, id, who);
+        return redirect("/");
+      }
+      if (action === "pause") {
+        const hours = Number(form.get("hours"));
+        await setup.pauseJob(store, kind, id, who, hours ? who.now + hours * 3_600_000 : undefined);
+      }
+      if (action === "resume") await setup.resumeJob(store, kind, id, who);
+      if (action === "settings" || action === "publish") {
+        const shape = setup.SHAPES[kind];
+        const given = setup.check(shape, [], setup.fromText(shape, form));
+        await setup.save(store, kind, given, who, { id });
+      }
+    } catch (error) {
+      return jobPage(job, user, setup.refusal(error));
     }
-    const shortest = job.site ? SHORTEST : undefined;
-    const { config: wanted, warning } = parseConfig(Object.fromEntries(form), shortest);
-    if (action === "settings" && warning) return jobPage(job, user, warning);
-    await store.write(() => {
-      // Read again: a ping may have changed it since the page was opened.
-      const fresh = store.job(job.id);
-      if (!fresh) return;
-      const { config, state } = fresh;
-      if (action === "pause") store.update(fresh, config, pause(state, user, now), now);
-      if (action === "resume") {
-        const resumed = resume(config, state, now);
-        store.update(fresh, config, fresh.site ? { ...resumed, due: now } : resumed, now);
-      }
-      if (action === "publish")
-        store.publish(fresh, form.get("public")?.trim().slice(0, 100) || null);
-      if (action === "settings") {
-        const next: JobConfig = { ...config, ...wanted };
-        if (!form.get("schedule")?.trim() && !job.site) delete next.schedule;
-        store.update(fresh, next, state, now);
-      }
-    });
-    return back;
+    return redirect(`/jobs/${id}`);
   }
 
   function alertPage(alert: Alert, user: string | undefined, key: string | null): Page {
@@ -691,7 +703,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               ${keys.map(
                 ({ key, created, used }) =>
                   html`<li>
-                    <pre>HOOFBEAT_DSN=${base.protocol}//${key}@${base.host}/${id}</pre>
+                    <pre>HOOFBEAT_DSN=${setup.dsnOf(base, id, key)}</pre>
                     <small>Or send the first ping of a job from any shell:</small>
                     <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
                     <form method="post" class="row">
@@ -747,29 +759,22 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   async function changeProject(form: URLSearchParams, user: string): Promise<Page> {
     const action = form.get("action");
-    const name = form.get("name")?.trim().slice(0, 60) ?? "";
-    const projects = store.projects();
-    const project = projects.find(({ id }) => id === Number(form.get("id")));
-    if (action === "add" || action === "rename") {
-      if (!name) return projectsPage(user, "A project needs a name.");
-      if (projects.some((other) => other.name === name && other !== project))
-        return projectsPage(user, "Another project already has this name.");
-      if (action === "add") await store.write(() => store.addProject(name));
-      else if (project)
-        await store.write(() =>
-          store.run("UPDATE projects SET name = ? WHERE id = ?", name, project.id),
-        );
-    }
-    if (project && action === "add-key") await store.write(() => store.addKey(project.id));
-    if (project && action === "delete-key") {
-      const key = form.get("key") ?? "";
-      await store.write(() =>
-        store.run("DELETE FROM keys WHERE key = ? AND project = ?", key, project.id),
-      );
-    }
-    if (project && action === "delete") {
-      if (name !== project.name) return projectsPage(user, "The name you typed is different.");
-      await store.removeProject(project.id);
+    const id = Number(form.get("id"));
+    try {
+      if (action === "add" || action === "rename") {
+        const given = setup.fromText(setup.PROJECT, form);
+        setup.check(setup.PROJECT, ["name"], given);
+        await setup.saveProject(store, given, action === "add" ? undefined : id);
+      }
+      if (action === "add-key") await setup.addKey(store, id);
+      if (action === "delete-key") await setup.removeKey(store, id, form.get("key") ?? "");
+      if (action === "delete") {
+        if (form.get("name")?.trim() !== setup.projectById(store, id).name)
+          return projectsPage(user, "The name you typed is different.");
+        await store.removeProject(id);
+      }
+    } catch (error) {
+      return projectsPage(user, setup.refusal(error));
     }
     return redirect("/projects");
   }
