@@ -114,6 +114,7 @@ $tests['a server that is gone never breaks the job'] = static function () use ($
             echo Hoofbeat::beat("job", fn () => 7);';
         [$status, $output, $warning] = $program($code);
         same([0, '7', 1], [$status, $output, substr_count($warning, 'Hoofbeat:')], "$dsn $warning");
+        check(!str_contains($warning, 'Warning'), "PHP's own warnings are not shown: $warning");
     }
 };
 
