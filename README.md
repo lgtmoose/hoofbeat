@@ -119,7 +119,7 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 
 - **One problem is one thread:** when it opens, when it changes and when it recovers. Jobs that break within 5 minutes of each other share it.
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
-- **No answer** means a reminder every 4 hours until someone answers or it recovers.
+- **No answer** means a reminder every 4 hours until someone answers or it recovers. Errors have no reminders, so nothing to snooze.
 - **Refused messages are tried again** for a day, in order. The Alerts page shows what happened to each and why, and the first page names a channel that refuses them. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
 - **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
 

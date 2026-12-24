@@ -344,7 +344,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     },
     acknowledge_alert: {
       description:
-        "Tells the team that you are on it, in every alert channel, and stops the reminders. With `hours`, the reminder comes back after that long.",
+        "Tells the team that you are on it, in every alert channel, and stops the reminders. With `hours`, the reminder of a job comes back after that long; errors have none.",
       properties: { id: ID, by: BY, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: ["id", "by"],
       needs: "write",
@@ -409,9 +409,9 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
 
   async function call(tool: Tool, input: unknown) {
     const say = (words: string) => [{ type: "text", text: words }];
-    const given = (input ?? {}) as Fields;
+    let given = (input ?? {}) as Fields;
     try {
-      if (tool.needs === "setup") setup.check(tool.properties, tool.required, given);
+      if (tool.needs === "setup") given = setup.check(tool.properties, tool.required, given);
       return { content: say(JSON.stringify(await tool.run(given), null, 1)) };
     } catch (error) {
       return { content: say(setup.refusal(error)), isError: true };

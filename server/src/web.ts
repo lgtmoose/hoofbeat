@@ -766,8 +766,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const id = Number(form.get("id"));
     try {
       if (action === "add" || action === "rename") {
-        const given = setup.fromText(setup.PROJECT, form);
-        setup.check(setup.PROJECT, ["name"], given);
+        const given = setup.check(setup.PROJECT, ["name"], setup.fromText(setup.PROJECT, form));
         await setup.saveProject(store, given, action === "add" ? undefined : id);
       }
       if (action === "add-key") await setup.addKey(store, id);

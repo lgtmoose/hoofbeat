@@ -111,16 +111,26 @@ export function pause(
   return until ? { ...paused, until } : paused;
 }
 
-/** Starts again from now. `atOnce` is for what Hoofbeat runs itself. */
-export function resume(config: JobConfig, state: JobState, now: number, atOnce = false): JobState {
-  const { lastPing, lastGood, met, runs } = state;
-  const next = newJob(config, now);
-  let { due } = next;
+/**
+ * Starts again as a new job that keeps its history: what the pings said is still true. `atOnce` is
+ * for what Hoofbeat runs itself.
+ */
+export function resume(
+  config: JobConfig,
+  { until, ...state }: JobState,
+  now: number,
+  atOnce = false,
+): JobState {
+  // A run that is due when the pause ends by itself counts, also when this is noticed later.
+  const from = until && until <= now ? until - 1 : now;
+  const { status, reason, since, bad, good } = newJob(config, now);
+  const { met } = state;
+  let due = nextDue(config, from);
   // The run for the next slot may have started a little early, during the pause.
   if (due && met) due = Math.max(due, dueAfterPing(config, Math.min(met, now)) ?? 0);
   // Nobody watched the open runs, so one that never finishes says nothing.
-  const open = runs.map((run) => ({ ...run, unsure: true as const }));
-  return { ...next, due: atOnce ? now : due, lastPing, lastGood, runs: open, ...(met && { met }) };
+  const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
+  return { ...state, status, reason, since, bad, good, runs, due: atOnce ? now : due };
 }
 
 /** Resumes a job whose pause is over. */
@@ -167,12 +177,18 @@ export const matchRun = (state: JobState, run: string | undefined) =>
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
-  let state: JobState = { ...before, lastPing: now };
   if (before.status === "paused") {
-    // Only what resume() needs is kept up to date.
-    const { runs, done, met } = onPing(config, { ...before, status: "ok" }, ping, now);
-    return { ...state, runs, ...(done && { done }), ...(met && { met }), due: null };
+    // The history is kept up to date for resume(), and nothing is judged.
+    const { status, reason, since, due } = before;
+    return {
+      ...onPing(config, { ...before, status: "ok" }, ping, now),
+      status,
+      reason,
+      since,
+      due,
+    };
   }
+  let state: JobState = { ...before, lastPing: now };
   const open = matchRun(before, ping.run);
   // The same ID may also be a second run: a script can use the date.
   const { done } = before;

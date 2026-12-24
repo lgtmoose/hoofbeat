@@ -218,6 +218,18 @@ test("projects and keys are managed", async (t) => {
   );
 });
 
+test("spaces and line ends around text are dropped, so pings reach the job", async (t) => {
+  const { store, origin, call } = await start(t);
+  const [, job] = await call("PUT", "/jobs", { name: "nightly\n", env: " staging " });
+  assert.deepEqual([job.name, job.env], ["nightly", "staging"]);
+  assert.equal((await call("PUT", "/jobs", { name: "nightly", env: "staging" }))[1].id, job.id);
+  assert.equal((await call("PUT", "/jobs", { name: " \n" }))[0], 400);
+  const key = store.projects()[0]?.keys[0]?.key;
+  await fetch(`${origin}/ping/${key}/nightly?env=staging`);
+  assert.equal(store.jobs().length, 1);
+  assert.equal(store.job(job.id)?.state.status, "ok");
+});
+
 test("an alert is acknowledged and snoozed, and an issue is marked", async (t) => {
   const { store, alerts, call } = await start(t);
   await store.write(() => {
@@ -233,6 +245,10 @@ test("an alert is acknowledged and snoozed, and an issue is marked", async (t) =
   assert.ok(snoozed.remind > Date.now() + 3 * HOUR);
   assert.equal((await call("POST", `/alerts/${id}/acknowledge`, { hours: 0 }))[0], 400);
   assert.equal((await call("POST", "/alerts/99/acknowledge"))[0], 404);
+  // Errors have no reminders, so hours must not start any.
+  const error = alerts.open().find(({ kind }) => kind === "error")?.id;
+  const [, taken] = await call("POST", `/alerts/${error}/acknowledge`, { by: "Sam", hours: 4 });
+  assert.deepEqual([taken.acked_by, taken.remind], ["Sam", null]);
 
   const [, fixed] = await call("PUT", "/issues/1", { status: "fixed", by: "Sam" });
   assert.deepEqual([fixed.status, fixed.changed_by], ["fixed", "Sam"]);
