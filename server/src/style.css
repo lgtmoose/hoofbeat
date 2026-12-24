@@ -403,7 +403,7 @@ li[aria-current] {
 form {
   margin: 0;
 }
-form.fields {
+.fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 12px;
@@ -420,10 +420,6 @@ form .all {
   grid-column: 1 / -1;
 }
 div.fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 12px;
-  align-items: end;
   margin-top: 12px;
 }
 .row h2 {
@@ -449,7 +445,8 @@ textarea {
   font: inherit;
   padding: 6px 10px;
 }
-button {
+button,
+a.button {
   min-height: 40px;
   border: 1px solid var(--brand);
   border-radius: 8px;
@@ -463,13 +460,7 @@ button {
 }
 a.button {
   display: inline-block;
-  border-radius: 8px;
-  background: var(--brand);
-  color: var(--on-brand);
-  font:
-    600 14px/40px system-ui,
-    sans-serif;
-  padding: 0 14px;
+  line-height: 38px;
   text-decoration: none;
 }
 button.quiet {
@@ -575,18 +566,4 @@ svg.chart .grid {
 }
 svg g:hover {
   opacity: 0.6;
-}
-.wide {
-  overflow-x: auto;
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-th,
-td {
-  border-top: 1px solid var(--line);
-  padding: 8px 12px 8px 0;
-  text-align: left;
-  vertical-align: top;
 }

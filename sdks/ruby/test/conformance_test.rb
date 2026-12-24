@@ -15,7 +15,7 @@ class ConformanceTest < Minitest::Test
   def setup
     @folder = Dir.mktmpdir
     @port = TCPServer.open("127.0.0.1", 0) { |server| server.addr[1] }
-    env = { "PORT" => @port.to_s, "HOOFBEAT_DATA" => @folder, "HOOFBEAT_TOKEN" => "test" }
+    env = { "PORT" => @port.to_s, "HOOFBEAT_DATA" => @folder, "HOOFBEAT_TOKEN" => "conformance-token" }
     @output, output = IO.pipe
     @server = spawn(env, "node", "server/src/main.ts", chdir: ROOT, out: output, err: output)
     output.close
@@ -30,7 +30,7 @@ class ConformanceTest < Minitest::Test
   end
 
   def api(path)
-    headers = { "authorization" => "Bearer test" }
+    headers = { "authorization" => "Bearer conformance-token" }
     JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{@port}/api/v1/#{path}"), headers))
   end
 

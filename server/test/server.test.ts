@@ -402,7 +402,15 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     ALTER TABLE old_jobs RENAME TO jobs;
     PRAGMA user_version = 6;`);
   // The next steps make them.
-  for (const name of ["check_state", "domains", "links", "tokens", "people"])
+  for (const name of [
+    "check_state",
+    "domains",
+    "links",
+    "tokens",
+    "sessions",
+    "passkeys",
+    "people",
+  ])
     old.exec(`DROP TABLE ${name}`);
   old.close();
   assert.deepEqual(
@@ -605,7 +613,12 @@ test("nothing that was accepted is lost or doubled when the server is killed", a
   let output = "";
   const boot = async (): Promise<ChildProcess> => {
     const child = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], {
-      env: { ...process.env, PORT: String(port), HOOFBEAT_DATA: data, HOOFBEAT_TOKEN: "admin" },
+      env: {
+        ...process.env,
+        PORT: String(port),
+        HOOFBEAT_DATA: data,
+        HOOFBEAT_TOKEN: "admin-token-of-tests",
+      },
     });
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));

@@ -25,7 +25,7 @@ class Conformance(unittest.TestCase):
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         self.origin = f"http://localhost:{port}"
-        env = {"PATH": os.environ["PATH"], "PORT": str(port), "HOOFBEAT_TOKEN": "test"}
+        env = {"PATH": os.environ["PATH"], "PORT": str(port), "HOOFBEAT_TOKEN": "conformance-token"}
         self.process = subprocess.Popen(
             ["node", str(ROOT / "server/src/main.ts")],
             env={**env, "HOOFBEAT_DATA": folder.name},
@@ -45,7 +45,7 @@ class Conformance(unittest.TestCase):
 
     def read(self, path):
         request = urllib.request.Request(
-            f"{self.origin}/api/v1/{path}", headers={"Authorization": "Bearer test"}
+            f"{self.origin}/api/v1/{path}", headers={"Authorization": "Bearer conformance-token"}
         )
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request) as answer:
             return json.load(answer)

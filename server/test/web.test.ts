@@ -74,7 +74,7 @@ test("only a signed-in person sees the pages", async (t) => {
     assert.equal(response.status, 303, path);
     assert.equal(response.headers.get("location"), `/login?next=${encodeURIComponent(path)}`);
   }
-  const forged = cookie.replace(/=\d+/, `=${time.now + 99 * 24 * HOUR}`);
+  const forged = cookie.replace(/=./, cookie.includes("=A") ? "=B" : "=A");
   assert.equal((await ask("/", undefined, { cookie: forged })).status, 303);
   assert.equal((await ask("/", undefined, { cookie })).status, 200);
   time.now += 31 * 24 * HOUR;

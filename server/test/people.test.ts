@@ -212,25 +212,25 @@ test("the last admin can go, because the admin token always signs in", async (t)
   assert.equal((await kim.see("/"))[0], 303);
   const cookie = cookieOf(await ask("/login", { name: "Root", token: "admin" }));
   assert.equal((await ask("/people", undefined, { cookie })).status, 200);
-  const account = await ask("/account", undefined, { cookie });
-  assert.equal(account.headers.get("location"), "/people", "only people have tokens");
+  const account = await (await ask("/account", undefined, { cookie })).text();
+  assert.match(account, /Sessions with the admin token/);
+  assert.doesNotMatch(account, /passkey.js|New token/, "only people have passkeys and tokens");
 });
 
 test("a cookie can't be forged from another one, or chosen before signing in", async (t) => {
-  const { join, ask, admin, time } = await start(t);
+  const { join, ask, time, store } = await start(t);
   const kim = await join("kim", "reader");
-  const [until, id, signature] = kim.cookie.split("=")[1]?.split(".") ?? [];
-  // Somebody with the admin token may type a name that reads like the number of a person.
-  for (const forged of [
-    `${until}.2.${signature}`,
-    `${Number(until) + 1}.${id}.${signature}`,
-    `${until}.${id}.${admin.split(".")[2]}`,
-  ])
-    assert.equal((await ask("/", undefined, { cookie: `hoofbeat=${forged}` })).status, 303);
-  // The form that cookies had before there were people: an upgrade signs nobody out.
+  // The form that cookies had before sessions were on the server: everybody signs in once more.
   const old = `${time.now + DAY}.${Buffer.from("Root").toString("base64url")}`;
   const sealed = createHmac("sha256", "admin").update(`session:${old}`).digest("base64url");
-  assert.equal((await ask("/", undefined, { cookie: `hoofbeat=${old}.${sealed}` })).status, 200);
+  for (const forged of [
+    kim.cookie.slice(9, -1),
+    `${kim.cookie.slice(9)}A`,
+    // What is stored doesn't open anything.
+    String(store.rows("SELECT hash FROM sessions WHERE person = ?", kim.id)[0]?.["hash"]),
+    `${old}.${sealed}`,
+  ])
+    assert.equal((await ask("/", undefined, { cookie: `hoofbeat=${forged}` })).status, 303);
   const chosen = { cookie: "hoofbeat=1.1.chosen" };
   const response = await ask("/login", { name: "x", token: "admin" }, chosen);
   assert.notEqual(cookieOf(response), chosen.cookie);
@@ -420,7 +420,7 @@ test("an invitation that can't be sent is said, and the person stays", async (t)
   const { ask, admin } = await start(t, { mail: () => Promise.reject(refused) });
   const form = { action: "add", name: "Kim", email: "kim@example.com", role: "member" };
   const text = await (await ask("/people", form, { cookie: admin })).text();
-  assert.match(text, /Kim was added, but got no invitation[^<]*EENVELOPE/);
+  assert.match(text, /Kim was added, but got no invitation[^<]*EENVELOPE[^]*\/login\/link\?token=/);
   const errors = t.mock.method(console, "error", () => undefined);
   await ask("/login/email", { email: "kim@example.com" });
   await settle();
@@ -428,16 +428,51 @@ test("an invitation that can't be sent is said, and the person stays", async (t)
   assert.doesNotMatch(String(errors.mock.calls[0]?.arguments), /@|token/);
 });
 
-test("without mail, the People page says what is needed", async (t) => {
-  const { ask, admin } = await start(t, { mail: undefined });
+test("without mail, an admin gets a link to hand over, that works once in 24 hours", async (t) => {
+  const { ask, admin, time, store, folder } = await start(t, { mail: undefined });
   const text = await (await ask("/people", undefined, { cookie: admin })).text();
-  assert.match(
-    text,
-    /HOOFBEAT_SMTP_URL and\s+HOOFBEAT_EMAIL_FROM[^]*nobody added here can sign in/,
-  );
+  assert.match(text, /you get a sign-in link for each person[^]*HOOFBEAT_SMTP_URL/);
   const form = { action: "add", name: "Kim", email: "kim@example.com", role: "member" };
-  assert.equal((await ask("/people", form, { cookie: admin })).status, 303);
+  const make = async (sent: Record<string, string>) => {
+    const response = await ask("/people", sent, { cookie: admin });
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return [response.status, secretIn((await response.text()).replace("</pre>", "\n"))] as const;
+  };
+  const [status, first] = await make(form);
+  assert.deepEqual([status, first.length], [200, 43]);
   assert.equal((await ask("/login/email", { email: "kim@example.com" })).status, 404);
+  assert.match(await (await ask("/login")).text(), /An admin of Hoofbeat can give you a link/);
+  assert.ok(!(await (await ask("/people", undefined, { cookie: admin })).text()).includes(first));
+  for (const file of ["state.db", "state.db-wal"])
+    assert.ok(!readFileSync(join_(folder, file)).includes(first), "only its hash is stored");
+
+  // A newer one ends the one before.
+  const [, second] = await make({ action: "link", id: "1" });
+  assert.equal((await ask(`/login/link?token=${first}`)).status, 410);
+  assert.equal((await ask(`/login/link?token=${second}`)).status, 200);
+  const done = await ask("/login/link", { token: second });
+  assert.deepEqual([done.status, done.headers.get("location")], [303, "/account"]);
+  assert.equal((await ask("/login/link", { token: second })).status, 410);
+
+  const [, third] = await make({ action: "link", id: "1" });
+  time.now += DAY - 1;
+  assert.equal((await ask(`/login/link?token=${third}`)).status, 200);
+  time.now += 1;
+  assert.equal((await ask("/login/link", { token: third })).status, 410);
+  assert.equal((await make({ action: "link", id: "9" }))[0], 400);
+  assert.equal(store.rows("SELECT * FROM people").length, 1);
+  // Only an admin makes them.
+  const kim = { cookie: cookieOf(done) };
+  assert.equal((await ask("/people", { action: "link", id: "1" }, kim)).status, 403);
+});
+
+test("a link that an admin makes doesn't count as a mail", async (t) => {
+  const { ask, admin, join, mails } = await start(t);
+  await join("kim", "member");
+  for (let n = 0; n < 5; n++) await ask("/people", { action: "link", id: "1" }, { cookie: admin });
+  await ask("/login/email", { email: "kim@example.com" });
+  await settle();
+  assert.equal(mails.length, 2);
 });
 
 test("the settings of alert mails also send links, with or without somebody to alert", async (t) => {
@@ -610,9 +645,10 @@ test("a token is shown once, stored as a hash, and revoked by its owner only", a
   assert.equal(used(), time.now);
   assert.match((await kim.see("/account"))[1], /last used/);
 
-  await sam.act("/account", { action: "revoke", id: "1" });
+  const revoke = { action: "remove", kind: "tokens", id: "1" };
+  await sam.act("/account", revoke);
   assert.equal((await api(token, "GET", "/jobs"))[0], 200);
-  await kim.act("/account", { action: "revoke", id: "1" });
+  await kim.act("/account", revoke);
   assert.equal((await api(token, "GET", "/jobs"))[0], 401);
 });
 

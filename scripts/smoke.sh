@@ -6,7 +6,7 @@ set -euo pipefail
 name="hoofbeat-smoke-$$"
 trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; docker volume rm "$name" >/dev/null 2>&1 || true' EXIT
 docker run -d --name "$name" --cpus 1 --memory 1g --memory-swap 1g -v "$name:/data" \
-  -e HOOFBEAT_TOKEN=smoke -p 127.0.0.1::4417 "$1" >/dev/null
+  -e HOOFBEAT_TOKEN=token-of-the-smoke-test -p 127.0.0.1::4417 "$1" >/dev/null
 
 ready() {
   address="http://$(docker port "$name" 4417/tcp)"
@@ -28,7 +28,7 @@ docker stats --no-stream --format 'Memory with 50 jobs and 1,000 pings: {{.MemUs
 
 docker restart "$name" >/dev/null
 ready
-count() { curl -fsS -H "Authorization: Bearer smoke" "$address/api/v1/$1" | grep -o "$2" | wc -l; }
+count() { curl -fsS -H "Authorization: Bearer token-of-the-smoke-test" "$address/api/v1/$1" | grep -o "$2" | wc -l; }
 jobs=$(count jobs '"status":"ok"')
 pings=$(count 'events?kind=ping&limit=1000' '"kind":"ping"')
 echo "After a restart: $jobs jobs, $pings pings"
@@ -36,7 +36,7 @@ echo "After a restart: $jobs jobs, $pings pings"
 
 backup=$(mktemp -d)
 trap 'docker rm -fv "$name" >/dev/null 2>&1 || true; docker volume rm "$name" >/dev/null 2>&1 || true; rm -rf "$backup"' EXIT
-curl -fsS -X POST -H "Authorization: Bearer smoke" "$address/api/v1/backup"
+curl -fsS -X POST -H "Authorization: Bearer token-of-the-smoke-test" "$address/api/v1/backup"
 docker cp -q "$name:/data/backup" "$backup/copy"
 curl -fsS "$address/p/$key/after-the-backup" >/dev/null
 docker stop "$name" >/dev/null

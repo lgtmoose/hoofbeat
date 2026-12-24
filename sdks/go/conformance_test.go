@@ -30,7 +30,7 @@ func serve(t *testing.T) (origin, dsn string) {
 	free.Close()
 	server := exec.Command("node", "../../server/src/main.ts")
 	server.Env = []string{"PATH=" + os.Getenv("PATH"), fmt.Sprintf("PORT=%d", port),
-		"HOOFBEAT_TOKEN=test", "HOOFBEAT_DATA=" + t.TempDir()}
+		"HOOFBEAT_TOKEN=conformance-token", "HOOFBEAT_DATA=" + t.TempDir()}
 	server.Stderr = os.Stderr
 	output, _ := server.StdoutPipe()
 	if err := server.Start(); err != nil {
@@ -54,7 +54,7 @@ func read(t *testing.T, address, field string, count int) []body {
 	t.Helper()
 	for stop := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		request, _ := http.NewRequest("GET", address, nil)
-		request.Header.Set("Authorization", "Bearer test")
+		request.Header.Set("Authorization", "Bearer conformance-token")
 		response, err := http.DefaultClient.Do(request)
 		if err != nil {
 			t.Fatal(err)
