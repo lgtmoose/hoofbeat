@@ -185,12 +185,6 @@ def ping(job: str, state: str = "ok", *, run: str | None = None, message: str | 
     wait([_ping(job, fields)], REQUEST)
 
 
-def _is_late(result: Any) -> bool:
-    """Whether the job only runs once somebody reads or awaits what it returned."""
-    late = inspect.isawaitable, inspect.isgenerator, inspect.isasyncgen
-    return any(check(result) for check in late)
-
-
 class beat:
     """Watches a job: `@beat("job")` on a function, also an async one, or `with beat("job"):`.
 
@@ -259,7 +253,7 @@ class beat:
 
     def _count(self, numbers: dict[str, float], result: Any) -> None:
         try:  # The job is done, so what goes wrong here must not make it fail.
-            if self._numbers and not _is_late(result):  # Reading a generator would use it up.
+            if self._numbers:
                 numbers.update(self._numbers(result))
         except Exception as error:
             _warn(f"can't make the numbers of a job: {_text(error)}")
@@ -276,9 +270,11 @@ class beat:
         def run(*args: Any, **named: Any) -> Any:
             with beat(self._job, **self._options) as numbers:  # type: ignore[arg-type]
                 result = work(*args, **named)
-                if _is_late(result):
+                late = inspect.isawaitable, inspect.isgenerator, inspect.isasyncgen
+                if any(check(result) for check in late):
                     _warn(f"{_text(self._job)} was reported before it ran. See the README")
-                self._count(numbers, result)
+                else:  # Making numbers from a generator would run the job, and use it up.
+                    self._count(numbers, result)
                 return result
 
         return run_async if inspect.iscoroutinefunction(work) else run  # type: ignore[return-value]

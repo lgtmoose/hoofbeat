@@ -179,6 +179,14 @@ class Jobs(Case):
         self.assertEqual((done.returncode, done.stdout), (0, "[1, 2]\n"), done.stderr)
         self.assertIn("was reported before it ran", done.stderr)
 
+    def test_numbers_of_an_async_job_that_returns_a_generator(self):
+        @beat("job", numbers=lambda _: {"rows": 5})
+        async def work():
+            return (row for row in [1, 2])
+
+        self.assertEqual(list(asyncio.run(work())), [1, 2])
+        self.assertEqual(self.server.requests[-1][1]["numbers"], {"rows": 5})
+
     def test_a_job_whose_numbers_cannot_be_made_has_still_finished(self):
         code = """if True:
             from hoofbeat import beat
