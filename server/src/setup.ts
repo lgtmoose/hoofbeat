@@ -2,7 +2,7 @@
 // The fields are JSON Schemas, which the API and MCP also publish, so what they say is what counts.
 import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
-import type { Site } from "./checks.ts";
+import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
 import { DEFAULTS, MAX_RULE_TEXT, pause, resume, type JobConfig } from "./rules.ts";
@@ -148,6 +148,16 @@ export const SHAPES: Record<Kind, Shape> = {
     ...PUBLIC,
   },
 };
+/** Only for the API, and made for `hoofbeat sync`. */
+export const SYNC: Shape = {
+  source: text(
+    100,
+    "The file that keeps this, by a name of its own. No other source can change it then. What such a request leaves out goes back to the default if the one before had it. Null lets go of it",
+  ),
+  dryRun: setting("boolean", {
+    description: "Changes nothing. `changed` in the answer names the settings that would change",
+  }),
+};
 export const PROJECT: Shape = { name: { type: "string", maxLength: 60 } };
 export const UNTIL: Field = {
   type: "string",
@@ -176,6 +186,8 @@ function wrong(field: Field, value: unknown): string | undefined {
   const types = [field.type].flat();
   const { minimum = -Infinity, maximum = Infinity, maxLength = Infinity } = field;
   if (value === null && types.includes("null")) return undefined;
+  if (types.includes("boolean"))
+    return typeof value === "boolean" ? undefined : "must be true or false.";
   if (types.includes("object"))
     return typeof value === "object" &&
       !Array.isArray(value) &&
@@ -301,6 +313,22 @@ function record(store: Store, { project, name, env, site }: Job, did: string, wh
   store.addEvents(project, [{ ...event, env, message, data }]);
 }
 
+/** All that can be changed, by name. */
+const settingsOf = (job: Partial<Job>, secrets?: Secrets): Fields => ({
+  source: job.source ?? null,
+  ...job.config,
+  ...job.site,
+  ...secrets,
+  public: job.public ?? null,
+});
+
+interface Saved {
+  job: Job;
+  created: boolean;
+  /** The names of the settings that are different now. */
+  changed: string[];
+}
+
 /**
  * Adds a job or a check, or changes the one with this name, environment and project. `given` went
  * through `check()`. With an `id`, that one is changed. With `isNew`, a name that is taken is refused.
@@ -311,10 +339,11 @@ export function save(
   given: Fields,
   who: Who,
   { id, isNew }: { id?: number; isNew?: boolean } = {},
-): Promise<{ job: Job; created: boolean }> {
+): Promise<Saved> {
   const { now } = who;
-  return store.write(() => {
-    const { name, project: place, env, ...settings } = given;
+  let dry: Saved | undefined;
+  const work = (): Saved => {
+    const { name, project: place, env, source: file, dryRun, ...settings } = given;
     const ping = {
       job: name as string,
       env: (env ?? "production") as string,
@@ -325,6 +354,17 @@ export function save(
     if (old && isNew) throw new BadInput("This project already has a job with this name.");
     if (old && !old.site !== (kind === "job"))
       throw new BadInput(`This name belongs to a ${old.site ? "website check" : "job"}.`, 409);
+    if (file && old?.source && old.source.name !== file)
+      throw new BadInput(
+        `The file of the source "${old.source.name}" keeps this. Take it out there first.`,
+        409,
+      );
+    const source = (
+      file === undefined
+        ? old?.source
+        : file && { name: file, settings: Object.keys(settings).sort() }
+    ) as Job["source"];
+    if (file) for (const gone of old?.source?.settings ?? []) settings[gone] ??= null;
 
     // Agents are shown a check without its secrets. Sent back like that, it would break.
     for (const [setting, value] of Object.entries(settings))
@@ -355,6 +395,13 @@ export function save(
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
     if (warning) throw new BadInput(warning);
     const shown = settings["public"] as string | null | undefined;
+    const before = settingsOf(old ?? {}, known?.secrets);
+    const next = { config, site, public: shown === undefined ? (old?.public ?? null) : shown };
+    const after = settingsOf({ ...next, source }, secrets);
+    const changed = Object.keys({ ...before, ...after }).filter(
+      (one) => !isDeepStrictEqual(before[one], after[one]),
+    );
+    if (old && !changed.length) return { job: old, created: false, changed };
 
     let saved = old;
     if (!old) {
@@ -369,18 +416,26 @@ export function save(
       // A check runs again at once, unless it is paused.
       const due = site && old.state.status !== "paused" ? now : old.state.due;
       store.update(old, config, { ...old.state, due }, now);
-    } else if (shown === undefined || shown === old.public) return { job: old, created: false };
+    }
     const { id: number } = saved as Job;
     if (shown !== undefined) store.publish(saved as Job, shown);
+    store.run("UPDATE jobs SET source = ? WHERE id = ?", JSON.stringify(source ?? null), number);
     const job = jobOf(store, kind, number);
     // Not what was sent as headers or a body, only what everybody may see of them.
     const { headers, body, ...safe } = settings;
     record(store, job, old ? "changed" : "added", who, {
       ...safe,
+      ...(file !== undefined && { source: file }),
       ...(headers !== undefined && { headers: (site?.headers ?? []).join(", ") }),
       ...(body !== undefined && { body: site?.body ?? false }),
     });
-    return { job, created: !old };
+    if (!dryRun) return { job, created: !old, changed };
+    dry = { job, created: false, changed };
+    throw new Error("A dry run takes everything back.");
+  };
+  return store.write(work).catch((error: unknown) => {
+    if (dry) return dry;
+    throw error;
   });
 }
 

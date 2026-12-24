@@ -408,3 +408,57 @@ test("the description has every route, and every route that it has answers", asy
     assert.ok(status === 200 || status === 201, `${name}: ${status} ${JSON.stringify(answer)}`);
   }
 });
+
+test("a source keeps a job for itself, and what leaves its file goes back to the default", async (t) => {
+  const { call } = await start(t);
+  const place = { name: "nightly", source: "shop" };
+  await call("PUT", "/jobs", { name: "nightly", failures: 3, limit: 60 });
+  const [, taken] = await call("PUT", "/jobs", { ...place, limit: 90, grace: 60, public: "N" });
+  assert.deepEqual(taken.source, { name: "shop", settings: ["grace", "limit", "public"] });
+  const other = await call("PUT", "/jobs", { ...place, source: "blog", grace: 1 });
+  const refusal = `The file of the source "shop" keeps this. Take it out there first.`;
+  assert.deepEqual(other, [409, { error: refusal }]);
+
+  // By hand, everything can still be changed.
+  await call("PUT", "/jobs", { name: "nightly", limit: 120 });
+  const [, less] = await call("PUT", "/jobs", { ...place, grace: 60 });
+  assert.deepEqual([less.config.limit, less.config.grace, less.public], [86_400, 60, null]);
+  assert.equal(less.config.failures, 3, "it was never in the file");
+  assert.deepEqual(await call("PUT", "/jobs", { ...place, grace: 60 }), [200, less]);
+
+  const [, free] = await call("PUT", "/jobs", { ...place, source: null });
+  assert.deepEqual([free.source, free.config], [null, less.config]);
+  assert.equal((await call("PUT", "/jobs", { ...place, source: "blog" }))[1].source.name, "blog");
+});
+
+test("a dry run says what would change, also of what is secret, and changes nothing", async (t) => {
+  const { store, call } = await start(t);
+  const check = { name: "shop", url: "https://shop.example/", method: "POST" };
+  const secret = { ...check, headers: { "X-Key": "one", Accept: "*/*" }, body: "two" };
+  const dry = async (given: object) => {
+    const [status, { changed, error }] = await call("PUT", "/checks", { ...given, dryRun: true });
+    return [status, changed ?? error];
+  };
+  const [status, added] = await dry(secret);
+  assert.deepEqual([status, added.includes("headers")], [200, true]);
+  assert.deepEqual(await call("GET", "/checks"), [200, { checks: [] }]);
+
+  await call("PUT", "/checks", secret);
+  const before = [store.jobs(), store.secrets(1), store.pending()];
+  assert.deepEqual(await dry(secret), [200, []]);
+  const sorted = { ...secret, headers: { Accept: "*/*", "X-Key": "one" } };
+  assert.deepEqual(await dry(sorted), [200, []]);
+  assert.deepEqual(await dry({ ...secret, headers: { "X-Key": "1", Accept: "*/*" } }), [
+    200,
+    ["headers"],
+  ]);
+  assert.deepEqual(await dry({ ...secret, body: "2", timeout: 5 }), [200, ["timeout", "body"]]);
+  assert.deepEqual(await dry({ ...secret, source: "s" }), [200, ["source"]]);
+  assert.deepEqual(await dry({ ...secret, timeout: 99 }), [
+    400,
+    "timeout must be a number from 1 to 30, without a fraction.",
+  ]);
+  assert.deepEqual([store.jobs(), store.secrets(1), store.pending()], before);
+  const wrong = await call("PUT", "/jobs", { name: "a", dryRun: "yes" });
+  assert.deepEqual(wrong, [400, { error: "dryRun must be true or false." }]);
+});

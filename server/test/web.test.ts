@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
+import { save } from "../src/setup.ts";
 import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
@@ -632,4 +633,15 @@ test("odd and many numbers never break the page of a job", async (t) => {
       flood: 0,
     },
   );
+});
+
+test("the page of a job says that a file keeps it", async (t) => {
+  const { store, ping, see, act } = await start(t);
+  await ping("nightly", "ok");
+  assert.doesNotMatch(await see("/jobs/1"), /hoofbeat sync/);
+  const given = { name: "nightly", source: "<shop>", limit: 60 };
+  await save(store, "job", given, { by: "a test", now: Date.now() });
+  assert.match(await see("/jobs/1"), /The file of “&lt;shop&gt;” keeps this/);
+  await act("/jobs/1", { action: "settings", limit: "90" });
+  assert.deepEqual(store.job(1)?.source, { name: "<shop>", settings: ["limit"] });
 });

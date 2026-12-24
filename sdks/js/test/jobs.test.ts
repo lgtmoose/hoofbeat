@@ -115,6 +115,9 @@ test("the server expects each run when the library starts it", async () => {
     "0 2 1 * 1|0 2 31 1-3 0,3|0 2 1-31 * 1|0 2 1 * 1-7|0 2 1 * 0-6|0 2 * * 1#2|0 2 L * *";
   const own =
     "0 2 * * Monday-Friday|0 2 * november,December *|*/20 22-2 * * *|0 2 * * fri-mon|0 2 */2 * *";
+  // What people have reads these as a star, because of its cron-parser 4. Here it has 5, which
+  // doesn't: see pnpm-workspace.yaml.
+  const stars: Record<string, string> = { "0 2 1-31 * 1": "0 2 * * 1", "0 2 1 * 1-7": "0 2 1 * *" };
   const next = async (at: Date | null | undefined) => {
     const [run] = await pings();
     const config = { ...DEFAULTS, schedule: run.schedule, timezone: "Asia/Tokyo" };
@@ -126,6 +129,7 @@ test("the server expects each run when the library starts it", async () => {
     for (const rule of `${all}|${both}`.split("|")) {
       const job = schedule.scheduleJob(rule, { rule, tz: "Asia/Tokyo" }, () => {});
       await job.invoke();
+      if (stars[rule]) nodeSchedule.rescheduleJob(job, { rule: stars[rule], tz: "Asia/Tokyo" });
       await next(job.nextInvocation());
       job.cancel();
     }
@@ -141,7 +145,9 @@ test("the server expects each run when the library starts it", async () => {
 
 test("a schedule that the server would refuse is told, and takes the old one away", async () => {
   const schedule = watchSchedule(nodeSchedule);
-  for (const rule of ["*/90 * * * *", "0 2 */2 * 1", `${"1/2,".repeat(60)}5 * * * *`]) {
+  const each = (count: number) => [...Array(count).keys()].join();
+  const long = `${each(60)} ${each(24)} * * *`;
+  for (const rule of ["*/90 * * * *", "0 2 */2 * 1", long]) {
     requests.length = 0;
     const text = await printed(async () => {
       const job = schedule.scheduleJob(rule, rule, () => {});

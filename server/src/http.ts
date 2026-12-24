@@ -1,10 +1,11 @@
-import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Alerts } from "./alerts.ts";
 import { api } from "./api.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { agentToken, mcp } from "./mcp.ts";
+import { callerOf, may, type Caller, type Ways } from "./people.ts";
+import { same } from "./sign-in.ts";
 import { web, type Page } from "./web.ts";
 import { StoreError, type Store } from "./store.ts";
 
@@ -27,15 +28,10 @@ const PING_PATHS = [
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/i.exec(request.headers.authorization ?? "")?.[1];
 
-function same(given: string | undefined, expected: string): boolean {
-  const [a, b] = [Buffer.from(given ?? ""), Buffer.from(expected)];
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 const isPage = (body: unknown): body is Page =>
   typeof body === "object" && body !== null && "headers" in body;
 
-/** `token` reads data. A project's key can only send it. */
+/** `token` does everything. A project's key can only send data. */
 export function serve(
   store: Store,
   alerts: Alerts,
@@ -43,8 +39,9 @@ export function serve(
   url: URL,
   clock = Date.now,
   allowPrivate = false,
+  ways: Ways = {},
 ): Server {
-  const pages = web(store, alerts, { token, url, clock });
+  const pages = web(store, alerts, { token, url, clock, ways });
   const answer = mcp(store, alerts, url, clock, allowPrivate);
   const answerApi = api(store, alerts, url, clock);
   const project = (key: string | null | undefined): number => {
@@ -177,12 +174,20 @@ export function serve(
 
   async function agent(request: IncomingMessage) {
     refuseOthers(request);
-    const given = bearer(request);
+    const given = bearer(request) ?? "";
     const all = ["read", "write", "setup"] as const;
-    const access = all.find((one) => same(given, agentToken(token, one)));
-    if (!access) throw new BadInput("Send an agent token. The Projects page shows them.", 401);
+    const shared = all.find((one) => same(given, agentToken(token, one)));
+    const person = shared ? undefined : callerOf(store, given, clock());
+    if (!shared && !person)
+      throw new BadInput(
+        "Send a token of your own, from the Account page, or an agent token, from the Projects page.",
+        401,
+      );
+    const access = shared ?? (may(person, "member") ? "setup" : "read");
     if (request.method !== "POST") throw new BadInput("Only POST is supported.", 405);
-    return read(request, MAX_FORM, (body) => answer({ headers: request.headers, body, access }));
+    return read(request, MAX_FORM, (body) =>
+      answer({ headers: request.headers, body, access, name: person?.name }),
+    );
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<unknown> {
@@ -203,8 +208,13 @@ export function serve(
     if (pathname.startsWith("/api/v1/")) {
       refuseOthers(request);
       // Only the token counts here. A session's cookie would let another site's form in.
-      if (!same(bearer(request), token)) throw new BadInput("Send the admin token.", 401);
-      return answerApi(request, url, unpacked);
+      const given = bearer(request) ?? "";
+      const caller: Caller | undefined = same(given, token)
+        ? { role: "admin" }
+        : callerOf(store, given, clock());
+      if (!caller)
+        throw new BadInput("Send the admin token, or one of your own from the Account page.", 401);
+      return answerApi(request, url, unpacked, caller);
     }
     if (pathname === "/mcp") return agent(request);
 

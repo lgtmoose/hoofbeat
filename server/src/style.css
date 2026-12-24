@@ -319,6 +319,17 @@ button {
     sans-serif;
   padding: 0 14px;
 }
+a.button {
+  display: inline-block;
+  border-radius: 8px;
+  background: var(--brand);
+  color: var(--on-brand);
+  font:
+    600 14px/40px system-ui,
+    sans-serif;
+  padding: 0 14px;
+  text-decoration: none;
+}
 button.quiet {
   border-color: var(--line-strong);
   background: var(--surface);

@@ -6,7 +6,7 @@
 - The Python SDK: `pip install -e sdks/python && python -m unittest discover sdks/python/tests`.
 - The Ruby and PHP SDKs: `ruby sdks/ruby/test/sdk_test.rb` and `php sdks/php/test/sdk.php`, and the conformance tests beside them.
 
-The SDKs' tests take about a minute, because they wait for servers that hang. They also start the real server, so run `pnpm install` first.
+The SDKs' tests take about a minute, because they wait for servers that hang. They and those of the command-line tool also start the real server, so run `pnpm install` first.
 
 The JavaScript SDK isn't tried in a browser: `pnpm --filter hoofbeat test:browser` does that, and needs Playwright. The BullMQ test is skipped without `redis-server`.
 

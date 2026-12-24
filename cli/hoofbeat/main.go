@@ -22,6 +22,7 @@ const help = `Hoofbeat tells you when a job didn't run, ran too long or failed.
   hoofbeat exec [options] <job> -- <command…>   Run a command and report how it went
   hoofbeat ping <job> [state] [options]         Send one signal by hand
   hoofbeat discover [--apply [job…] | --undo]   Find this machine's scheduled jobs
+  hoofbeat sync [--check] [--file <path>]       Set up the jobs and checks of .hoofbeat.yaml
   hoofbeat version
 
 Options of exec and ping:
@@ -43,6 +44,10 @@ Only ping:
 Discover changes nothing by itself. With --apply it wraps the lines of your own crontab, or only
 the jobs you name, and saves a copy. --undo takes back the last change, and then the one before.
 
+Sync makes the server match the file, and pauses what was taken out of it. It also needs the
+server's token in HOOFBEAT_TOKEN. --check changes nothing, and exits with 1 when something differs.
+Errors exit with 2. --pause-all is needed when nothing that the server has is in the file any more.
+
 Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page. If it is missing or Hoofbeat is
 down, exec still runs the command and exits with its code, and ping exits with 0. Both print a
 warning. Wrong usage exits with 2.
@@ -63,6 +68,8 @@ func run(args []string) int {
 		return runPing(args[1:])
 	case "discover":
 		return runDiscover(args[1:])
+	case "sync":
+		return runSync(args[1:])
 	case "version", "--version", "-v":
 		fmt.Println(currentVersion())
 		return 0

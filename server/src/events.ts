@@ -1,4 +1,5 @@
 // The pages that search what was sent: errors, logs and job runs.
+import type { User } from "./people.ts";
 import { StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
 import { html, page, type Html, type Page } from "./web.ts";
 
@@ -76,7 +77,7 @@ export function eventPages(
     </li>`;
   };
 
-  async function list(user: string, params: URLSearchParams): Promise<Page> {
+  async function list(user: User, params: URLSearchParams): Promise<Page> {
     const get = (key: string) => params.get(key)?.trim().slice(0, 200) || undefined;
     const last = Object.hasOwn(SPANS, get("last") ?? "") ? String(get("last")) : "1d";
     const [span = "", minutes = 0] = SPANS[last] ?? [];
@@ -195,7 +196,7 @@ export function eventPages(
     return page({ heading: "Events", body, user, at: "/events", status: problem ? 503 : 200 });
   }
 
-  async function one(user: string, seq: number): Promise<Page | undefined> {
+  async function one(user: User, seq: number): Promise<Page | undefined> {
     const event = await store.event(seq);
     if (!event) return undefined;
     const { time, kind, level, env, project, service, release, message, data } = event;

@@ -41,10 +41,10 @@ const PATTERNS: [string, RegExp][] = [
     /-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]{0,30}-----|$)/g,
   ],
   ["token", /(?<![\w-])eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*/g],
-  // GitHub, GitLab, Slack, Stripe, OpenAI and Anthropic, Google, AWS, npm, SendGrid
+  // GitHub, GitLab, Slack, Stripe, OpenAI and Anthropic, Google, AWS, npm, SendGrid, Hoofbeat
   [
     "key",
-    /\b(?:gh[oprsu]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[a-z]-[\w-]{10,}|(?:sk|rk|pk)_(?:live|test)_\w{10,}|whsec_\w{10,}|sk-[\w-]{20,}|AIza[\w-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|npm_\w{30,}|SG\.[\w-]{16,}\.[\w-]{16,})/g,
+    /\b(?:gh[oprsu]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[a-z]-[\w-]{10,}|(?:sk|rk|pk)_(?:live|test)_\w{10,}|whsec_\w{10,}|sk-[\w-]{20,}|AIza[\w-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|npm_\w{30,}|hoof_\w{30,}|SG\.[\w-]{16,}\.[\w-]{16,})/g,
   ],
   ["authorization", /(\b(?:Bearer|Basic) )[\w.~+/=-]{8,}/gi],
   // curl -u user:password, <password>...</password>

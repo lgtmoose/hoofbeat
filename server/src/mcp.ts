@@ -67,8 +67,8 @@ interface Tool {
   description: string;
   properties: setup.Shape;
   required: string[];
-  /** The token it needs, when that isn't the one that only reads. */
-  needs?: "write" | "setup";
+  /** The token it needs. */
+  needs: Access;
   run: (input: Fields) => unknown;
 }
 
@@ -83,13 +83,16 @@ const ID = { type: "integer", minimum: 1 };
 const BY = {
   type: "string",
   maxLength: 60,
-  description: "Who you are, shown to the team. For example: Claude, for Sam",
+  description:
+    "Who you are, shown to the team. For example: Claude, for Sam. With a person's own token, that person's name is shown instead",
 };
 
 export interface McpRequest {
   headers: IncomingHttpHeaders;
   body: Buffer;
   access: Access;
+  /** Of the person whose token it is. */
+  name?: string | undefined;
 }
 
 export function mcp(
@@ -193,6 +196,7 @@ export function mcp(
         "What is broken now: open alerts, broken jobs, and open issues (grouped errors), newest first.",
       properties: { env: { type: "string", description: "Only this environment" } },
       required: [],
+      needs: "read",
       run: ({ env }) => {
         const filter = env === undefined ? {} : { env: text(env, "env") };
         const here = (one: { env: string }) => !filter.env || one.env === filter.env;
@@ -211,6 +215,7 @@ export function mcp(
       description: "One issue, with the message and stack trace of its latest errors.",
       properties: { id: ID },
       required: ["id"],
+      needs: "read",
       run: async ({ id }) => {
         const issue = store.issue(whole(id, "id"));
         const latest = issue ? await store.samples(issue.id, 3) : [];
@@ -230,6 +235,7 @@ export function mcp(
       description: "Every job and its status, or only those with `search` in their name.",
       properties: { search: { type: "string" } },
       required: [],
+      needs: "read",
       run: ({ search }) => {
         const wanted = search === undefined ? "" : text(search, "search").toLowerCase();
         const found = store.jobs().filter(({ name }) => name.toLowerCase().includes(wanted));
@@ -241,6 +247,7 @@ export function mcp(
         "One job: its schedule, when it runs next, and its last 10 runs with output and numbers. `broke` is what was wrong with the numbers.",
       properties: { id: ID },
       required: ["id"],
+      needs: "read",
       run: async ({ id }) => {
         const job = store.job(whole(id, "id"));
         if (!job) throw new Refused(`There is no job ${Number(id)}.`);
@@ -277,6 +284,7 @@ export function mcp(
         limit: { type: "integer", minimum: 1, maximum: MAX_LISTED },
       },
       required: [],
+      needs: "read",
       run: async (input) => {
         const kind = maybe(input["kind"], "kind");
         if (kind && !Object.hasOwn(KINDS, kind))
@@ -329,6 +337,7 @@ export function mcp(
         "What changed lately, newest first: jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
       properties: { env: TEXT, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: [],
+      needs: "read",
       run: (input) => {
         const env = maybe(input["env"], "env");
         const hours = input["hours"] === undefined ? 24 : whole(input["hours"], "hours", 168);
@@ -420,9 +429,13 @@ export function mcp(
     },
   };
 
-  async function call(tool: Tool, input: unknown) {
+  async function call(tool: Tool, input: unknown, name?: string) {
     const say = (words: string) => [{ type: "text", text: words }];
-    let given = (input ?? {}) as Fields;
+    // Whoever has an account can't pose as somebody else.
+    let given: Fields = {
+      ...(input as Fields),
+      ...(name && "by" in tool.properties && { by: name }),
+    };
     try {
       if (tool.needs === "setup") given = setup.check(tool.properties, tool.required, given);
       return { content: say(JSON.stringify(await tool.run(given), null, 1)) };
@@ -432,7 +445,7 @@ export function mcp(
   }
 
   /** Answers one message, with an HTTP status and a body. */
-  return async ({ headers, body, access }: McpRequest) => {
+  return async ({ headers, body, access, name: person }: McpRequest) => {
     const reply = (status: number, sent?: Fields, id: Id | null = null) => ({
       status,
       headers: { "content-type": "application/json", "cache-control": "no-store" },
@@ -493,7 +506,7 @@ export function mcp(
     }
     if (method === "ping") return done({});
     const levels: Access[] = ["read", "write", "setup"];
-    const may = (needs: Access = "read") => levels.indexOf(access) >= levels.indexOf(needs);
+    const may = (needs: Access) => levels.indexOf(access) >= levels.indexOf(needs);
     const allowed = Object.entries(tools).filter(([, tool]) => may(tool.needs));
     if (method === "tools/list")
       return done(
@@ -502,7 +515,11 @@ export function mcp(
             name,
             description,
             inputSchema: setup.schemaOf(properties, required),
-            annotations: { readOnlyHint: !needs, destructiveHint: false, openWorldHint: false },
+            annotations: {
+              readOnlyHint: needs === "read",
+              destructiveHint: false,
+              openWorldHint: false,
+            },
           })),
         },
         cache,
@@ -510,7 +527,7 @@ export function mcp(
     if (method === "tools/call") {
       const tool = allowed.find(([name]) => name === params["name"])?.[1];
       if (!tool) return refuse(modern ? 400 : 200, -32602, "This token has no such tool.");
-      return done(await call(tool, params["arguments"]));
+      return done(await call(tool, params["arguments"], person));
     }
     return refuse(modern ? 404 : 200, -32601, "Method not found");
   };

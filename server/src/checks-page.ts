@@ -1,6 +1,7 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
 import { addressOf, KINDS, METHODS, RECORDS, RULES, SAVED } from "./check-fields.ts";
 import type { Site } from "./checks.ts";
+import { may, type User } from "./people.ts";
 import { duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import type { Job, Store } from "./store.ts";
@@ -20,11 +21,11 @@ const WORDS = {
 };
 
 /** What a check does, on its job page. */
-export const aboutCheck = ({ id, site }: Job) =>
+export const aboutCheck = ({ id, site }: Job, canChange: boolean) =>
   site &&
   html`<p>
       ${KINDS[site.kind ?? "http"]}: ${site.method} <strong>${site.url}</strong>.
-      <a href="/checks/${id}">Change this check</a>
+      ${canChange && html`<a href="/checks/${id}">Change this check</a>`}
     </p>
     ${restricted(site)}`;
 
@@ -121,7 +122,7 @@ ${value(name)}</textarea>
 
 function show(
   store: Store,
-  user: string,
+  user: User,
   job: Job | undefined,
   sent?: URLSearchParams,
   problem?: string,
@@ -134,6 +135,7 @@ function show(
     return page({ heading: `Change ${job.name}`, body, ...shared });
   }
   const checks = store.jobs().filter(({ site }) => site);
+  const canChange = may(user, "member");
   const body = html`${wrong}
     <p>
       Hoofbeat asks for a web page or an API again and again, and alerts you when the answer is
@@ -148,28 +150,28 @@ function show(
             <span class="muted">
               ${owner && html`<span class="tag">${owner}</span>`}
               <span class="tag">${env}</span> ${state.status}, ${config.schedule},
-              <a href="/checks/${id}">change</a>
+              ${canChange && html`<a href="/checks/${id}">change</a>`}
             </span>
           </div>
           <small>${site?.url}</small>
         </li>`;
       })}
     </ul>
-    <h2>New check</h2>
-    ${fields(store, undefined, sent)}`;
+    ${canChange && html`<h2>New check</h2>`} ${canChange && fields(store, undefined, sent)}`;
   return page({ heading: "Website checks", body, ...shared });
 }
 
 /** `id` is a check's job, or nothing for all checks. `undefined` means there is no such check. */
 export async function checksPage(
   store: Store,
-  user: string,
+  user: User,
   id: number | undefined,
   form: URLSearchParams | undefined,
   now: number,
 ): Promise<Page | undefined> {
   const job = id ? store.job(id) : undefined;
   if (id && !job?.site) return undefined;
+  if (id && !may(user, "member")) return redirect(`/jobs/${id}`);
   if (!form) return show(store, user, job);
   const shape = SHAPES.check;
   // An empty field is the default, also when it wasn't sent.
@@ -186,7 +188,7 @@ export async function checksPage(
     }
     const given = check(shape, job ? [] : ["name"], { ...settings, ...(!job && place) }, WORDS);
     const target = job ? { id: job.id } : { isNew: true };
-    const saved = await save(store, "check", given, { by: user, now }, target);
+    const saved = await save(store, "check", given, { by: user.name, now }, target);
     return redirect(`/jobs/${saved.job.id}`);
   } catch (error) {
     return show(store, user, job, form, refusal(error));

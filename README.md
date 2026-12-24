@@ -39,7 +39,7 @@ The same package has one line each for Express, Fastify, NestJS and Next.js, for
 
 ## Command line
 
-`hoofbeat` watches any command, in any language. It is one file without dependencies, for Linux, macOS and Windows:
+`hoofbeat` watches any command, in any language. It is one file that needs nothing else, for Linux, macOS and Windows:
 
 ```bash
 go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
@@ -65,7 +65,90 @@ Good to know:
 - `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
 - `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
 
-Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+
+## Jobs and checks in a file
+
+Keep your jobs and website checks in your repository, in a file called `.hoofbeat.yaml`, and let CI apply it:
+
+```yaml
+source: shop # A name for this file. No other file may use it
+jobs:
+  - name: nightly-backup
+    schedule: "0 2 * * *"
+    timezone: America/New_York
+    grace: 600
+  - name: nightly-backup
+    env: staging
+checks:
+  - name: shop
+    url: https://shop.example.com/api/health?key=${HEALTH_KEY}
+    schedule: every 1 minute
+    headers:
+      Authorization: Bearer ${SHOP_TOKEN}
+    jsonPath: status
+    jsonValue: ok
+```
+
+```bash
+export HOOFBEAT_DSN=...     # says where the server is, and which project is meant
+export HOOFBEAT_TOKEN=...   # from the Account page of somebody with the role member
+
+hoofbeat sync --check   # changes nothing, and shows what differs
+hoofbeat sync           # makes the server match the file, and says what it did
+```
+
+The fields are those of the [API](#api), which `/api/v1/openapi.json` lists, and the server checks them. `--file` names another file. `sync` exits with 0 when it is done and 2 for an error. `sync --check` exits with 0 when nothing differs, 1 when something does, and 2 for an error.
+
+With GitHub Actions, as `.github/workflows/hoofbeat.yml`:
+
+```yaml
+name: Hoofbeat
+on:
+  pull_request:
+    paths: [.hoofbeat.yaml]
+  push:
+    branches: [main]
+  workflow_dispatch: # After you changed a secret.
+
+permissions:
+  contents: read
+concurrency: hoofbeat-${{ github.ref }}
+
+jobs:
+  sync:
+    # A pull request from a fork gets no secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      HOOFBEAT_DSN: ${{ secrets.HOOFBEAT_DSN }}
+      HOOFBEAT_TOKEN: ${{ secrets.HOOFBEAT_TOKEN }}
+      HEALTH_KEY: ${{ secrets.HEALTH_KEY }}
+      SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+      # In a pull request, a difference (1) is fine, and an error (2) isn't.
+      - if: github.event_name == 'pull_request'
+        run: hoofbeat sync --check || test $? -eq 1
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: hoofbeat sync
+```
+
+- **It touches only what is its own.** The server keeps the `source` with each job of the file. A job that somebody added by hand, or that appeared with its first ping, belongs to no file until one names it, and then that file keeps it from then on.
+- **Two files can't have the same job.** The second one is refused, and the message names the first one's `source`. To move a job, take it out of the first file and sync that, and then add it to the second. If you copy a file to another repository, change its `source`: with the same one, each would pause the other's jobs. `sync` stops when none of several jobs that a source has are in the file any more. If that is right, use `--pause-all`.
+- **What you take out of the file is paused, not deleted,** and then belongs to no file. If you put it back, it is resumed, unless a person had paused it. A new name is a new job, and the old one is paused. Delete old ones on their pages, also before a job becomes a check with the same name.
+- **A setting that isn't in the file stays as it is on the server,** such as a schedule that the job's own code sends. One that you take out of the file goes back to its default. Set a schedule only in one place: a ping that brings another one replaces it until the next `sync`.
+- **One mistake, and nothing is changed.** You see the problems of all entries at once, each with its line. The server says one for each entry. If the server fails in the middle of the changes, you see what was done and what wasn't, and can run it again. A missing or empty file is an error.
+- **Secrets come from the environment:** `${NAME}` works in the values of `headers`, in `body`, and in a `url` after its `?`, where it is encoded for you. In a body it is put in as it is, so mind quotes in JSON. One that isn't set, or is empty, is an error. `sync` never prints the values of headers, a body or what follows the `?`. It does notice that one of them changed, because the server compares them. Remember that the server shows the whole address of a check to your team.
+- **YAML** reads some values in another way than you may expect. `sync` refuses `012`, `2026-01-31`, `true`, anchors and `*` references, and says so. Put quotes around a schedule that starts with `*`, and around a number that is meant as text, such as `jsonValue: "200"`. After a space and a `#`, the rest of a line is a comment.
+- **Everybody who can push to the repository can use the token** in a workflow of their own. So [add a person](#people-and-roles) with the role `member` for it, who can't delete anything or change people and projects. The admin token works too, but can do all of that.
+
+Not covered: alert channels and who is responsible for a job, which can't be set over the API yet. `env` is `production` unless the entry says something else, whatever `HOOFBEAT_ENV` is. The server must be at least as new as the command line. `sync` asks once for each entry, one after the other. There is no command that writes a file from what the server has: `GET /api/v1/jobs` lists it.
 
 ## What it accepts
 
@@ -196,7 +279,7 @@ The Events page searches everything that was sent: errors, logs and job runs, by
 
 ## API
 
-Everything under `/api/v1` takes the admin token and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request.
+Everything under `/api/v1` takes the admin token, or [a token of a person](#people-and-roles), and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request. It says which role each request needs.
 
 ```bash
 api=http://localhost:4417/api/v1
@@ -221,11 +304,12 @@ curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 - **A job is known by its name, `env` and `project`.** Without `env` that is `production`. `project` is a name or a number, and is needed once there are several. The same request twice changes nothing.
 - **What you leave out stays as it is,** and `null` sets it back to its default. A field that Hoofbeat doesn't know is refused.
 - **A check has all fields of its page,** such as `kind`, `method`, `headers`, `body` and `jsonPath`. `headers` replaces all of them: `{"Authorization": "Bearer abc"}`, with the value `(saved)` for one that stays. An answer has only their names, and `"body": true` when there is a body.
+- **`dryRun: true`** changes nothing. The answer is what the job would be, and `changed` names the settings that would differ, also when they are secret. **`source`** is the name of the file that keeps a job: a request with another one is refused, and `null` lets go of it. [`hoofbeat sync`](#jobs-and-checks-in-a-file) uses both.
 - **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule or rules sent with a ping still replace those you set.
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
 
-Not covered: alert channels, a limit on how often you may ask, and more tokens than the one.
+Not covered: people, alert channels, and a limit on how often you may ask.
 
 ## Coding agents
 
@@ -235,7 +319,9 @@ An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol
 claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
 ```
 
-The Projects page shows three tokens, and none of them can sign in, change projects or delete anything:
+Give it a token of your own from the Account page. What it does is then shown under your name, and it can do what you can, but not change projects or delete anything.
+
+For an agent that belongs to nobody, the Projects page shows admins three shared tokens, which can't sign in, change projects or delete anything either:
 
 | Token   | What an agent can do with it                                                     |
 | ------- | -------------------------------------------------------------------------------- |
@@ -243,7 +329,7 @@ The Projects page shows three tokens, and none of them can sign in, change proje
 | Writes  | Also acknowledge alerts and change issues                                        |
 | Sets up | Also add, change, pause and resume jobs and website checks, such as for new code |
 
-The team sees which agent did what, by the name it gives.
+With these, the team sees which agent did what by the name that it gives, which can be any.
 
 Agents can read the start of a wrong answer, so they get no way to a private address, also with `HOOFBEAT_CHECK_PRIVATE=true`:
 
@@ -256,11 +342,35 @@ Agents see the address of a check with every value after the `?` removed, and wi
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 
+## People and roles
+
+Until you add somebody, everybody signs in with the admin token and types a name. An admin adds people on the People page, with a name, an email address and a role:
+
+| Role     | What it can do                                                                 |
+| -------- | ------------------------------------------------------------------------------ |
+| `reader` | See everything, also the keys of projects, and change nothing                  |
+| `member` | Also change everything but people, projects and keys. Can't delete jobs either |
+| `admin`  | Everything, and only admins see the People page and the agents' shared tokens  |
+
+Hoofbeat looks up the person at every request, so a new role or a removal counts from the next one, also for open pages and tokens. A key only sends data, as it does in a browser, but whoever has one can send false data. The names on answers and changes are those of the accounts. When an admin leaves, [replace the admin token](#projects-and-keys) too, because the shared agent tokens don't end with the account.
+
+- **The admin token still signs in** as an admin with any name, so you can always get back in, also when no admin is left. Keep it with whoever runs the server.
+- **By mail:** set `HOOFBEAT_SMTP_URL` and `HOOFBEAT_EMAIL_FROM`, [as for alerts](#alerts). You can leave out `HOOFBEAT_EMAIL_TO` when another alert channel is set up. The sign-in page then mails a link that works once, for 15 minutes. Opening it shows a button, and only the button signs in, because mail scanners open links too. The link in an invitation works for 7 days. The page doesn't say whether it knows an address. One address gets at most 3 mails in 15 minutes, and all together 100.
+- **With GitHub:** [make an OAuth app](https://github.com/settings/developers) with the callback address `https://<your address>/login/github/callback`, and set `HOOFBEAT_GITHUB_ID` and `HOOFBEAT_GITHUB_SECRET`. It lets in only people whom you added, by an email address that GitHub has verified. Nobody is added by signing in.
+- **Links use `HOOFBEAT_URL`,** so set it to the address that people open.
+- **Tokens:** everybody makes their own on the Account page, for the API and for coding agents. A token only reads or has your role, and never more than your role is at that moment. It is shown once, and the page says when it was last used, up to an hour late.
+- **The link in an alert** still lets anybody who has it answer that alert, without signing in.
+- **A session** lasts 30 days. Signing out ends it only in that browser, so remove the person if one was stolen.
+
+Tested with a stand-in for GitHub and for a mail server, not with the real ones yet.
+
+Not covered: passkeys and codes from an app, single sign-on (SAML or OpenID Connect), an audit log of who signed in or changed people, and access to only some projects. Addresses with letters outside of ASCII can't be used. After you restore a backup, look at the People page: whoever was removed since then is back, with their tokens.
+
 ## Projects and keys
 
 Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key, with a command that makes a first job. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
 
-To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out, ends the links in old alerts, and changes the agent tokens.
+To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That signs everyone out, ends the links in old alerts, and changes the shared agent tokens. People and their own tokens stay, so if somebody else had the admin token, also look for people whom you didn't add.
 
 ## Environments
 
@@ -338,14 +448,16 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | Variable                 | Default                 | Meaning                                           |
 | ------------------------ | ----------------------- | ------------------------------------------------- |
 | `PORT`                   | `4417`                  | Port to listen on                                 |
-| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN                   |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN and in links      |
 | `HOOFBEAT_DATA`          | `data`                  | Folder for all data                               |
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off       |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                  |
-| `HOOFBEAT_TOKEN`         | made on first start     | Admin token                                       |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in                |
 | `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses  |
+| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in   |
+| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                 |
 
 ## Licence
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). The command line contains [go.yaml.in/yaml](https://github.com/yaml/go-yaml), under the MIT licence and Apache-2.0. Each release has their text in `hoofbeat-licences.txt`.
