@@ -14,9 +14,12 @@ const MAX_WAIT = 3_600_000;
 /** A refusal that says how long to leave the whole channel alone, in milliseconds. */
 export class Refused extends Error {
   wait: number | undefined;
-  constructor(reason: string, wait?: number) {
+  /** Did the service itself say no? Without that, the request may have arrived. */
+  isSure: boolean;
+  constructor(reason: string, wait?: number, isSure = false) {
     super(reason);
     this.wait = wait;
+    this.isSure = isSure;
   }
 }
 
@@ -267,14 +270,17 @@ const keyOf = ({ url, alert }: Message, opened: number) =>
 
 /** Every incident that may be open once `message` is sent. It is stored before that, so a lost
  * answer can't leave one behind. Nobody is called again about an acknowledged incident, so a new
- * one takes its place, with another key: a service may handle "close" and "open" in any order. */
+ * one takes its place, with another key: a service may handle "close" and "open" in any order.
+ * Somebody may also have answered in the service, so another broken job always gets a new one. */
 function reserve(message: Message, thread: string | undefined, opened: number): string {
   const base = keyOf(message, opened);
   if (!thread) return JSON.stringify({ keys: [base], acknowledged: false } satisfies Incident);
   const { keys, acknowledged } = JSON.parse(thread) as Incident;
-  if (!acknowledged || actionOf(message) !== "open") return thread;
-  const next: Incident = { keys: [...keys, `${base}-${message.id}`], acknowledged: false };
-  return JSON.stringify(next);
+  const next = `${base}-${message.id}`;
+  const isNew = acknowledged || (message.event === "updated" && message.urgent);
+  // On another try it has its key already.
+  if (!isNew || actionOf(message) !== "open" || keys.includes(next)) return thread;
+  return JSON.stringify({ keys: [...keys, next], acknowledged: false } satisfies Incident);
 }
 
 function factsOf(message: Message, keys: string[], thread: string | undefined): Facts {
@@ -341,6 +347,7 @@ async function call({ url, body, headers }: Request, secrets: string[]) {
   throw new Refused(
     `it answered ${response.status}${reason && `: ${reason.toWellFormed()}`}`,
     wait ?? limited,
+    response.status < 500,
   );
 }
 
@@ -376,10 +383,12 @@ export function servicesFrom(
         const keys = incident?.keys ?? [thread ?? keyOf(message, opened)];
         const facts = factsOf(message, keys, thread);
         const [first, ...rest] = requests(facts, ...values) as [Request, ...Request[]];
-        const answer = await send(first).catch(async (error: unknown) => {
-          // A test isn't tried again, and it may have arrived though its answer was lost.
-          if (facts.isTest) for (const request of rest) await send(request).catch(() => undefined);
-          throw error;
+        let lost: Error | undefined;
+        const answer = await send(first).catch((error: Error): Answer => {
+          if (!facts.isTest || (error as Refused).isSure) throw error;
+          // A test isn't tried again, but it may have arrived, so it is closed all the same.
+          lost = error;
+          return {};
         });
         for (const request of rest)
           for (let tries = 1; ; tries++)
@@ -390,11 +399,12 @@ export function servicesFrom(
               if (!facts.isTest) throw error;
               if (tries === 3)
                 throw new Error(
-                  `a test incident is still open there, so resolve it by hand: ${(error as Error).message}`,
+                  `a test incident may still be open there, so look and resolve it by hand: ${(error as Error).message}`,
                   { cause: error },
                 );
               await new Promise((resolve) => setTimeout(resolve, 1000));
             }
+        if (lost) throw lost;
         if (!incident) return ref?.(answer, facts);
         if (facts.action === "close") return "";
         const acknowledged = incident.acknowledged || facts.action === "acknowledge";

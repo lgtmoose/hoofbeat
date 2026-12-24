@@ -41,7 +41,8 @@ export interface Message {
   changes: Change[];
   /** The latest state of every job in the alert. */
   jobs: Change[];
-  /** Did something break that wasn't broken before, or is this a reminder? */
+  /** Did something break that wasn't broken before, or is this a reminder? Not once it is over or
+   * answered. */
   urgent?: boolean;
 }
 
@@ -353,9 +354,11 @@ export class Alerts {
         : this.#changes(alert, first, last),
       jobs,
       urgent:
-        event === "opened" ||
-        event === "reminder" ||
-        (event === "updated" && this.#broke(alert, first, last)),
+        !closed &&
+        !acked &&
+        (event === "opened" ||
+          event === "reminder" ||
+          (event === "updated" && this.#broke(alert, first, last))),
     };
     const remember = () => {
       if (thread === "")

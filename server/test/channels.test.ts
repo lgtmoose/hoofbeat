@@ -186,16 +186,16 @@ test("PagerDuty: people are called again when Hoofbeat needs a new answer", asyn
   check(["acknowledged"], 2);
   await step({ a: "ok", b: "fail" }); // Too late to join, so this is an alert of its own.
   check(["open"], 3);
-  await step({ c: "fail" });
+  await step({ c: "fail" }); // One more problem, so one more call.
   await store.write(() => alerts.acknowledge(2, "Sam", undefined, now()));
   await step({});
-  check(["acknowledged"], 3);
+  check(["acknowledged"], 4);
   await step({ b: "ok" }); // Part of it is over, and Sam is still on it.
-  check(["acknowledged"], 3);
+  check(["acknowledged"], 4);
   await step({ d: "fail" }); // Another job joins the acknowledged alert.
-  check(["open"], 4);
+  check(["open"], 5);
   await step({ c: "ok", d: "ok" });
-  check([], 4);
+  check([], 5);
 });
 
 test("an incident is closed when its job is deleted and the answer was lost", async (t) => {
@@ -372,7 +372,7 @@ test("long texts stay inside every limit", async (t) => {
   const sent = kit.take();
   const bytes = (text: string) => Buffer.byteLength(text);
   for (const { url, body } of sent) {
-    if (url.includes("pagerduty")) assert.ok(body.payload.summary.length <= 1024);
+    if (body.payload) assert.ok(body.payload.summary.length <= 1024);
     if (url.includes("azure")) assert.ok(bytes(JSON.stringify(body)) <= 28_000);
     if (url.includes("discord")) assert.ok(body.content.length <= 2000);
     if (url.includes("googleapis")) assert.ok(bytes(body.text) <= 4000);
@@ -381,7 +381,8 @@ test("long texts stay inside every limit", async (t) => {
     if (url.includes("pushover"))
       assert.ok(body.message.length <= 1024 && body.title.length <= 250 && body.url.length <= 512);
   }
-  assert.equal(sent.length, 14);
+  // Two for each, and PagerDuty's first incident is closed.
+  assert.equal(sent.length, 15);
 });
 
 test("one long error doesn't hide the other jobs", async (t) => {
@@ -812,17 +813,74 @@ test("PagerDuty: a test that can't be closed is tried again, and then says so", 
   refused = 9;
   assert.match(
     String((await kit.alerts.test())["pagerduty"]),
-    /a test incident is still open there.*500/,
+    /a test incident may still be open there.*500/,
   );
   assert.deepEqual(actions(), ["trigger", "resolve", "resolve", "resolve"]);
 });
 
-test("PagerDuty: a test whose answer was lost is closed", async (t) => {
-  const kit = await setup(t, env("pagerduty"), (url, count, { body }) =>
-    body.event_action === "trigger" ? [500, ""] : usual(url, count),
+test("PagerDuty: another broken job calls somebody, though the answer was given there", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let lost = false;
+  const kit = await setup(t, env("pagerduty"), (url, count) =>
+    lost ? [500, ""] : usual(url, count),
   );
+  await kit.step({ a: "fail" });
+  const [first] = kit.take();
+  lost = true; // The same try again has the same key.
+  await kit.step({ b: "fail" }, HOUR);
+  lost = false;
+  await kit.step({});
+  const [one, two, closed, ...more] = kit.take().map(({ body }) => body);
+  assert.deepEqual(more, []);
+  assert.deepEqual([one.event_action, two.event_action], ["trigger", "trigger"]);
+  assert.notEqual(one.dedup_key, first?.body.dedup_key);
+  assert.equal(two.dedup_key, one.dedup_key);
+  assert.deepEqual([closed.event_action, closed.dedup_key], ["resolve", first?.body.dedup_key]);
+  await kit.step({ a: "ok" }); // Nothing new broke.
+  assert.equal(kit.take()[0]?.body.dedup_key, one.dedup_key);
+  await kit.step({ b: "ok" });
+  const last = kit.take().map(({ body }) => [body.event_action, body.dedup_key]);
+  assert.deepEqual(last, [["resolve", one.dedup_key]]);
+});
+
+test("ntfy and Pushover: a message that waited isn't urgent once it is over or answered", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let isDown = true;
+  const kit = await setup(t, env("ntfy", "pushover"), (url, count) =>
+    isDown ? [500, ""] : usual(url, count),
+  );
+  await kit.step({ a: "fail" }, 400 * SECOND);
+  await kit.step({ b: "fail" });
+  await kit.step({ b: "ok" });
+  await kit.acknowledge();
+  kit.take();
+  isDown = false;
+  await kit.step({}, HOUR);
+  await kit.step({});
+  const sent = kit.take().map(({ body }) => body);
+  const opened = sent.filter(({ title }) => /^🔴 [ab] is failing/.test(title));
+  assert.deepEqual(
+    opened.map(({ priority }) => priority as number).toSorted((a, b) => a - b),
+    [0, 0, 3, 3],
+  );
+});
+
+test("PagerDuty: a test whose answer was lost is closed", async (t) => {
+  let refused = 2; // The trigger, and the first try to close it.
+  let status = 500;
+  const kit = await setup(t, env("pagerduty"), (url, count) =>
+    refused-- > 0 ? [status, ""] : usual(url, count),
+  );
+  const actions = () => kit.take().map(({ body }) => body.event_action);
   assert.deepEqual(await kit.alerts.test(), { pagerduty: "Error: it answered 500" });
-  assert.deepEqual(incidents(kit.take()).open, []);
+  assert.deepEqual(actions(), ["trigger", "resolve", "resolve"]);
+  refused = 9;
+  assert.match(String((await kit.alerts.test())["pagerduty"]), /may still be open there.*500/);
+  assert.deepEqual(actions(), ["trigger", "resolve", "resolve", "resolve"]);
+  status = 400; // It said no, so there is nothing to close.
+  refused = 9;
+  assert.deepEqual(await kit.alerts.test(), { pagerduty: "Error: it answered 400" });
+  assert.deepEqual(actions(), ["trigger"]);
 });
 
 test("an incident is closed even when the service refused that for days", async (t) => {
