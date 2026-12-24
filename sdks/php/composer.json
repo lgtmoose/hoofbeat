@@ -1,0 +1,26 @@
+{
+  "name": "lgtmoose/hoofbeat",
+  "description": "Monitor jobs and errors with Hoofbeat. No dependencies.",
+  "keywords": [
+    "monitoring",
+    "cron",
+    "jobs",
+    "errors",
+    "heartbeat",
+    "observability"
+  ],
+  "homepage": "https://github.com/lgtmoose/hoofbeat",
+  "license": "Apache-2.0",
+  "require": {
+    "php": ">=8.1"
+  },
+  "suggest": {
+    "ext-curl": "Keeps to the time limit when DNS is down",
+    "ext-openssl": "Needed for https when the curl extension isn't there"
+  },
+  "autoload": {
+    "psr-4": {
+      "Hoofbeat\\": "src/"
+    }
+  }
+}
