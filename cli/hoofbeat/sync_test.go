@@ -29,7 +29,7 @@ func startServer(t *testing.T) *realServer {
 	port := taken.URL[strings.LastIndex(taken.URL, ":")+1:]
 	taken.Close()
 	child := exec.Command("node", "../../server/src/main.ts")
-	child.Env = append(os.Environ(), "PORT="+port, "HOOFBEAT_TOKEN=admin-token", "HOOFBEAT_DATA="+t.TempDir(), "HOOFBEAT_URL=")
+	child.Env = append(os.Environ(), "PORT="+port, "HOOFBEAT_TOKEN=admin-token-of-tests", "HOOFBEAT_DATA="+t.TempDir(), "HOOFBEAT_URL=")
 	output, err := child.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -47,9 +47,9 @@ func startServer(t *testing.T) *realServer {
 	for lines.Scan() {
 		if dsn, _, found := strings.Cut(lines.Text(), "  (project:"); found {
 			dsn = strings.TrimPrefix(dsn, "HOOFBEAT_DSN=")
-			s.settings = []string{"HOOFBEAT_DSN=" + dsn, "HOOFBEAT_TOKEN=admin-token"}
+			s.settings = []string{"HOOFBEAT_DSN=" + dsn, "HOOFBEAT_TOKEN=admin-token-of-tests"}
 			origin, _, _ := parseDSN(dsn)
-			s.api = api{origin: origin, token: "admin-token"}
+			s.api = api{origin: origin, token: "admin-token-of-tests"}
 			go func() { _, _ = io.Copy(io.Discard, output) }()
 			return s
 		}
@@ -366,7 +366,7 @@ func TestSyncText(t *testing.T) {
 func TestSyncServer(t *testing.T) {
 	stub := newServer(t)
 	s := &realServer{t: t, file: filepath.Join(t.TempDir(), "f.yaml")}
-	s.settings = []string{"HOOFBEAT_DSN=" + stub.dsn(), "HOOFBEAT_TOKEN=admin-token"}
+	s.settings = []string{"HOOFBEAT_DSN=" + stub.dsn(), "HOOFBEAT_TOKEN=admin-token-of-tests"}
 	s.write("source: shop\njobs:\n  - name: a\n  - name: b\n  - name: c\n")
 	puts := 0
 	answer := func(with http.HandlerFunc) {
@@ -382,7 +382,7 @@ func TestSyncServer(t *testing.T) {
 		{301, "", "the server answered 301, a redirect. Put its final address in HOOFBEAT_DSN"},
 		{200, "<html>", "what answered isn't Hoofbeat. Is the address in HOOFBEAT_DSN right?"},
 		{502, "<html>", "the server answered 502"},
-		{403, `{"error": "No admin-token here"}`, "No <token> here"},
+		{403, `{"error": "No admin-token-of-tests here"}`, "No <token> here"},
 	} {
 		answer(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(one.status)

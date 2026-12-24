@@ -613,7 +613,12 @@ test("nothing that was accepted is lost or doubled when the server is killed", a
   let output = "";
   const boot = async (): Promise<ChildProcess> => {
     const child = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], {
-      env: { ...process.env, PORT: String(port), HOOFBEAT_DATA: data, HOOFBEAT_TOKEN: "admin" },
+      env: {
+        ...process.env,
+        PORT: String(port),
+        HOOFBEAT_DATA: data,
+        HOOFBEAT_TOKEN: "admin-token-of-tests",
+      },
     });
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));

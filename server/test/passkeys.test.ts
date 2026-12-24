@@ -7,7 +7,6 @@ import {
   type KeyObject,
 } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,12 +14,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { guesses } from "../src/limits.ts";
-import { agentToken } from "../src/mcp.ts";
 import { addPerson, addToken, makeLink, removePerson } from "../src/people.ts";
 import { browserOf } from "../src/sign-in.ts";
 import { Store } from "../src/store.ts";
-import { alertKey } from "../src/web.ts";
 
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
@@ -436,100 +432,6 @@ test("a browser gets a short name", () => {
   assert.equal(browserOf(), "Another browser");
 });
 
-test("after 10 wrong tokens or links, an address has to wait", async (t) => {
-  const { store, ask, add: person, withToken, time } = await start(t);
-  const kim = await person("kim");
-  const own = device();
-  await add(ask, kim.cookie, own);
-  const token = await addToken(store, kim.id, { name: "x", access: "role" }, time.now);
-  const root = await withToken();
-  // The proxy adds what it saw at the end. What stands before that is made up.
-  const from = (address: string, made = "9.9.9.9") => ({
-    "x-forwarded-for": `${made}, ${address}`,
-  });
-  const bearer = (secret: string) => ({ authorization: `Bearer ${secret}` });
-  const mcp = async (secret: string, headers: object) =>
-    (await ask("/mcp", {}, { ...bearer(secret), ...headers })).status;
-  const api = async (secret: string, headers: object) =>
-    (await ask("/api/v1/jobs", undefined, { ...bearer(secret), ...headers })).status;
-  const bad = from("203.0.113.5");
-  const login = async (token: string, headers: Record<string, string>) =>
-    (await ask("/login", { name: "x", token }, headers)).status;
-
-  const wrong = [];
-  for (let n = 0; n < 4; n++) wrong.push(await login("wrong", from("203.0.113.5", `1.1.1.${n}`)));
-  for (let n = 0; n < 2; n++) wrong.push(await api("wrong", bad), await mcp("wrong", bad));
-  wrong.push((await ask("/login/link?token=x", undefined, bad)).status);
-  // Asking without a token is no guess.
-  assert.equal((await ask("/api/v1/jobs", undefined, bad)).status, 401);
-  assert.equal(await login("admin", bad), 303, "9 are allowed");
-  assert.equal((await ask("/alerts/1?key=x", undefined, bad)).status, 303);
-  assert.deepEqual(wrong, [401, 401, 401, 401, 401, 401, 401, 401, 410]);
-
-  const refused = await ask("/login", { name: "x", token: "admin" }, bad);
-  assert.equal(refused.status, 429);
-  assert.match(await refused.text(), /Wait 15 minutes/);
-  assert.equal((await ask("/login/link", { token: "x" }, bad)).status, 429);
-  assert.deepEqual([await api("admin", bad), await api("wrong", bad)], [429, 429]);
-  assert.equal(await mcp(agentToken("admin", "read"), bad), 429);
-  const keyed = await ask(`/alerts/1?key=${alertKey("admin", 1)}`, undefined, bad);
-  assert.match(keyed.headers.get("location") ?? "", /^\/login/);
-  // What can't be guessed goes on: sessions, passkeys and tokens of people.
-  assert.equal((await ask("/", undefined, { cookie: root, ...bad })).status, 200);
-  assert.equal(await api(token, bad), 200);
-  assert.notEqual(await mcp(token, bad), 429);
-  assert.equal((await ask("/login", undefined, bad)).status, 200);
-  const { asked, tied } = await begin(ask, "/login/passkey");
-  const passkey = own.get(asked);
-  assert.equal((await ask("/login/passkey", { passkey }, { cookie: tied, ...bad })).status, 303);
-  // Nobody else has to wait, not even who is named in a made-up header.
-  assert.equal(await login("admin", from("203.0.113.6")), 303);
-  assert.equal(await login("admin", from("9.9.9.9")), 303);
-
-  time.now += 15 * MINUTE - 1;
-  assert.equal(await login("admin", bad), 429);
-  time.now += 1;
-  assert.equal(await login("wrong", bad), 401);
-  assert.equal(await login("admin", bad), 303);
-});
-
-test("a network of IPv6 is one address, and without a proxy the header says nothing", async (t) => {
-  const { ask } = await start(t);
-  const login = async (from: string, token = "wrong", ask_ = ask) =>
-    (await ask_("/login", { name: "x", token }, { "x-forwarded-for": from })).status;
-  for (let n = 0; n < 10; n++) await login(`2001:db8:1:2:${n}::1`);
-  assert.equal(await login("2001:db8:1:2:ffff::9", "admin"), 429);
-  assert.equal(await login("2001:db8:1:3::1", "admin"), 303);
-  for (let n = 0; n < 5; n++) {
-    await login(`2001:db8:5::${n}`);
-    await login(`2001:db8:5:0:a:b:c:${n}`);
-  }
-  assert.equal(await login("2001:db8:5::9", "admin"), 429, "zeros can be left out");
-  // No address at all: the one of the connection counts.
-  for (let n = 0; n < 10; n++) await login(`nonsense${n}`);
-  assert.equal(await login("more", "admin"), 429);
-
-  const plain = await start(t, { url: "http://hoof.example" });
-  for (let n = 0; n < 10; n++) await login(`203.0.113.${n}`, "wrong", plain.ask);
-  assert.equal(await login("203.0.113.99", "admin", plain.ask), 429);
-});
-
-test("many addresses can't fill the memory", () => {
-  const { isOver, check } = guesses(new URL("http://hoof.example"), () => 1);
-  const from = (n: number) =>
-    ({
-      socket: { remoteAddress: `10.${n >> 16}.${(n >> 8) & 255}.${n & 255}` },
-      headers: {},
-    }) as unknown as IncomingMessage;
-  for (let n = 0; n < 10_001; n++) for (let times = 0; times < 10; times++) check(from(n), false);
-  assert.deepEqual(
-    [0, 1, 10_000].map((n) => isOver(from(n))),
-    [false, true, true],
-  );
-  assert.equal(check(from(1), "right"), undefined);
-  assert.equal(check(from(0), "right"), "right");
-});
-
 test("browsers are told to use HTTPS only where there is HTTPS", async (t) => {
   const { ask } = await start(t);
   for (const path of ["/login", "/", "/status"])
@@ -588,49 +490,44 @@ test("people, tokens and links stay when the version before this one is updated"
   assert.equal((await add(ask, cookie, device())).status, 303);
 });
 
-test("what was right once is no guess", async (t) => {
-  const { store, ask, add: person, withToken, time } = await start(t);
-  const kim = await person("kim");
-  const old = await addToken(store, kim.id, { name: "x", access: "role" }, time.now);
-  await removePerson(store, kim.id);
-  const root = await withToken();
-  const authorization = `Bearer ${old}`;
-  for (let n = 0; n < 6; n++) {
-    assert.equal((await ask("/api/v1/jobs", undefined, { authorization })).status, 401);
-    assert.equal((await ask("/mcp", {}, { authorization })).status, 401);
-    await ask(`/alerts/1?key=${alertKey("before", 1)}`, undefined, { cookie: root });
-    await ask(`/alerts/1?key=${alertKey("before", 1)}`, undefined, { cookie: root });
-  }
-  assert.equal((await ask("/login", { name: "x", token: "admin" })).status, 303);
-});
-
-test("a link that was used up signs in, whatever is guessed at the same time", async (t) => {
-  const { store, ask, add: person, time } = await start(t);
-  const { id } = await person("kim");
-  for (let n = 0; n < 9; n++) await ask("/login", { name: "x", token: "wrong" });
-  const token = (await makeLink(store, id, "", time.now)).split("=")[1] ?? "";
-  const write = store.write.bind(store);
-  store.write = async (work) => {
-    store.write = write;
-    await ask("/login", { name: "x", token: "wrong" });
-    return write(work);
-  };
-  assert.equal((await ask("/login/link", { token })).status, 303);
-  assert.equal((await ask("/login", { name: "x", token: "admin" })).status, 429);
-});
-
-test("the admin token signs in when nothing can be stored", async (t) => {
+test("on a full disk, signing in says so, and open sessions go on", async (t) => {
   const { store, ask, add: person, withToken, see, time } = await start(t);
-  const { id } = await person("kim");
+  const { id, cookie } = await person("kim");
   const token = (await makeLink(store, id, "", time.now)).split("=")[1] ?? "";
+  const root = await withToken();
   t.mock.method(console, "error", () => {});
   const { mock } = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
-  const cookie = await withToken();
-  assert.equal((await see(cookie, "/"))[0], 200);
-  assert.match((await see(cookie))[1], /Root/);
-  assert.equal((await see("hoofbeat=" + "x".repeat(43), "/"))[0], 303);
-  assert.equal((await ask("/login/link", { token })).status, 500, "a person has to wait");
-  await ask("/logout", {}, { cookie });
-  assert.equal((await see(cookie, "/"))[0], 303);
+  for (const [path, form] of [
+    ["/login", { name: "x", token: "admin" }],
+    ["/login/link", { token }],
+  ] as const) {
+    const refused = await ask(path, form);
+    assert.equal(refused.status, 503);
+    assert.match(await refused.text(), /disk may be full/);
+  }
+  assert.deepEqual([(await see(cookie))[0], (await see(root))[0]], [200, 200]);
+  const left = await ask("/logout", {}, { cookie });
+  assert.equal(left.headers.get("location"), "/login");
+  assert.match(left.headers.getSetCookie().join(), /hoofbeat=;/);
   mock.restore();
+  assert.equal((await ask("/login/link", { token })).status, 303, "the link was not used up");
+});
+
+test("an admin sees what somebody can sign in with, and ends all of it", async (t) => {
+  const { store, ask, add: person, withToken, see, time } = await start(t);
+  const kim = await person("kim");
+  const lee = await person("lee");
+  await add(ask, kim.cookie, device());
+  await addToken(store, kim.id, { name: "x", access: "role" }, time.now);
+  const token = (await makeLink(store, kim.id, "", time.now)).split("=")[1] ?? "";
+  const root = await withToken();
+  assert.match((await see(root, "/people"))[1], /sessions: 1, passkeys: 1, tokens: 1/);
+  const id = String(kim.id);
+  const refused = await ask("/people", { action: "end", id }, { cookie: lee.cookie });
+  assert.equal(refused.status, 403);
+  await ask("/people", { action: "end", id }, { cookie: root });
+  assert.match((await see(root, "/people"))[1], /sessions: 0, passkeys: 0, tokens: 0/);
+  assert.equal((await see(kim.cookie, "/"))[0], 303);
+  assert.equal((await ask("/login/link", { token })).status, 410);
+  assert.equal((await see(lee.cookie, "/"))[0], 200, "nobody else is signed out");
 });

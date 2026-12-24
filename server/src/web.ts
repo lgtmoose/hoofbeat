@@ -10,7 +10,6 @@ import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
 import { BadInput } from "./ingest.ts";
-import type { Guesses } from "./limits.ts";
 import { agentToken } from "./mcp.ts";
 import { passkeys } from "./passkeys.ts";
 import { may, type Role, type User, type Ways } from "./people.ts";
@@ -189,7 +188,6 @@ export interface WebOptions {
   url: URL;
   clock: () => number;
   ways: Ways;
-  guessed: Guesses;
 }
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
@@ -205,7 +203,7 @@ function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
 }
 
 export function web(store: Store, alerts: Alerts, options: WebOptions) {
-  const { token, url: base, clock, guessed } = options;
+  const { token, url: base, clock } = options;
   const keys = passkeys(store, base, clock);
   const { session, answer: signingIn, leave } = signIn(store, options, keys);
 
@@ -1036,9 +1034,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
     // The link in an alert is enough to see it and to answer, whoever is signed in.
     const given = kind === "alerts" ? searchParams.get("key") : null;
-    const isKey = given && same(given, alertKey(token, Number(id)));
-    // Made from the admin token, so guessing here would be guessing that. An old link is no guess.
-    const key = given && (user ? isKey : guessed.check(request, isKey)) ? given : null;
+    const key = given && same(given, alertKey(token, Number(id))) ? given : null;
     // The only place that says no. The pages just leave out what somebody can't do.
     if (!key && user && !may(user, roleFor(pathname, form))) {
       const body = html`<p>Your role is ${user.role}. Ask an admin of Hoofbeat for more.</p>`;

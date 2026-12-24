@@ -44,15 +44,19 @@ export function peoplePages(
     const row = ({ id, name, email, role, created }: Person) =>
       html`<li>
         <div class="row">
-          <strong>${name}</strong> <small>${email}, added ${ago(created)}</small>
+          <strong>${name}</strong>
+          <small>
+            ${email}, added ${ago(created)}<br />${people.OWN.map((kind) => `${kind}: ${people.ownOf(store, kind, { id }).length}`).join(", ")}
+          </small>
         </div>
         <form method="post" class="actions">
           <input type="hidden" name="id" value="${id}" />
           ${roles(role)} ${button("role", "Change")} ${button("link", "Make a sign-in link")}
           <details>
-            <summary>Remove</summary>
-            <p>This signs ${name} out and ends their passkeys and tokens at once.</p>
-            ${button("remove", "Remove", "danger")}
+            <summary>End access</summary>
+            <p>Both sign ${name} out, and end their links, passkeys and tokens at once.</p>
+            ${button("end", "End all of these", "danger")}
+            ${button("remove", "Remove the person", "danger")}
           </details>
         </form>
       </li>`;
@@ -96,6 +100,7 @@ export function peoplePages(
       check(people.PERSON, needed, fromText(people.PERSON, form), { email: "The email address" });
     try {
       if (action === "remove") await people.removePerson(store, id);
+      if (action === "end") await people.endAll(store, id);
       if (action === "role") await people.setRole(store, id, read(["role"])["role"]);
       if (action === "link")
         return list(user, undefined, await people.makeLink(store, id, origin, clock()));

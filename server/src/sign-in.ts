@@ -2,7 +2,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { BadInput } from "./ingest.ts";
-import { TOO_MANY } from "./limits.ts";
 import type { Passkeys } from "./passkeys.ts";
 import * as people from "./people.ts";
 import type { User } from "./people.ts";
@@ -44,7 +43,7 @@ export function browserOf(agent = ""): string {
 }
 
 export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
-  const { token, url: base, clock, ways, guessed } = options;
+  const { token, url: base, clock, ways } = options;
   const cookie = cookieFor(base);
   const secretOf = ({ headers }: IncomingMessage) =>
     /(?:^|; )hoofbeat=([\w-]{43})(?:;|$)/.exec(headers.cookie ?? "")?.[1] ?? "";
@@ -55,40 +54,32 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
     store.meta("sessions", sign("sessions"));
   }
 
-  /** The admin token has to work on a full disk too. This session ends at a restart. */
-  let spare: { hash: string; user: User } | undefined;
-
   /** Starts a session, and ends the one that this browser had. Returns the cookies. */
   async function start(request: IncomingMessage, user: User, way: string): Promise<string> {
     const [secret, now] = [randomBytes(32).toString("base64url"), clock()];
     const browser = browserOf(request.headers["user-agent"]);
-    const save = () => {
+    await store.write(() => {
       store.run("DELETE FROM sessions WHERE hash = ?", people.hash(secretOf(request)));
       const sql = `INSERT INTO sessions (hash, person, who, way, name, created, used)
         VALUES (?, ?, ?, ?, ?, ?, ?)`;
       store.run(sql, people.hash(secret), user.id ?? null, user.name, way, browser, now, now);
-    };
-    await store.write(save).catch((error: unknown) => {
-      if (user.id) throw error;
-      console.error("Can't store a session:", error);
-      spare = { hash: people.hash(secret), user };
     });
     return cookie("hoofbeat", secret, SESSION.most / 1000);
   }
 
   /** Who is signed in. The role is always read again. */
   function session(request: IncomingMessage): User | undefined {
-    const [hash, now] = [people.hash(secretOf(request)), clock()];
+    const now = clock();
     const [found] = store.rows(
       `SELECT sessions.id AS session, person AS id, used, coalesce(people.name, who) AS name,
          CASE WHEN person IS NULL THEN 'admin' ELSE role END AS role
        FROM sessions LEFT JOIN people ON people.id = person
        WHERE hash = ? AND sessions.created > ? AND used > ?`,
-      hash,
+      people.hash(secretOf(request)),
       now - SESSION.most,
       now - SESSION.idle,
     );
-    if (!found) return spare?.hash === hash ? spare.user : undefined;
+    if (!found) return undefined;
     const { id, used, ...user } = found as unknown as User & { session: number; used: number };
     if (used < now - USED) void people.touch(store, "sessions", user.session, now);
     return { ...user, ...(id && { id }) };
@@ -179,9 +170,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
 
   /** Mail scanners open links, so only the button signs in. */
   async function link(request: IncomingMessage, post: boolean, secret: string): Promise<Page> {
-    const found =
-      (await (post ? people.useLink : people.linkOf)(store, secret, clock())) ??
-      guessed.check(request, undefined);
+    const found = await (post ? people.useLink : people.linkOf)(store, secret, clock());
     if (!found) return login("/", "This link is too old or was used. Ask for a new one.", 410);
     const { person, next } = found;
     if (post) return redirect(next, { "set-cookie": await start(request, person, "a link") });
@@ -255,12 +244,26 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
   /** Answers a request for a page under /login. */
   async function answer(
     request: IncomingMessage,
-    { pathname, searchParams }: URL,
+    url: URL,
     form: URLSearchParams | undefined,
   ): Promise<Page> {
-    const next = pathOf((form ?? searchParams).get("next"));
-    const isGuess = pathname === "/login/link" || (pathname === "/login" && form);
-    if (isGuess && guessed.isOver(request)) return login(next, TOO_MANY, 429);
+    const next = pathOf((form ?? url.searchParams).get("next"));
+    try {
+      return await open(request, url, form, next);
+    } catch (error) {
+      if (error instanceof BadInput) throw error;
+      console.error("Can't sign somebody in:", error);
+      const problem = "Hoofbeat could not sign you in. Its log says why. Its disk may be full.";
+      return login(next, problem, 503);
+    }
+  }
+
+  async function open(
+    request: IncomingMessage,
+    { pathname, searchParams }: URL,
+    form: URLSearchParams | undefined,
+    next: string,
+  ): Promise<Page> {
     if (pathname === "/login/link")
       return link(request, form !== undefined, (form ?? searchParams).get("token") ?? "");
     if (pathname === "/login/passkey" && form) return passkey(request, form, next);
@@ -268,8 +271,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
     if (pathname === "/login/github/callback" && !form) return fromGitHub(request, searchParams);
     if (pathname === "/login/email" && form) return askLink(form, next);
     if (!form) return login(next);
-    if (!guessed.check(request, same(form.get("token")?.trim(), token)))
-      return login(next, "That token is not right.");
+    if (!same(form.get("token")?.trim(), token)) return login(next, "That token is not right.");
     const name = form.get("name")?.trim().slice(0, 60) || "Someone";
     const user = { name, role: "admin" as const };
     return redirect(next, { "set-cookie": await start(request, user, "the admin token") });
@@ -288,8 +290,9 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
 
   async function leave(request: IncomingMessage): Promise<Page> {
     const mine = people.hash(secretOf(request));
-    if (spare?.hash === mine) spare = undefined;
-    await store.write(() => store.run("DELETE FROM sessions WHERE hash = ?", mine));
+    await store
+      .write(() => store.run("DELETE FROM sessions WHERE hash = ?", mine))
+      .catch((error: unknown) => console.error("Can't end a session:", error));
     return redirect("/login", { "set-cookie": cookie("hoofbeat", "", 0) });
   }
   return { session, answer, leave };

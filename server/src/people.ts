@@ -26,7 +26,7 @@ export interface Person extends User {
   created: number;
 }
 /** What somebody can have, and take away again. A session is named after the browser. */
-const OWN = ["sessions", "passkeys", "tokens"] as const;
+export const OWN = ["sessions", "passkeys", "tokens"] as const;
 export type Kind = (typeof OWN)[number];
 export interface Own {
   id: number;
@@ -137,6 +137,11 @@ export const removeOwn = (store: Store, given: string, { id: owner }: User, id: 
   store.write(() => {
     const kind = OWN.find((one) => one === given);
     if (kind) store.run(`DELETE FROM ${kind} WHERE id = ? AND person IS ?`, id, owner ?? null);
+  });
+/** Ends all that somebody can sign in with, but for a new link, a mail and GitHub. */
+export const endAll = (store: Store, id: number) =>
+  store.write(() => {
+    for (const kind of [...OWN, "links"]) store.run(`DELETE FROM ${kind} WHERE person = ?`, id);
   });
 export const endOthers = (store: Store, { id, session = 0 }: User) =>
   store.write(() =>

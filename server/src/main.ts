@@ -28,9 +28,13 @@ const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default
 
 const keepDays = atLeast(1, "HOOFBEAT_KEEP_DAYS", 90);
 
+/** Anybody can try tokens at the sign-in page, so a short one would be found. */
+const MIN_TOKEN = 16;
 const token = await store.write(() => {
   const saved = setting("HOOFBEAT_TOKEN") ?? store.meta("token");
   if (!store.projects().length) store.addProject("default");
+  if (saved && saved.length < MIN_TOKEN)
+    throw new Error(`HOOFBEAT_TOKEN must have ${MIN_TOKEN} characters or more, and be random.`);
   if (saved) return saved;
   const created = randomBytes(24).toString("hex");
   store.meta("token", created);

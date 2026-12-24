@@ -354,7 +354,7 @@ Until you add somebody, everybody signs in with the admin token and types a name
 
 Hoofbeat looks up the person at every request, so a new role or a removal counts from the next one, also for open pages and tokens. A key only sends data, as it does in a browser, but whoever has one can send false data. The names on answers and changes are those of the accounts. When an admin leaves, [replace the admin token](#projects-and-keys) too, because the shared agent tokens don't end with the account.
 
-- **The admin token still signs in** as an admin with any name, so you can always get back in, also when no admin is left. Keep it with whoever runs the server.
+- **The admin token still signs in** as an admin with any name, so you can get back in when no admin is left. Keep it with whoever runs the server.
 - **By a link from an admin:** without mail, the People page shows a link for each person that you add, and "Make a sign-in link" makes another. Give it to them in a way that you trust. It works once, for 24 hours, and a newer one ends it. With mail, or if a mail can't be sent, the button works too.
 - **With a passkey:** add one on the Account page, and from then on sign in with your finger, your face, the PIN of your device or a security key. It needs HTTPS or `localhost`, a name instead of an IP address, JavaScript, and a browser of 2025 or later. No other way to sign in needs JavaScript. A passkey belongs to the host in `HOOFBEAT_URL`, so if that changes, everybody has to add a new one.
 - **By mail:** set `HOOFBEAT_SMTP_URL` and `HOOFBEAT_EMAIL_FROM`, [as for alerts](#alerts). You can leave out `HOOFBEAT_EMAIL_TO` when another alert channel is set up. The sign-in page then mails a link that works once, for 15 minutes. Opening it shows a button, and only the button signs in, because mail scanners open links too. The link in an invitation works for 7 days. The page doesn't say whether it knows an address. One address gets at most 3 mails in 15 minutes, and all together 100.
@@ -363,17 +363,19 @@ Hoofbeat looks up the person at every request, so a new role or a removal counts
 - **Tokens:** everybody makes their own on the Account page, for the API and for coding agents. A token only reads or has your role, and never more than your role is at that moment. It is shown once, and the page says when it was last used, up to an hour late.
 - **The link in an alert** still lets anybody who has it answer that alert, without signing in.
 - **A session** ends after 30 days, or after 14 days without a visit. The Account page shows where you are signed in, and ends any of it at once. With the admin token, it shows all sessions of that token. If you update from a version without this list, everybody signs in once more.
-- **Wrong guesses:** after 10 wrong admin tokens, shared agent tokens or links from one address, that address waits until 15 minutes after the first one. The address is that of the connection, or with an `https://` address in `HOOFBEAT_URL` the last one in `X-Forwarded-For` if a proxy on a private address sent it, because anybody can make up the rest. Open sessions, passkeys, GitHub and people's own tokens go on working, so nobody can lock you out from elsewhere. People behind one address share its limit.
+- **Ending somebody's access:** the People page shows how many sessions, passkeys and tokens each person has. "End all of these" ends them and their links at once, and keeps the person.
+
+Signing in needs room on the disk. When it is full, open sessions go on working.
 
 Tested with a stand-in for GitHub and for a mail server, and with passkeys of a simulated device in Chromium, not with the real ones yet.
 
-Not covered: codes from an app, single sign-on (SAML or OpenID Connect), a log of who signed in or changed people, and access to only some projects. An admin can't see or end the sessions of somebody else, other than by removing the person. Addresses with letters outside of ASCII can't be used. After you restore a backup, look at the People page: whoever was removed since then is back, with their tokens, and so are passkeys and sessions that were ended.
+Not covered: a limit on wrong tokens, which is why the admin token has to be long and random, codes from an app, single sign-on (SAML or OpenID Connect), a log of who signed in or changed people, and access to only some projects. Addresses with letters outside of ASCII can't be used. After you restore a backup, look at the People page: whoever was removed since then is back, with their tokens, and so are passkeys and sessions that were ended.
 
 ## Projects and keys
 
 Jobs and errors belong to a project. The Projects page adds, renames and deletes projects, and shows the `HOOFBEAT_DSN` for each key, with a command that makes a first job. A project can have several keys, so you can replace one without losing data. A deleted key stops working at once.
 
-To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That ends all sessions with the old one, ends the links in old alerts, and changes the shared agent tokens. People stay, with their own sessions, passkeys and tokens, so if somebody else had the admin token, also look for people whom you didn't add.
+To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That ends all sessions with the old one, ends the links in old alerts, and changes the shared agent tokens. People stay, with their own sessions, passkeys and tokens, so if somebody else had the admin token, also remove people whom you didn't add, and end the access of everybody else on the People page: an admin can make a sign-in link for any of them.
 
 ## Environments
 
@@ -402,7 +404,7 @@ Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat call
 - **On AWS:** [one CloudFormation template](deploy/aws/README.md) with HTTPS, daily snapshots, upgrades and rollbacks, for about $19 a month.
 - **On any server with Docker:** [`deploy/compose.yaml`](deploy/compose.yaml) runs Hoofbeat with automatic HTTPS.
 
-Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. That proxy has to be on a private address and add the visitor's address to `X-Forwarded-For`, as Caddy does. Otherwise [the limit on wrong guesses](#people-and-roles) counts all visitors as one. In Docker, visitors with IPv6 can also count as one, unless [its network has IPv6](https://docs.docker.com/engine/daemon/ipv6/). With HTTPS on the usual port, browsers are told to open this address only that way for a year. The log and `/health` show the version.
+Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. With HTTPS on the usual port, browsers are told to open this address only that way for a year. The log and `/health` show the version.
 
 **Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back.
 
@@ -448,18 +450,18 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 
 ## Settings
 
-| Variable                 | Default                 | Meaning                                                     |
-| ------------------------ | ----------------------- | ----------------------------------------------------------- |
-| `PORT`                   | `4417`                  | Port to listen on                                           |
-| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys         |
-| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                         |
-| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts           |
-| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                 |
-| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                            |
-| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. Make it long and random |
-| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses            |
-| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in             |
-| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                           |
+| Variable                 | Default                 | Meaning                                                   |
+| ------------------------ | ----------------------- | --------------------------------------------------------- |
+| `PORT`                   | `4417`                  | Port to listen on                                         |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys       |
+| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                       |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts         |
+| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off               |
+| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                          |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more |
+| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses          |
+| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in           |
+| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                         |
 
 ## Licence
 
