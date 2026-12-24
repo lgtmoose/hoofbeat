@@ -3,6 +3,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
+import { Refused, servicesFrom } from "./channels.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
@@ -44,6 +45,8 @@ export interface Message {
 
 export interface Channel {
   name: string;
+  /** Does it keep an incident open until it is told that the problem is over? */
+  closes?: boolean;
   /** Sends a message, into `thread` when there is one. A new thread's reference is returned. */
   send(message: Message, thread: string | undefined): Promise<string | undefined>;
 }
@@ -99,6 +102,8 @@ export class Alerts {
   #store: Store;
   #options: Required<AlertOptions>;
   #busy = new Set<string>();
+  /** Until when a channel that asked for a pause is left alone. */
+  #paused = new Map<string, number>();
   /** What a full disk kept from being stored: which messages were sent, or when to try again. */
   #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
 
@@ -176,6 +181,23 @@ export class Alerts {
       );
       this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
     }
+    this.#closeIncidents(now);
+  }
+
+  /** An alert can also end without a message, such as when an error is marked as fixed or a job is
+   * deleted. Chats aren't told, but an incident would stay open and go on calling people. */
+  #closeIncidents(now: number) {
+    for (const channel of this.channels) {
+      if (!channel.closes) continue;
+      const left = this.#store.rows(
+        `SELECT alert FROM threads JOIN alerts ON alerts.id = alert
+         WHERE channel = ?1 AND closed IS NOT NULL AND alert NOT IN (
+           SELECT alert FROM deliveries WHERE channel = ?1 AND done IS NULL)`,
+        channel.name,
+      );
+      for (const { alert } of left)
+        this.#queue(Number(alert), "recovered", 0, Number.MAX_SAFE_INTEGER, now, null, [channel]);
+    }
   }
 
   /** The first new error is told at once. More of them wait, to share one message. */
@@ -218,9 +240,10 @@ export class Alerts {
     last: number,
     now: number,
     note: string | null = null,
+    only?: Channel[],
   ) {
-    if (this.isQuiet(this.get(alert)?.env ?? "")) return;
-    for (const { name } of this.channels)
+    if (!only && this.isQuiet(this.get(alert)?.env ?? "")) return;
+    for (const { name } of only ?? this.channels)
       this.#store.run(
         `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -276,9 +299,11 @@ export class Alerts {
             now,
             channel.name,
           );
-          for (const delivery of due as unknown as Delivery[])
+          for (const delivery of due as unknown as Delivery[]) {
+            if ((this.#paused.get(channel.name) ?? 0) > now) break;
             if ((this.#unsaved.get(delivery.id)?.next ?? 0) <= now)
               await this.#send(channel, delivery);
+          }
         } finally {
           this.#busy.delete(channel.name);
         }
@@ -290,7 +315,9 @@ export class Alerts {
     const store = this.#store;
     const { id, alert, event, first, last, note } = delivery;
     const jobs = this.#changes(alert, 0, last, true);
-    if (!jobs.length) {
+    // An incident is still closed when nothing is left of what it was about.
+    const isOver = event === "recovered" && channel.closes;
+    if (!jobs.length && !isOver) {
       // Its jobs were deleted while it waited. It must not look as if it was sent.
       await store.write(() => store.run("DELETE FROM deliveries WHERE id = ?", id));
       return;
@@ -311,6 +338,9 @@ export class Alerts {
         : this.#changes(alert, first, last),
       jobs,
     };
+    // Without its thread, an incident isn't closed twice.
+    const forget = () =>
+      store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
     const save = async (work: () => void, sent: boolean, ref?: string) => {
       try {
         await store.write(work);
@@ -327,6 +357,7 @@ export class Alerts {
         store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
         if (ref && !thread)
           store.run("INSERT INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
+        if (isOver) forget();
       };
       await save(work, true, ref);
     } catch (error) {
@@ -335,14 +366,18 @@ export class Alerts {
       const wait = Math.min(10_000 * 2 ** delivery.attempts, 600_000);
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
-      const work = () =>
-        void store.run(
+      const pause = error instanceof Refused ? (error.wait ?? 0) : 0;
+      if (pause) this.#paused.set(channel.name, now + pause);
+      const work = () => {
+        store.run(
           "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
-          now + wait,
+          now + Math.max(wait, pause),
           giveUp ? now : null,
           (error instanceof Error ? error.message : String(error)).slice(0, 500),
           id,
         );
+        if (isOver && giveUp) forget();
+      };
       await save(work, false);
     }
   }
@@ -501,7 +536,7 @@ export function title(jobs: Change[]): string {
   return `${broken.length} of ${jobs.length} jobs still ${broken.length === 1 ? "needs" : "need"} attention`;
 }
 
-function lines(changes: Change[]): string {
+export function lines(changes: Change[]): string {
   const shown = changes.slice(0, MAX_LINES).map((change) => `${label(change)}: ${change.reason}`);
   if (changes.length > MAX_LINES) shown.push(`And ${changes.length - MAX_LINES} more.`);
   return shown.join("\n");
@@ -623,7 +658,10 @@ export function email(smtp: string, from: string, to: string): Channel {
 }
 
 /** The channels that are set up. A half-finished setup stops the start: silence is worse. */
-export function channelsFrom(env: Record<string, string | undefined>): Channel[] {
+export function channelsFrom(
+  env: Record<string, string | undefined>,
+  via?: (url: string) => string,
+): Channel[] {
   const all = <T extends string>(...names: T[]): string[] | undefined => {
     const missing = names.filter((name) => !env[name]);
     if (missing.length === names.length) return undefined;
@@ -653,5 +691,5 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));
-  return channels;
+  return [...channels, ...servicesFrom(env, via)];
 }

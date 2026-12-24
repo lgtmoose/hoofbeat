@@ -1,0 +1,471 @@
+// Each service is a real local HTTP server that answers as its documentation says. None of this
+// was tried against the real services.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts, channelsFrom } from "../src/alerts.ts";
+import { Store } from "../src/store.ts";
+
+const SECOND = 1000;
+const HOUR = 3_600_000;
+const LINK = "https://hoof.example.com/alerts/1?key=abc";
+
+const SECRET = "s3cretS3cretS3cretS3cretS3cret"; // 30 characters, as Pushover wants.
+const DISCORD = `https://discord.com/api/webhooks/123456789012/${SECRET}`;
+const GOOGLE = `https://chat.googleapis.com/v1/spaces/AAA/messages?key=${SECRET}&token=${SECRET}`;
+const TEAMS = `https://prod-1.westus.logic.azure.com/workflows/${SECRET}/run?sp=%2Ft&sig=${SECRET}`;
+const ENV: Record<string, Record<string, string>> = {
+  pagerduty: { HOOFBEAT_PAGERDUTY_KEY: `${SECRET}xx` },
+  opsgenie: { HOOFBEAT_OPSGENIE_KEY: SECRET },
+  teams: { HOOFBEAT_TEAMS_URL: TEAMS },
+  discord: { HOOFBEAT_DISCORD_URL: DISCORD },
+  "google chat": { HOOFBEAT_GOOGLE_CHAT_URL: GOOGLE },
+  telegram: { HOOFBEAT_TELEGRAM_TOKEN: `12345:${SECRET}`, HOOFBEAT_TELEGRAM_CHAT: "-100" },
+  ntfy: { HOOFBEAT_NTFY_URL: `https://ntfy.sh/${SECRET}`, HOOFBEAT_NTFY_TOKEN: SECRET },
+  pushover: { HOOFBEAT_PUSHOVER_TOKEN: SECRET, HOOFBEAT_PUSHOVER_USER: SECRET },
+};
+const ALL = Object.assign({}, ...Object.values(ENV)) as Record<string, string>;
+
+interface Received {
+  method: string;
+  /** The address that the real service would have been asked at. */
+  url: string;
+  headers: IncomingHttpHeaders;
+  // oxlint-disable-next-line typescript/no-explicit-any
+  body: any;
+}
+type Answer = [status: number, body: unknown, headers?: Record<string, string>];
+
+/** What each service says when all is well, from its documentation. */
+function usual(url: string, count: number): Answer {
+  if (url.includes("pagerduty")) return [202, { status: "success", message: "Event processed" }];
+  if (url.includes("opsgenie")) return [202, { result: "Request will be processed", took: 0.3 }];
+  if (url.includes("azure")) return [202, ""];
+  if (url.includes("discord")) return [200, { id: `${900 + count}`, content: "" }];
+  if (url.includes("googleapis")) return [200, { name: "spaces/A/messages/B" }];
+  if (url.includes("telegram")) return [200, { ok: true, result: { message_id: 70 + count } }];
+  if (url.includes("ntfy")) return [200, { id: "x", event: "message" }];
+  return [200, { status: 1, request: "x" }];
+}
+
+async function setup(
+  t: TestContext,
+  env: Record<string, string>,
+  answer: (url: string, count: number, request: Received) => Answer | Promise<Answer> = usual,
+) {
+  const received: Received[] = [];
+  const server = createServer((request, response) => {
+    let text = "";
+    request.on("data", (chunk) => (text += chunk));
+    const reply = async () => {
+      const url = decodeURIComponent(request.url?.slice(1) ?? "");
+      const { method = "", headers } = request;
+      const one = { method, url, headers, body: JSON.parse(text) };
+      received.push(one);
+      const [status, body, more] = await answer(url, received.length, one);
+      const out = typeof body === "string" ? body : JSON.stringify(body);
+      response.writeHead(status, { connection: "close", ...more }).end(out);
+    };
+    request.on("end", () => void reply());
+  });
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const channels = channelsFrom(env, (url) => `${origin}/${encodeURIComponent(url)}`);
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  const alerts = new Alerts(store, channels, {
+    link: (id) => LINK.replace("/1?", `/${id}?`),
+    remindMs: 4 * HOUR,
+  });
+  await store.write(() => store.addProject("test"));
+  t.after(async () => {
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  let now = Date.now();
+  const step = async (pings: Record<string, "ok" | "fail">, wait = SECOND, message = "boom") => {
+    await store.write(() => {
+      for (const [job, state] of Object.entries(pings))
+        store.ping(1, { job, env: "production", state, message }, now);
+    });
+    await store.write(() => alerts.group(now));
+    await alerts.deliver(now);
+    now += wait;
+  };
+  const acknowledge = () => store.write(() => alerts.acknowledge(1, "Sam", undefined, now));
+  /** What arrived since the last call. */
+  const take = () => received.splice(0);
+  return { store, alerts, step, acknowledge, take, now: () => now };
+}
+
+const env = (...names: string[]) =>
+  Object.assign({}, ...names.map((name) => ENV[name])) as Record<string, string>;
+
+/** Opens an alert, reminds, answers, breaks one more job, and recovers. */
+async function wholeLife({ step, acknowledge }: Awaited<ReturnType<typeof setup>>) {
+  await step({ a: "fail" }, 4 * HOUR);
+  await step({});
+  await acknowledge();
+  await step({});
+  await step({ a: "ok" });
+  await step({});
+}
+
+test("PagerDuty: one incident is opened, acknowledged and resolved", async (t) => {
+  const kit = await setup(t, env("pagerduty"));
+  await wholeLife(kit);
+  const sent = kit.take();
+  assert.deepEqual(
+    sent.map(({ body }) => body.event_action),
+    ["trigger", "trigger", "acknowledge", "resolve"],
+  );
+  for (const { url, body } of sent) {
+    assert.equal(url, "https://events.pagerduty.com/v2/enqueue");
+    assert.equal(body.dedup_key, "hoof.example.com-alert-1");
+    assert.equal(body.routing_key, `${SECRET}xx`);
+  }
+  const { payload, links, client_url } = sent[0]?.body ?? {};
+  assert.equal(payload.summary, "a is failing");
+  assert.match(payload.custom_details.details, /boom/);
+  assert.deepEqual([payload.source, payload.severity], ["Hoofbeat", "error"]);
+  assert.deepEqual([links[0].href, client_url], [LINK, LINK]);
+  // The next problem is an incident of its own.
+  await kit.step({ a: "fail" });
+  assert.equal(kit.take()[0]?.body.dedup_key, "hoof.example.com-alert-2");
+});
+
+test("Opsgenie: one alert is opened, acknowledged and closed, also in the EU", async (t) => {
+  const kit = await setup(t, { ...env("opsgenie"), HOOFBEAT_OPSGENIE_REGION: "eu" });
+  await wholeLife(kit);
+  const sent = kit.take();
+  const api = "https://api.eu.opsgenie.com/v2/alerts";
+  const one = `${api}/hoof.example.com-alert-1`;
+  assert.deepEqual(
+    sent.map(({ url }) => url),
+    [api, api, `${one}/acknowledge?identifierType=alias`, `${one}/close?identifierType=alias`],
+  );
+  assert.equal(sent[0]?.headers.authorization, `GenieKey ${SECRET}`);
+  assert.equal(sent[0]?.body.alias, "hoof.example.com-alert-1");
+  assert.equal(sent[1]?.body.alias, "hoof.example.com-alert-1");
+  assert.ok(sent[0]?.body.description.endsWith(LINK));
+  assert.equal(sent[2]?.body.note, "Sam is on it: a is failing");
+});
+
+test("an incident ends with its alert, even when there is no message about that", async (t) => {
+  const kit = await setup(t, env("pagerduty", "ntfy"));
+  const { store, step, take, now } = kit;
+  const actions = () =>
+    take().map(({ body }) => `${body.event_action ?? "ntfy"} ${body.dedup_key?.slice(-1) ?? ""}`);
+  const event = { kind: "error" as const, env: "production", type: "TypeError", message: "x" };
+  await store.write(() => store.addEvents(1, [{ ...event, time: now() }]));
+  await step({});
+  assert.deepEqual(actions().toSorted(), ["ntfy ", "trigger 1"]);
+  await store.write(() => store.resolve(1, "fixed", "Sam", now()));
+  await step({});
+  await step({});
+  assert.deepEqual(actions(), ["resolve 1"]);
+
+  await step({ a: "fail" });
+  assert.deepEqual(actions().toSorted(), ["ntfy ", "trigger 2"]);
+  // As if its job was deleted.
+  await store.write(() => {
+    store.run("DELETE FROM changes");
+    store.run("UPDATE alerts SET closed = ? WHERE id = 2", now());
+  });
+  await step({});
+  await step({});
+  assert.deepEqual(actions(), ["resolve 2"]);
+});
+
+test("chats: one thread for each problem", async (t) => {
+  const kit = await setup(t, env("discord", "google chat", "telegram"));
+  await kit.step({ a: "fail" });
+  const first = kit.take();
+  await kit.step({ a: "ok" });
+  const later = kit.take();
+  const of = (sent: Received[], host: string) => sent.filter(({ url }) => url.includes(host));
+
+  assert.equal(of(first, "discord")[0]?.url, `${DISCORD}?wait=true`);
+  const [reply, edit] = of(later, "discord");
+  assert.deepEqual([reply?.method, reply?.url], ["POST", `${DISCORD}?wait=true`]);
+  assert.equal(edit?.method, "PATCH");
+  assert.match(edit?.url ?? "", new RegExp(`^${DISCORD}/messages/90\\d$`));
+  assert.match(edit?.body.content, /^✅ `a recovered`/);
+  assert.deepEqual(edit?.body.allowed_mentions, { parse: [] });
+
+  const google = [...of(first, "googleapis"), ...of(later, "googleapis")];
+  assert.deepEqual(
+    google.map(({ body }) => body.thread.threadKey),
+    ["hoof.example.com-alert-1", "hoof.example.com-alert-1"],
+  );
+  const option = "&messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD";
+  assert.ok(google.every(({ url }) => url === GOOGLE + option));
+
+  assert.equal(of(first, "telegram")[0]?.body.reply_parameters, undefined);
+  const [answer] = of(later, "telegram");
+  assert.match(String(answer?.body.reply_parameters.message_id), /^7\d$/);
+  assert.equal(answer?.body.reply_parameters.allow_sending_without_reply, true);
+});
+
+test("Discord: a thread that is part of the address is kept", async (t) => {
+  const kit = await setup(t, { HOOFBEAT_DISCORD_URL: `${DISCORD}?thread_id=5` });
+  await kit.step({ a: "fail" });
+  await kit.step({ a: "ok" });
+  assert.deepEqual(
+    kit.take().map(({ url }) => url.slice(DISCORD.length)),
+    ["?thread_id=5&wait=true", "?thread_id=5&wait=true", "/messages/901?thread_id=5"],
+  );
+});
+
+test("a hostile job or error can't mention people, add a link or break the markup", async (t) => {
+  const kit = await setup(t, ALL);
+  const evil =
+    "``` @everyone <@1> <users/all> <https://evil.example|Open> [x](https://evil.example) </pre>*_ <at>all</at>\u0000\uD800";
+  await kit.step({ "`@here` <users/all> <at>x</at>": "fail" }, SECOND, evil);
+  const sent = kit.take();
+  assert.equal(sent.length, 8);
+  const find = (host: string) => sent.find(({ url }) => url.includes(host))?.body;
+  for (const { body } of sent) assert.ok(!/\\u0000|\\ud800/i.test(JSON.stringify(body)));
+
+  // In chats that read markup, everything from outside is in one code block that it can't leave.
+  for (const [text, link] of [
+    [find("discord").content, `<${LINK}>`],
+    [find("googleapis").text, `<${LINK}|Open or acknowledge>`],
+  ]) {
+    assert.match(text, /^🔴 `[^`<]+`\n```\n[^`<]+\n```\n<[^<]+>$/);
+    assert.ok(text.endsWith(link));
+  }
+  assert.deepEqual(find("discord").allowed_mentions, { parse: [] });
+
+  const { text, entities, parse_mode, link_preview_options } = find("telegram");
+  assert.equal(parse_mode, undefined);
+  assert.equal(link_preview_options.is_disabled, true);
+  // Without the blocks, only our own words are left.
+  const [title, block] = entities as { type: string; offset: number; length: number }[];
+  assert.deepEqual([title?.type, block?.type], ["code", "pre"]);
+  const end = (block?.offset ?? 0) + (block?.length ?? 0);
+  assert.equal(text.slice(0, title?.offset), "🔴 ");
+  assert.equal(text.slice((title?.offset ?? 0) + (title?.length ?? 0), block?.offset), "\n");
+  assert.equal(text.slice(end), `\n${LINK}`);
+
+  const card = find("azure").attachments[0].content;
+  assert.ok(
+    card.body.every(
+      (part: { type: string; inlines: { type: string }[] }) =>
+        part.type === "RichTextBlock" && part.inlines.every(({ type }) => type === "TextRun"),
+    ),
+  );
+  assert.deepEqual([card.actions[0].url, card.msteams], [LINK, undefined]);
+  assert.equal(find("pushover").html, undefined);
+  assert.ok(!find("opsgenie").description.includes("<"));
+});
+
+test("long texts stay inside every limit", async (t) => {
+  const kit = await setup(t, ALL);
+  const many = Object.fromEntries(
+    Array.from({ length: 30 }, (_, n) => [`${n}${"語".repeat(300)}`, "fail"]),
+  ) as Record<string, "fail">;
+  await kit.step(many, SECOND, "🐎<`\n".repeat(2000));
+  await kit.step({ ["x".repeat(900)]: "fail" });
+  const sent = kit.take();
+  const bytes = (text: string) => Buffer.byteLength(text);
+  for (const { url, body } of sent) {
+    if (url.includes("pagerduty")) assert.ok(body.payload.summary.length <= 1024);
+    if (url.includes("opsgenie")) assert.ok(body.message.length <= 130);
+    if (url.includes("azure")) assert.ok(bytes(JSON.stringify(body)) <= 28_000);
+    if (url.includes("discord")) assert.ok(body.content.length <= 2000);
+    if (url.includes("googleapis")) assert.ok(bytes(body.text) <= 4000);
+    if (url.includes("telegram")) assert.ok(body.text.length <= 4096);
+    if (url.includes("ntfy")) assert.ok(bytes(body.message) <= 4096 && bytes(body.title) <= 1000);
+    if (url.includes("pushover"))
+      assert.ok(body.message.length <= 1024 && body.title.length <= 250 && body.url.length <= 512);
+  }
+  assert.equal(sent.length, 17); // Two for each, and one more to update Discord's first message.
+});
+
+test("a cut never leaves half of a character, which a service could refuse", async (t) => {
+  const kit = await setup(t, env("ntfy"));
+  for (const start of ["a", "aa"])
+    await kit.step({ [start + "🐎".repeat(200)]: "fail" }, HOUR, "🐎".repeat(2000));
+  const sent = kit.take();
+  assert.equal(sent.length, 2);
+  for (const { body } of sent) assert.ok(body.title.isWellFormed() && body.message.isWellFormed());
+});
+
+test("ntfy and Pushover: urgent when something breaks, and normal when it recovers", async (t) => {
+  const kit = await setup(t, env("ntfy", "pushover"));
+  await wholeLife(kit);
+  const sent = kit.take();
+  const priorities = (host: string) =>
+    sent.filter(({ url }) => url.includes(host)).map(({ body }) => body.priority);
+  assert.deepEqual(priorities("ntfy"), [5, 5, 3, 3]);
+  assert.deepEqual(priorities("pushover"), [1, 1, 0, 0]);
+  const ntfy = sent.find(({ url }) => url === "https://ntfy.sh/");
+  assert.equal(ntfy?.headers.authorization, `Bearer ${SECRET}`);
+  assert.equal(ntfy?.body.topic, SECRET);
+  assert.equal(ntfy?.body.click, LINK);
+});
+
+test("a channel that asks for a pause gets one, and holds up no other", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let limited = true;
+  const kit = await setup(t, env("discord", "telegram", "ntfy"), (url, count) => {
+    if (!limited || url.includes("ntfy")) return usual(url, count);
+    if (url.includes("discord")) return [429, { message: "x" }, { "retry-after": "1500" }];
+    return [429, { ok: false, description: "Too Many", parameters: { retry_after: 1200 } }];
+  });
+  await kit.step({ a: "fail" }, 400 * SECOND);
+  await kit.step({ b: "fail" }, 810 * SECOND); // A second alert, which waits as well.
+  const hosts = () =>
+    kit
+      .take()
+      .map(({ url }) => new URL(url).host)
+      .toSorted();
+  assert.deepEqual(hosts(), ["api.telegram.org", "discord.com", "ntfy.sh", "ntfy.sh"]);
+  limited = false;
+  await kit.step({}, 310 * SECOND); // After 1,200 seconds.
+  assert.deepEqual(hosts(), ["api.telegram.org", "api.telegram.org"]);
+  await kit.step({});
+  assert.deepEqual(hosts(), ["discord.com", "discord.com"]);
+});
+
+test("a channel that doesn't answer holds up no other", async (t) => {
+  let answerAll = () => {};
+  const stuck = new Promise<void>((resolve) => (answerAll = resolve));
+  const kit = await setup(t, env("pagerduty", "ntfy"), async (url, count) => {
+    if (url.includes("pagerduty")) await stuck;
+    return usual(url, count);
+  });
+  const slow = kit.step({ a: "fail" });
+  while (!kit.alerts.deliveries(1).some(({ done }) => done))
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  await kit.store.write(() => {
+    kit.store.ping(1, { job: "a", env: "production", state: "ok" }, kit.now());
+    kit.alerts.group(kit.now());
+  });
+  await kit.alerts.deliver(kit.now());
+  const done = kit.alerts.deliveries(1).filter((one) => one.done);
+  assert.deepEqual(
+    done.map(({ channel, event }) => [channel, event]),
+    [
+      ["ntfy", "opened"],
+      ["ntfy", "recovered"],
+    ],
+  );
+  answerAll();
+  await slow;
+});
+
+test("secrets are in no error, log or stored answer", async (t) => {
+  const logged: unknown[] = [];
+  t.mock.method(console, "error", (...parts: unknown[]) => logged.push(...parts));
+  // A service that repeats everything it was sent, in each of the places where errors are found.
+  const kit = await setup(t, ALL, (url, _, { headers, body }) => {
+    const all = JSON.stringify([headers.authorization, body]);
+    const errors = [`x${all}`, decodeURIComponent(url)];
+    return [400, { description: url, message: all, error: { message: url }, errors }];
+  });
+  await kit.step({ a: "fail" });
+  const answers = await kit.alerts.test();
+  const stored = kit.alerts.deliveries(1);
+  assert.equal(stored.length, 8);
+  assert.ok(stored.every(({ error }) => error?.startsWith("it answered 400: ")));
+  assert.equal(Object.keys(answers).length, 8);
+
+  // And nobody at the address at all.
+  const nowhere = channelsFrom(ALL, (url) => `http://127.0.0.1:1/${url}`);
+  kit.alerts.channels = nowhere;
+  const unreachable = await kit.alerts.test();
+  assert.ok(Object.values(unreachable).every((one) => /can't be reached \(\w+/.test(one)));
+
+  const shown = logged.map((one) =>
+    one instanceof Error ? `${one.stack} ${String(one.cause)}` : one,
+  );
+  assert.equal(shown.length, 16);
+  assert.ok(!JSON.stringify([shown, answers, stored, unreachable]).includes(SECRET));
+});
+
+test("the reason of a refusal is shown, also when the status says that all is well", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const answers: Record<string, Answer> = {
+    pagerduty: [400, { status: "invalid event", message: "Event is invalid", errors: ["No key"] }],
+    telegram: [200, { ok: false, description: "Bad Request: chat not found" }],
+    pushover: [200, { status: 0, errors: ["user is invalid"] }],
+    discord: [404, { message: "Unknown Webhook", code: 10015 }],
+    azure: [302, "", { location: "https://example.com" }],
+    googleapis: [403, { error: { code: 403, message: "No access." } }],
+  };
+  const kit = await setup(t, ALL, (url, count) => {
+    const host = Object.keys(answers).find((one) => url.includes(one));
+    return (host && answers[host]) || usual(url, count);
+  });
+  assert.deepEqual(await kit.alerts.test(), {
+    pagerduty: "Error: it answered 400: Event is invalid, No key",
+    opsgenie: "sent",
+    teams: "Error: it answered 302",
+    discord: "Error: it answered 404: Unknown Webhook",
+    "google chat": "Error: it answered 403: No access",
+    telegram: "Error: it answered 200: Bad Request: chat not found",
+    ntfy: "sent",
+    pushover: "Error: it answered 200: user is invalid",
+  });
+});
+
+test("the test alert reaches every channel, and leaves no incident open", async (t) => {
+  const kit = await setup(t, ALL);
+  const answers = await kit.alerts.test();
+  assert.deepEqual(new Set(Object.values(answers)), new Set(["sent"]));
+  const sent = kit.take();
+  const pager = sent.filter(({ url }) => url.includes("pagerduty")).map(({ body }) => body);
+  assert.deepEqual(
+    pager.map(({ event_action }) => event_action),
+    ["trigger", "resolve"],
+  );
+  assert.equal(pager[0].dedup_key, pager[1].dedup_key);
+  const genie = sent.filter(({ url }) => url.includes("opsgenie"));
+  assert.ok(genie[1]?.url.includes(`${genie[0]?.body.alias}/close`));
+});
+
+test("an accepted message isn't sent again when the answer can't be read", async (t) => {
+  const kit = await setup(t, ALL, () => [200, "<html>"]);
+  await kit.step({ a: "fail" }, HOUR);
+  await kit.step({});
+  assert.equal(kit.take().length, 8);
+});
+
+test("a wrong setting stops the start, and names the variable but not its value", () => {
+  const wrong: [string, string][] = [
+    ["HOOFBEAT_PAGERDUTY_KEY", "wrongvalue"],
+    ["HOOFBEAT_OPSGENIE_KEY", "wrongvalue"],
+    ["HOOFBEAT_OPSGENIE_REGION", "wrongvalue"],
+    ["HOOFBEAT_TEAMS_URL", "http://wrongvalue.example.com/x"],
+    ["HOOFBEAT_TEAMS_URL", "https://wrongvalue.webhook.office.com/webhookb2/x"],
+    ["HOOFBEAT_TEAMS_URL", "https://user:wrongvalue@example.com/x"],
+    ["HOOFBEAT_TEAMS_URL", "https://wrongvalue:x/x"],
+    ["HOOFBEAT_DISCORD_URL", "https://example.com/api/webhooks/1/wrongvalue"],
+    ["HOOFBEAT_GOOGLE_CHAT_URL", "https://chat.googleapis.com/v1/spaces/wrongvalue/messages"],
+    ["HOOFBEAT_TELEGRAM_TOKEN", "wrongvalue"],
+    ["HOOFBEAT_TELEGRAM_CHAT", "wrongvalue"],
+    ["HOOFBEAT_NTFY_URL", "https://ntfy.sh/wrong/value"],
+    ["HOOFBEAT_NTFY_TOKEN", "wrong value"],
+    ["HOOFBEAT_PUSHOVER_TOKEN", "wrongvalue"],
+    ["HOOFBEAT_PUSHOVER_USER", "wrongvalue"],
+  ];
+  assert.equal(new Set(wrong.map(([name]) => name)).size, Object.keys(ALL).length + 1);
+  for (const [name, value] of wrong)
+    assert.throws(
+      () => channelsFrom({ ...ALL, [name]: value }),
+      ({ message }: Error) => message.startsWith(`${name} is wrong. `) && !message.includes(value),
+    );
+  const half = { HOOFBEAT_TELEGRAM_TOKEN: ALL["HOOFBEAT_TELEGRAM_TOKEN"] };
+  assert.throws(() => channelsFrom(half), /Also set HOOFBEAT_TELEGRAM_CHAT\./);
+  assert.throws(() => channelsFrom({ HOOFBEAT_OPSGENIE_REGION: "eu" }), /HOOFBEAT_OPSGENIE_KEY/);
+  assert.deepEqual(channelsFrom({ HOOFBEAT_DISCORD_URL: "" }), []);
+  assert.equal(channelsFrom({ ...ALL, HOOFBEAT_NTFY_TOKEN: "" }).length, 8);
+});
