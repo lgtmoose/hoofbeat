@@ -675,7 +675,7 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.equal(runsOf("old"), "0 of the last 0 runs failed", "too long ago");
   const failing = await see("/?status=failing");
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
-  assert.match(failing, /href="\/\?#jobs" aria-current="page"/, "the same tile shows all again");
+  assert.match(failing, /href="\/\?" aria-current="page"/, "the same tile shows all again");
   assert.match(await see("/?status=nope"), /No job is like this/);
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);

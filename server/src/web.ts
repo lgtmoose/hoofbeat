@@ -364,11 +364,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       > `;
     const count = (one: Status) => jobs.filter((job) => job.state.status === one).length;
     const tally = (["failing", "late", "ok", "paused", "new"] as Status[]).filter(count);
+    // Without a #fragment: with one, a browser doesn't reload the page by itself.
     const byStatus = (one: Status) => {
       const query = new URLSearchParams(params);
       if (status === one) query.delete("status");
       else query.set("status", one);
-      return tile(count(one), one, LOOK[one], `/?${query.toString()}#jobs`, status === one);
+      return tile(count(one), one, LOOK[one], `/?${query.toString()}`, status === one);
     };
     const errorsOpen = store.countIssues(filter);
     const place = new URLSearchParams(params);
@@ -403,12 +404,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             ${alert.acked === null && may(user, "member") && answer(alert, user, null)}
           </section>`,
       )}
-      <h2 id="jobs">Jobs</h2>
+      <h2>Jobs</h2>
       ${!jobs.length && html`<p>No jobs yet. Errors are on <a href="/errors">their own page</a>.</p>`}
       ${
         jobs.length > 0 &&
         !listed.length &&
-        html`<p>No job is like this. <a href="/#jobs">Show all of them</a></p>`
+        html`<p>No job is like this. <a href="/">Show all of them</a></p>`
       }
       <ul>
         ${listed.map(line)}
