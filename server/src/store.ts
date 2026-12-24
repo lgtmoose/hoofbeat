@@ -771,8 +771,9 @@ export class Store {
   update(job: Job, config: JobConfig, state: JobState, now: number) {
     const moved =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
-    const due = state.status === "paused" ? null : nextDue(config, now);
-    this.#save(job, config, moved && state.due === job.state.due ? { ...state, due } : state, now);
+    const due = nextDue(config, now);
+    const next = state.status === "paused" ? { ...state, planned: due } : { ...state, due };
+    this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
   }
 
   /** Adds a job before its first ping. */

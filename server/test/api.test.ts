@@ -242,6 +242,10 @@ test("a job that is paused expects nothing, also when a ping changes its schedul
   assert.deepEqual([paused.state.status, paused.state.due], ["paused", null]);
   const [, resumed] = await call("POST", `/jobs/${id}/resume`);
   assert.match(new Date(resumed.state.due).toISOString(), /T04:30:00/);
+  await call("POST", `/jobs/${id}/pause`);
+  await call("PUT", "/jobs", { name: "a", schedule: "15 5 * * *" });
+  const [, again] = await call("POST", `/jobs/${id}/resume`);
+  assert.match(new Date(again.state.due).toISOString(), /T05:15:00/);
 });
 
 test("an alert is acknowledged and snoozed, and an issue is marked", async (t) => {
