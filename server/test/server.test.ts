@@ -400,6 +400,8 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     ALTER TABLE old_jobs RENAME TO jobs;
     PRAGMA user_version = 6;`);
   const before = read(old);
+  // The next step makes them.
+  old.exec("DROP TABLE check_state; DROP TABLE domains;");
   old.close();
   assert.deepEqual(
     before.rows.map((rows) => rows.length),

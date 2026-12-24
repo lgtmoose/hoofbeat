@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
-import type { Site } from "./checks.ts";
+import type { Secrets, Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE } from "./ingest.ts";
@@ -270,6 +270,11 @@ const MIGRATIONS = [
      SELECT id, project, name, env, config, state, created, public, site FROM jobs;
    DROP TABLE jobs;
    ALTER TABLE new_jobs RENAME TO jobs;`,
+  // What a check sends and nobody sees again, and the tools that its MCP server had. Then when
+  // domain names expire.
+  `CREATE TABLE check_state (
+     job INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE, secrets TEXT NOT NULL, tools TEXT);
+   CREATE TABLE domains (name TEXT PRIMARY KEY, asked INTEGER NOT NULL, expires INTEGER);`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -786,14 +791,28 @@ export class Store {
   }
 
   /** Adds a website check, which runs at once. */
-  addCheck(project: number, ping: Ping, site: Site, now: number): number {
+  addCheck(project: number, ping: Ping, site: Site, now: number, secrets?: Secrets): number {
     const { id } = this.addJob(project, ping, now, now);
-    this.setSite(id, site);
+    this.setSite(id, site, secrets);
     return id;
   }
 
-  setSite(job: number, site: Site) {
+  setSite(job: number, site: Site, secrets: Secrets = {}) {
     this.run("UPDATE jobs SET site = ? WHERE id = ?", JSON.stringify(site), job);
+    const sql = "INSERT OR REPLACE INTO check_state (job, secrets) VALUES (?, ?)";
+    this.run(sql, job, JSON.stringify(secrets));
+  }
+
+  /** Not a part of the job, so nothing that lists jobs can show them. */
+  secrets(job: number): Secrets {
+    const [row] = this.rows("SELECT secrets FROM check_state WHERE job = ?", job);
+    return JSON.parse(String(row?.["secrets"] ?? "{}")) as Secrets;
+  }
+
+  /** When a domain name was last looked up, and when it expires if that is known. */
+  domain(name: string) {
+    const [row] = this.rows("SELECT asked, expires FROM domains WHERE name = ?", name);
+    return row as { asked: number; expires: number | null } | undefined;
   }
 
   /** What a check said about certificates, of one host or all. */

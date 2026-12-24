@@ -113,8 +113,12 @@ export function mcp(
   const full = (job: Job) => ({
     ...brief(job),
     config: job.config,
+    // The names of headers are no secrets, but a list of two looks like a name and its value.
     ...(job.site && {
-      check: store.redact({ ...job.site, url: setup.withoutQuery(job.site.url) }),
+      check: {
+        ...store.redact({ ...job.site, url: setup.withoutQuery(job.site.url) }),
+        ...(job.site.headers && { headers: job.site.headers }),
+      },
     }),
     ...(job.public && { public: job.public }),
     ...(job.state.until && { paused_until: iso(job.state.until) }),
@@ -392,7 +396,7 @@ export function mcp(
     ),
     set_check: setter(
       "check",
-      "Adds a check of a web page or an API, which Hoofbeat asks for itself, or changes one. It only ever asks public addresses when you add it or set its address. Where checks may ask private addresses, you can't change what a person's check asks for or expects, but its schedule, failures and other alert settings you can.",
+      "Adds a check of a web page, an API, an MCP server, a TCP port or a DNS record, which Hoofbeat asks for itself, or changes one. It only ever asks public addresses when you add it or set its address. Where checks may ask private addresses, you can't change what a person's check asks for or expects, but its schedule, failures and other alert settings you can.",
     ),
     pause_job: {
       description: "Pauses a job or a check: no alerts, and a check asks for nothing.",

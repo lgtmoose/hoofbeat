@@ -1,21 +1,33 @@
-// Website checks. A check is a job whose pings Hoofbeat makes itself, so everything that works for
+// Website checks, and those of TCP ports, DNS and MCP servers. A check is a job whose pings Hoofbeat makes itself, so everything that works for
 // a job works for a check. The person who adds one chooses the address, and the site chooses where
 // it leads, so no address is connected to before it is known to be public.
 import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage } from "node:http";
-import { BlockList, connect, isIP, isIPv4, type Socket } from "node:net";
+import { BlockList, connect, isIP, isIPv4, isIPv6, type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
+import { VERSION } from "./health.ts";
 import { duration } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
-/** What a check asks for and expects. How often it runs is its job's schedule. */
+export type Rule = "equals" | "contains" | "exists";
+/** What a check asks for and expects. How often it runs is its job's schedule. The fields are
+ * checked in setup.ts and check-fields.ts. Everybody in the team sees them. */
 export interface Site {
+  /** Without it, "http", which is a web page or an API. */
+  kind?: "http" | "mcp" | "tcp" | "dns";
+  /** Also tcp://host:port and dns://name */
   url: string;
+  /** Without it, GET. */
+  method?: string;
+  /** Only the names, and that there is a body. The rest is in `Secrets`. */
+  headers?: string[];
+  body?: true;
   /** Seconds that one attempt may take. */
   timeout: number;
   /** The only status that is right. Without it, any 2xx is. */
@@ -25,11 +37,32 @@ export interface Site {
   slowest?: number;
   /** Days before its certificate expires to say so. 0 is never. */
   certificateDays: number;
+  /** The same for its domain name. Without it, 14. */
+  domainDays?: number;
+  /** A value in a JSON answer, such as data.items[0].state */
+  jsonPath?: string;
+  jsonIs?: Rule;
+  jsonValue?: string;
+  /** A header of the answer. */
+  headerName?: string;
+  headerIs?: Rule;
+  headerValue?: string;
+  /** For DNS: the type of the record, and what one of them must be. */
+  record?: string;
+  recordValue?: string;
   /** Set by an agent, so it never asks a private address, whatever the settings say. */
   publicOnly?: true;
 }
+/** What a check sends that is never shown, logged or kept with its runs. */
+export interface Secrets {
+  headers?: Record<string, string>;
+  body?: string;
+}
 
 const DAY = 86_400_000;
+/** How long the date of a domain name counts when its registry doesn't answer. After a longer pause,
+ * it may be from before the name was renewed. */
+const KNOWN = 2 * DAY;
 const MAX_REDIRECTS = 5;
 /** The most of an answer that is read, after it is unpacked. */
 const MAX_PAGE = 1024 * 1024;
@@ -41,6 +74,9 @@ const MAX_RUNNING = 50;
 const SLOW = 3;
 /** Even if all checks are due at once, starting them takes this many seconds. */
 const SPREAD = 20;
+const MAX_TOOLS = 1000;
+/** Which registry answers for which domain names, from IANA. */
+const REGISTRIES = "https://data.iana.org/rdap/dns.json";
 
 function addresses(ranges: string): BlockList {
   const list = new BlockList();
@@ -73,7 +109,13 @@ export function isAllowed(address: string, allowPrivate: boolean): boolean {
 }
 
 /** The message is a whole sentence without its full stop, for people. */
-class Failed extends Error {}
+class Failed extends Error {
+  output: unknown;
+  constructor(message: string, output?: unknown) {
+    super(message);
+    this.output = output;
+  }
+}
 
 export type Lookup = (host: string) => Promise<string[]>;
 
@@ -106,6 +148,7 @@ const WORDS = new Map([
 ]);
 function words(error: unknown): string {
   if (error instanceof Failed) return error.message;
+  if (error instanceof RangeError) return "The answer is nested too deeply";
   const { code = "unknown" } = error as NodeJS.ErrnoException;
   if (code.startsWith("HPE_")) return WORDS.get(code) ?? "The answer is not valid HTTP";
   if (/UNREACH|^ETIMEDOUT/.test(code)) return "The server can't be reached";
@@ -133,25 +176,100 @@ function checkCertificate(socket: TLSSocket, host: string): number {
 }
 
 /** The start of an answer. Unpacked piece by piece, so a small one can't fill the memory. */
-async function readPage(response: IncomingMessage): Promise<string> {
+async function* pieces(response: IncomingMessage): AsyncGenerator<Buffer> {
   const unpack = response.headers["content-encoding"] === "gzip" ? createGunzip() : undefined;
   const stream = unpack ? pipeline(response, unpack, () => undefined) : response;
   let isEmpty = true;
   response.once("data", () => (isEmpty = false));
-  const chunks: Buffer[] = [];
   let left = MAX_PAGE;
   try {
     for await (const chunk of stream as AsyncIterable<Buffer>) {
-      chunks.push(chunk.subarray(0, left));
+      yield chunk.subarray(0, left);
       left -= chunk.length;
-      if (left <= 0) break;
+      if (left <= 0) return;
     }
   } catch (error) {
     // An empty page may still be called gzip.
     if (!isEmpty || !response.complete) throw error;
   }
-  return Buffer.concat(chunks).toString();
 }
+async function readPage(response: IncomingMessage): Promise<string> {
+  const all: Buffer[] = [];
+  for await (const piece of pieces(response)) all.push(piece);
+  return Buffer.concat(all).toString();
+}
+
+type Fields = Record<string, unknown>;
+/** The answer to a call of an MCP server, as JSON or as a stream of events that may never end. */
+async function readReply(response: IncomingMessage, id: number): Promise<Fields | undefined> {
+  const find = (text: string) => {
+    try {
+      const all = [JSON.parse(text)].flat() as Fields[];
+      return all.find((one) => one["id"] === id && ("result" in one || "error" in one));
+    } catch {
+      return undefined;
+    }
+  };
+  if (!/^text\/event-stream/i.test(response.headers["content-type"] ?? ""))
+    return find(await readPage(response));
+  const decoder = new TextDecoder();
+  let [rest, data] = ["", ""];
+  for await (const chunk of pieces(response)) {
+    rest += decoder.decode(chunk, { stream: true });
+    // Without a new line, there is nothing to look for. Looking each time could take minutes.
+    if (!chunk.includes(10)) continue;
+    const lines = rest.split("\n");
+    rest = lines.pop() ?? "";
+    for (const line of lines) {
+      if (line.startsWith("data:")) data += line.slice(5);
+      if (line.trim()) continue;
+      const found = find(data);
+      if (found) return found;
+      data = "";
+    }
+  }
+  return undefined;
+}
+
+/** The value at a path such as data.items[0].state */
+function valueAt(value: unknown, path: string): unknown {
+  for (const key of path
+    .replace(/\[(\d+)\]/g, ".$1")
+    .replace(/^\./, "")
+    .split(".")) {
+    if (typeof value !== "object" || value === null || !Object.hasOwn(value, key)) return undefined;
+    value = (value as Fields)[key];
+  }
+  return value;
+}
+
+/** What is wrong with a value, as the end of a sentence. */
+function broken(value: unknown, is: Rule = "exists", wanted = ""): string | undefined {
+  if (value === undefined) return "is missing";
+  // Numbers, true and null are compared as they are written.
+  const plain = (one: unknown) => (typeof one === "object" && one ? undefined : String(one));
+  if (is === "equals" && plain(value) !== wanted) return `is not '${wanted}'`;
+  const has = Array.isArray(value)
+    ? value.some((one) => plain(one) === wanted)
+    : plain(value)?.includes(wanted);
+  return is === "contains" && !has ? `doesn't contain '${wanted}'` : undefined;
+}
+
+/** Changes when the value does, but not with the order of its fields. */
+const digest = (value: unknown) => {
+  const sorted = JSON.stringify(value, (_, one: unknown) =>
+    typeof one === "object" && one && !Array.isArray(one)
+      ? Object.fromEntries(Object.entries(one).toSorted(([a], [b]) => (a < b ? -1 : 1)))
+      : one,
+  );
+  return createHash("sha256")
+    .update(sorted ?? "")
+    .digest("base64url")
+    .slice(0, 16);
+};
+
+/** Methods that change nothing, so they can be tried again and sent on to another site. */
+const SAFE = ["GET", "HEAD", "OPTIONS"];
 
 /** What a failed answer said. JSON as its fields, because their names tell what is secret. */
 function startOf(page: string): unknown {
@@ -173,21 +291,48 @@ export interface Result {
   seconds: number;
   /** The good certificates on the way. The host has its port: each can have its own. */
   certificates: { host: string; expires: number }[];
+  /** Something reached the site, so trying again could do it twice. */
+  hasSent: boolean;
+  /** Each tool of an MCP server, with a digest of its input. */
+  tools?: [string, string][];
 }
 
 export interface CheckOptions {
   allowPrivate?: boolean;
   lookup?: Lookup;
+  /** Another resolver, and another list of the registries of domain names, in tests. */
+  resolver?: Resolver;
+  registries?: string;
+}
+
+interface Asked {
+  method: string;
+  headers: Record<string, string>;
+  body?: string | undefined;
 }
 
 /** Tries a site once, and always says how that went. */
-export async function attempt(site: Site, options: CheckOptions = {}): Promise<Result> {
+export async function attempt(
+  site: Site,
+  options: CheckOptions = {},
+  secrets: Secrets = {},
+  /** Gets the page of a right answer. */
+  use?: (page: string) => void,
+): Promise<Result> {
   const { lookup = lookUp } = options;
   const allowPrivate = Boolean(options.allowPrivate && !site.publicOnly);
   const started = performance.now();
   let isOver = false;
   let socket: Socket | undefined;
+  let hasSent = false;
+  let tools: Result["tools"];
+  /** Ends the session with an MCP server. */
+  let leave: (() => Promise<unknown>) | undefined;
+  /** Where the last right answer came from. */
+  let last = new URL(site.url);
   const certificates: Result["certificates"] = [];
+  /** An answer may repeat what it was sent, whole or in part, so then it isn't kept. */
+  const keep = (page: string) => (site.headers || site.body ? undefined : startOf(page));
   /** What is wrong if nothing more arrives. */
   let stuck = `No answer in ${duration(site.timeout)}`;
 
@@ -216,6 +361,7 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
       // It connects to the addresses that were just checked, and never asks for them again.
       lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
     };
+    socket?.destroy();
     // An untrusted certificate is refused below, where its dates can still be read.
     const server = isIP(host) ? {} : { servername: host };
     const trust = { ...server, rejectUnauthorized: false };
@@ -223,71 +369,221 @@ export async function attempt(site: Site, options: CheckOptions = {}): Promise<R
     socket = opened;
     opened.on("error", () => undefined);
     await once(opened, secure ? "secureConnect" : "connect");
-    if (opened instanceof TLSSocket)
-      certificates.push({ host: url.host, expires: checkCertificate(opened, host) });
+    if (opened instanceof TLSSocket) {
+      const expires = checkCertificate(opened, host);
+      if (!certificates.some((one) => one.host === url.host && one.expires === expires))
+        certificates.push({ host: url.host, expires });
+    }
     return opened;
   }
 
-  async function ask(url: URL): Promise<IncomingMessage> {
+  async function ask(url: URL, { method, headers, body }: Asked): Promise<IncomingMessage> {
     const opened = await open(url);
-    const headers = {
+    hasSent = true;
+    const all: Record<string, string | number> = {
       host: url.host,
       "user-agent": "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)",
       accept: "*/*",
       "accept-encoding": "gzip",
     };
-    const how = { createConnection: () => opened, headers, maxHeaderSize: 256 * 1024 };
-    const request = httpRequest({ ...how, path: url.pathname + url.search });
-    request.on("error", () => undefined).end();
+    for (const [name, value] of Object.entries(headers)) all[name.toLowerCase()] = value;
+    // Node leaves it out for some methods, and then the body is lost.
+    if (body !== undefined || !["GET", "HEAD", "OPTIONS", "DELETE"].includes(method))
+      all["content-length"] = Buffer.byteLength(body ?? "");
+    const how = { createConnection: () => opened, headers: all, maxHeaderSize: 256 * 1024 };
+    const request = httpRequest({ ...how, method, path: url.pathname + url.search });
+    request.on("error", () => undefined).end(body);
     return (await once(request, "response"))[0] as IncomingMessage;
   }
 
-  async function load(): Promise<Pick<Result, "problem" | "output">> {
+  /** The right answer, after redirects. */
+  async function follow(sent: Asked): Promise<IncomingMessage> {
+    let { method, headers, body } = sent;
     let url = new URL(site.url);
     for (let redirects = 0; ; redirects++) {
-      const response = await ask(url);
-      const { statusCode: status = 0, headers } = response;
+      const response = await ask(url, { method, headers, body });
+      const { statusCode: status = 0, headers: got } = response;
       const isRight = site.status ? status === site.status : status >= 200 && status < 300;
-      if (!isRight && headers.location && [301, 302, 303, 307, 308].includes(status)) {
+      if (!isRight && got.location && [301, 302, 303, 307, 308].includes(status)) {
         socket?.destroy();
         if (redirects === MAX_REDIRECTS)
           throw new Failed(`Redirected more than ${MAX_REDIRECTS} times`);
         // Node reads headers as Latin-1, and many sites send UTF-8.
-        const raw = Buffer.from(headers.location, "latin1");
-        const to = isUtf8(raw) ? raw.toString() : headers.location;
+        const raw = Buffer.from(got.location, "latin1");
+        const to = isUtf8(raw) ? raw.toString() : got.location;
         const next = URL.canParse(to, url.href) ? new URL(to, url) : undefined;
         if (!next || !/^https?:$/.test(next.protocol))
           throw new Failed("Redirected to something that is not a web address");
+        // As browsers do it.
+        if (status === 303 ? method !== "HEAD" : status < 303 && method === "POST") {
+          [method, body] = ["GET", undefined];
+          const rest = Object.entries(headers).filter(([name]) => !/^content-/i.test(name));
+          headers = Object.fromEntries(rest);
+        }
+        if (next.origin !== url.origin) {
+          if (!SAFE.includes(method))
+            throw new Failed(`Redirected to another site, where a ${method} is not sent on`);
+          [headers, body] = [{}, undefined];
+        }
         url = next;
         continue;
       }
-      if (!isRight) stuck = `Answered ${status}, expected ${site.status ?? "200 to 299"}`;
-      else stuck = `The answer did not finish in ${duration(site.timeout)}`;
-      const page = await readPage(response).catch((error: unknown) => {
-        if (isRight) throw error;
-        return "";
-      });
-      if (!isRight) return { problem: stuck, output: startOf(page) };
-      if (site.contains && !page.includes(site.contains))
-        return { problem: `The page doesn't contain '${site.contains}'`, output: startOf(page) };
-      const seconds = (performance.now() - started) / 1000;
-      if (site.slowest && seconds > site.slowest)
-        return { problem: `Answered in ${seconds.toFixed(1)} s, slower than ${site.slowest} s` };
-      return {};
+      if (isRight) {
+        stuck = `The answer did not finish in ${duration(site.timeout)}`;
+        last = url;
+        return response;
+      }
+      stuck = `Answered ${status}, expected ${site.status ?? "200 to 299"}`;
+      throw new Failed(stuck, keep(await readPage(response).catch(() => "")));
     }
+  }
+
+  async function load() {
+    const { headers = {}, body } = secrets;
+    const response = await follow({ method: site.method ?? "GET", headers, body });
+    const page = await readPage(response);
+    const fail = (problem: string) => {
+      throw new Failed(problem, keep(page));
+    };
+    const { contains, jsonPath, headerName } = site;
+    if (contains && !page.includes(contains)) fail(`The page doesn't contain '${contains}'`);
+    if (headerName) {
+      const value = [response.headers[headerName.toLowerCase()]].flat().join(", ");
+      const wrong = broken(value || undefined, site.headerIs, site.headerValue);
+      if (wrong) fail(`The header '${headerName}' ${wrong}`);
+    }
+    if (jsonPath) {
+      let json: unknown;
+      try {
+        json = JSON.parse(page);
+      } catch {
+        fail(page.length < MAX_PAGE ? "The answer is not JSON" : "The answer is over 1 MB of JSON");
+      }
+      const wrong = broken(valueAt(json, jsonPath), site.jsonIs, site.jsonValue);
+      if (wrong) fail(`The JSON value '${jsonPath}' ${wrong}`);
+    }
+    use?.(page);
+  }
+
+  /** Connects to an MCP server over streamable HTTP, as an agent does, and lists its tools. */
+  async function listTools() {
+    let id = 0;
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(secrets.headers ?? {}))
+      headers[name.toLowerCase()] = value;
+    headers["content-type"] = "application/json";
+    headers["accept"] = "application/json, text/event-stream";
+    const call = async (method: string, params?: Fields): Promise<Fields> => {
+      stuck = `No answer to ${method} in ${duration(site.timeout)}`;
+      const call = { jsonrpc: "2.0", ...(params && { id: ++id }), method, params };
+      const response = await follow({ method: "POST", headers, body: JSON.stringify(call) });
+      const session = response.headers["mcp-session-id"];
+      if (method === "initialize" && typeof session === "string") {
+        headers["mcp-session-id"] = session;
+        const from = last;
+        // Another site may have answered a GET, and must not get the headers.
+        if (from.origin === new URL(site.url).origin)
+          leave = () => ask(from, { method: "DELETE", headers });
+      }
+      if (!params) return {};
+      const reply = await readReply(response, id);
+      if (!reply) throw new Failed(`The answer to ${method} is not from an MCP server`);
+      const { result, error } = reply;
+      if (typeof result === "object" && result) return result as Fields;
+      throw new Failed(`The MCP server refused ${method}`, keep(JSON.stringify(error ?? null)));
+    };
+    const clientInfo = { name: "Hoofbeat", version: VERSION };
+    const wanted = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo };
+    const { protocolVersion, capabilities } = await call("initialize", wanted);
+    if (typeof protocolVersion !== "string" || !/^[\w.-]{1,40}$/.test(protocolVersion))
+      throw new Failed("The answer to initialize is not from an MCP server");
+    headers["mcp-protocol-version"] = protocolVersion;
+    await call("notifications/initialized");
+    const found = new Map<string, string>();
+    // A server may have only resources or prompts.
+    const hasTools = Boolean((capabilities as Fields | null | undefined)?.["tools"]);
+    let cursor: unknown;
+    while (hasTools) {
+      const list = await call("tools/list", cursor ? { cursor } : {});
+      if (!Array.isArray(list["tools"])) throw new Failed("The MCP server didn't list its tools");
+      for (const tool of list["tools"] as (Fields | null)[])
+        if (typeof tool?.["name"] === "string")
+          found.set(tool["name"].slice(0, 128), digest(tool["inputSchema"]));
+      if (found.size > MAX_TOOLS)
+        throw new Failed(`The MCP server has more than ${MAX_TOOLS} tools`);
+      cursor = list["nextCursor"];
+      if (!cursor) break;
+    }
+    tools = [...found];
+  }
+
+  async function resolve() {
+    const { record = "A", recordValue } = site;
+    const { hostname } = new URL(site.url);
+    const resolver = options.resolver ?? dns();
+    const found = (await resolver.resolve(hostname, record).catch(({ code }: { code: unknown }) => {
+      if (code === "ENOTFOUND") throw new Failed(`The name ${hostname} was not found`);
+      if (code === "ENODATA") throw new Failed(`${hostname} has no ${record} record`);
+      throw new Failed(`Looking up ${hostname} failed`);
+    })) as (string | string[] | { priority: number; exchange: string })[];
+    // Long texts come in parts, and a mail server with its priority.
+    const values = found.map((one) => {
+      if (typeof one === "string") return one;
+      return Array.isArray(one) ? one.join("") : `${one.priority} ${one.exchange}`;
+    });
+    if (/^A+$/.test(record) && !values.every((one) => isAllowed(one, allowPrivate)))
+      throw new Failed(`${hostname} is a private address, which is not checked`);
+    if (!recordValue) return;
+    const plain = (one: string) => {
+      if (record === "TXT") return one;
+      return isIPv6(one) ? new URL(`http://[${one}]`).host : one.toLowerCase().replace(/\.$/, "");
+    };
+    const isRight = (one: string) =>
+      plain(one) === plain(recordValue) ||
+      (record === "MX" && plain(one.replace(/^\d+ /, "")) === plain(recordValue));
+    // Not the value: the last part of an address would be removed, which is confusing here.
+    if (!values.some(isRight))
+      throw new Failed(`No ${record} record of ${hostname} has the expected value`);
+  }
+
+  const kinds = { http: load, mcp: listTools, tcp: () => open(new URL(site.url)), dns: resolve };
+  async function run(): Promise<Pick<Result, "problem" | "output">> {
+    await kinds[site.kind ?? "http"]();
+    const seconds = (performance.now() - started) / 1000;
+    if (site.slowest && seconds > site.slowest)
+      return { problem: `Answered in ${seconds.toFixed(1)} s, slower than ${site.slowest} s` };
+    return {};
   }
 
   const late = Promise.withResolvers<never>();
   const timer = setTimeout(() => late.reject(new Failed(stuck)), site.timeout * 1000);
-  const answer = await Promise.race([load(), late.promise]).catch((error: unknown) => ({
+  let isLate = false;
+  void late.promise.catch(() => (isLate = true));
+  const answer = await Promise.race([run(), late.promise]).catch((error: unknown) => ({
     problem: words(error),
+    output: error instanceof Failed ? error.output : undefined,
   }));
-  isOver = true;
   clearTimeout(timer);
-  socket?.destroy();
   const seconds = Math.round(performance.now() - started) / 1000;
-  return { ...answer, seconds, certificates };
+  // Without this, each run would leave a session behind. It isn't a part of the check.
+  if (leave && !isLate) await Promise.race([leave().catch(() => undefined), pause(1000)]);
+  isOver = true;
+  socket?.destroy();
+  return { ...answer, seconds, certificates, hasSent, ...(tools && { tools }) };
 }
+
+/** The names that may be registered for a site, the shortest first, as no rule says where a
+ * registry's own part ends: example.com, but example.co.uk. */
+export function domainsOf({ url, domainDays }: Site): string[] {
+  const { protocol, hostname } = new URL(url);
+  const labels = hostname.replace(/\.$/, "").split(".");
+  if (protocol !== "https:" || domainDays === 0 || isIP(hostname)) return [];
+  return [2, 3, 4]
+    .filter((count) => count <= labels.length)
+    .map((count) => labels.slice(-count).join("."));
+}
+
+type Registries = { services: [ends: string[], urls: string[]][] };
 
 /** Runs the checks that are due. Each waits on its own, so none holds up another, or the jobs. */
 export class Checker {
@@ -298,6 +594,10 @@ export class Checker {
   #slow = new Set<number>();
   /** Set when Hoofbeat stops. Results that come after that are dropped. */
   isStopped = false;
+  #registries: Registries | undefined;
+  #listed = 0;
+  /** When domain names are looked up again. */
+  #next = 0;
 
   constructor(store: Store, options: CheckOptions = {}) {
     this.#store = store;
@@ -306,6 +606,12 @@ export class Checker {
 
   /** Called every second. Starts a few at a time, so that a restart causes no burst. */
   async run(now: number) {
+    if (now >= this.#next) {
+      this.#next = Infinity;
+      void this.#lookUpDomains()
+        .catch((error: unknown) => console.error("Can't look up domain names:", error))
+        .finally(() => (this.#next = Date.now() + 60_000));
+    }
     const due = this.#store.dueChecks(now);
     let left = Math.ceil(due.total / SPREAD);
     let slow = [...this.#running.values()].filter(Boolean).length;
@@ -323,12 +629,14 @@ export class Checker {
   async #check(job: Job) {
     try {
       const site = job.site as Site;
-      let result = await attempt(site, this.#options);
-      // One lost packet must not wake anybody.
-      if (result.problem) result = await attempt(site, this.#options);
+      const secrets = this.#store.secrets(job.id);
+      let result = await attempt(site, this.#options, secrets);
+      // One lost packet must not wake anybody. But an order must not be placed twice.
+      if (result.problem && (SAFE.includes(site.method ?? "GET") || !result.hasSent))
+        result = await attempt(site, this.#options, secrets);
       if (result.seconds > SLOW) this.#slow.add(job.id);
       else this.#slow.delete(job.id);
-      if (!this.isStopped) await this.#store.write(() => this.#record(job, result));
+      if (!this.isStopped) await this.#store.write(() => this.#record(job, secrets, result));
     } catch (error) {
       console.error(`Can't store the result of the check "${job.name}":`, error);
       // It is still due. Without this, it would ask the site again every second.
@@ -336,32 +644,153 @@ export class Checker {
     }
   }
 
-  #record({ id, created, site: asked }: Job, { problem, output, seconds, certificates }: Result) {
+  /** Looks up when domain names expire: one at a time, and each once a day. */
+  async #lookUpDomains() {
+    const store = this.#store;
+    for (const { site, state } of store.jobs()) {
+      for (const name of site && state.due !== null ? domainsOf(site) : []) {
+        if (this.isStopped) return;
+        let known = store.domain(name);
+        if (!known || Math.abs(Date.now() - known.asked) > DAY) {
+          const expires = await this.#expiry(name);
+          if (this.isStopped) return;
+          await store.write(() =>
+            store.run(
+              `INSERT INTO domains VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE
+               SET asked = ?2, expires = coalesce(?3, iif(?2 - asked < ${KNOWN}, expires, NULL))`,
+              name,
+              Date.now(),
+              expires,
+            ),
+          );
+          known = store.domain(name);
+          // Registries refuse those who ask too fast.
+          await pause(500, undefined, { ref: false });
+        }
+        if (known?.expires) break;
+      }
+    }
+  }
+
+  /** Not every registry can be asked, and some don't say it. That is never a problem. */
+  async #expiry(name: string): Promise<number | null> {
+    const get = async (url: string) => {
+      let page = "";
+      const site = { url, timeout: 10, certificateDays: 0 };
+      await attempt(site, this.#options, {}, (found) => (page = found));
+      return JSON.parse(page) as unknown;
+    };
+    try {
+      if (Math.abs(Date.now() - this.#listed) > DAY) {
+        this.#registries = (await get(this.#options.registries ?? REGISTRIES)) as Registries;
+        this.#listed = Date.now();
+      }
+      const end = name.split(".").at(-1) as string;
+      const urls = this.#registries?.services.find(([ends]) => ends.includes(end))?.[1];
+      const server = urls?.find((url) => url.startsWith("https://"));
+      if (!server) return null;
+      const { events } = (await get(new URL(`domain/${name}`, server).href)) as {
+        events: { eventAction: string; eventDate: string }[];
+      };
+      const date = events.find(({ eventAction }) => eventAction === "expiration")?.eventDate;
+      return Date.parse(date ?? "") || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Tells something about a check that works, as an error. Returns its issue. */
+  #warn({ project, env }: Job, now: number, message: string, fingerprint: string) {
+    // As it is, the numbers in it could be taken for a card's and removed.
+    const data = { format: "check", fingerprint: [digest(fingerprint)] };
+    const event: Event = { time: now, kind: "error", env, level: "warning", message, data };
+    const [issue] = this.#store.addEvents(project, [event], { isOwn: true });
+    return this.#store.issue(issue ?? 0);
+  }
+
+  /** Tells once when tools of an MCP server are gone, or want another input. */
+  #compare(job: Job, url: string, tools: [string, string][], now: number) {
+    const [row] = this.#store.rows("SELECT tools FROM check_state WHERE job = ?", job.id);
+    const before = JSON.parse(String(row?.["tools"] ?? "[]")) as [string, string][];
+    const after = new Map(tools);
+    const gone = before.filter(([name]) => !after.has(name));
+    const changed = tools.filter(([name, input]) =>
+      before.some(([one, was]) => one === name && was !== input),
+    );
+    const names = (list: [string, string][]) =>
+      list
+        .slice(0, 5)
+        .map(([name]) => `'${name}'`)
+        .join(", ") + (list.length > 5 ? ` and ${list.length - 5} more` : "");
+    if (gone.length || changed.length) {
+      const what = [
+        gone.length && `no longer has ${names(gone)}`,
+        changed.length && `changed the input of ${names(changed)}`,
+      ];
+      const message = `The MCP server ${new URL(url).host} ${what.filter(Boolean).join(" and ")}`;
+      const print = `${job.id} ${job.created} tools ${digest([gone, changed])}`;
+      // It stays closed for an hour after it was fixed. Until then, this is tried again.
+      if (this.#warn(job, now, message, print)?.status === "fixed") return;
+    }
+    const sql = "UPDATE check_state SET tools = ? WHERE job = ?";
+    this.#store.run(sql, JSON.stringify(tools), job.id);
+  }
+
+  #record({ id, created, site: asked }: Job, sent: Secrets, result: Result) {
+    const { problem, output, seconds, certificates, tools } = result;
     const now = Date.now();
     const store = this.#store;
     const job = store.job(id);
     // It was deleted, paused or changed while it ran.
     if (!job?.site || job.state.due === null) return;
-    if (job.created !== created || JSON.stringify(job.site) !== JSON.stringify(asked)) return;
+    const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    if (job.created !== created || !isSame(job.site, asked) || !isSame(store.secrets(id), sent))
+      return;
     const { project, name, env, site } = job;
-    const result = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
-    const ping = { job: name, env, ...result, output, duration: seconds, isCheck: true as const };
+    const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
+    const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
     store.ping(project, ping, now);
-    for (const { host, expires } of certificates) {
+    if (tools) this.#compare(job, site.url, tools, now);
+    const ends = certificates.map(({ host, expires }) => ({
+      host,
+      expires,
+      days: site.certificateDays,
+      what: `The certificate of ${host}`,
+    }));
+    const known = (name: string) => {
+      const { asked = 0, expires = null } = store.domain(name) ?? {};
+      return now - asked < KNOWN ? Number(expires) : 0;
+    };
+    const domain = domainsOf(site).find(known);
+    if (domain) {
+      const expires = known(domain);
+      const [host, what] = [`domain ${domain}`, `The domain name ${domain}`];
+      ends.push({ host, expires, days: site.domainDays ?? 14, what });
+    }
+    for (const { host, expires, days, what } of ends) {
       const [said] = store.warnings(id, host);
       // Another server of the same site may still have the old one, or be down.
       if (said && !problem && expires > said.expires) store.closeWarnings(id, now, host);
-      if (expires - now >= site.certificateDays * DAY || store.warnings(id, host).length) continue;
+      if (expires - now >= days * DAY || store.warnings(id, host).length) continue;
       if (store.warnings(id).length >= MAX_WARNINGS) continue;
       // An error is told once, and doesn't make a site that works look broken.
       const date = new Date(expires).toISOString().slice(0, 10);
-      const message = `The certificate of ${host} expires in ${span(expires - now)}, on ${date}`;
-      const data = { format: "check", fingerprint: [`${id} ${created} ${host} ${date}`] };
-      const event: Event = { time: now, kind: "error", env, level: "warning", message, data };
-      const [issue] = store.addEvents(project, [event], { isOwn: true });
+      const when = expires < now ? "expired" : `expires in ${span(expires - now)},`;
+      const issue = this.#warn(
+        job,
+        now,
+        `${what} ${when} on ${date}`,
+        `${id} ${created} ${host} ${date}`,
+      );
       // It stays closed for an hour after it was fixed. Until then, this is tried again.
-      if (issue && store.issue(issue)?.status === "open")
-        store.run("INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?)", issue, id, host, expires);
+      if (issue?.status === "open")
+        store.run(
+          "INSERT OR REPLACE INTO warnings VALUES (?, ?, ?, ?)",
+          issue.id,
+          id,
+          host,
+          expires,
+        );
     }
   }
 }

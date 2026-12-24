@@ -1,6 +1,7 @@
 // What people, the API and coding agents can set up. All of them use the checks and functions here.
 // The fields are JSON Schemas, which the API and MCP also publish, so what they say is what counts.
 import { isDeepStrictEqual } from "node:util";
+import * as fields from "./check-fields.ts";
 import type { Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
@@ -17,6 +18,8 @@ export interface Field {
   maxLength?: number;
   enum?: string[];
   format?: "date-time";
+  /** Of an object. */
+  additionalProperties?: { type: "string" };
 }
 export type Shape = Record<string, Field>;
 export type Kind = "job" | "check";
@@ -54,6 +57,9 @@ const whole = (minimum: number, maximum: number, description: string, usual?: nu
     ...(usual !== undefined && { default: usual }),
   });
 
+const choice = (all: string[], description: string) =>
+  setting("string", { enum: all, description });
+
 /** A job is known by these three. */
 export const PLACE = {
   name: { type: "string", maxLength: 200 },
@@ -79,7 +85,21 @@ const PUBLIC = { public: text(100, "Its name on the public status page. Null hid
 
 /** Another setting of a check needs a line here, one in `Site`, and an input on its page. */
 export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
-  url: { type: "string", maxLength: 2000, description: "Needed for a new check" },
+  url: {
+    type: "string",
+    maxLength: 2000,
+    description: "Needed for a new check. A TCP port is host:port, and a DNS record a name",
+  },
+  kind: choice(
+    Object.keys(fields.KINDS),
+    "http, the default, is a web page or an API. mcp lists the tools of an MCP server",
+  ),
+  method: choice(fields.METHODS, "GET is the default"),
+  headers: setting("object", {
+    additionalProperties: { type: "string" },
+    description: `All own headers of the request. Their values are secret: only the names are in an answer. The value ${fields.SAVED} keeps the one that is there`,
+  }),
+  body: text(20_000, "What to send. It is secret: an answer only says that there is one"),
   timeout: whole(1, 30, "Seconds before it gives up", 10),
   status: whole(200, 599, "The only right status. Null is any from 200 to 299"),
   contains: text(200, "Text that the page must contain"),
@@ -94,6 +114,19 @@ export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
     "Warn this many days before the certificate expires. 0 is never",
     14,
   ),
+  domainDays: whole(
+    0,
+    365,
+    "Warn this many days before the domain name expires. 14 is the default, and 0 is never",
+  ),
+  jsonPath: text(200, "A value in the JSON answer that is checked, such as data.items[0].state"),
+  jsonIs: choice(fields.RULES, "How it is compared. equals is the default"),
+  jsonValue: text(200, "What it is compared with, as text"),
+  headerName: text(200, "A header of the answer that is checked"),
+  headerIs: choice(fields.RULES, "How it is compared. equals is the default"),
+  headerValue: text(200, "What it is compared with"),
+  record: choice(fields.RECORDS, "The type of the DNS record. A is the default"),
+  recordValue: text(1000, "What one of the DNS records must be"),
 };
 
 export const SHAPES: Record<Kind, Shape> = {
@@ -134,6 +167,12 @@ function wrong(field: Field, value: unknown): string | undefined {
   const types = [field.type].flat();
   const { minimum = -Infinity, maximum = Infinity, maxLength = Infinity } = field;
   if (value === null && types.includes("null")) return undefined;
+  if (types.includes("object"))
+    return typeof value === "object" &&
+      !Array.isArray(value) &&
+      Object.values(value ?? {}).every((one) => typeof one === "string")
+      ? undefined
+      : "must be an object that holds only text.";
   if (!types.includes("string")) {
     const isWhole = !types.includes("number");
     if (Number.isFinite(value) && (!isWhole || Number.isInteger(value)))
@@ -154,7 +193,7 @@ function wrong(field: Field, value: unknown): string | undefined {
   return undefined;
 }
 
-/** Refuses what isn't right, and trims text. `words` are what a page calls the fields. */
+/** Refuses what isn't right, and trims text, but not what a check sends. `words` are what a page calls the fields. */
 export function check(
   shape: Shape,
   needed: string[],
@@ -164,7 +203,7 @@ export function check(
   const given: Fields = Object.fromEntries(
     Object.entries(input).map(([name, value]) => [
       name,
-      typeof value === "string" ? value.trim() : value,
+      typeof value === "string" && name !== "body" ? value.trim() : value,
     ]),
   );
   const missing = needed.find((name) => (given[name] ?? "") === "");
@@ -188,6 +227,7 @@ export function fromText(shape: Shape, sent: URLSearchParams): Fields {
     const given = sent.get(name)?.trim();
     if (given === undefined) continue;
     if (!given) found[name] = null;
+    else if (type.includes("object")) found[name] = fields.headersOf(given);
     else found[name] = type.includes("string") ? given : Number(given);
   }
   return found;
@@ -214,18 +254,8 @@ export const USUAL = {
   schedule: EVERY,
   env: "production",
   failures: DEFAULTS.failures,
+  domainDays: 14,
 };
-
-function readUrl(address: string | undefined): string {
-  if (!address) throw new BadInput("A new check needs a url.");
-  const url = URL.canParse(address) ? new URL(address) : undefined;
-  if (!url || !/^https?:$/.test(url.protocol))
-    throw new BadInput("The address must start with https:// or http://.");
-  if (url.username || url.password)
-    throw new BadInput("The address can't hold a user name or password: it is shown to the team.");
-  url.hash = "";
-  return url.href;
-}
 
 /** An address for agents: any value of a query can be a secret, whatever its name is. */
 export function withoutQuery(address: string): string {
@@ -297,13 +327,16 @@ export function save(
     const isCheck = kind === "check";
     const was = old?.config ?? (isCheck ? { schedule: EVERY } : {});
     const config = merge<JobConfig>(CONFIG, was, settings);
-    const site = isCheck ? merge<Site>(SITE, old?.site, settings) : null;
+    const known = old?.site ? { site: old.site, secrets: store.secrets(old.id) } : undefined;
+    const { site, secrets } = isCheck
+      ? fields.readSite(merge<Site>(SITE, old?.site, settings), settings, known)
+      : { site: null };
     if (site) {
-      site.url = readUrl(site.url);
       // Agents read what a failed check was sent, so they must not make one fail that may ask a
       // private address, or choose such an address. Only another address from a person lifts this.
-      const isOpen = who.isAgent && who.allowPrivate && old?.site && !old.site.publicOnly;
-      if (isOpen && !isDeepStrictEqual(site, merge<Site>(SITE, old.site, {})))
+      const isOpen = who.isAgent && who.allowPrivate && known && !known.site.publicOnly;
+      const same = isOpen && fields.readSite(merge<Site>(SITE, known.site, {}), {}, known);
+      if (same && !isDeepStrictEqual({ site, secrets }, same))
         throw new BadInput(
           "Only a person can change what this check asks for or expects, because it may ask a private address. You can change its schedule, its failures and its other alert settings.",
           403,
@@ -317,11 +350,13 @@ export function save(
     let saved = old;
     if (!old) {
       const sent = { ...ping, config };
-      if (site) saved = jobOf(store, kind, store.addCheck(project, sent, site, now));
+      if (site) saved = jobOf(store, kind, store.addCheck(project, sent, site, now, secrets));
       else saved = store.addJob(project, sent, now);
-    } else if (!isDeepStrictEqual([old.config, old.site], [config, site])) {
+    } else if (
+      !isDeepStrictEqual([old.config, old.site, known?.secrets], [config, site, secrets])
+    ) {
       if (site && old.site?.url !== site.url) store.closeWarnings(old.id, now);
-      if (site) store.setSite(old.id, site);
+      if (site) store.setSite(old.id, site, secrets);
       // A check runs again at once, unless it is paused.
       const due = site && old.state.status !== "paused" ? now : old.state.due;
       store.update(old, config, { ...old.state, due }, now);
@@ -329,7 +364,13 @@ export function save(
     const { id: number } = saved as Job;
     if (shown !== undefined) store.publish(saved as Job, shown);
     const job = jobOf(store, kind, number);
-    record(store, job, old ? "changed" : "added", who, settings);
+    // Not what was sent as headers or a body, only what everybody may see of them.
+    const { headers, body, ...safe } = settings;
+    record(store, job, old ? "changed" : "added", who, {
+      ...safe,
+      ...(headers !== undefined && { headers: (site?.headers ?? []).join(", ") }),
+      ...(body !== undefined && { body: site?.body ?? false }),
+    });
     return { job, created: !old };
   });
 }

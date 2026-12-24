@@ -145,6 +145,10 @@ h2 {
   font: 600 16px/24px var(--mono);
   margin: 32px 0 8px;
 }
+h3 {
+  font-size: 14px;
+  margin: 12px 0 0;
+}
 small,
 .muted {
   color: var(--muted);
@@ -292,7 +296,8 @@ label {
   font-size: 14px;
 }
 input,
-select {
+select,
+textarea {
   width: 100%;
   min-height: 40px;
   border: 1px solid var(--line-strong);
@@ -350,6 +355,32 @@ svg .fail {
 }
 svg .none {
   fill: var(--line);
+}
+svg.chart {
+  height: 160px;
+}
+svg.chart path {
+  fill: none;
+  pointer-events: none;
+  stroke-linecap: round;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+svg.chart rect {
+  fill: transparent;
+}
+svg.chart g:hover rect {
+  fill: var(--line-strong);
+}
+svg.chart .line {
+  stroke: var(--link);
+}
+svg.chart .fail {
+  stroke: var(--bad);
+}
+svg.chart .grid {
+  stroke: var(--line);
+  stroke-width: 1;
 }
 svg g:hover {
   opacity: 0.6;
