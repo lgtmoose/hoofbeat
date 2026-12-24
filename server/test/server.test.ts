@@ -266,6 +266,38 @@ test("a schedule that can't work is ignored", async (t) => {
   assert.equal(store.jobs()[0]?.config.schedule, undefined);
 });
 
+test("an empty schedule takes the job's schedule away, and other settings don't", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = (body: object) =>
+    fetch(`${origin}/p/${key}/job`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((response) => response.json());
+  await send({ state: "ok", schedule: "every 5 minutes", timezone: "Asia/Tokyo", grace: 60 });
+  await send({ state: "ok", limit: 100 });
+  assert.equal(store.jobs()[0]?.config.schedule, "every 5 minutes");
+  assert.deepEqual(await send({ state: "run", run: "1", schedule: "", grace: 90 }), {});
+  await send({ state: "ok", run: "1" });
+  const [job] = store.jobs();
+  assert.equal(job?.config.schedule, undefined);
+  assert.deepEqual([job?.config.timezone, job?.config.grace], ["Asia/Tokyo", 90]);
+  assert.equal(job?.state.due, null, "so it can't be late");
+});
+
+test("a run that starts again under its ID keeps an alert open until it ends well", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = (state: string, run: string) =>
+    fetch(`${origin}/p/${key}/job?state=${state}&run=${run}`).then((response) => response.text());
+  await send("fail", "0:6");
+  for (let index = 0; index < 2; index++) await send("run", "0:7");
+  assert.equal(store.jobs()[0]?.state.status, "failing");
+  assert.equal(store.jobs()[0]?.state.runs.length, 1);
+  await send("ok", "0:7");
+  assert.deepEqual(store.jobs()[0]?.state.runs, []);
+  assert.equal(store.jobs()[0]?.state.status, "ok");
+});
+
 test("events sent after a restore are stored", async () => {
   const path = folder();
   let store = await Store.open(path);
