@@ -120,14 +120,13 @@ ${value(name)}</textarea>
   </form>`;
 }
 
-async function show(
+function show(
   store: Store,
-  now: number,
   user: User,
   job: Job | undefined,
   sent?: URLSearchParams,
   problem?: string,
-): Promise<Page> {
+): Page {
   const wrong = problem && html`<p role="alert" class="bad">${problem}</p>`;
   const shared = { user, at: "/checks", status: problem ? 400 : 200 };
   if (job) {
@@ -137,7 +136,6 @@ async function show(
   }
   const checks = store.jobs().filter(({ site }) => site);
   const canChange = may(user, "member");
-  const recent = await store.recentRuns(now);
   const body = html`${wrong}
     <p class="muted">
       Hoofbeat asks for a web page or an API again and again, and alerts you when the answer is
@@ -146,7 +144,7 @@ async function show(
     <ul>
       ${checks.map(({ id, project, name, env, state, config, site }) => {
         const owner = store.projectName(project);
-        const runs = recent.get(id) ?? [];
+        const runs = state.last ?? [];
         const usual = usually(runs.filter(({ ok }) => ok));
         return html`<li class="job">
           <div>
@@ -180,7 +178,7 @@ export async function checksPage(
   const job = id ? store.job(id) : undefined;
   if (id && !job?.site) return undefined;
   if (id && !may(user, "member")) return redirect(`/jobs/${id}`);
-  if (!form) return show(store, now, user, job);
+  if (!form) return show(store, user, job);
   const shape = SHAPES.check;
   // An empty field is the default, also when it wasn't sent.
   const none = Object.fromEntries(Object.keys(SITE).map((name) => [name, null]));
@@ -199,6 +197,6 @@ export async function checksPage(
     const saved = await save(store, "check", given, { by: user.name, now }, target);
     return redirect(`/jobs/${saved.job.id}`);
   } catch (error) {
-    return show(store, now, user, job, form, refusal(error));
+    return show(store, user, job, form, refusal(error));
   }
 }

@@ -666,14 +666,12 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   await send("import", { metrics: { rows: 0 } }, 38);
   await send("mail", { state: "run" }, 2);
   await send("mail", { duration: 60 }, 1);
-  await send("old", {}, 24 * 40);
   await store.flush();
   const text = await see("/");
   const runsOf = (job: string) =>
     new RegExp(`>${job}</a[^]*?aria-label="([^"]*)"`).exec(text)?.[1] ?? "";
   assert.equal(runsOf("import"), "2 of the last 3 runs failed");
   assert.equal(runsOf("mail"), "0 of the last 1 runs failed", "a start is not a run");
-  assert.equal(runsOf("old"), "0 of the last 0 runs failed", "too long ago");
   const failing = await see("/?status=failing");
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
   assert.match(failing, /href="\/\?" aria-current="page"/, "the same tile shows all again");
@@ -681,10 +679,9 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
   assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
-  assert.equal(runsOf("import"), "2 of the last 3 runs failed");
-  time.now += 60_000;
-  // Too little time to read anything.
-  store.searchMs = 0;
+  assert.match(await see("/?status=late&project=1"), /href="\/\?project=1">Show all of them/);
+  // This page is where somebody looks when the event database fails.
+  store.query = () => Promise.reject(new Error("no disk"));
   for (const path of ["/", "/checks"])
     assert.equal((await ask(path, undefined, { cookie })).status, 200);
 });

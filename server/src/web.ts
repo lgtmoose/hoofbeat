@@ -13,17 +13,15 @@ import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
 import { may, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
-import { duration, isBroken, MAX_RULE_TEXT, type Status } from "./rules.ts";
+import { duration, isBroken, MAX_RULE_TEXT, RECENT, type Recent, type Status } from "./rules.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
-  RECENT,
   STATUS_DAYS,
   type Filter,
   type Issue,
   type IssueStatus,
   type Job,
-  type Recent,
   type Run,
   type Store,
 } from "./store.ts";
@@ -336,14 +334,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const listed = [...broken, ...jobs.filter((job) => !broken.includes(job))].filter(
       ({ state }) => !status || state.status === status,
     );
-    const recent = await store.recentRuns(clock());
     const line = (job: Job) =>
       html`<li class="job">
         <div>
           <a class="${LOOK[job.state.status]} short" href="/jobs/${job.id}">${job.name}</a>
           <small>${tags(job)}</small>
         </div>
-        ${lately(recent.get(job.id))}
+        ${lately(job.state.last)}
         <small>
           ${job.state.status}${
             job.state.lastPing && html`, heard from ${ago(job.state.lastPing, job.config.timezone)}`
@@ -409,7 +406,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${
         jobs.length > 0 &&
         !listed.length &&
-        html`<p>No job is like this. <a href="/">Show all of them</a></p>`
+        html`<p>No job is like this. <a href="/?${place.toString()}">Show all of them</a></p>`
       }
       <ul>
         ${listed.map(line)}
