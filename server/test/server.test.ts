@@ -9,7 +9,7 @@ import { after, test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { Store } from "../src/store.ts";
+import { Store, type Job } from "../src/store.ts";
 
 const folders: string[] = [];
 const folder = () => {
@@ -328,6 +328,78 @@ test("Hoofbeat starts after billions of events, and finishes deleting a project"
   await store.prune(90, Date.now());
   const rows = await store.query("SELECT project FROM events");
   assert.deepEqual(rows, [{ project: 1 }, { project: 1 }]);
+  await store.close();
+});
+
+test("jobs keep everything when their table is replaced, and their numbers stay theirs", async () => {
+  const path = folder();
+  let store = await Store.open(path);
+  const site = { url: "https://shop.example/", timeout: 10, certificateDays: 14 };
+  const now = Date.now();
+  await store.write(() => {
+    store.addProject("test");
+    store.ping(1, { job: "a", env: "production", state: "ok" }, now);
+    store.ping(1, { job: "gone", env: "production", state: "ok" }, now);
+    store.ping(1, { job: "a", env: "staging", state: "fail" }, now);
+    const id = store.addCheck(1, { job: "shop", env: "production", state: "ok" }, site, now);
+    const error = { time: now, kind: "error" as const, message: "x" };
+    const [issue] = store.addEvents(1, [error]);
+    store.run("INSERT INTO warnings VALUES (?, ?, 'shop.example', 1)", Number(issue), id);
+    store.publish(store.job(1) as Job, "Public");
+    store.remove(store.job(2) as Job, now);
+  });
+  await store.write(() => new Alerts(store, []).group(now));
+  await store.close();
+
+  const tables = ["projects", "jobs", "changes", "alerts", "issues", "warnings", "keys"];
+  const read = (db: DatabaseSync) => ({
+    rows: tables.map((name) => db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()),
+    schema: db.prepare("SELECT name, sql FROM sqlite_schema WHERE name <> 'jobs' ORDER BY 1").all(),
+  });
+  // The table as the steps before made it.
+  const old = new DatabaseSync(join(path, "state.db"));
+  old.exec(`PRAGMA foreign_keys = OFF;
+    CREATE TABLE old_jobs (
+      id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, name TEXT NOT NULL,
+      env TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL, created INTEGER, public TEXT,
+      site TEXT, UNIQUE (project, name, env));
+    INSERT INTO old_jobs SELECT * FROM jobs;
+    DROP TABLE jobs;
+    ALTER TABLE old_jobs RENAME TO jobs;
+    PRAGMA user_version = 6;`);
+  const before = read(old);
+  old.close();
+  assert.deepEqual(
+    before.rows.map((rows) => rows.length),
+    [1, 3, 1, 2, 1, 1, 1],
+  );
+
+  await (await Store.open(path)).close();
+  const upgraded = new DatabaseSync(join(path, "state.db"));
+  assert.deepEqual(read(upgraded), before);
+  assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.equal(upgraded.prepare("PRAGMA integrity_check").get()?.["integrity_check"], "ok");
+  upgraded.close();
+
+  store = await Store.open(path);
+  const last = await store.write(() => {
+    store.remove(store.job(4) as Job, now);
+    return store.addJob(1, { job: "new", env: "production", state: "ok" }, now).id;
+  });
+  assert.equal(last, 5);
+  await store.write(() => store.run("DELETE FROM jobs WHERE id = 5"));
+  await assert.rejects(
+    store.write(() => store.run("INSERT INTO changes VALUES (9, 99, 1, 'ok', 'ok', '', 0, NULL)")),
+    /FOREIGN KEY/,
+  );
+  await assert.rejects(
+    store.write(() =>
+      store.run(
+        "INSERT INTO jobs SELECT 9, project, name, env, config, state, created, public, site FROM jobs WHERE id = 1",
+      ),
+    ),
+    /UNIQUE/,
+  );
   await store.close();
 });
 
