@@ -91,7 +91,7 @@ export function signIn(
           </details>`
         : form
     }`;
-    return page({ heading: "Sign in to Hoofbeat", body, status: problem ? status : 200 });
+    return page({ heading: "Sign in", body, status: problem ? status : 200, isDoor: true });
   }
 
   /** Says the same to everybody, before it looks whether the address is known. */
@@ -115,7 +115,7 @@ export function signIn(
         Nothing there? Look in the spam folder, or ask whoever runs Hoofbeat. In 15 minutes, one
         address gets ${people.MAX_MAILS} mails at most.
       </p>`;
-    return page({ heading: "Look at your mail", body });
+    return page({ heading: "Look at your mail", body, isDoor: true });
   }
 
   /** Mail scanners open links, so only the button signs in. */
@@ -131,7 +131,7 @@ export function signIn(
       <form method="post" action="/login/link">
         <input type="hidden" name="token" value="${secret}" /><button>Sign in</button>
       </form>`;
-    return page({ heading: "Sign in to Hoofbeat", body });
+    return page({ heading: "Sign in", body, isDoor: true });
   }
 
   // GitHub sends the state back in the address, and it must be the one in this browser's cookie.

@@ -28,6 +28,15 @@ interface OpenRun {
   unsure?: true;
 }
 
+export interface Recent {
+  time: number;
+  /** It finished, and broke no rule. */
+  ok: boolean;
+  seconds: number | null;
+}
+/** How many finished runs a job remembers. */
+export const RECENT = 24;
+
 export interface JobState {
   status: Status;
   reason: string;
@@ -37,6 +46,8 @@ export interface JobState {
   bad: number;
   good: number;
   runs: OpenRun[];
+  /** The latest runs that finished, newest first, for lists of jobs. */
+  last?: Recent[];
   /** How the last run with an ID ended, so a ping that was sent twice counts once. */
   done?: { id: string; state: PingState; at: number };
   lastPing: number | null;
@@ -287,10 +298,12 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   }
 
   state.runs = before.runs.filter((run) => run !== open);
+  const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
+  const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
+  state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
-    const broke = broken(config, before, ping);
     if (config.rules || before.sent)
       state.sent = parseRules(config.rules)
         .map(({ name }) => name)
