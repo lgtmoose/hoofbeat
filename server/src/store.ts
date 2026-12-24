@@ -13,6 +13,7 @@ import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
+  RECENT,
   broken,
   isBroken,
   matchRun,
@@ -374,6 +375,13 @@ export class Store {
       "INSERT INTO sqlite_sequence SELECT 'pending', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'pending')",
     );
     store.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'pending'", store.#last);
+    // Once, for jobs from before version 0.3, which did not remember their latest runs.
+    for (const job of store.jobs().filter(({ state }) => !state.last)) {
+      const last = (await store.runs(job, RECENT)).map(({ time, level, broke, seconds }) => {
+        return { time, ok: level === "ok" && !broke, seconds };
+      });
+      if (last.length) store.#save(job, job.config, { ...job.state, last }, 0);
+    }
     return store;
   }
 
