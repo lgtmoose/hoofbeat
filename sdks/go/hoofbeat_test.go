@@ -1,0 +1,383 @@
+package hoofbeat_test
+
+// Against a real HTTP server that misbehaves.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"reflect"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	hoofbeat "github.com/lgtmoose/hoofbeat/sdks/go"
+)
+
+type body = map[string]any
+
+// receiver keeps what it gets, and answers in the way that mode says.
+type receiver struct {
+	*httptest.Server
+	mu       sync.Mutex
+	mode     string
+	runDelay time.Duration
+	paths    []string
+	bodies   []body
+}
+
+func start(t *testing.T) *receiver {
+	r := &receiver{mode: "202"}
+	r.Server = httptest.NewServer(r)
+	t.Cleanup(func() {
+		r.CloseClientConnections()
+		r.Close()
+	})
+	hoofbeat.Init(hoofbeat.Options{DSN: r.dsn(), Env: "test"})
+	return r
+}
+
+func (r *receiver) dsn() string { return strings.Replace(r.URL, "://", "://key@", 1) + "/1" }
+
+func (r *receiver) set(mode string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mode, r.paths, r.bodies = mode, nil, nil
+}
+
+func (r *receiver) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	sent := body{}
+	data, _ := io.ReadAll(request.Body)
+	if json.Unmarshal(data, &sent) != nil { // Only a redirect that is followed has no body.
+		sent["state"] = request.Method
+	}
+	r.mu.Lock()
+	mode, delay := r.mode, r.runDelay
+	r.mu.Unlock()
+	if sent["state"] == "run" {
+		time.Sleep(delay)
+	}
+	r.mu.Lock()
+	r.paths, r.bodies = append(r.paths, request.URL.EscapedPath()), append(r.bodies, sent)
+	r.mu.Unlock()
+	drip := func(first string) {
+		connection, _, _ := w.(http.Hijacker).Hijack()
+		defer connection.Close()
+		for _, err := io.WriteString(connection, first); err == nil; _, err = io.WriteString(connection, "x") {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	switch mode {
+	case "hang":
+		<-request.Context().Done()
+	case "rubbish":
+		connection, _, _ := w.(http.Hijacker).Hijack()
+		_, _ = connection.Write([]byte("\x00\xff nonsense\r\n\r\n"))
+		connection.Close()
+	case "drip-head":
+		drip("HTTP/1.1 200 OK\r\nx: ")
+	case "drip-body":
+		drip("HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n")
+	default:
+		status, _ := strconv.Atoi(mode)
+		w.Header().Set("Location", "/p/key/moved")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("\xff<html>"))
+	}
+}
+
+func (r *receiver) states() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	states := []string{}
+	for _, sent := range r.bodies {
+		if state, ok := sent["state"].(string); ok {
+			states = append(states, state)
+		}
+	}
+	return states
+}
+
+func (r *receiver) errors() []map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	found := []map[string]string{}
+	for _, sent := range r.bodies {
+		if sent["resourceLogs"] == nil {
+			continue
+		}
+		scope := sent["resourceLogs"].([]any)[0].(body)["scopeLogs"].([]any)[0].(body)
+		values := map[string]string{}
+		for _, one := range scope["logRecords"].([]any)[0].(body)["attributes"].([]any) {
+			values[one.(body)["key"].(string)] = one.(body)["value"].(body)["stringValue"].(string)
+		}
+		found = append(found, values)
+	}
+	return found
+}
+
+func equal(t *testing.T, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func contains(t *testing.T, text string, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if !strings.Contains(text, part) {
+			t.Errorf("%q is not in:\n%s", part, text)
+		}
+	}
+}
+
+func succeed(context.Context) error { return nil }
+
+func TestSuccess(t *testing.T) {
+	r := start(t)
+	type key struct{}
+	ctx := context.WithValue(context.Background(), key{}, 7)
+	options := hoofbeat.JobOptions{Schedule: "0 2 * * *", Grace: 60}
+	err := hoofbeat.Beat(ctx, "nightly report/é", options, func(got context.Context) error {
+		equal(t, got.Value(key{}), 7)
+		return nil
+	})
+	equal(t, err, nil)
+	equal(t, r.paths[0], "/p/key/nightly%20report%2F%C3%A9")
+	run := r.bodies[0]["run"]
+	equal(t, len(run.(string)), 36)
+	equal(t, r.bodies, []body{
+		{"env": "test", "state": "run", "run": run, "schedule": "0 2 * * *", "grace": 60.0},
+		{"env": "test", "state": "ok", "run": run},
+	})
+}
+
+func TestFailure(t *testing.T) {
+	r := start(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cause := &fs.PathError{Op: "open", Path: "x", Err: errors.New("no disk")}
+	failure := fmt.Errorf("import: %w", cause)
+	err := hoofbeat.Beat(ctx, "job", hoofbeat.JobOptions{}, func(context.Context) error {
+		cancel() // The report must still arrive.
+		return failure
+	})
+	if err != failure {
+		t.Errorf("got %v", err)
+	}
+	equal(t, r.states(), []string{"run", "fail"})
+	sent := r.errors()[0]
+	equal(t, sent["exception.type"], "*fs.PathError")
+	equal(t, sent["exception.message"], "import: open x: no disk")
+	equal(t, sent["hoofbeat.job"], "job")
+	for _, ping := range r.bodies { // The error itself doesn't wait for the start.
+		if ping["state"] != nil {
+			equal(t, any(sent["hoofbeat.run"]), ping["run"])
+		}
+	}
+	contains(t, sent["exception.stacktrace"], "Caused by: *errors.errorString: no disk")
+}
+
+func explode(context.Context) error { panic(errors.New("boom")) }
+
+func TestPanicGoesOn(t *testing.T) {
+	r := start(t)
+	value := errors.New("same")
+	func() {
+		defer func() { equal(t, recover() == any(value), true) }()
+		_ = hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, func(context.Context) error { panic(value) })
+	}()
+	func() {
+		defer func() { contains(t, fmt.Sprint(recover()), "nil pointer") }()
+		_ = hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, nil)
+	}()
+	equal(t, r.states(), []string{"run", "fail", "run", "fail"})
+	stack := r.errors()[0]["exception.stacktrace"]
+	if !strings.HasPrefix(stack, "github.com/lgtmoose/hoofbeat/sdks/go_test.TestPanicGoesOn.") {
+		t.Errorf("the stack doesn't start where it panicked:\n%s", stack)
+	}
+}
+
+func TestGoexit(t *testing.T) {
+	r := start(t)
+	done := make(chan bool)
+	go func() {
+		defer close(done)
+		_ = hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, func(context.Context) error {
+			runtime.Goexit()
+			return nil
+		})
+		t.Error("the goroutine went on")
+	}()
+	<-done
+	equal(t, r.states(), []string{"run", "fail"})
+}
+
+// The program of the tests below, in a process of its own.
+func TestMain(m *testing.M) {
+	switch os.Getenv("HOOFBEAT_TEST") {
+	case "panic":
+		_ = hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, explode)
+	case "ping":
+		for i := 0; i < 3; i++ {
+			hoofbeat.Ping("job", hoofbeat.PingOptions{})
+		}
+	default:
+		os.Exit(m.Run())
+	}
+}
+
+func program(name, dsn string) (string, error) {
+	command := exec.Command(os.Args[0])
+	command.Env = append(os.Environ(), "HOOFBEAT_TEST="+name, "HOOFBEAT_DSN="+dsn)
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+func TestPanicEndsTheProgram(t *testing.T) {
+	r := start(t)
+	output, err := program("panic", r.dsn())
+	contains(t, fmt.Sprint(err), "exit status 2")
+	contains(t, output, "panic: boom", "hoofbeat_test.go", "explode")
+	equal(t, r.states(), []string{"run", "fail"})
+}
+
+func TestWarnings(t *testing.T) {
+	r := start(t)
+	output, _ := program("ping", "")
+	equal(t, strings.Count(output, "HOOFBEAT_DSN is not set"), 1)
+	r.set("401")
+	output, _ = program("ping", strings.Replace(r.dsn(), "key", "5ec2e7", 1))
+	equal(t, output, "Hoofbeat: the server answered 401: \ufffd<html> (shown once)\n")
+	r.Close()
+	output, _ = program("ping", strings.Replace(r.dsn(), "key", "5ec2e7", 1))
+	contains(t, output, "can't be reached")
+	equal(t, strings.Contains(output, "5ec2e7"), false)
+}
+
+func runJob(t *testing.T, most time.Duration) {
+	t.Helper()
+	failure := errors.New("mine")
+	for _, want := range []error{nil, failure} {
+		begin := time.Now()
+		got := hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, func(context.Context) error { return want })
+		if got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		if took := time.Since(begin); took > most {
+			t.Errorf("it took %s", took)
+		}
+	}
+}
+
+func TestTrouble(t *testing.T) {
+	once, twice := []string{"run", "ok", "run", "fail"}, []string{"run", "run", "ok", "ok", "run", "run", "fail", "fail"}
+	for _, test := range []struct {
+		mode string
+		most time.Duration
+		want []string
+	}{
+		{"500", time.Second, twice},
+		{"rubbish", time.Second, twice},
+		{"401", time.Second, once},
+		{"301", time.Second, once},
+		{"302", time.Second, once},
+		{"303", time.Second, once},
+		{"307", time.Second, once},
+		{"308", time.Second, once},
+		{"hang", 8500 * time.Millisecond, twice},
+		{"drip-head", 8500 * time.Millisecond, twice},
+		{"drip-body", 8500 * time.Millisecond, once},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			r := start(t)
+			r.set(test.mode)
+			runJob(t, test.most)
+			equal(t, r.states(), test.want)
+		})
+	}
+}
+
+func TestNoServer(t *testing.T) {
+	r := start(t)
+	r.Close()
+	runJob(t, time.Second)
+	for _, dsn := range []string{"nonsense", "ftp://key@example.com/1", "http://example.com/1", "http://[/1"} {
+		hoofbeat.Init(hoofbeat.Options{DSN: dsn})
+		runJob(t, time.Second)
+	}
+}
+
+func TestParallel(t *testing.T) {
+	r := start(t)
+	r.runDelay = 300 * time.Millisecond
+	var group sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			equal(t, hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, succeed), nil)
+			hoofbeat.Flush()
+		}()
+	}
+	group.Wait()
+	seen := map[any]string{}
+	for _, sent := range r.bodies {
+		seen[sent["run"]] += sent["state"].(string) + " "
+	}
+	equal(t, len(seen), 200)
+	for _, states := range seen {
+		equal(t, states, "run ok ")
+	}
+}
+
+func TestErrorsNeverPileUp(t *testing.T) {
+	r := start(t)
+	r.set("hang")
+	begin := time.Now()
+	for i := 0; i < 1000; i++ {
+		hoofbeat.Capture(errors.New("many"), nil)
+	}
+	if took := time.Since(begin); took > time.Second {
+		t.Errorf("Capture waited: %s", took)
+	}
+	hoofbeat.Flush()
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Errorf("Flush took %s", took)
+	}
+	if got := len(r.errors()); got > 200 {
+		t.Errorf("%d requests", got)
+	}
+}
+
+type odd struct{}
+
+func (odd) Error() string { panic("odd") }
+
+func TestOddValues(t *testing.T) {
+	r := start(t)
+	var none *fs.PathError
+	long := errors.New(strings.Repeat("é", 1_000_000))
+	for _, err := range []error{nil, odd{}, none, long, errors.Join(long, odd{})} {
+		hoofbeat.Capture(err, map[string]any{"a": odd{}, "b": nil, "c": []int{1}, "d": true})
+		hoofbeat.Flush()
+	}
+	sent := r.errors()
+	equal(t, len(sent), 4)
+	equal(t, sent[0]["c"]+sent[0]["d"], "[1]true")
+	contains(t, sent[0]["exception.stacktrace"], "go_test.TestOddValues(...)\n\t")
+	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: math.NaN()})
+	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: 3, Message: "\xff"})
+	equal(t, r.states(), []string{"ok"})
+}
