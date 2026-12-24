@@ -149,3 +149,10 @@ func TestConformance(t *testing.T) {
 		t.Log(issues)
 	}
 }
+
+func TestAJobNameThatIsNotValidText(t *testing.T) {
+	origin, dsn := serve(t)
+	hoofbeat.Init(hoofbeat.Options{DSN: dsn})
+	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{})
+	equal(t, read(t, origin+"/api/v1/jobs", "jobs", 1)[0]["name"], "half ?")
+}

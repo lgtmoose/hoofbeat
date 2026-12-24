@@ -216,7 +216,8 @@ func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) 
 		Env string `json:"env"`
 		PingOptions
 	}{s.env, options}
-	return s.send("/p/"+url.PathEscape(s.key)+"/"+url.PathEscape(job), body, after, func() {})
+	name := url.PathEscape(strings.ToValidUTF8(job, "?")) // The server refuses other bytes.
+	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, func() {})
 }
 
 // Ping sends one signal by hand, for a job that Beat can't wrap. It waits, 4 seconds at most.

@@ -29,7 +29,7 @@ func main() {
 ```
 
 - **Your job always runs.** If Hoofbeat is down or not set up, the job runs and you get only one warning. A request gets two tries of 2 seconds each. So a server that hangs adds 8 seconds at most to a job, after its work.
-- **`Capture()` doesn't wait.** `Flush()` does, 8 seconds at most. At most 100 reports wait at once, and errors after that are dropped.
+- **`Capture()` doesn't wait.** `Flush()` does, 8 seconds at most. At most 100 reports wait at once, and errors after that are dropped. A program that a signal ends, such as SIGTERM, loses what is still on its way.
 - **A panic in a job** is reported, and then goes on with the same value. Go can't report a panic outside `Beat`, also not one in a goroutine that the job starts.
 - **Go's errors don't know where they were made.** `Capture` sends the place that calls it, so call it close to the problem. Errors of the same type from the same place count as one issue, whatever they say. An error that a job returns is sent without a place, and there the message tells them apart.
 - **Built with `-trimpath`,** a program's places can't be read by the server yet. Then errors with the same type and message are one issue.
