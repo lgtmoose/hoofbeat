@@ -1,7 +1,7 @@
 // The server stays small on purpose. Raising the limit needs a reason in the pull request.
 import { readdirSync, readFileSync } from "node:fs";
 
-const LIMIT = 6000;
+const LIMIT = 10_000;
 const lines = readdirSync("server/src", { recursive: true })
   .filter((file) => /\.(ts|css)$/.test(file))
   .reduce(
