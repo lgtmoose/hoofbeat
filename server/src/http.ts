@@ -42,9 +42,10 @@ export function serve(
   token: string,
   url: URL,
   clock = Date.now,
+  allowPrivate = false,
 ): Server {
   const pages = web(store, alerts, { token, url, clock });
-  const answer = mcp(store, alerts, url, clock);
+  const answer = mcp(store, alerts, url, clock, allowPrivate);
   const answerApi = api(store, alerts, url, clock);
   const project = (key: string | null | undefined): number => {
     const found = store.owner(key ?? "", clock());

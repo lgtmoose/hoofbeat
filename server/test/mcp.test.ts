@@ -15,13 +15,13 @@ import { Store } from "../src/store.ts";
 const NOW = "2026-07-28";
 const VERSION = "io.modelcontextprotocol/protocolVersion";
 
-async function start(t: TestContext) {
+async function start(t: TestContext, allowPrivate = false) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
   await store.write(() => store.addProject("test"));
   const alerts = new Alerts(store, [], { remindMs: 3_600_000 });
   const url = new URL("https://hoof.example");
-  const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
+  const server = serve(store, alerts, "admin", url, Date.now, allowPrivate).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -378,8 +378,8 @@ test("an agent with the setup token sets up a job and a check, under its own nam
   ]);
 });
 
-test("an agent's check never reads a private address, and a person can allow it", async (t) => {
-  const { store, call, origin } = await start(t);
+test("an agent can't reach a private address, or break a check that asks one", async (t) => {
+  const { store, call, origin } = await start(t, true);
   const url = `${origin}/health`;
   const agent = (input: object) => call("set_check", { by: "Claude", ...input }, "setup");
   const person = (input: object) =>
@@ -390,18 +390,46 @@ test("an agent's check never reads a private address, and a person can allow it"
   };
   await agent({ name: "one", url });
   assert.equal(await isRead("one"), false);
-  await person({ name: "one", timeout: 5, public: "One" });
-  assert.equal(await isRead("one"), false, "nobody looked at the address");
-  await person({ name: "one", url });
-  assert.equal(await isRead("one"), true);
-  await agent({ name: "one", url, timeout: 5 });
-  assert.equal(await isRead("one"), true, "nothing changed");
-  await agent({ name: "one", schedule: "every 1 hour", failures: 3 });
-  assert.equal(await isRead("one"), true, "it asks for the same");
-  // Such as to make it fail, and read what it got.
+  const { id } = store.find(1, "one", "production") ?? {};
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const headers = { cookie: String(login.headers.get("set-cookie")).split(";")[0] as string };
+  for (const path of [`/checks/${id}`, `/jobs/${id}`])
+    assert.match(
+      await (await fetch(origin + path, { headers })).text(),
+      /never asks a private address/,
+    );
+  // As a form does, which sends every field again.
+  await person({ name: "one", url, timeout: 5 });
+  assert.equal(await isRead("one"), false, "it is still the address of the agent");
   await agent({ name: "one", contains: "x" });
-  await agent({ name: "one", contains: null });
-  assert.equal(await isRead("one"), false);
+  await person({ name: "one", url: `${url}?a=1`, contains: null });
+  assert.equal(await isRead("one"), true);
+
+  await agent({ name: "one", schedule: "every 1 hour", failures: 3 });
+  assert.equal(store.find(1, "one", "production")?.config.failures, 3);
+  for (const input of [{ contains: "x" }, { status: 204 }, { url: "https://shop.example/" }])
+    assert.match(await agent({ name: "one", ...input }), /Only a person can change what/);
+  assert.equal(await isRead("one"), true);
+});
+
+test("where private addresses are refused, agents can change any check", async (t) => {
+  const { store, call } = await start(t);
+  const who = { by: "Sam", now: Date.now() };
+  const { job } = await save(store, "check", { name: "a", url: "https://a.example/" }, who);
+  const agent = (input: object) =>
+    call("set_check", { by: "Claude", name: "a", ...input }, "setup");
+  await agent({ contains: "[comment removed" });
+  assert.equal(store.job(job.id)?.site?.publicOnly, undefined);
+  await agent({ url: "https://b.example/" });
+  assert.equal(store.job(job.id)?.site?.publicOnly, true);
+  // It is no secret that was hidden from a person.
+  await save(store, "check", { name: "a", contains: "[comment removed]" }, who);
+  assert.equal(store.job(job.id)?.site?.contains, "[comment removed]");
+  assert.match(await agent({ contains: "[comment removed]" }), /shown without its secret/);
 });
 
 test("agents don't see the secrets in a check's address", async (t) => {
@@ -414,7 +442,22 @@ test("agents don't see the secrets in a check's address", async (t) => {
   const ping = { job: "shop", env: "production", state: "ok" as const, config: DEFAULTS };
   const id = await store.write(() => store.addCheck(1, ping, site, Date.now()));
   const { check } = await call("get_job", { id }, "read");
-  assert.equal(check.url, "https://shop.example/health?token=[secret removed]&page=2");
+  assert.equal(
+    check.url,
+    "https://shop.example/health?token=[secret removed]&page=[value removed]",
+  );
+  for (const token of ["read", "write", "setup"]) {
+    await store.write(() =>
+      store.setSite(id, {
+        ...site,
+        url: "https://shop.example/a?code=zebra1&sig=zebra2=&zebra3",
+      }),
+    );
+    const seen = (await call("get_job", { id }, token)).check.url;
+    const gone = "[value removed]";
+    assert.equal(seen, `https://shop.example/a?code=${gone}&sig=${gone}&${gone}`);
+  }
+  await store.write(() => store.setSite(id, site));
   const back = { name: "shop", url: check.url, by: "Claude" };
   assert.match(await call("set_check", back, "setup"), /shown without its secret/);
   assert.equal(store.job(id)?.site?.url, site.url);
@@ -432,7 +475,7 @@ test("agents don't see the secrets in a check's address", async (t) => {
   );
   const other = made.job.id;
   const shown = (await call("get_job", { id: other }, "read")).check;
-  assert.match(shown.url, /^https:\/\/203\.0\.113\.7\/health\?to=\[email \w{10}\]$/);
+  assert.match(shown.url, /^https:\/\/203\.0\.113\.7\/health\?to=\[value removed\]$/);
   assert.match(shown.contains, /^2001:db8:1:2::7 \[email \w{10}\]$/);
   for (const [name, sent] of [
     ["url", shown.url],

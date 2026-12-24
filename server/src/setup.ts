@@ -24,6 +24,8 @@ export interface Who {
   by: string;
   now: number;
   isAgent?: true;
+  /** Whether checks may ask private addresses. Only an agent's changes depend on it. */
+  allowPrivate?: boolean;
 }
 
 /** Fewer seconds between two runs of a check are refused. */
@@ -225,6 +227,14 @@ function readUrl(address: string | undefined): string {
   return url.href;
 }
 
+/** An address for agents: any value of a query can be a secret, whatever its name is. */
+export function withoutQuery(address: string): string {
+  const [start = "", ...query] = address.split("?");
+  if (!query.length) return address;
+  const hidden = query.join("?").replace(/(^|&)([^=&]*=)?[^&]+/g, "$1$2[value removed]");
+  return `${start}?${hidden}`;
+}
+
 /** A project by its name or number, or the only one there is. */
 export function projectOf(store: Store, given: unknown): Project {
   const all = store.projects();
@@ -279,7 +289,7 @@ export function save(
 
     // Agents are shown a check without its secrets. Sent back like that, it would break.
     for (const [setting, value] of Object.entries(settings))
-      if (typeof value === "string" && MARKER.test(value))
+      if (who.isAgent && typeof value === "string" && MARKER.test(value))
         throw new BadInput(
           `This ${setting} was shown without its secret. Leave it out to keep the old one.`,
         );
@@ -290,9 +300,15 @@ export function save(
     const site = isCheck ? merge<Site>(SITE, old?.site, settings) : null;
     if (site) {
       site.url = readUrl(site.url);
-      // Agents read what a failed check was sent. Only a person who sends the address lifts this.
-      const isKept = old?.site?.publicOnly && settings["url"] === undefined;
-      if (isKept || (who.isAgent && !isDeepStrictEqual(site, old?.site))) site.publicOnly = true;
+      // Agents read what a failed check was sent, so they must not make one fail that may ask a
+      // private address, or choose such an address. Only another address from a person lifts this.
+      const isOpen = who.isAgent && who.allowPrivate && old?.site && !old.site.publicOnly;
+      if (isOpen && !isDeepStrictEqual(site, merge<Site>(SITE, old.site, {})))
+        throw new BadInput(
+          "Only a person can change what this check asks for or expects, because it may ask a private address. You can change its schedule, its failures and its other alert settings.",
+          403,
+        );
+      if (site.url === old?.site?.url ? old.site.publicOnly : who.isAgent) site.publicOnly = true;
     }
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
     if (warning) throw new BadInput(warning);

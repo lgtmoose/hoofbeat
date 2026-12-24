@@ -190,9 +190,14 @@ The Projects page shows three tokens, and none of them can sign in, change proje
 
 The team sees which agent did what, by the name it gives.
 
-Once an agent has added a check, or changed what it asks for or expects, it never asks a private address, also with `HOOFBEAT_CHECK_PRIVATE=true`, because agents can read the start of a wrong answer. To allow it, save that check on its page. Another schedule, or another number of failures before an alert, doesn't count as such a change. Names for the public status page can't be set by an agent either.
+Agents can read the start of a wrong answer, so they get no way to a private address, also with `HOOFBEAT_CHECK_PRIVATE=true`:
 
-Agents see the address of a check without the secrets that Hoofbeat knows by name, such as `?token=`. It can miss others, such as `?key=`. IP addresses are shown whole.
+- **A check that an agent added, or whose address it set, never asks a private address.** Its page says so. That ends only when a person enters another address. To check the same one, delete the check and add it yourself.
+- **With `HOOFBEAT_CHECK_PRIVATE=true`, agents can't change what the other checks ask for or expect.** They can still change the schedule, the failures before an alert and the other alert settings, and pause a check.
+
+Names for the public status page can't be set by an agent either.
+
+Agents see the address of a check with every value after the `?` removed, and without the secrets that Hoofbeat knows by their form. Another secret in the path, such as a key in a webhook's address, is shown. IP addresses are shown whole.
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 
