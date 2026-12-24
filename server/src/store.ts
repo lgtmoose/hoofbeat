@@ -590,11 +590,10 @@ export class Store {
     );
     return rows.map(({ data, ...row }) => {
       const {
-        run: _,
         broke,
         seconds = null,
         ...sent
-      } = JSON.parse(String(data)) as Record<string, unknown>;
+      } = JSON.parse(data as string) as Record<string, unknown>;
       const numbers = Object.entries(sent).filter(([, value]) => typeof value === "number");
       return { ...row, broke, seconds, numbers: new Map(numbers) } as unknown as Run;
     });

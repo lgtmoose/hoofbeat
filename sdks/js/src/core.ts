@@ -31,7 +31,7 @@ export type Numbers = Record<string, number | bigint>;
 
 export interface BeatOptions<T = unknown> extends JobOptions {
   /** Makes the numbers of a finished run from what the job returned. */
-  numbers?: (result: T) => Numbers;
+  numbers?: (result: T) => Numbers | Promise<Numbers>;
 }
 
 export interface PingOptions extends JobOptions {

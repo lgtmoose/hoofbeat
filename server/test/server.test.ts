@@ -838,6 +838,11 @@ test("a ping can carry numbers and rules, in the address and in JSON", async (t)
     ["ok", 1.5, "rows is 9 and must be > 9"],
   );
 
+  assert.equal(await send("", { state: "log", rules: ["rows > 9", "a < 5"] }), undefined);
+  assert.equal(job().config.rules, "rows > 9, a < 5");
+  assert.match(String(await send("", { state: "log", rules: { rows: "> 0" } })), /is not a rule/);
+  await send("", { state: "log", rules: "rows > 9" });
+
   // A bad rule changes no rules, and the rest of the settings still counts.
   const warning = await send("schedule=every+1+hour&rules=rows+is+0&metric=rows:10");
   assert.match(String(warning), /^Ignored the rules: "rows is 0" is not a rule\. Write/);

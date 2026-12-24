@@ -262,7 +262,11 @@ const join = (...warnings: (string | 0 | undefined)[]) => {
 /** `shortest` is the fewest seconds between two runs. */
 export function parseConfig(input: Fields, shortest?: number): Settings {
   const { config, warning } = parseTimes(input, shortest);
-  const rules = [input["rules"] ?? []].flat().join(", ").trim();
+  const rules = [input["rules"] ?? []]
+    .flat()
+    .map((rule) => (typeof rule === "string" ? rule : JSON.stringify(rule)))
+    .join(", ")
+    .trim();
   let problem: string | undefined;
   try {
     parseRules(rules);
