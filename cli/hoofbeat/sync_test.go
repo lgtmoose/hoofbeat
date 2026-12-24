@@ -197,6 +197,10 @@ resumed the job c: this file keeps it from now on
 	jobs = s.jobs()
 	equal(t, "what a person paused", jobs["b"].State.Reason, "Paused by Sam.")
 	equal(t, "what sync paused", jobs["c"].State.Status, "new")
+
+	// What the server makes of it when the token is that of a person. See people.test.ts.
+	s.call("POST", "jobs/"+jobs["c"].id()+"/pause", map[string]any{"by": "Kim, with hoofbeat sync"})
+	s.sync(0, "resumed the job c\n1 changed. The server is as in FILE.")
 }
 
 func TestSyncTwoFiles(t *testing.T) {

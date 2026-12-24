@@ -15,7 +15,8 @@ import (
 	"time"
 )
 
-// syncer is who pauses what left a file. Only such a pause is ended when it comes back.
+// syncer is who pauses what left a file. Only such a pause is ended when it comes back. With the
+// token of a person, the server puts their name before it.
 const syncer = "hoofbeat sync"
 
 // saved is a job or a check as the API shows it.
@@ -231,7 +232,7 @@ func plan(file *syncFile, pauseAll bool) (changes []change, err error) {
 		switch {
 		case was == nil:
 			verb = "add"
-		case was.State.Status == "paused" && was.State.Reason == "Paused by "+syncer+".":
+		case was.State.Status == "paused" && strings.HasSuffix(was.State.Reason, syncer+"."):
 			verb = "resume"
 		case len(next.Changed) > 0:
 			verb = "change"

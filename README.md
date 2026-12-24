@@ -92,7 +92,7 @@ checks:
 
 ```bash
 export HOOFBEAT_DSN=...     # says where the server is, and which project is meant
-export HOOFBEAT_TOKEN=...   # the admin token
+export HOOFBEAT_TOKEN=...   # from the Account page of somebody with the role member
 
 hoofbeat sync --check   # changes nothing, and shows what differs
 hoofbeat sync           # makes the server match the file, and says what it did
@@ -146,7 +146,7 @@ jobs:
 - **One mistake, and nothing is changed.** You see the problems of all entries at once, each with its line. The server says one for each entry. If the server fails in the middle of the changes, you see what was done and what wasn't, and can run it again. A missing or empty file is an error.
 - **Secrets come from the environment:** `${NAME}` works in the values of `headers`, in `body`, and in a `url` after its `?`, where it is encoded for you. In a body it is put in as it is, so mind quotes in JSON. One that isn't set, or is empty, is an error. `sync` never prints the values of headers, a body or what follows the `?`. It does notice that one of them changed, because the server compares them. Remember that the server shows the whole address of a check to your team.
 - **YAML** reads some values in another way than you may expect. `sync` refuses `012`, `2026-01-31`, `true`, anchors and `*` references, and says so. Put quotes around a schedule that starts with `*`, and around a number that is meant as text, such as `jsonValue: "200"`. After a space and a `#`, the rest of a line is a comment.
-- **Everybody who can push to the repository can use the admin token** in a workflow of their own. A token that can do less doesn't exist yet.
+- **Everybody who can push to the repository can use the token** in a workflow of their own. So [add a person](#people-and-roles) with the role `member` for it, who can't delete anything or change people and projects. The admin token works too, but can do all of that.
 
 Not covered: alert channels and who is responsible for a job, which can't be set over the API yet. `env` is `production` unless the entry says something else, whatever `HOOFBEAT_ENV` is. The server must be at least as new as the command line. `sync` asks once for each entry, one after the other. There is no command that writes a file from what the server has: `GET /api/v1/jobs` lists it.
 
