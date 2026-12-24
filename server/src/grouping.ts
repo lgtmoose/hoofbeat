@@ -23,7 +23,7 @@ const LINES = [
   // JavaScript and Java: at total (/app/cart.js:12:7), at shop.Cart.total(Cart.java:12)
   /^\s*at (?:async )?(?<function>[^(]+?) ?\((?<file>.+?)(?::(?<line>\d+))?(?::\d+)?\)$/,
   /^\s*at (?:async )?(?<file>.+?):(?<line>\d+):\d+$/,
-  // Python: File "/app/cart.py", line 12, in total
+  // Python: File "/app/cart.py", line 12, in total.
   /^\s*File "(?<file>[^"]+)", line (?<line>\d+)(?:, in (?<function>.+))?$/,
   // PHP: #0 /app/cart.php(12): Cart->total()
   /^#\d+ (?<file>.+?)\((?<line>\d+)\): (?<function>[^(]+)/,
@@ -31,16 +31,61 @@ const LINES = [
   /^\s*(?:from )?(?<file>[^:]+):(?<line>\d+):in [`'](?<function>[^']+)'/,
   // Go: /app/cart.go:12 +0x1d
   /^\s+(?<file>\/\S+\.go):(?<line>\d+)/,
+  // Go on Windows, and built with -trimpath: C:/app/cart.go:12 +0x1d, shop/cart.go:12
+  // Go's own made-up files have no folder: _cgo_gotypes.go:46
+  /^\t(?<file>(?:[A-Za-z]:\/[^:]+|[^\s:/]+\/[^\s:]*)\.go):(?<line>\d+)(?: \+0x[\da-f]+)?$/,
   // Firefox and Safari: total@https://shop.example/cart.js:12:7
   /^(?<function>[^@\s]*)@(?<file>\S+?):(?<line>\d+):\d+$/,
 ];
 const LIBRARY =
   /node_modules|^node:|^internal\/|(?:site|dist)-packages|\/lib\/python\d|\/gems\/|\/vendor\/|\/go\/(?:src|pkg)\/|^<|\[native/;
+/** Installed Ruby, wherever it is, and Go's modules. */
+const INSTALLED = /\/lib\/ruby\/(?:\d|\w+_ruby\/).*\.rb$|@v\d.*\.go$/;
+/** Go's own packages, wherever Go is. Built with -trimpath, only net/http/server.go is left. */
+const GO_SOURCE =
+  /^(?:.*\/[Gg]o(?:lang)?[-\d.]*(?:\/(?:[\d.]+|x64|x86|arm64|libexec))*\/src\/)?(?:archive|bufio|bytes|cmp|compress|container|context|crypto|database|debug|embed|encoding|errors|expvar|flag|fmt|go|hash|html|image|index|internal|io|iter|log|maps|math|mime|net|os|path|plugin|reflect|regexp|runtime|simd|slices|sort|strconv|strings|sync|syscall|testing|text|time|unicode|unique|uuid|vendor|weak)\/.+\.go$/;
 const LIBRARY_FUNCTION =
   /^(?:[\w.]+\/)?(?:java|javax|jakarta|jdk|sun|kotlin|scala|org\.(?:springframework|apache|hibernate|junit)|io\.netty|System|Microsoft)\./;
 
-function parse(stack: string): Frame[] {
-  const lines = stack.split("\n").map((line) => line.trimEnd().slice(0, 500));
+const isLibrary = (file: string, name: string) =>
+  [LIBRARY, INSTALLED, GO_SOURCE].some((path) => path.test(file)) || LIBRARY_FUNCTION.test(name);
+
+/**
+ * Splits the trace of a Python ExceptionGroup into the group and the errors in it, without the
+ * "  | " before each line. Any other trace stays whole. Of a group raised while another was handled,
+ * only the last raised counts.
+ */
+const membersOf = (stack: string) =>
+  /\+-{30,}\s*$/.test(stack.slice(-100))
+    ? stack
+        .slice(stack.lastIndexOf("\n  + Exception Group Traceback (most recent") + 1)
+        .split(/^ *\+(?:-\+)?-{16} \d+ -{16}$/m)
+        .map((part) => part.replace(/^ *[|+] (?:Exception Group )?/gm, ""))
+    : [stack];
+
+/** PHP names the place that threw only above the frames. It counts if an app's closure threw. */
+function closureOf(lines: string[]): Frame[] {
+  const start = lines.indexOf("Stack trace:");
+  const thrown = / in (?<file>(?:(?! in ).)+):(?<line>\d+)$/.exec(
+    lines[start - 1]?.slice(-500) ?? "",
+  );
+  const { file = "", line } = thrown?.groups ?? {};
+  if (!file || LIBRARY.test(file)) return [];
+  // PHP's own functions, and handlers of its warnings, throw where they are called. What called
+  // them is one line further.
+  const isCalled = lines[start + 1]?.startsWith(`#0 ${file}(${line}): `);
+  const thrower = lines[start + (isCalled ? 2 : 1)] ?? "";
+  return /^#\d+ .*: [^(]*\{closure/.test(thrower.slice(0, 500))
+    ? [{ function: "", file, line, own: true }]
+    : [];
+}
+
+function parse(text: string): Frame[] {
+  // Only the last error of a group counts: how many there are changes each time.
+  const [group = "", ...members] = membersOf(text);
+  const stack = group + (members.at(-1) ?? "");
+  const all = stack.split("\n").map((line) => line.trimEnd());
+  const lines = all.map((line) => line.slice(0, 500));
   const some = [...lines.slice(0, MAX_LINES), ...lines.slice(MAX_LINES).slice(-MAX_LINES)];
   const frames = some.flatMap((line, index): Frame[] => {
     const found = LINES.map((format) => format.exec(line)?.groups).find(Boolean);
@@ -50,11 +95,11 @@ function parse(stack: string): Frame[] {
     if (/^index \d+$|^eval at /.test(file)) return [];
     // Go names the function on the line before: shop.(*Cart).Total(0xc000012345)
     const before = () =>
-      (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)\)/, "$1");
+      (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)(?:\[\.{3}\])?\)/, "$1");
     const name = found["function"] ?? (file.endsWith(".go") ? before() : "");
-    const own = !LIBRARY.test(file) && !LIBRARY_FUNCTION.test(name);
-    return [{ function: name, file, line: number, own }];
+    return [{ function: name, file, line: number, own: !isLibrary(file, name) }];
   });
+  frames.unshift(...closureOf(all));
   // Python ends with the line that failed. The others start with it.
   return /^Traceback \(most recent/m.test(stack) ? frames.reverse() : frames;
 }
@@ -78,7 +123,7 @@ function framesOf(event: Event): Frame[] {
     .map((input: Fields | null): Frame => {
       const file = short(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"]);
       const name = short(input?.["function"]);
-      const own = input?.["in_app"] ?? !(LIBRARY.test(file) || LIBRARY_FUNCTION.test(name));
+      const own = input?.["in_app"] ?? !isLibrary(file, name);
       return {
         function: name,
         file,
@@ -105,6 +150,9 @@ const fileName = (file: string) =>
     .replace(/[.-](?=[\w-]*\d)[\w-]{6,}(?=\.\w+$)/, "");
 const functionName = (name: string) =>
   name
+    // Ruby: a block in a method has its name, and one in a file or a class has none.
+    .replace(/^[a-z ]*block \(\d+ levels\) in <.*$/, "")
+    .replace(/\bblock \(\d+ levels\) in /, "block in ")
     .replace(/^(?:async |new |Object\.|Module\.)+/, "")
     .replace(/\(.*$/, "")
     .replace(/^(?:<?anonymous>?|<lambda>|\?)$/, "")
@@ -123,6 +171,15 @@ const shape = (message: string) =>
     .replace(/(["'`]).{0,200}?\1/g, "*")
     .replace(/\d+/g, "*")
     .slice(0, 300);
+
+/** Names that don't tell one place from another: none, and the SDK that runs a PHP job. */
+const NAMELESS = /^ in |^Hoofbeat\\Hoofbeat::/;
+/**
+ * The types of errors.New and errors.Join in Go. fmt.Errorf without %w gives the first one too, so
+ * a name in its message makes an issue for each name. That is better than hiding a new error.
+ * With %w it has a type of its own, which isn't here: its message often repeats what it wraps.
+ */
+const SAYS_NOTHING = /^\*errors\.(?:errorString|joinError|fundamental)$/;
 
 export interface Problem {
   hash: string;
@@ -146,20 +203,34 @@ export function describe(event: Event): Problem {
   const words = template.replace(/%[^a-z\s]{0,20}[a-z]|\{[^}]{0,50}\}/gi, "").match(/\p{L}{2,}/gu);
   // Some scripts have no spaces between words.
   const isClear = words && (words.length > 1 || /[^\p{ASCII}]{4}/u.test(template));
-  const usual = [event.type, ...names.slice(0, FRAMES)];
+  const stack: unknown = data?.["attributes"]?.["exception.stacktrace"];
+  const members = typeof stack === "string" ? membersOf(stack) : [];
+  // "app.PaymentError: refused", after the errors that caused it.
+  const raised = members.at(-1)?.split("Traceback (most recent call last):").at(-1) ?? "";
+  const inner = members.length > 1 && /^([^\s:]+)(?::|$)/m.exec(raised)?.[1];
+  const usual = [event.type, ...(inner ? [inner] : []), ...names.slice(0, FRAMES)];
   // A function without a name says too little: a file can hold many of them. So does a library:
   // every refused connection fails at the same place in Node.
-  if (!own.length || names[0]?.startsWith(" in ")) usual.push(shape(isClear ? template : message));
+  // And errors.New in Go: all its errors have one type.
+  const [place = ""] = names;
+  // Sentry's frames have the function that the line is in, and PHP's text the one that it calls.
+  const isClosure = typeof stack !== "string" && /^[^(]*\{closure/.test(place);
+  if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? "")) {
+    const said = isClear ? template : message;
+    // One line for each error, and how many there are changes each time.
+    const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
+    usual.push(event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
+  }
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = data?.["fingerprint"];
   const parts: unknown[] =
     Array.isArray(chosen) && chosen.length
-      ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(String(part)) ? usual : [part]))
+      ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(short(part)) ? usual : [part]))
       : usual;
   const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
   return {
     hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),
     title: title.slice(0, 200),
-    place: names[0]?.replace(/^ in /, "").slice(0, 200) ?? "",
+    place: place.replace(/^ in /, "").slice(0, 200),
   };
 }
