@@ -1,0 +1,307 @@
+// The API under /api/v1. One table routes and checks each request, and describes itself as OpenAPI.
+import type { IncomingMessage } from "node:http";
+import { dirname, join } from "node:path";
+import type { Alerts } from "./alerts.ts";
+import { VERSION } from "./health.ts";
+import { BadInput } from "./ingest.ts";
+import * as setup from "./setup.ts";
+import type { Fields, Kind, Shape } from "./setup.ts";
+import type { IssueStatus, Project, Store } from "./store.ts";
+import type { Page } from "./web.ts";
+
+const BASE = "/api/v1";
+const MAX_ANSWER = 20_000_000;
+const NOBODY = "the API";
+
+const BY = { type: "string", maxLength: 60, default: NOBODY, description: "Shown to the team" };
+const LIMIT = { type: "integer", minimum: 1, maximum: 1000, default: 100 };
+const STATUSES = ["open", "fixed", "ignored"];
+/** What stands for each part of a path. */
+const PARTS: Record<string, { pattern: string; type: string }> = {
+  id: { pattern: "\\d{1,15}", type: "integer" },
+  key: { pattern: "\\w+", type: "string" },
+};
+
+interface Call {
+  id: number;
+  key: string;
+  input: Fields;
+  /** Answers with 201. */
+  created: () => void;
+}
+interface Route {
+  summary: string;
+  /** What it takes: in the query of a GET, and in the body of the others. */
+  fields?: Shape;
+  needed?: string[];
+  run: (call: Call) => unknown;
+}
+
+/** Answers a request that has the admin token. `read` gives its body. */
+export function api(store: Store, alerts: Alerts, url: URL, clock: () => number) {
+  const who = (by: unknown = NOBODY) => ({ by: String(by), now: clock() });
+  const view = ({ keys, ...project }: Project) => ({
+    ...project,
+    keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(url, project.id, one.key) })),
+  });
+
+  /** A check is a job, so the paths of jobs work for checks too, apart from setting it up. */
+  const jobRoutes = (path: string, kind: Kind, words: string): Record<string, Route> => ({
+    [`GET /${path}`]: {
+      summary: `Lists ${words}`,
+      fields: { ...setup.PLACE, env: setup.PLACE.name },
+      run: ({ input: { name, env, project } }) => {
+        const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
+        const found = store
+          .jobs()
+          .filter(
+            (job) =>
+              (kind === "job" || job.site) &&
+              (owner === undefined || job.project === owner) &&
+              (name === undefined || job.name === name) &&
+              (env === undefined || job.env === env),
+          );
+        return { [path]: found };
+      },
+    },
+    [`PUT /${path}`]: {
+      summary: `Adds a ${kind}, or changes the one with this name, environment and project. What you leave out stays as it is, and null is the default`,
+      fields: setup.SHAPES[kind],
+      needed: ["name"],
+      run: async ({ input, created }) => {
+        const saved = await setup.save(store, kind, input, who());
+        if (saved.created) created();
+        return saved.job;
+      },
+    },
+    [`GET /${path}/{id}`]: {
+      summary: `Reads a ${kind}`,
+      run: ({ id }) => setup.jobOf(store, kind, id),
+    },
+    [`DELETE /${path}/{id}`]: {
+      summary: `Deletes a ${kind}. Its past runs stay`,
+      run: ({ id }) => setup.removeJob(store, kind, id, who()),
+    },
+    [`POST /${path}/{id}/pause`]: {
+      summary: `Pauses a ${kind}`,
+      fields: { until: setup.UNTIL, by: BY },
+      run: ({ id, input: { until, by } }) =>
+        setup.pauseJob(store, kind, id, who(by), until ? setup.timeOf(until as string) : undefined),
+    },
+    [`POST /${path}/{id}/resume`]: {
+      summary: `Resumes a ${kind}`,
+      run: ({ id }) => setup.resumeJob(store, kind, id, who()),
+    },
+  });
+
+  const routes: Record<string, Route> = {
+    ...jobRoutes("jobs", "job", "jobs, also those that are website checks"),
+    ...jobRoutes("checks", "check", "website checks"),
+    "GET /projects": {
+      summary: "Lists projects with their keys",
+      run: () => ({ projects: store.projects().map(view) }),
+    },
+    "POST /projects": {
+      summary: "Adds a project with a key",
+      fields: setup.PROJECT,
+      needed: ["name"],
+      run: async ({ input, created }) => {
+        const added = view(await setup.saveProject(store, input));
+        created();
+        return added;
+      },
+    },
+    "PUT /projects/{id}": {
+      summary: "Renames a project",
+      fields: setup.PROJECT,
+      needed: ["name"],
+      run: async ({ id, input }) => view(await setup.saveProject(store, input, id)),
+    },
+    "DELETE /projects/{id}": {
+      summary: "Deletes a project and everything that it ever sent",
+      run: ({ id }) => store.removeProject(setup.projectById(store, id).id),
+    },
+    "POST /projects/{id}/keys": {
+      summary: "Adds a key to a project. It is the last one in the answer",
+      run: async ({ id, created }) => {
+        const changed = view(await setup.addKey(store, id));
+        created();
+        return changed;
+      },
+    },
+    "DELETE /projects/{id}/keys/{key}": {
+      summary: "Deletes a key, which stops working at once",
+      run: ({ id, key }) => setup.removeKey(store, id, key),
+    },
+    "GET /alerts": {
+      summary: "Lists alerts, newest first",
+      fields: { limit: LIMIT },
+      run: ({ input }) => ({ alerts: alerts.list(Number(input["limit"] ?? 100)) }),
+    },
+    "POST /alerts/{id}/acknowledge": {
+      summary: "Says that somebody is on it. With hours, the reminder comes back after that long",
+      fields: { hours: { type: "integer", minimum: 1, maximum: 168 }, by: BY },
+      run: ({ id, input: { by, hours } }) =>
+        store.write(() => {
+          const alert = alerts.get(id);
+          if (!alert) throw new BadInput(`There is no alert ${id}.`, 404);
+          if (alert.closed) throw new BadInput("This alert is over.", 409);
+          alerts.acknowledge(id, who(by).by, hours as number | undefined, clock());
+          return alerts.get(id);
+        }),
+    },
+    "POST /alerts/test": {
+      summary: "Sends a test to every alert channel",
+      run: async () => ({ channels: await alerts.test() }),
+    },
+    "GET /issues": {
+      summary: "Lists issues, which are grouped errors, latest first",
+      fields: { status: { type: "string", enum: STATUSES, default: "open" }, limit: LIMIT },
+      run: ({ input: { status = "open", limit = 100 } }) => ({
+        issues: store.issues(status as IssueStatus, {}, Number(limit)),
+      }),
+    },
+    "PUT /issues/{id}": {
+      summary: "Marks an issue as fixed, ignored or open",
+      fields: { status: { type: "string", enum: STATUSES }, by: BY },
+      needed: ["status"],
+      run: ({ id, input: { status, by } }) =>
+        store.write(() => {
+          if (!store.issue(id)) throw new BadInput(`There is no issue ${id}.`, 404);
+          store.resolve(id, status as IssueStatus, who(by).by, clock());
+          return store.issue(id);
+        }),
+    },
+    "GET /changes": {
+      summary: "Lists jobs that broke or recovered, newest first",
+      fields: { limit: LIMIT },
+      run: ({ input }) => ({ changes: store.changes(Number(input["limit"] ?? 100)) }),
+    },
+    "GET /events": {
+      summary: "Lists what was sent, newest first",
+      fields: {
+        kind: { type: "string", enum: ["error", "log", "ping"], default: "error" },
+        limit: LIMIT,
+      },
+      run: async ({ input: { kind = "error", limit = 100 } }) => {
+        const sql = `SELECT * EXCLUDE size FROM (
+            SELECT *, sum(length(data::VARCHAR)) OVER (ORDER BY seq DESC) AS size
+            FROM (SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2))
+          WHERE size IS NULL OR size < ${MAX_ANSWER} ORDER BY seq DESC`;
+        const rows = await store.query(sql, [String(kind), Number(limit)]);
+        return {
+          events: rows.map((row) => ({
+            ...row,
+            data: JSON.parse((row["data"] as string | null) ?? "null") as unknown,
+          })),
+        };
+      },
+    },
+    "POST /backup": {
+      summary: "Copies all data to a folder next to it",
+      run: async () => {
+        const folder = join(dirname(store.folder), "backup");
+        await store.backup(folder);
+        return { folder };
+      },
+    },
+    "GET /openapi.json": { summary: "Describes this API", run: () => describe() },
+  };
+
+  const table = Object.entries(routes).map(([name, route]) => {
+    const [method = "", path = ""] = name.split(" ");
+    const pattern = path
+      .replaceAll(".", "\\.")
+      .replace(/\{(\w+)\}/g, (_, part: string) => `(?<${part}>${PARTS[part]?.pattern})`);
+    return { method, path, pattern: new RegExp(`^${pattern}$`), ...route };
+  });
+
+  function describe() {
+    const paths: Record<string, Fields> = {};
+    for (const { method, path, summary, fields = {}, needed = [] } of table) {
+      const parts = [...path.matchAll(/\{(\w+)\}/g)].map(([, name = ""]) => ({
+        name,
+        in: "path",
+        required: true,
+        schema: { type: PARTS[name]?.type },
+      }));
+      const query = Object.entries(method === "GET" ? fields : {}).map(([name, schema]) => ({
+        name,
+        in: "query",
+        schema,
+      }));
+      const content = { "application/json": { schema: setup.schemaOf(fields, needed) } };
+      const takesBody = method !== "GET" && Object.keys(fields).length > 0;
+      (paths[BASE + path] ??= {})[method.toLowerCase()] = {
+        summary,
+        parameters: [...parts, ...query],
+        ...(takesBody && { requestBody: { required: needed.length > 0, content } }),
+        responses: {
+          "2XX": { description: "Done" },
+          "4XX": { description: "Refused. `error` says why" },
+        },
+      };
+    }
+    return {
+      openapi: "3.1.0",
+      info: { title: "Hoofbeat", version: VERSION },
+      servers: [{ url: url.origin }],
+      security: [{ token: [] }],
+      components: { securitySchemes: { token: { type: "http", scheme: "bearer" } } },
+      paths,
+    };
+  }
+
+  function parse(type: string | undefined, body: Buffer): Fields {
+    if (!body.length) return {};
+    if (!/^application\/json\b/i.test(type ?? ""))
+      throw new BadInput("Send JSON, with the header Content-Type: application/json.", 415);
+    let sent: unknown;
+    try {
+      sent = JSON.parse(body.toString());
+    } catch {
+      throw new BadInput("The body is not valid JSON.");
+    }
+    if (!sent || typeof sent !== "object" || Array.isArray(sent))
+      throw new BadInput("The body must be a JSON object.");
+    return sent as Fields;
+  }
+
+  return async (
+    request: IncomingMessage,
+    { pathname, searchParams }: URL,
+    read: () => Promise<Buffer>,
+  ): Promise<Page> => {
+    let status = 200;
+    const answer = (body: unknown, headers = {}): Page => ({
+      status,
+      headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
+      body: JSON.stringify(body ?? {}),
+    });
+    const method = request.method === "HEAD" ? "GET" : request.method;
+    const found = table.filter(({ pattern }) => pattern.test(pathname.slice(BASE.length)));
+    if (!found.length) throw new BadInput(`Not found. ${BASE}/openapi.json lists what is.`, 404);
+    const route = found.find((one) => one.method === method);
+    if (!route) {
+      status = 405;
+      const allow = found.map((one) => one.method).join(", ");
+      return answer({ error: `Only ${allow} is supported here.` }, { allow });
+    }
+    const { fields = {}, needed = [], pattern, run } = route;
+    if (method !== "GET" && searchParams.size)
+      throw new BadInput("Send the fields in the body, not in the address.");
+    const input =
+      method === "GET"
+        ? { ...Object.fromEntries(searchParams), ...setup.fromText(fields, searchParams) }
+        : parse(request.headers["content-type"], await read());
+    const { id, key = "" } = pattern.exec(pathname.slice(BASE.length))?.groups ?? {};
+    const created = () => (status = 201);
+    const result = await run({
+      id: Number(id),
+      key,
+      input: setup.check(fields, needed, input),
+      created,
+    });
+    return answer(result);
+  };
+}

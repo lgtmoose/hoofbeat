@@ -744,11 +744,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </form>
       <h2>Coding agents</h2>
       <p>
-        An agent connects to <code>${base.origin}/mcp</code> with one of these bearer tokens.
-        Neither can sign in or change projects. Keep both secret.
+        An agent connects to <code>${base.origin}/mcp</code> with one of these bearer tokens. None
+        of them can sign in or change projects. Keep them secret.
       </p>
       <details>
         <summary>Show the tokens</summary>
+        <p>Does all of the below, and also adds, changes and pauses jobs and website checks:</p>
+        <pre>${agentToken(token, "setup")}</pre>
         <p>Reads problems, acknowledges alerts and marks issues as fixed:</p>
         <pre>${agentToken(token, "write")}</pre>
         <p>Only reads:</p>

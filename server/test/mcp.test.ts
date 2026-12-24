@@ -32,7 +32,7 @@ async function start(t: TestContext) {
     fetch(`${origin}/mcp`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${/^(read|write)$/.test(token) ? agentToken("admin", token as "read") : token}`,
+        authorization: `Bearer ${/^(read|write|setup)$/.test(token) ? agentToken("admin", token as "read") : token}`,
         ...headers,
       },
       body: typeof body === "string" ? body : JSON.stringify(body),
@@ -193,6 +193,12 @@ test("only an agent token gets in, and one that reads can't change anything", as
   const reads = "list_problems get_issue list_jobs get_job search_events recent_changes".split(" ");
   assert.deepEqual(await names("read"), reads);
   assert.deepEqual(await names("write"), [...reads, "acknowledge_alert", "set_issue_status"]);
+  const sets = ["set_job", "set_check", "pause_job", "resume_job"];
+  const writes = ["acknowledge_alert", "set_issue_status"];
+  assert.deepEqual(await names("setup"), [...reads, ...writes, ...sets]);
+  for (const token of ["read", "write"])
+    assert.equal((await call("set_job", { name: "a", by: "x" }, token)).code, -32602);
+  assert.equal(store.find(1, "a", "production"), undefined);
   const input = { id: 1, status: "ignored", by: "Claude" };
   assert.equal((await call("set_issue_status", input, "read")).code, -32602);
   assert.equal(store.issue(1)?.status, "open");
@@ -320,4 +326,46 @@ test("an issue that came back is a recent change", async (t) => {
   await store.write(() => alerts.group(now + 400_000));
   assert.equal(store.movedIssues(now + 300_000, 10)[0]?.status, "open");
   assert.equal(store.movedIssues(now + 500_000, 10).length, 0);
+});
+
+test("an agent with the setup token sets up a job and a check, under its own name", async (t) => {
+  const { store, call } = await start(t);
+  const by = "Claude, for Sam";
+  const setUp = (name: string, input: object) => call(name, { by, ...input }, "setup");
+  const job = await setUp("set_job", { name: "nightly", schedule: "0 2 * * *", grace: 60 });
+  assert.deepEqual([job.status, job.config.schedule, job.config.grace], ["new", "0 2 * * *", 60]);
+  const site = await setUp("set_check", {
+    name: "shop",
+    url: "https://shop.example/",
+    status: 204,
+  });
+  assert.equal(site.check.status, 204);
+  assert.equal(store.job(site.id)?.config.schedule, "every 5 minutes");
+
+  const until = new Date(Date.now() + 3_600_000).toISOString();
+  const paused = await setUp("pause_job", { id: site.id, until });
+  assert.deepEqual([paused.status, paused.paused_until, paused.next], ["paused", until, null]);
+  assert.match(paused.reason, /^Paused by Claude, for Sam until /);
+  assert.equal((await setUp("resume_job", { id: site.id })).status, "new");
+
+  for (const [name, input, expected] of [
+    ["set_job", { name: "nightly", graec: 5 }, /Unknown field "graec"/],
+    ["set_job", { name: "nightly", by: " " }, /needs a by/],
+    ["set_job", { name: "nightly", schedule: "sometimes" }, /settings/],
+    ["set_job", { name: "shop" }, /belongs to a website check/],
+    ["set_check", { name: "new" }, /needs a url/],
+    ["pause_job", { id: 99 }, /There is no job 99/],
+    ["pause_job", { id: 1, until: "tomorrow" }, /until must be a time with a zone/],
+  ] as const)
+    assert.match(await setUp(name, input), expected);
+  assert.equal(store.jobs().length, 2);
+
+  await store.flush();
+  const { events } = await call("search_events", { service: "hoofbeat" });
+  assert.deepEqual(events.map((event: any) => event.message).toReversed(), [
+    `${by} added the job nightly`,
+    `${by} added the check shop`,
+    `${by} paused the check shop`,
+    `${by} resumed the check shop`,
+  ]);
 });
