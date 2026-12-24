@@ -1,5 +1,5 @@
 // What the web frameworks share: which errors are reported, and what is said about the request.
-import { currentContext, isError, report, reported, warn } from "./core.ts";
+import { currentContext, failures, isError, report, reported, warn } from "./core.ts";
 import type { Attributes, Context } from "./core.ts";
 
 /** The part of Node's response that is used here. */
@@ -11,9 +11,16 @@ interface Answer {
   once(event: string, listener: () => void): unknown;
 }
 
-/** The errors of each answer: a framework can pass on one error more than once. */
 const passed = new WeakMap<object, WeakSet<object>>();
-const failures = new WeakSet<object>();
+
+/** A framework can pass on one error of a request more than once. `request` is any object of it. */
+export function isAgain(request: object, error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const errors = passed.get(request) ?? new WeakSet();
+  if (errors.has(error)) return true;
+  passed.set(request, errors.add(error));
+  return false;
+}
 
 /**
  * Reports what a request or job failed with, unless the app did so itself. An app can keep one
@@ -47,11 +54,7 @@ export function reportAnswer(
   answer: Answer,
 ): void {
   try {
-    if (typeof error === "object" && error !== null) {
-      const errors = passed.get(answer) ?? new WeakSet();
-      if (errors.has(error)) return;
-      passed.set(answer, errors.add(error));
-    }
+    if (isAgain(answer, error)) return;
     const [context, given] = [currentContext(), statusOf(error)];
     let done = false;
     const finish = () => {

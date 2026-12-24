@@ -391,9 +391,28 @@ test("Next.js: the hook sends the route, the method and the handler's own contex
     ),
   );
   const [first, edge, route, ...rest] = await errors();
+  const sent = JSON.stringify(requests);
+  requests.length = 0;
   assert.deepEqual(what(first), ["GET", "/blog/[slug]", undefined]);
   assert.deepEqual([edge?.["http.route"], route?.["http.route"]], ["/[a]", "/[a]/route"]);
   assert.equal(rest.length, 50);
   for (const error of rest) assert.equal(error["user.id"], error["exception.message"]);
-  assert.doesNotMatch(JSON.stringify(requests), /hidden/);
+  assert.doesNotMatch(sent, /hidden/);
+
+  // One error object can fail many requests, and Next.js can say it twice for one of them.
+  const shared = new Error("shared");
+  const fail = watchNext(async () => {
+    setUser(7);
+    throw shared;
+  });
+  await fail().catch(() => {});
+  for (const headers of [{}, {}]) {
+    await onRequestError(shared, { method: "GET", headers }, { routePath: "/" });
+    await onRequestError(shared, { method: "GET", headers }, { routePath: "/" });
+  }
+  assert.deepEqual(
+    (await errors()).map((error) => error["user.id"]),
+    ["7", undefined],
+    "each request once, and the second without the user of the first",
+  );
 });

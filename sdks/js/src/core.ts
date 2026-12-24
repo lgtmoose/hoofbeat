@@ -72,6 +72,8 @@ const shared = (name: string, make: () => unknown) =>
   ((globalThis as Record<symbol, unknown>)[Symbol.for(`hoofbeat.${name}`)] ??= make());
 /** Errors that were reported, so one that nothing catches after that is not reported again. */
 export const reported = shared("reported", () => new WeakSet()) as WeakSet<object>;
+/** Those of `reported` that a request or job failed with, so not reported by the app itself. */
+export const failures = shared("failures", () => new WeakSet()) as WeakSet<object>;
 /** The request where an error came from, if it is reported somewhere else. */
 export const origins = shared("origins", () => new WeakMap()) as WeakMap<object, Context>;
 
@@ -182,10 +184,16 @@ export const beat = <T>(
   job: string,
   work: () => T | Promise<T>,
   options: JobOptions = {},
-): Promise<T> => withContext(() => watched(job, work, options));
+): Promise<T> => withContext(() => runJob(job, work, options));
 
-async function watched<T>(job: string, work: () => T | Promise<T>, options: JobOptions) {
-  const run = globalThis.crypto.randomUUID();
+/** A run that `isMoved` stays open, until one with the same `run` goes on with it. */
+export async function runJob<T>(
+  job: string,
+  work: () => T | Promise<T>,
+  options: JobOptions,
+  run: string = globalThis.crypto.randomUUID(),
+  isMoved: (error: unknown) => boolean = () => false,
+): Promise<T> {
   // Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
   const started = ping(job, { ...options, state: "run", run });
   try {
@@ -195,6 +203,7 @@ async function watched<T>(job: string, work: () => T | Promise<T>, options: JobO
     return result;
   } catch (error) {
     await started;
+    if (isMoved(error)) throw error;
     await Promise.all([
       ping(job, { state: "fail", run, message: describe(error).message }),
       capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),
