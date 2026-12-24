@@ -4,7 +4,7 @@ import { Cron } from "croner";
 
 export interface JobConfig {
   /** A cron expression, or "every 5 minutes". Without one, only failures and overruns count. */
-  schedule?: string;
+  schedule?: string | undefined;
   timezone: string;
   /** Seconds a run may start late. */
   grace: number;
