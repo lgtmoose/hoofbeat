@@ -3,10 +3,12 @@
 import { createHmac } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { title, type Alerts } from "./alerts.ts";
+import { BadInput } from "./ingest.ts";
 import { isBroken } from "./rules.ts";
-import { StoreError, type IssueStatus, type Job, type Store } from "./store.ts";
+import * as setup from "./setup.ts";
+import type { Fields } from "./setup.ts";
+import type { IssueStatus, Job, Store } from "./store.ts";
 
-type Fields = Record<string, unknown>;
 type Id = string | number;
 
 const MODERN = "2026-07-28";
@@ -24,11 +26,12 @@ Acknowledge an alert when you start on it. Mark an issue as fixed only when the 
 Hoofbeat reports it again if it comes back.`;
 
 /** A token for agents. It can't sign in, and it changes with the admin token. */
-export const agentToken = (token: string, access: "read" | "write") =>
+export type Access = "read" | "write" | "setup";
+export const agentToken = (token: string, access: Access) =>
   createHmac("sha256", token).update(`mcp:${access}`).digest("hex");
 
 /** Something the agent can correct. */
-class Refused extends Error {}
+class Refused extends BadInput {}
 
 const iso = (time: number | null) => (time === null ? null : new Date(time).toISOString());
 const cut = (text: string | null | undefined) =>
@@ -54,18 +57,18 @@ const maybe = (value: unknown, name: string) =>
 function when(value: unknown, name: string, usual: number): number {
   if (value === undefined) return usual;
   const given = text(value, name);
-  const time = Date.parse(given);
-  // Without a zone, it would be read in the server's own.
-  if (Number.isNaN(time) || !/(?:Z|[+-]\d\d:?\d\d)$/i.test(given))
+  const time = setup.timeOf(given);
+  if (time === undefined)
     throw new Refused(`${name} must be a time with a zone, such as 2026-01-31T09:30:00Z.`);
   return time;
 }
 
 interface Tool {
   description: string;
-  properties: Record<string, Fields>;
+  properties: setup.Shape;
   required: string[];
-  write?: boolean;
+  /** The token it needs, when that isn't the one that only reads. */
+  needs?: "write" | "setup";
   run: (input: Fields) => unknown;
 }
 
@@ -79,17 +82,23 @@ const TIME = { type: "string", description: "ISO 8601, for example 2026-01-31T09
 const ID = { type: "integer", minimum: 1 };
 const BY = {
   type: "string",
+  maxLength: 60,
   description: "Who you are, shown to the team. For example: Claude, for Sam",
 };
 
 export interface McpRequest {
   headers: IncomingHttpHeaders;
   body: Buffer;
-  /** May this token change anything? */
-  write: boolean;
+  access: Access;
 }
 
-export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number) {
+export function mcp(
+  store: Store,
+  alerts: Alerts,
+  url: URL,
+  clock: () => number,
+  allowPrivate: boolean,
+) {
   const link = (kind: string, id: number) => `${url.origin}/${kind}/${id}`;
   const brief = ({ id, project, name, env, state }: Job) => ({
     id,
@@ -100,6 +109,33 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     reason: state.reason,
     since: iso(state.since),
     link: link("jobs", id),
+  });
+  const full = (job: Job) => ({
+    ...brief(job),
+    config: job.config,
+    ...(job.site && {
+      check: store.redact({ ...job.site, url: setup.withoutQuery(job.site.url) }),
+    }),
+    ...(job.public && { public: job.public }),
+    ...(job.state.until && { paused_until: iso(job.state.until) }),
+    next: iso(job.state.due),
+  });
+  /** Each tool that sets something up has its input checked before it runs. */
+  const who = (input: Fields) => ({
+    by: String(input["by"]).trim(),
+    now: clock(),
+    isAgent: true as const,
+    allowPrivate,
+  });
+  const setter = (kind: setup.Kind, description: string): Tool => ({
+    description: `${description} It is known by its name, environment and project. What you leave out stays as it is, and null is the default.`,
+    // What the public sees is up to people.
+    properties: Object.fromEntries(
+      Object.entries({ ...setup.SHAPES[kind], by: BY }).filter(([name]) => name !== "public"),
+    ),
+    required: ["name", "by"],
+    needs: "setup",
+    run: async ({ by, ...given }) => full((await setup.save(store, kind, given, who({ by }))).job),
   });
   const describe = (alert: ReturnType<Alerts["open"]>[number]) => ({
     id: alert.id,
@@ -205,9 +241,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
         if (!job) throw new Refused(`There is no job ${Number(id)}.`);
         const runs = await store.runs(job, 10);
         return {
-          ...brief(job),
-          config: job.config,
-          next: iso(job.state.due),
+          ...full(job),
           runs: runs.map(({ time, level, message, seconds }) => ({
             time: iso(time),
             state: level,
@@ -222,7 +256,7 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
         "Searches everything that was sent: errors, logs and job runs, newest first. The last 24 hours unless you give `from`. Messages are cut. To go on, pass `next_before` as `before`.",
       properties: {
         text: { type: "string", description: "In the message, the error type or the job's name" },
-        kind: { enum: Object.keys(KINDS) },
+        kind: { type: "string", enum: Object.keys(KINDS) },
         project: { type: "string", description: "The project's name" },
         env: TEXT,
         service: TEXT,
@@ -316,10 +350,10 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     },
     acknowledge_alert: {
       description:
-        "Tells the team that you are on it, in every alert channel, and stops the reminders. With `hours`, the reminder comes back after that long.",
+        "Tells the team that you are on it, in every alert channel, and stops the reminders. With `hours`, the reminder of a job comes back after that long; errors have none.",
       properties: { id: ID, by: BY, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: ["id", "by"],
-      write: true,
+      needs: "write",
       run: async (input) => {
         const id = whole(input["id"], "id");
         const by = text(input["by"], "by", 60);
@@ -333,9 +367,13 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
     set_issue_status: {
       description:
         "Marks an issue as fixed (you hear about it again if it comes back), ignored (still counted, never alerted) or open. An alert ends when none of its issues is open.",
-      properties: { id: ID, status: { enum: ["fixed", "ignored", "open"] }, by: BY },
+      properties: {
+        id: ID,
+        status: { type: "string", enum: ["fixed", "ignored", "open"] },
+        by: BY,
+      },
       required: ["id", "status", "by"],
-      write: true,
+      needs: "write",
       run: async (input) => {
         const id = whole(input["id"], "id");
         const by = text(input["by"], "by", 60);
@@ -348,20 +386,46 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
         return issueOf(id);
       },
     },
+    set_job: setter(
+      "job",
+      "Adds a job that should run on a schedule, or changes one. The job itself must send pings.",
+    ),
+    set_check: setter(
+      "check",
+      "Adds a check of a web page or an API, which Hoofbeat asks for itself, or changes one. It only ever asks public addresses when you add it or set its address. Where checks may ask private addresses, you can't change what a person's check asks for or expects, but its schedule, failures and other alert settings you can.",
+    ),
+    pause_job: {
+      description: "Pauses a job or a check: no alerts, and a check asks for nothing.",
+      properties: { id: ID, until: setup.UNTIL, by: BY },
+      required: ["id", "by"],
+      needs: "setup",
+      run: async ({ id, until, by }) => {
+        const end = until ? setup.timeOf(until as string) : undefined;
+        return full(await setup.pauseJob(store, "job", Number(id), who({ by }), end));
+      },
+    },
+    resume_job: {
+      description: "Resumes a job or a check that is paused.",
+      properties: { id: ID, by: BY },
+      required: ["id", "by"],
+      needs: "setup",
+      run: async ({ id, by }) => full(await setup.resumeJob(store, "job", Number(id), who({ by }))),
+    },
   };
 
   async function call(tool: Tool, input: unknown) {
     const say = (words: string) => [{ type: "text", text: words }];
+    let given = (input ?? {}) as Fields;
     try {
-      return { content: say(JSON.stringify(await tool.run((input ?? {}) as Fields), null, 1)) };
+      if (tool.needs === "setup") given = setup.check(tool.properties, tool.required, given);
+      return { content: say(JSON.stringify(await tool.run(given), null, 1)) };
     } catch (error) {
-      if (!(error instanceof Refused || error instanceof StoreError)) throw error;
-      return { content: say(error.message), isError: true };
+      return { content: say(setup.refusal(error)), isError: true };
     }
   }
 
   /** Answers one message, with an HTTP status and a body. */
-  return async ({ headers, body, write }: McpRequest) => {
+  return async ({ headers, body, access }: McpRequest) => {
     const reply = (status: number, sent?: Fields, id: Id | null = null) => ({
       status,
       headers: { "content-type": "application/json", "cache-control": "no-store" },
@@ -421,15 +485,17 @@ export function mcp(store: Store, alerts: Alerts, url: URL, clock: () => number)
       return done({ protocolVersion: version, serverInfo: SERVER, ...about });
     }
     if (method === "ping") return done({});
-    const allowed = Object.entries(tools).filter(([, tool]) => write || !tool.write);
+    const levels: Access[] = ["read", "write", "setup"];
+    const may = (needs: Access = "read") => levels.indexOf(access) >= levels.indexOf(needs);
+    const allowed = Object.entries(tools).filter(([, tool]) => may(tool.needs));
     if (method === "tools/list")
       return done(
         {
-          tools: allowed.map(([name, { description, properties, required, write: writes }]) => ({
+          tools: allowed.map(([name, { description, properties, required, needs }]) => ({
             name,
             description,
-            inputSchema: { type: "object", properties, required, additionalProperties: false },
-            annotations: { readOnlyHint: !writes, destructiveHint: false, openWorldHint: false },
+            inputSchema: setup.schemaOf(properties, required),
+            annotations: { readOnlyHint: !needs, destructiveHint: false, openWorldHint: false },
           })),
         },
         cache,
