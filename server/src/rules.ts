@@ -179,13 +179,13 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const before = wake(config, sent, now);
   if (before.status === "paused") {
     // The history is kept up to date for resume(), and nothing is judged.
-    const { status, reason, since, due } = before;
+    const { status, reason, since } = before;
     return {
       ...onPing(config, { ...before, status: "ok" }, ping, now),
       status,
       reason,
       since,
-      due,
+      due: null,
     };
   }
   let state: JobState = { ...before, lastPing: now };
