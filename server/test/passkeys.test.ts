@@ -445,6 +445,8 @@ test("people, tokens and links stay when the version before this one is updated"
   );
   const token = await addToken(store, id, { name: "x", access: "role" }, now);
   const link = (await makeLink(store, id, "", now)).split("=")[1] ?? "";
+  // The version before only had links from mails.
+  await store.write(() => store.run("UPDATE links SET created = ?", now));
   await store.close();
   const old = new DatabaseSync(join(folder, "state.db"));
   const version = Number(old.prepare("PRAGMA user_version").get()?.["user_version"]);
