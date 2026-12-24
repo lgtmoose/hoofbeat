@@ -270,7 +270,7 @@ test("a pause that ends just after a run started early for its slot expects the 
   assert.equal(wake(config, ran, until - 1), ran);
   assert.equal(wake(config, ran, until).due, at("2026-01-05T03:00:00Z"));
   // An older ping says nothing about the next slot.
-  const older = resume(config, { ...paused, lastPing: start }, until);
+  const older = resume(config, { ...paused, met: start }, until);
   assert.equal(older.due, at("2026-01-05T02:00:00Z"));
   // Paused again without a time, it stays so.
   assert.equal(wake(config, pause(config, paused, "Sam", start), until).status, "paused");
@@ -281,4 +281,32 @@ test("a failure in the second in which a pause ends counts", () => {
   const paused = pause(DEFAULTS, newJob(DEFAULTS, until - MINUTE), "Sam", until - MINUTE, until);
   assert.equal(onPing(DEFAULTS, paused, { state: "fail" }, until - 1).status, "paused");
   assert.equal(onPing(DEFAULTS, paused, { state: "fail" }, until + 1).status, "failing");
+});
+
+test("a finish or a log around a pause doesn't hide that the next run is missing", () => {
+  const config = { ...DEFAULTS, schedule: "0 * * * *" };
+  const one = at("2026-01-05T01:00:00Z");
+  const two = at("2026-01-05T02:00:00Z");
+  const running = onPing(config, newJob(config, one - MINUTE), { state: "run" }, one);
+  const stop = (state: JobState, now: number) => pause(config, state, "Sam", now);
+  const cases = {
+    "finished before the pause": () =>
+      stop(onPing(config, running, { state: "ok" }, two - 40_000), two - 30_000),
+    "finished during the pause": () =>
+      onPing(config, stop(running, two - 90_000), { state: "ok" }, two - 40_000),
+    "a log during the pause": () =>
+      onPing(config, stop(running, two - 90_000), { state: "log" }, two - 40_000),
+  };
+  for (const [name, play] of Object.entries(cases)) {
+    const resumed = resume(config, play(), two - 20_000);
+    assert.equal(resumed.due, two, name);
+    assert.equal(onTick(config, resumed, two + 301_000).status, "late", name);
+  }
+  // Finished after it.
+  const resumed = resume(config, stop(running, two - 90_000), two - 60_000);
+  const finished = onPing(config, resumed, { state: "ok" }, two - 40_000);
+  assert.deepEqual([finished.status, finished.due], ["ok", two]);
+  // One that never finishes is no news: it may have been stopped on purpose.
+  const next = onPing(config, resumed, { state: "run" }, two);
+  assert.deepEqual([next.status, next.runs.length], ["new", 1]);
 });

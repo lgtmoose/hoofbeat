@@ -426,7 +426,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${state.due && html`Next run ${ago(state.due, config.timezone)}. `}
         ${state.until && html`It resumes ${ago(state.until, config.timezone)}. `}
         ${!config.schedule && "No schedule. "}
-        ${state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
+        ${state.status !== "paused" && state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
       </p>
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
