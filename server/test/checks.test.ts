@@ -1113,7 +1113,7 @@ test("the values of headers and the body are never shown again", async (t) => {
   assert.match(again, /can't be sent/);
   const agent = {
     ...change1,
-    headers: { "X-Key": "(saved)", Authorization: "zebra-9" },
+    headers: { Authorization: "zebra-9", "X-Key": "(saved)" },
     by: "Bot",
   };
   const params = { name: "set_check", arguments: agent };
@@ -1130,7 +1130,7 @@ test("the values of headers and the body are never shown again", async (t) => {
   for (const text of [told, seen]) {
     const { result } = JSON.parse(text) as { result: { content: [{ text: string }] } };
     const { check: shown } = JSON.parse(result.content[0].text) as { check: Site };
-    assert.deepEqual([shown.headers, shown.body], [["X-Key", "Authorization"], true]);
+    assert.deepEqual([shown.headers, shown.body], [["Authorization", "X-Key"], true]);
   }
   // An agent changed it, so a person has to send the private address again.
   const asked = got.length;
