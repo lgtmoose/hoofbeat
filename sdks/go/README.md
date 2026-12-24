@@ -35,7 +35,20 @@ func main() {
 - **Built with `-trimpath`,** a program's places can't be read by the server yet. Then errors with the same type and message are one issue.
 - **For a job that can't be wrapped,** send the signals yourself: `hoofbeat.Ping("import", hoofbeat.PingOptions{State: "ok"})`. `Count` says how much the job did: `hoofbeat.Number(0)` is sent, and leaving it out sends nothing.
 
-`JobOptions` has `Schedule` (five cron fields, or `every 5 minutes`), `Timezone`, `Grace` (seconds that a run may start late, such as `hoofbeat.Number(60)`), `Limit` (seconds that it may take) and `Failures` (bad results in a row before you hear about it).
+`JobOptions` has `Schedule` (five cron fields, or `every 5 minutes`), `Timezone`, `Grace` (seconds that a run may start late, such as `hoofbeat.Number(60)`), `Limit` (seconds that it may take), `Failures` (bad results in a row before you hear about it) and `Rules` (what the numbers of a run must be).
+
+A job can also report numbers. Hoofbeat draws them, and alerts when a run breaks one of the [rules](https://github.com/lgtmoose/hoofbeat#numbers-of-a-run). Set them with the context that `Beat` gives to the job:
+
+```go
+options := hoofbeat.JobOptions{Rules: "rows > 0, duration < 600"}
+err := hoofbeat.Beat(ctx, "import", options, func(ctx context.Context) error {
+	rows, err := importRows(ctx)
+	hoofbeat.SetNumber(ctx, "rows", float64(len(rows)))
+	return err
+})
+```
+
+A run that fails sends no numbers. By hand it is `hoofbeat.Ping("import", hoofbeat.PingOptions{Numbers: map[string]float64{"rows": 5}})`.
 
 | Setting for `Init()` | Variable           | Default               |
 | -------------------- | ------------------ | --------------------- |

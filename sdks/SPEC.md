@@ -6,7 +6,7 @@ Every Hoofbeat SDK does the same few things, in its own language's style. `js/` 
 2. **One setting:** `HOOFBEAT_DSN`, `https://<key>@<host>/<project>`. Without it, warn once and do nothing.
 3. **Three main calls:**
    - `init(options)`: optional. Sets the DSN, environment, release and service, and reports uncaught errors where the language has a way to see them. Go has none, so there only `beat` reports a panic.
-   - `beat(job, work, options)`: runs `work` as a job and returns its result. The option `numbers` is a function that gets this result and returns the run's numbers by name, such as `{ rows: 1200 }`. It is called only after `work` has succeeded. If it fails, warn, and send the `ok` without numbers.
+   - `beat(job, work, options)`: runs `work` as a job and returns its result. The option `numbers` is a function that gets this result and returns the run's numbers by name, such as `{ rows: 1200 }`. It is called only after `work` has succeeded. If it fails, warn, and send the `ok` without numbers. Where a job gives no result, it sets them while it runs, and they are still sent only with `ok`: `SetNumber(ctx, name, value)` in Go, and the dictionary of `with beat(job) as numbers:` in Python.
    - `capture(error, attributes)`: reports an error. Where it can't be awaited, it works in the background, `flush()` waits for it, and at most 100 reports are on their way at once.
 
    `ping(job, options)` and `flush()` cover jobs that can't be wrapped and programs that exit early.

@@ -43,6 +43,7 @@ type JobOptions struct {
 	Grace    *float64 `json:"grace,omitempty"`    // Seconds a run may start late: Number(60), or Number(0)
 	Limit    int      `json:"limit,omitempty"`    // Seconds a run may take
 	Failures int      `json:"failures,omitempty"` // Bad results in a row before you hear about it
+	Rules    string   `json:"rules,omitempty"`    // What a run's numbers must be: "rows > 0, duration < 600"
 }
 
 // Number is for the options where 0 means something else than nothing: Grace and Count.
@@ -51,10 +52,32 @@ func Number(value float64) *float64 { return &value }
 // PingOptions are the parts of one signal.
 type PingOptions struct {
 	JobOptions
-	State   string   `json:"state"`         // "run", "ok" (when empty), "fail" or "log"
-	Run     string   `json:"run,omitempty"` // The same for the start and the end of one run
-	Message string   `json:"message,omitempty"`
-	Count   *float64 `json:"count,omitempty"` // How much the job did: Number(3), or Number(0)
+	State   string             `json:"state"`         // "run", "ok" (when empty), "fail" or "log"
+	Run     string             `json:"run,omitempty"` // The same for the start and the end of one run
+	Message string             `json:"message,omitempty"`
+	Count   *float64           `json:"count,omitempty"` // How much the job did: Number(3), or Number(0)
+	Numbers map[string]float64 `json:"-"`               // The same, by name
+}
+
+// numbers are those of one run. The job's goroutines may all set them.
+type numbers struct {
+	sync.Mutex
+	values map[string]float64
+}
+
+type numbersKey struct{}
+
+// SetNumber says what the job did, such as how many rows it imported. ctx is the one that Beat gave
+// to the job. The numbers are sent when the job succeeds.
+func SetNumber(ctx context.Context, name string, value float64) {
+	run, ok := ctx.Value(numbersKey{}).(*numbers)
+	if !ok {
+		warn("SetNumber needs the context that Beat gives to the job")
+		return
+	}
+	run.Lock()
+	defer run.Unlock()
+	run.values[name] = value
 }
 
 type settings struct{ origin, key, env, release, service string }
@@ -212,10 +235,18 @@ func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) 
 			*number = nil // JSON has no such numbers.
 		}
 	}
+	numbers := map[string]any{}
+	for name, value := range options.Numbers {
+		numbers[name] = value
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			numbers[name] = fmt.Sprint(value) // As text, the server says that it isn't a number.
+		}
+	}
 	body := struct {
-		Env string `json:"env"`
+		Env     string         `json:"env"`
+		Numbers map[string]any `json:"numbers,omitempty"`
 		PingOptions
-	}{s.env, options}
+	}{s.env, numbers, options}
 	name := url.PathEscape(strings.ToValidUTF8(job, "?")) // The server refuses other bytes.
 	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, func() {})
 }
@@ -250,10 +281,14 @@ func Beat(ctx context.Context, job string, options JobOptions, work func(context
 		fail(kind, message, stack()+causes)
 		panic(value)
 	}()
-	err = work(ctx)
+	found := &numbers{values: map[string]float64{}}
+	err = work(context.WithValue(ctx, numbersKey{}, found))
 	returned = true
 	if err == nil {
-		<-s.ping(job, PingOptions{State: "ok", Run: run}, started)
+		found.Lock() // A goroutine that the job left behind may still set one.
+		sent := s.ping(job, PingOptions{State: "ok", Run: run, Numbers: found.values}, started)
+		found.Unlock()
+		<-sent
 		return nil
 	}
 	// An error doesn't know where it was made, and this place is the same for all of them.

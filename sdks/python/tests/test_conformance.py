@@ -58,6 +58,12 @@ class Conformance(unittest.TestCase):
             time.sleep(0.2)
         return found
 
+    def test_a_broken_rule(self):
+        with beat("import", rules="rows > 0") as numbers:
+            numbers["rows"] = 0
+        (job,) = self.read("jobs")["jobs"]
+        self.assertIn("rows is 0 and must be > 0", job["state"]["reason"])
+
     def test_the_server_understands_it(self):
         with beat("good", schedule="0 2 * * *", timezone="America/New_York", grace=60, limit=600):
             pass

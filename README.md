@@ -102,7 +102,7 @@ A job can say what it did when it finishes: how many rows it imported, or how lo
 curl "http://localhost:4417/p/<key>/nightly-import?state=ok&metric=rows:1200&metric=queue:3"
 ```
 
-In JSON that is `{"state": "ok", "numbers": {"rows": 1200, "queue": 3}}`. `count=1200` is short for a number called `count`. The SDKs for JavaScript, Ruby and PHP make the numbers from what the job returned:
+In JSON that is `{"state": "ok", "numbers": {"rows": 1200, "queue": 3}}`. `count=1200` is short for a number called `count`. All [SDKs](sdks) can send numbers too. In JavaScript, they are made from what the job returned:
 
 ```ts
 await beat("nightly-import", importRows, {

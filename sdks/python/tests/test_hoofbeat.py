@@ -121,6 +121,53 @@ class Jobs(Case):
         )
         self.assertEqual(end, {"env": "test", "state": "ok", "run": run})
 
+    def test_numbers_that_are_made_from_the_result(self):
+        def count(rows):
+            return {"rows": len(rows), "share": float("nan")}
+
+        @beat("job", rules="rows > 0", numbers=count)
+        def work():
+            return [1, 2]
+
+        @beat("job", rules="rows > 0", numbers=count)
+        async def work_async():
+            return [1, 2]
+
+        for run in (work, lambda: asyncio.run(work_async())):
+            self.server.requests.clear()
+            self.assertEqual(run(), [1, 2])
+            (_, start), (_, end) = self.server.requests
+            self.assertEqual((start["rules"], start.get("numbers")), ("rows > 0", None))
+            self.assertEqual((end["state"], end.get("rules")), ("ok", None))
+            self.assertEqual(end["numbers"], {"rows": 2, "share": "nan"})
+
+    def test_numbers_of_a_block_and_by_hand(self):
+        async def block():
+            async with beat("job") as numbers:
+                numbers["rows"] = 3
+
+        with beat("job") as outer, beat("job") as inner:
+            outer["rows"], inner["rows"] = 1, 2
+        asyncio.run(block())
+        ping("job", numbers={"rows": 4})
+        with self.assertRaises(OSError), beat("job") as numbers:
+            numbers["rows"] = 5
+            raise OSError("no disk")
+        ends = [body for _, body in self.server.requests if body.get("state") in ("ok", "fail")]
+        sent = [end.get("numbers", {}).get("rows") for end in ends]
+        self.assertEqual(sent, [2, 1, 3, 4, None])
+
+    def test_a_job_whose_numbers_cannot_be_made_has_still_finished(self):
+        code = """if True:
+            from hoofbeat import beat
+            print(beat("job", numbers=lambda rows: {"rows": len(rows)})(lambda: 7)())"""
+        done, _ = self.script(code)
+        self.assertEqual((done.returncode, done.stdout), (0, "7\n"), done.stderr)
+        self.assertIn("can't make the numbers of a job", done.stderr)
+        self.assertEqual(self.server.states(), ["run", "ok"])
+        done, _ = self.script("from hoofbeat import beat\nwith beat('job', numbers=len): pass")
+        self.assertIn("numbers= only works on a function", done.stderr)
+
     def test_a_job_that_fails(self):
         error = TypeError("no disk")
         with self.assertRaises(TypeError) as caught:

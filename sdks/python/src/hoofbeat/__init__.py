@@ -10,7 +10,7 @@ import encodings.idna  # noqa: F401 (Loaded by the first request otherwise, and 
 import urllib.request
 from concurrent.futures import Future, wait
 from multiprocessing import util as processes
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 from urllib.parse import quote
 
 __all__ = ["beat", "capture", "flush", "init", "ping"]
@@ -20,7 +20,8 @@ TRY = 2  # Seconds for one try. Every request gets two.
 REQUEST = 2 * TRY
 END = 2 * REQUEST  # A job's end first waits for its start.
 MAX_ERRORS = 100  # On their way at once. A loop of errors must not start endless threads.
-Run = tuple[str, "Future[None]"]  # Its ID, and the request that reports its start.
+# Its ID, the request that reports its start, and its numbers.
+Run = tuple[str, "Future[None]", "dict[str, float]"]
 
 
 class _AnyAnswer(urllib.request.HTTPErrorProcessor):
@@ -159,10 +160,15 @@ def flush() -> None:
 
 
 def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None) -> Future[None]:
-    body = {key: value for key, value in fields.items() if value is not None
-            and not (isinstance(value, float) and not math.isfinite(value))}
+    def endless(value: Any) -> bool:  # JSON has no such numbers.
+        return isinstance(value, float) and not math.isfinite(value)
+
+    body = {key: value for key, value in fields.items() if value is not None and not endless(value)}
     if "message" in body:  # The server refuses a very long one, and the signal with it.
         body["message"] = _text(body["message"])[:10_000]
+    if isinstance(body.get("numbers"), Mapping):  # As text, the server says that NaN is no number.
+        body["numbers"] = {_text(name): _text(value) if endless(value) else value
+                           for name, value in body["numbers"].items()}
     path = "/p/{key}/" + quote(_text(job), safe="", errors="replace")
     return _send(path, {"env": _ready()["env"], **body}, after)
 
@@ -170,30 +176,40 @@ def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None) -
 def ping(job: str, state: str = "ok", *, run: str | None = None, message: str | None = None,
          count: float | None = None, schedule: str | None = None, timezone: str | None = None,
          grace: float | None = None, limit: float | None = None,
-         failures: int | None = None) -> None:
+         failures: int | None = None, rules: str | None = None,
+         numbers: Mapping[str, float] | None = None) -> None:
     """Sends one signal by hand (run, ok, fail or log), and waits for it, 4 seconds at most."""
     fields = dict(state=state, run=run, message=message, count=count, schedule=schedule,
-                  timezone=timezone, grace=grace, limit=limit, failures=failures)
+                  timezone=timezone, grace=grace, limit=limit, failures=failures,
+                  rules=rules, numbers=numbers)
     wait([_ping(job, fields)], REQUEST)
 
 
 class beat:
-    """Watches a job: `@beat("job")` on a function, also an async one, or `with beat("job"):`."""
+    """Watches a job: `@beat("job")` on a function, also an async one, or `with beat("job"):`.
+
+    `numbers` makes the numbers of a run from what the function returned. `with beat("job") as
+    numbers:` gives a dictionary to put them in.
+    """
 
     def __init__(self, job: str, *, schedule: str | None = None, timezone: str | None = None,
                  grace: float | None = None, limit: float | None = None,
-                 failures: int | None = None) -> None:
-        self._job = job
+                 failures: int | None = None, rules: str | None = None,
+                 numbers: Callable[[Any], Mapping[str, float]] | None = None) -> None:
+        self._job, self._numbers = job, numbers
         self._options = dict(schedule=schedule, timezone=timezone, grace=grace, limit=limit,
-                             failures=failures)
+                             failures=failures, rules=rules)
         self._runs: list[Run] = []
 
-    def __enter__(self) -> None:
-        run = str(uuid.uuid4())
+    def __enter__(self) -> dict[str, float]:
+        if self._numbers:
+            _warn("numbers= only works on a function. Write `with beat(...) as numbers:`")
+        run, numbers = str(uuid.uuid4()), dict[str, float]()
         # Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
         started = _ping(self._job, {"state": "run", "run": run, **self._options})
-        self._runs.append((run, started))
-        _open.set((*_open.get(), (run, started)))
+        self._runs.append((run, started, numbers))
+        _open.set((*_open.get(), (run, started, numbers)))
+        return numbers
 
     def _end(self, error: BaseException | None, trace: Any) -> list[Future[None]]:
         # This thread's or task's own run. A run may also end in another one than it started in.
@@ -203,7 +219,7 @@ class beat:
             self._runs.remove(last)
         except (IndexError, ValueError):
             last = self._runs.pop()
-        run, started = last
+        run, started, numbers = last
         _open.set(tuple(one for one in _open.get() if one != last))
         # A generator that isn't read to its end is closed, which is no failure. An async function
         # that is closed didn't finish.
@@ -211,7 +227,8 @@ class beat:
         if error is None or (isinstance(error, SystemExit) and error.code in (None, 0)) or (
                 isinstance(error, GeneratorExit) and trace
                 and trace.tb_frame.f_code.co_flags & generator):
-            return [_ping(self._job, {"state": "ok", "run": run}, started)]
+            return [_ping(self._job, {"state": "ok", "run": run,
+                                      "numbers": numbers or None}, started)]
         message = _text(error) or type(error).__name__
         sent = [_ping(self._job, {"state": "fail", "run": run, "message": message}, started)]
         if isinstance(error, Exception):  # Not Ctrl+C, sys.exit() or a cancelled task.
@@ -221,8 +238,8 @@ class beat:
     def __exit__(self, _type: Any, error: BaseException | None, trace: Any) -> None:
         wait(self._end(error, trace), END)
 
-    async def __aenter__(self) -> None:
-        self.__enter__()
+    async def __aenter__(self) -> dict[str, float]:
+        return self.__enter__()
 
     async def __aexit__(self, _type: Any, error: BaseException | None, trace: Any) -> None:
         sent = self._end(error, trace)
@@ -233,19 +250,29 @@ class beat:
         except RuntimeError:
             pass  # Another event loop than asyncio's. It is sent in the background.
 
+    def _count(self, numbers: dict[str, float], result: Any) -> None:
+        try:  # The job is done, so what goes wrong here must not make it fail.
+            if self._numbers:
+                numbers.update(self._numbers(result))
+        except Exception as error:
+            _warn(f"can't make the numbers of a job: {_text(error)}")
+
     def __call__(self, work: Work) -> Work:
         @functools.wraps(work)
         async def run_async(*args: Any, **named: Any) -> Any:
-            async with beat(self._job, **self._options):  # type: ignore[arg-type]
-                return await work(*args, **named)
+            async with beat(self._job, **self._options) as numbers:  # type: ignore[arg-type]
+                result = await work(*args, **named)
+                self._count(numbers, result)
+                return result
 
         @functools.wraps(work)
         def run(*args: Any, **named: Any) -> Any:
-            with beat(self._job, **self._options):  # type: ignore[arg-type]
+            with beat(self._job, **self._options) as numbers:  # type: ignore[arg-type]
                 result = work(*args, **named)
                 late = inspect.isawaitable, inspect.isgenerator, inspect.isasyncgen
                 if any(check(result) for check in late):
                     _warn(f"{_text(self._job)} was reported before it ran. See the README")
+                self._count(numbers, result)
                 return result
 
         return run_async if inspect.iscoroutinefunction(work) else run  # type: ignore[return-value]
