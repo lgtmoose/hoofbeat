@@ -70,8 +70,11 @@ type numbersKey struct{}
 // SetNumber says what the job did, such as how many rows it imported. ctx is the one that Beat gave
 // to the job. The numbers are sent when the job succeeds.
 func SetNumber(ctx context.Context, name string, value float64) {
-	run, ok := ctx.Value(numbersKey{}).(*numbers)
-	if !ok {
+	var run *numbers
+	if ctx != nil {
+		run, _ = ctx.Value(numbersKey{}).(*numbers)
+	}
+	if run == nil {
 		warn("SetNumber needs the context that Beat gives to the job")
 		return
 	}

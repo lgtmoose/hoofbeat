@@ -361,7 +361,7 @@ export function parsePing(
   for (const [name, value] of numbers) {
     if (value === undefined || value === null || value === "") continue;
     const amount = ["string", "number"].includes(typeof value) ? number(value) : undefined;
-    const isRoom = metrics.size < MAX_NUMBERS || metrics.has(name);
+    const isRoom = name === "duration" || metrics.size < MAX_NUMBERS || metrics.has(name);
     if (amount === undefined || !isRoom || !isNumberName(name)) refused.push(name);
     else if (name !== "duration") metrics.set(name, amount);
     else if (amount >= 0) ping.duration ??= amount;
@@ -375,9 +375,11 @@ export function parsePing(
   const settings = parseConfig({ ...input, ...sentryConfig(input["monitor_config"]) });
   if (settings.config) ping.config = settings.config;
   // Empty takes the job's schedule away: it no longer has one, or not one that can be said here.
-  // The same goes for its rules.
-  for (const name of ["schedule", "rules"] as const)
-    if (input[name] === "") ping.config = { ...ping.config, [name]: undefined };
+  if (input["schedule"] === "") ping.config = { ...ping.config, schedule: undefined };
+  // The same goes for its rules, which can also be an empty list.
+  const rules = [input["rules"] ?? "none"].flat();
+  if (rules.every((rule) => typeof rule === "string" && !/[^\s,]/.test(rule)))
+    ping.config = { ...ping.config, rules: undefined };
   return { ping, ...join(settings.warning, ignored) };
 }
 

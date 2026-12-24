@@ -487,7 +487,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${
           !job.site &&
           html`<div class="all">
-            ${field("rules", "Rules for the numbers of a run, such as: rows > 0, duration < 600", config.rules ?? "", html`maxlength="${MAX_RULE_TEXT}"`)}
+            ${field("rules", "Rules for the numbers of a run, such as: rows > 0, duration < 600", (config.rules ?? "").trim().replace(/\s*\n\s*/g, ", "), html`maxlength="${MAX_RULE_TEXT}"`)}
           </div>`
         }
         ${button("settings", "Save", "")}

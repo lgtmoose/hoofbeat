@@ -157,6 +157,28 @@ class Jobs(Case):
         sent = [end.get("numbers", {}).get("rows") for end in ends]
         self.assertEqual(sent, [2, 1, 3, 4, None])
 
+    def test_numbers_that_are_added_while_they_are_sent(self):
+        class Name(str):  # Stands in for a thread that adds one at the worst moment.
+            def __str__(self):
+                numbers["late"] = 1
+                return "rows"
+
+        with beat("job") as numbers:
+            numbers[Name("rows")] = 5
+        self.assertEqual(self.server.requests[-1][1]["numbers"], {"rows": 5})
+
+    def test_numbers_do_not_use_up_a_generator(self):
+        code = """if True:
+            from hoofbeat import beat
+            def rows():
+                yield 1
+                yield 2
+            count = lambda rows: {"rows": sum(1 for _ in rows)}
+            print(list(beat("job", numbers=count)(rows)()))"""
+        done, _ = self.script(code)
+        self.assertEqual((done.returncode, done.stdout), (0, "[1, 2]\n"), done.stderr)
+        self.assertIn("was reported before it ran", done.stderr)
+
     def test_a_job_whose_numbers_cannot_be_made_has_still_finished(self):
         code = """if True:
             from hoofbeat import beat

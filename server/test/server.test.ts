@@ -851,6 +851,20 @@ test("a ping can carry numbers and rules, in the address and in JSON", async (t)
   assert.deepEqual([job().config.rules, job().config.schedule], ["rows > 9", "every 1 hour"]);
   await send("rules=");
   assert.deepEqual([job().config.rules, job().config.schedule], [undefined, "every 1 hour"]);
+  for (const rules of [[], " ", ["", ""]]) {
+    await send("", { state: "log", rules: "rows > 9" });
+    assert.equal(await send("", { state: "log", rules }), undefined);
+    assert.equal(job().config.rules, undefined);
+  }
+  await send("rules=rows>9");
+  await send("rules=&rules=");
+  assert.equal(job().config.rules, undefined);
+
+  // The duration has a place of its own.
+  const many = Array.from({ length: 30 }, (_, n) => `metric=n${n}:1`).join("&");
+  assert.equal(await send(`${many}&metric=duration:900`), undefined);
+  await store.flush();
+  assert.equal((await store.runs(job(), 1))[0]?.seconds, 900);
 });
 
 test("names from outside are limited, and what is ignored is said", async (t) => {

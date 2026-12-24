@@ -185,6 +185,12 @@ def ping(job: str, state: str = "ok", *, run: str | None = None, message: str | 
     wait([_ping(job, fields)], REQUEST)
 
 
+def _is_late(result: Any) -> bool:
+    """Whether the job only runs once somebody reads or awaits what it returned."""
+    late = inspect.isawaitable, inspect.isgenerator, inspect.isasyncgen
+    return any(check(result) for check in late)
+
+
 class beat:
     """Watches a job: `@beat("job")` on a function, also an async one, or `with beat("job"):`.
 
@@ -227,8 +233,9 @@ class beat:
         if error is None or (isinstance(error, SystemExit) and error.code in (None, 0)) or (
                 isinstance(error, GeneratorExit) and trace
                 and trace.tb_frame.f_code.co_flags & generator):
+            # Copied, because a thread of the job may still add numbers.
             return [_ping(self._job, {"state": "ok", "run": run,
-                                      "numbers": numbers or None}, started)]
+                                      "numbers": dict(numbers) or None}, started)]
         message = _text(error) or type(error).__name__
         sent = [_ping(self._job, {"state": "fail", "run": run, "message": message}, started)]
         if isinstance(error, Exception):  # Not Ctrl+C, sys.exit() or a cancelled task.
@@ -252,7 +259,7 @@ class beat:
 
     def _count(self, numbers: dict[str, float], result: Any) -> None:
         try:  # The job is done, so what goes wrong here must not make it fail.
-            if self._numbers:
+            if self._numbers and not _is_late(result):  # Reading a generator would use it up.
                 numbers.update(self._numbers(result))
         except Exception as error:
             _warn(f"can't make the numbers of a job: {_text(error)}")
@@ -269,8 +276,7 @@ class beat:
         def run(*args: Any, **named: Any) -> Any:
             with beat(self._job, **self._options) as numbers:  # type: ignore[arg-type]
                 result = work(*args, **named)
-                late = inspect.isawaitable, inspect.isgenerator, inspect.isasyncgen
-                if any(check(result) for check in late):
+                if _is_late(result):
                     _warn(f"{_text(self._job)} was reported before it ran. See the README")
                 self._count(numbers, result)
                 return result

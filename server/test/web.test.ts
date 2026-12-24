@@ -578,6 +578,9 @@ test("the page of a job charts its numbers, and refuses a bad rule", async (t) =
   assert.equal(refused.status, 400);
   assert.match(await refused.text(), /&quot;rows &gt; lots&quot; is not a rule/);
   assert.equal(store.job(1)?.config.rules, "rows > 0, Rows > 1");
+  // An input has one line, so a browser would run two rules together.
+  await send("import", { config: { rules: "rows > 0\r\nqueue < 5\n" } });
+  assert.match(await see("/jobs/1"), /value="rows &gt; 0, queue &lt; 5"/);
   await act("/jobs/1", { ...settings, rules: "" });
   assert.equal(store.job(1)?.config.rules, undefined);
 });

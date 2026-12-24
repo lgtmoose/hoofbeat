@@ -201,6 +201,7 @@ func TestNumbers(t *testing.T) {
 	hoofbeat.SetNumber(context.Background(), "rows", 1) // Outside a job, it only warns.
 
 	var none context.Context
+	hoofbeat.SetNumber(none, "rows", 1)
 	equal(t, hoofbeat.Beat(none, "job", hoofbeat.JobOptions{}, succeed), nil)
 }
 
