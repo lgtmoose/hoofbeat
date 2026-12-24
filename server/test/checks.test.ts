@@ -1753,8 +1753,8 @@ test("a domain name that expires soon is told once, and is looked up once a day"
     [`New error: The domain name example.co.test expires in 9 days, on ${date}`],
   );
   // The next day: an answer that is missing changes nothing, and a later date closes it.
-  const tomorrow = async () => {
-    await store.write(() => store.run("UPDATE domains SET asked = asked - 90000000"));
+  const tomorrow = async (days = 1) => {
+    await store.write(() => store.run("UPDATE domains SET asked = asked - ?", days * 90_000_000));
     asked.length = 0;
     const next = new Checker(store, { ...LOCAL, registries });
     t.after(() => (next.isStopped = true));
@@ -1783,6 +1783,10 @@ test("a domain name that expires soon is told once, and is looked up once a day"
   await save(now);
   await run(id);
   assert.match(String(store.issues("open")[0]?.title), /example\.co\.test expired on/);
+  isDown = true; // Neither does it when the first lookup after the pause fails.
+  await store.write(() => store.closeWarnings(id, now));
+  await tomorrow(3);
+  assert.equal(store.domain("example.co.test")?.expires, null);
 });
 
 test("the page of a check has a chart of its response time", async (t) => {

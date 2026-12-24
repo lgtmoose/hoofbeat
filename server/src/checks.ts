@@ -60,6 +60,9 @@ export interface Secrets {
 }
 
 const DAY = 86_400_000;
+/** How long the date of a domain name counts when its registry doesn't answer. After a longer pause,
+ * it may be from before the name was renewed. */
+const KNOWN = 2 * DAY;
 const MAX_REDIRECTS = 5;
 /** The most of an answer that is read, after it is unpacked. */
 const MAX_PAGE = 1024 * 1024;
@@ -654,7 +657,7 @@ export class Checker {
           await store.write(() =>
             store.run(
               `INSERT INTO domains VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE
-               SET asked = ?2, expires = coalesce(?3, expires)`,
+               SET asked = ?2, expires = coalesce(?3, iif(?2 - asked < ${KNOWN}, expires, NULL))`,
               name,
               Date.now(),
               expires,
@@ -754,10 +757,9 @@ export class Checker {
       days: site.certificateDays,
       what: `The certificate of ${host}`,
     }));
-    // After a long pause, the saved date may be from before it was renewed. A lookup comes soon.
     const known = (name: string) => {
       const { asked = 0, expires = null } = store.domain(name) ?? {};
-      return now - asked < 2 * DAY ? Number(expires) : 0;
+      return now - asked < KNOWN ? Number(expires) : 0;
     };
     const domain = domainsOf(site).find(known);
     if (domain) {
