@@ -57,7 +57,7 @@ const roleFor = (method: string, path: string): Role => {
 export function api(store: Store, alerts: Alerts, url: URL, clock: () => number) {
   const view = ({ keys, ...project }: Project) => ({
     ...project,
-    keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(url, project.id, one.key) })),
+    keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(store, url, project.id, one.key) })),
   });
 
   /** A check is a job, so the paths of jobs work for checks too, apart from setting it up. */
