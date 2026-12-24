@@ -65,7 +65,90 @@ Good to know:
 - `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
 - `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
 
-Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+
+## Jobs and checks in a file
+
+Keep your jobs and website checks in your repository, in a file called `.hoofbeat.yaml`, and let CI apply it:
+
+```yaml
+source: shop # A name for this file. No other file may use it
+jobs:
+  - name: nightly-backup
+    schedule: "0 2 * * *"
+    timezone: America/New_York
+    grace: 600
+  - name: nightly-backup
+    env: staging
+checks:
+  - name: shop
+    url: https://shop.example.com/api/health?key=${HEALTH_KEY}
+    schedule: every 1 minute
+    headers:
+      Authorization: Bearer ${SHOP_TOKEN}
+    jsonPath: status
+    jsonValue: ok
+```
+
+```bash
+export HOOFBEAT_DSN=...     # says where the server is, and which project is meant
+export HOOFBEAT_TOKEN=...   # the admin token
+
+hoofbeat sync --check   # changes nothing, and shows what differs
+hoofbeat sync           # makes the server match the file, and says what it did
+```
+
+The fields are those of the [API](#api), which `/api/v1/openapi.json` lists, and the server checks them. `--file` names another file. `sync` exits with 0 when it is done and 2 for an error. `sync --check` exits with 0 when nothing differs, 1 when something does, and 2 for an error.
+
+With GitHub Actions, as `.github/workflows/hoofbeat.yml`:
+
+```yaml
+name: Hoofbeat
+on:
+  pull_request:
+    paths: [.hoofbeat.yaml]
+  push:
+    branches: [main]
+  workflow_dispatch: # After you changed a secret.
+
+permissions:
+  contents: read
+concurrency: hoofbeat-${{ github.ref }}
+
+jobs:
+  sync:
+    # A pull request from a fork gets no secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      HOOFBEAT_DSN: ${{ secrets.HOOFBEAT_DSN }}
+      HOOFBEAT_TOKEN: ${{ secrets.HOOFBEAT_TOKEN }}
+      HEALTH_KEY: ${{ secrets.HEALTH_KEY }}
+      SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+      # In a pull request, a difference (1) is fine, and an error (2) isn't.
+      - if: github.event_name == 'pull_request'
+        run: hoofbeat sync --check || test $? -eq 1
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: hoofbeat sync
+```
+
+- **It touches only what is its own.** The server keeps the `source` with each job of the file. A job that somebody added by hand, or that appeared with its first ping, belongs to no file until one names it, and then that file keeps it from then on.
+- **Two files can't have the same job.** The second one is refused, and the message names the first one's `source`. To move a job, take it out of the first file and sync that, and then add it to the second. If you copy a file to another repository, change its `source`: with the same one, each would pause the other's jobs. `sync` stops when none of several jobs that a source has are in the file any more. If that is right, use `--pause-all`.
+- **What you take out of the file is paused, not deleted,** and then belongs to no file. If you put it back, it is resumed, unless a person had paused it. A new name is a new job, and the old one is paused. Delete old ones on their pages, also before a job becomes a check with the same name.
+- **A setting that isn't in the file stays as it is on the server,** such as a schedule that the job's own code sends. One that you take out of the file goes back to its default. Set a schedule only in one place: a ping that brings another one replaces it until the next `sync`.
+- **One mistake, and nothing is changed.** You see the problems of all entries at once, each with its line. The server says one for each entry. If the server fails in the middle of the changes, you see what was done and what wasn't, and can run it again. A missing or empty file is an error.
+- **Secrets come from the environment:** `${NAME}` works in the values of `headers`, in `body`, and in a `url` after its `?`, where it is encoded for you. One that isn't set, or is empty, is an error. `sync` never prints the values of headers, a body or what follows the `?`. It does notice that one of them changed, because the server compares them. Remember that the server shows the whole address of a check to your team.
+- **YAML** reads some values in another way than you may expect. `sync` refuses `012`, `2026-01-31`, `true`, anchors and `*` references, and says so. Put quotes around a schedule that starts with `*`, and around a number that is meant as text, such as `jsonValue: "200"`. After a space and a `#`, the rest of a line is a comment.
+- **Everybody who can push to the repository can use the admin token** in a workflow of their own. A token that can do less doesn't exist yet.
+
+Not covered: alert channels and who is responsible for a job, which can't be set over the API yet. `env` is `production` unless the entry says something else, whatever `HOOFBEAT_ENV` is. The server must be at least as new as the command line. `sync` asks once for each entry, one after the other. There is no command that writes a file from what the server has: `GET /api/v1/jobs` lists it.
 
 ## What it accepts
 
@@ -193,6 +276,7 @@ curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 - **A job is known by its name, `env` and `project`.** Without `env` that is `production`. `project` is a name or a number, and is needed once there are several. The same request twice changes nothing.
 - **What you leave out stays as it is,** and `null` sets it back to its default. A field that Hoofbeat doesn't know is refused.
 - **A check has all fields of its page,** such as `kind`, `method`, `headers`, `body` and `jsonPath`. `headers` replaces all of them: `{"Authorization": "Bearer abc"}`, with the value `(saved)` for one that stays. An answer has only their names, and `"body": true` when there is a body.
+- **`dryRun: true`** changes nothing. The answer is what the job would be, and `changed` names the settings that would differ, also when they are secret. **`source`** is the name of the file that keeps a job: a request with another one is refused, and `null` lets go of it. [`hoofbeat sync`](#jobs-and-checks-in-a-file) uses both.
 - **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule sent with a ping still replaces the one you set.
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
