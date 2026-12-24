@@ -1,75 +1,97 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
-import type { Site } from "./checks.ts";
-import { parseConfig } from "./ingest.ts";
-import { duration, type JobConfig } from "./rules.ts";
-import { StoreError, type Job, type Ping, type Store } from "./store.ts";
-import { html, LOOK, page, redirect, type Html, type Page } from "./web.ts";
+import { KINDS, METHODS, RECORDS, RULES, SAVED, saveCheck, USUAL } from "./check-fields.ts";
+import { duration } from "./rules.ts";
+import { StoreError, type Job, type Run, type Store } from "./store.ts";
+import { html, LOOK, page, redirect, took, type Html, type Page } from "./web.ts";
 
-/** Fewer seconds between two runs of a check are refused. */
-export const SHORTEST = 30;
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
   (seconds) => `every ${duration(seconds)}`,
 );
-const USUAL = { env: "production", timeout: 10, certificateDays: 14, failures: 1 };
-
-/** Said to the person who filled in the form. */
-class Refused extends Error {}
+/** How many runs the chart shows. */
+export const CHARTED = 300;
 
 /** What a check does, on its job page. */
 export const aboutCheck = ({ id, site }: Job) =>
   site &&
   html`<p>
-    Hoofbeat asks for <strong>${site.url}</strong>. <a href="/checks/${id}">Change this check</a>
+    ${KINDS[site.kind ?? "http"]}: ${site.method} <strong>${site.url}</strong>.
+    <a href="/checks/${id}">Change this check</a>
   </p>`;
 
-function read(form: URLSearchParams): { site: Site; config: Partial<JobConfig> } {
-  const text = (name: string, most: number) => form.get(name)?.trim().slice(0, most) ?? "";
-  const number = (name: string, words: string, least: number, most: number) => {
-    const given = text(name, 20);
-    const value = Number(given);
-    if (!given) return undefined;
-    if (value >= least && value <= most && (name === "slowest" || Number.isInteger(value)))
-      return value;
-    throw new Refused(`${words} must be a number from ${least} to ${most}.`);
-  };
-  const address = text("url", 2000);
-  const url = URL.canParse(address) ? new URL(address) : undefined;
-  if (!url || !/^https?:$/.test(url.protocol))
-    throw new Refused("The address must start with https:// or http://.");
-  if (url.username || url.password)
-    throw new Refused("The address can't hold a user name or password: it is shown to the team.");
-  url.hash = "";
-  const failures = number("failures", "Failures in a row", 1, 100) ?? USUAL.failures;
-  const schedule = text("schedule", 100);
-  const { config, warning } = parseConfig({ schedule, failures }, SHORTEST);
-  if (!config?.schedule) throw new Refused(warning ?? "How often is missing.");
-  const status = number("status", "The expected status", 200, 599);
-  const slowest = number("slowest", "The slowest answer", 0.1, 30);
-  const contains = text("contains", 200);
-  const site: Site = {
-    url: url.href,
-    timeout: number("timeout", "The timeout", 1, 30) ?? USUAL.timeout,
-    certificateDays: number("certificateDays", "Days", 0, 365) ?? USUAL.certificateDays,
-    ...(status && { status }),
-    ...(slowest && { slowest }),
-    ...(contains && { contains }),
-  };
-  return { site, config };
+/** The response time of the good runs as a line, with a mark for each failed one. */
+export function chart(runs: Run[]): Html | false {
+  const all = runs.toReversed();
+  const good = all.flatMap(({ level, seconds }) => (level === "ok" && seconds ? [seconds] : []));
+  if (good.length < 2) return false;
+  const slowest = Math.max(...good);
+  const typical = good.toSorted((a, b) => a - b)[good.length >> 1] as number;
+  const at = (time: number) => `${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const width = 960 / all.length;
+  let line = "";
+  let isDrawn = false;
+  const marks = all.map(({ level, seconds, time }, index) => {
+    const x = ((index + 0.5) * width).toFixed(1);
+    const isGood = level === "ok" && Boolean(seconds);
+    // The line has a gap where a run failed. h0 is a dot, for a run that stands alone.
+    if (isGood)
+      line += `${isDrawn ? "L" : "M"}${x} ${(156 - ((seconds ?? 0) / slowest) * 148).toFixed(1)}h0`;
+    isDrawn = isGood;
+    const words = `${at(time)}: ${level} ${took(seconds)}`;
+    return html`<g>
+      <title>${words}</title>
+      <rect x="${(index * width).toFixed(1)}" y="0" width="${width.toFixed(1)}" height="160" />
+      ${level === "fail" && html`<path class="fail" d="M${x} 144V160" />`}
+    </g>`;
+  });
+  const [first, last] = [all[0]?.time ?? 0, all.at(-1)?.time ?? 0];
+  const hasFailed = all.some(({ level }) => level === "fail");
+  const words = `Typical ${took(typical)}, slowest ${took(slowest)}`;
+  return html`<h2>Response time</h2>
+    <p class="row"><span>${words}</span> <small>Top line: ${took(slowest)}</small></p>
+    <svg
+      class="chart"
+      viewBox="0 0 960 160"
+      preserveAspectRatio="none"
+      role="img"
+      aria-label="Response time of the last ${all.length} runs. ${words}."
+    >
+      <path class="grid" d="M0 8H960M0 82H960M0 156H960" />
+      ${marks}
+      <path class="line" d="${line}" />
+    </svg>
+    <p class="row">
+      <small>${at(first)}</small>
+      <small>${at(last)}</small>
+    </p>
+    ${hasFailed && html`<small>A gap with a red mark is a failed run.</small>`}`;
 }
 
 /** `sent` is what was filled in before, when it was refused. */
 function fields(store: Store, job: Job | undefined, sent: URLSearchParams | undefined): Html {
   // The fields have the names that `Site` and `JobConfig` use.
-  const usual = { schedule: "every 5 minutes", ...USUAL };
-  const saved: Record<string, string | number> = { ...usual, ...job?.site, ...job?.config };
-  const value = (name: string) => sent?.get(name) ?? saved[name] ?? "";
+  const saved: object = {
+    ...USUAL,
+    ...job?.site,
+    ...job?.config,
+    headers: job?.site?.headers?.map((name) => `${name}: ${SAVED}`).join("\n"),
+    body: job?.site?.body && SAVED,
+  };
+  const value = (name: string) =>
+    sent?.get(name) ?? String((saved as Record<string, string | number>)[name] ?? "");
   const input = (name: string, words: string, extra = html``) =>
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
-  const whole = (least: number, most: number) =>
-    html`type="number" min="${least}" max="${most}" required`;
+  // Not type="number": a browser can't show what is wrong with a field that is folded away.
+  const whole = html`inputmode="decimal"`;
+  // A browser drops the first new line.
+  const area = (name: string, words: string, hint: string) =>
+    html`<label class="all"
+      >${words}
+      <textarea name="${name}" rows="3" spellcheck="false" placeholder="${hint}">
+${value(name)}</textarea>
+    </label>`;
   const select = (name: string, words: string, all: string[], shown = all) => {
     const options = all.map((one, index) => {
-      const chosen = one === String(value(name)) && html`selected`;
+      const chosen = one === value(name) && html`selected`;
       return html`<option value="${one}" ${chosen}>${shown[index]}</option>`;
     });
     const box = html`<select name="${name}">
@@ -78,25 +100,52 @@ function fields(store: Store, job: Job | undefined, sent: URLSearchParams | unde
     return html`<label>${words} ${box}</label>`;
   };
   // The job page takes any schedule, so it may be one that isn't in the list.
-  const every = [...new Set([...EVERY, String(value("schedule"))])];
+  const every = [...new Set([...EVERY, value("schedule")])];
   const projects = store.projects();
   const ids = projects.map(({ id }) => String(id));
   const names = projects.map(({ name }) => name);
+  const part = (words: string) => html`<h3 class="all">${words}</h3>`;
   return html`<form method="post" class="fields">
-    ${
-      !job &&
-      html`${input("name", "Name", html`required maxlength="100"`)}
-      ${ids.length > 1 && select("project", "Project", ids, names)}
-      ${input("env", "Environment", html`required maxlength="100"`)}`
-    }
-    ${input("url", "Address", html`type="url" required placeholder="https://example.com/health"`)}
-    ${select("schedule", "How often", every)}
-    ${input("timeout", "Give up after (seconds)", whole(1, 30))}
-    ${input("status", "Expected status (empty is any from 200 to 299)", html`type="number" min="200" max="599"`)}
-    ${input("contains", "Text that the page's source must contain (optional)", html`maxlength="200"`)}
-    ${input("slowest", "Slowest right answer, in seconds (optional)", html`type="number" min="0.1" max="30" step="0.1"`)}
-    ${input("certificateDays", "Warn this many days before the certificate expires (0 is never)", whole(0, 365))}
-    ${input("failures", "Failures in a row before an alert", whole(1, 100))}
+    <div class="all">
+      ${input("url", "Address", html`required maxlength="2000" inputmode="url" placeholder="https://example.com/health"`)}
+    </div>
+    ${!job && input("name", "Name (empty is the host)", html`maxlength="100"`)}
+    ${!job && ids.length > 1 && select("project", "Project", ids, names)}
+    <details class="all" ${(job || sent) && html`open`}>
+      <summary>More: how often, own headers, what is right, and other kinds of checks</summary>
+      <div class="fields">
+        ${select("schedule", "How often", every)}
+        ${!job && input("env", "Environment", html`maxlength="100"`)}
+        ${input("timeout", "Give up after (seconds)", whole)}
+        ${input("slowest", "Slowest right answer, in seconds (optional)", whole)}
+        ${input("failures", "Failures in a row before an alert", whole)}
+        ${select("kind", "Kind", Object.keys(KINDS), Object.values(KINDS))}
+        <small class="all">
+          A TCP port has an address such as db.example.com:5432, and a DNS record a name such as
+          example.com. They use none of the fields below but those for DNS.
+        </small>
+        ${part("Web page, API or MCP server")}
+        ${area("headers", "Own headers, one per line", "Authorization: Bearer …")}
+        <small class="all">
+          Values and the body are secret: once saved, they are never shown again. Leave ${SAVED} to
+          keep one, write over it to replace it, or delete the line.
+        </small>
+        ${input("certificateDays", "Warn this many days before the certificate expires (0 is never)", whole)}
+        ${input("domainDays", "Warn this many days before the domain name expires (0 is never)", whole)}
+        ${part("Web page or API")} ${select("method", "Method", METHODS)}
+        ${input("status", "Expected status (empty is any from 200 to 299)", whole)}
+        ${input("contains", "Text that the page's source must contain (optional)", html`maxlength="200"`)}
+        ${area("body", "Body to send", '{"query": "…"}')}
+        ${input("jsonPath", "Path in the JSON answer (optional)", html`maxlength="200" placeholder="data.items[0].state"`)}
+        ${select("jsonIs", "The value at this path", RULES)}
+        ${input("jsonValue", "Value in the JSON answer", html`maxlength="200"`)}
+        ${input("headerName", "Header of the answer (optional)", html`maxlength="200" placeholder="Cache-Control"`)}
+        ${select("headerIs", "The value of this header", RULES)}
+        ${input("headerValue", "Value in the header", html`maxlength="200"`)} ${part("DNS record")}
+        ${select("record", "Type", RECORDS)}
+        ${input("recordValue", "One record must be (optional)", html`maxlength="1000"`)}
+      </div>
+    </details>
     <button>${job ? "Save" : "Add"}</button>
   </form>`;
 }
@@ -119,7 +168,7 @@ function show(
   const body = html`${wrong}
     <p>
       Hoofbeat asks for a web page or an API again and again, and alerts you when the answer is
-      wrong, slow or missing. A failure is tried again at once before it counts.
+      wrong, slow or missing. An address is all it needs.
     </p>
     <ul>
       ${checks.map(({ id, project, name, env, state, config, site }) => {
@@ -154,30 +203,11 @@ export async function checksPage(
   if (id && !job?.site) return undefined;
   if (!form) return show(store, user, job);
   try {
-    const { site, config } = read(form);
-    if (job) {
-      await store.write(() => {
-        const fresh = store.job(job.id);
-        if (!fresh) return;
-        if (fresh.site?.url !== site.url) store.closeWarnings(job.id, now);
-        store.setSite(job.id, site);
-        // It runs again at once, unless it is paused.
-        const due = fresh.state.status === "paused" ? null : now;
-        store.update(fresh, { ...fresh.config, ...config }, { ...fresh.state, due }, now);
-      });
-      return redirect(`/jobs/${job.id}`);
-    }
-    const name = form.get("name")?.trim().slice(0, 100).toWellFormed();
-    const env = form.get("env")?.trim().slice(0, 100).toWellFormed() || USUAL.env;
-    if (!name) throw new Refused("A check needs a name.");
-    const all = store.projects();
-    const project = all.find((one) => String(one.id) === form.get("project")) ?? all[0];
-    if (!project) throw new Refused("Add a project first.");
-    const ping: Ping = { job: name, env, state: "ok", config };
-    const id = await store.write(() => store.addCheck(project.id, ping, site, now));
-    return redirect(`/jobs/${id}`);
+    const input = Object.fromEntries(form);
+    const saved = await store.write(() => saveCheck(store, job?.id, input, now));
+    return redirect(`/jobs/${saved}`);
   } catch (error) {
-    if (!(error instanceof Refused || error instanceof StoreError)) throw error;
+    if (!(error instanceof StoreError)) throw error;
     return show(store, user, job, form, error.message);
   }
 }

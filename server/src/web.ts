@@ -4,7 +4,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts } from "./alerts.ts";
-import { aboutCheck, checksPage, SHORTEST } from "./checks-page.ts";
+import { SHORTEST } from "./check-fields.ts";
+import { aboutCheck, chart, CHARTED, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
@@ -399,7 +400,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   async function jobPage(job: Job, user: string, problem?: string): Promise<Page> {
     const { config, state } = job;
-    const runs = await store.runs(job, 60);
+    const charted = await store.runs(job, job.site ? CHARTED : 60);
+    const runs = charted.slice(0, 60);
     const field = (name: string, words: string, value: string | number, extra = html``) =>
       html`<label>${words} <input name="${name}" value="${value}" ${extra} /></label>`;
     const whole = html`type="number" min="1" required`;
@@ -423,6 +425,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${state.due ? html`Next run ${ago(state.due, config.timezone)}. ` : "No schedule. "}
         ${state.runs.map((run) => html`Running since ${ago(run.at, config.timezone)}. `)}
       </p>
+      ${job.site && chart(charted)}
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
       ${
@@ -930,7 +933,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   };
 }
 
-const took = (seconds: number | null) => {
+export const took = (seconds: number | null) => {
   if (seconds === null) return "";
   return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : duration(Math.round(seconds));
 };
