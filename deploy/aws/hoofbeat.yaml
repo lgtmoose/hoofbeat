@@ -27,7 +27,7 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: "(vol-[0-9a-f]+)?"
-    Description: Uses this volume instead of the one that the stack makes, for example one made from a snapshot. Its hoofbeat tag must be the name of this stack, or it gets no snapshots.
+    Description: Uses this volume instead of the one that the stack makes, for example one made from a snapshot. Its hoofbeat tag must be the name of this stack, or it gets no snapshots. Don't empty this later, or Hoofbeat starts with a new, empty volume.
   Image:
     Type: String
     Default: ghcr.io/lgtmoose/hoofbeat
@@ -40,6 +40,7 @@ Resources:
   # Never deleted, not with the stack either.
   Volume:
     Type: AWS::EC2::Volume
+    Condition: OwnVolume
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
