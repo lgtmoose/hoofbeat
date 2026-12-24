@@ -34,7 +34,7 @@
 }
 body {
   margin: 0 auto;
-  max-width: 960px;
+  max-width: 1120px;
   padding: 16px;
   background: var(--surface);
   color: var(--ink);
@@ -67,7 +67,10 @@ header {
   border-bottom: 1px solid var(--line);
   padding-bottom: 12px;
 }
-header .home {
+.home {
+  display: flex;
+  gap: 8px;
+  align-items: center;
   font: 600 17px var(--mono);
   color: var(--ink);
   text-decoration: none;
@@ -91,10 +94,143 @@ nav a[aria-current] {
 header nav a[aria-current] {
   box-shadow: 0 2px var(--ink);
 }
-header nav button.quiet {
-  min-height: 32px;
-  padding: 0 10px;
-  font-weight: 500;
+header > nav {
+  flex: 1;
+  margin-left: 16px;
+}
+.home::before {
+  width: 26px;
+  height: 26px;
+  background: url("/icon.svg");
+  content: "";
+}
+/* What is needed less often, under the name of who is signed in. */
+.menu {
+  position: relative;
+}
+.menu > summary {
+  max-width: 200px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 14px;
+  padding: 3px 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu > nav {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  top: calc(100% + 6px);
+  display: grid;
+  width: 200px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 8px 16px;
+}
+.menu button {
+  width: 100%;
+  margin: 4px 0;
+}
+.door {
+  max-width: 400px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--raised);
+  margin: 10vh auto;
+  padding: 24px;
+}
+.door form.fields {
+  grid-template-columns: 1fr;
+}
+.door form.fields button {
+  width: 100%;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  overflow: visible;
+}
+main nav a.tile {
+  border-radius: 8px;
+  font-size: 14px;
+  padding: 10px 14px;
+}
+.tile strong {
+  display: block;
+  color: var(--ink);
+  font: 600 24px/30px var(--mono);
+}
+.tile strong.bad {
+  color: var(--bad);
+}
+/* A job: its name, its latest runs, and how it is. */
+.job {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 200px 250px;
+  gap: 4px 24px;
+  align-items: center;
+}
+.job svg {
+  height: 28px;
+}
+.job a,
+.issue a {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+.job a:hover,
+.issue a:hover {
+  text-decoration: underline;
+}
+.issue {
+  display: flex;
+  gap: 12px;
+}
+.issue > div {
+  flex: 1;
+  min-width: 0;
+}
+.issue > small:last-child {
+  text-align: right;
+}
+input[type="checkbox"] {
+  width: 20px;
+  min-height: 24px;
+  accent-color: var(--link);
+  flex: none;
+}
+/* Stays in sight while somebody chooses from a long list. */
+.bulk {
+  position: sticky;
+  bottom: 0;
+  border-top: 1px solid var(--line-strong);
+  background: var(--surface);
+  padding: 10px 0;
+}
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px 24px;
+}
+dt {
+  color: var(--muted);
+  font-size: 13px;
+}
+dd {
+  margin: 0;
+  font-weight: 600;
+}
+.part {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.part > summary {
+  font-weight: 600;
 }
 /* The choices of a filter: the one that is on is filled. */
 main nav {
@@ -131,11 +267,6 @@ main nav a[aria-current] {
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-}
-.tally {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 20px;
 }
 h1 {
   font: 600 24px/32px var(--mono);
@@ -211,6 +342,17 @@ li[aria-current] {
   text-decoration: underline;
 }
 @media (max-width: 640px) {
+  /* The pages of the menu stay in one line too, under the name. */
+  header > nav {
+    order: 1;
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    margin: 0;
+  }
+  .job {
+    grid-template-columns: 1fr;
+  }
   /* The choices of a filter stay in one line, which can be moved. */
   main nav {
     flex-wrap: nowrap;
@@ -433,18 +575,4 @@ svg.chart .grid {
 }
 svg g:hover {
   opacity: 0.6;
-}
-.wide {
-  overflow-x: auto;
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-th,
-td {
-  border-top: 1px solid var(--line);
-  padding: 8px 12px 8px 0;
-  text-align: left;
-  vertical-align: top;
 }

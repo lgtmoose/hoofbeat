@@ -5,7 +5,7 @@ import { may, type User } from "./people.ts";
 import { duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import type { Job, Store } from "./store.ts";
-import { html, LOOK, page, redirect, type Html, type Page } from "./web.ts";
+import { html, bars, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
   (seconds) => `every ${duration(seconds)}`,
@@ -120,13 +120,14 @@ ${value(name)}</textarea>
   </form>`;
 }
 
-function show(
+async function show(
   store: Store,
+  now: number,
   user: User,
   job: Job | undefined,
   sent?: URLSearchParams,
   problem?: string,
-): Page {
+): Promise<Page> {
   const wrong = problem && html`<p role="alert" class="bad">${problem}</p>`;
   const shared = { user, at: "/checks", status: problem ? 400 : 200 };
   if (job) {
@@ -136,27 +137,34 @@ function show(
   }
   const checks = store.jobs().filter(({ site }) => site);
   const canChange = may(user, "member");
+  const recent = await store.recentRuns(now);
   const body = html`${wrong}
-    <p>
+    <p class="muted">
       Hoofbeat asks for a web page or an API again and again, and alerts you when the answer is
-      wrong, slow or missing. An address is all it needs.
+      wrong, slow or missing.
     </p>
     <ul>
       ${checks.map(({ id, project, name, env, state, config, site }) => {
         const owner = store.projectName(project);
-        return html`<li>
-          <div class="row">
-            <a class="${LOOK[state.status]}" href="/jobs/${id}">${name}</a>
-            <span class="muted">
-              ${owner && html`<span class="tag">${owner}</span>`}
-              <span class="tag">${env}</span> ${state.status}, ${config.schedule},
-              ${canChange && html`<a href="/checks/${id}">change</a>`}
-            </span>
+        const runs = recent.get(id) ?? [];
+        const usual = usually(runs.filter(({ ok }) => ok));
+        return html`<li class="job">
+          <div>
+            <a class="${LOOK[state.status]} short" href="/jobs/${id}">${name}</a>
+            <small>
+              ${owner && html`<span class="tag">${owner}</span>`} <span class="tag">${env}</span>
+              ${site?.url}
+            </small>
           </div>
-          <small>${site?.url}</small>
+          ${bars(runs)}
+          <small>
+            ${state.status}${usual && `, usually ${usual}`}<br />
+            ${config.schedule} ${canChange && html`<a href="/checks/${id}">change</a>`}
+          </small>
         </li>`;
       })}
     </ul>
+    ${!checks.length && html`<p>Nothing is checked yet.</p>`}
     ${canChange && html`<h2>New check</h2>`} ${canChange && fields(store, undefined, sent)}`;
   return page({ heading: "Website checks", body, ...shared });
 }
@@ -172,7 +180,7 @@ export async function checksPage(
   const job = id ? store.job(id) : undefined;
   if (id && !job?.site) return undefined;
   if (id && !may(user, "member")) return redirect(`/jobs/${id}`);
-  if (!form) return show(store, user, job);
+  if (!form) return show(store, now, user, job);
   const shape = SHAPES.check;
   // An empty field is the default, also when it wasn't sent.
   const none = Object.fromEntries(Object.keys(SITE).map((name) => [name, null]));
@@ -191,6 +199,6 @@ export async function checksPage(
     const saved = await save(store, "check", given, { by: user.name, now }, target);
     return redirect(`/jobs/${saved.job.id}`);
   } catch (error) {
-    return show(store, user, job, form, refusal(error));
+    return show(store, now, user, job, form, refusal(error));
   }
 }
