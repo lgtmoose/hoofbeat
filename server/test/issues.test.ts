@@ -174,10 +174,288 @@ test("the place is the app's own code", () => {
   assert.equal(place(csharp(4)), "Shop.Cart.Total in Cart.cs");
 });
 
+// The formats below are from real runs of Go 1.27, Python 3.13, Ruby 3.3 and PHP 8.3.
+const group = (...errors: string[]) =>
+  `  + Exception Group Traceback (most recent call last):\n  |   File "/app/main.py", line 9, in main\n` +
+  `  |     asyncio.run(work())\n  |     ~~~~~~~~~~~^^^^^^^^\n` +
+  `  |   File "/usr/local/lib/python3.13/asyncio/taskgroups.py", line 173, in _aexit\n  |     raise BaseExceptionGroup(\n` +
+  `  | ExceptionGroup: unhandled errors in a TaskGroup (${errors.length} sub-exceptions)\n` +
+  errors
+    .map((error, index) => {
+      const [name, type] = error.split(" ");
+      return (
+        `  ${index ? "  " : "+-"}+---------------- ${index + 1} ----------------\n    | Traceback (most recent call last):\n` +
+        `    |   File "/app/jobs.py", line ${index + 7}, in ${name}\n    |     ${name}()\n    |     ~~~^^\n    | ${type}: 'x'\n`
+      );
+    })
+    .join("") +
+  `    +------------------------------------\n`;
+const cause =
+  `    | Traceback (most recent call last):\n    |   File "/app/db.py", line 7, in read\n    |     {}["a"]\n    | KeyError: 'a'\n    | \n` +
+  `    | The above exception was the direct cause of the following exception:\n    | \n`;
+/** A group with an error that was never raised, so it has no frames of its own. */
+const during = (handled: string, name: string) =>
+  `${handled}\nDuring handling of the above exception, another exception occurred:\n\n` +
+  `  + Exception Group Traceback (most recent call last):\n  |   File "/app/main.py", line 13, in ${name}\n` +
+  `  |     raise ExceptionGroup("x", [TypeError("t")])\n  | ExceptionGroup: x (1 sub-exception)\n` +
+  `  +-+---------------- 1 ----------------\n    | TypeError: t\n    +------------------------------------\n`;
+const phpJob = (line: number, from = "/app/vendor/lgtmoose/hoofbeat/src/Hoofbeat.php(73)") =>
+  `RuntimeException: no\ndisk in /app/jobs.php:${line}\nStack trace:\n#0 ${from}: Shop\\{closure}()\n` +
+  `#1 /app/jobs.php(${line}): Hoofbeat\\Hoofbeat::beat()\n#2 {main}`;
+/** A PHP warning that a closure of the framework, or of the app, turns into an exception. */
+const phpWarning = (method: string, isLibrary: boolean) =>
+  `ErrorException: x in /app/Cart.php:4\nStack trace:\n` +
+  (isLibrary
+    ? `#0 /app/vendor/laravel/Handler.php(5): Handler->handleError()\n#1 /app/Cart.php(4): Handler->Handler\\{closure}()\n`
+    : `#0 /app/Cart.php(4): {closure}()\n`) +
+  `#2 /app/routes.php(5): ${method}()\n#3 /app/vendor/laravel/Router.php(7): {closure}()\n#4 {main}`;
+const phpRoute = (line: number) =>
+  `PDOException: x in /app/routes.php:${line}\nStack trace:\n#0 /app/routes.php(${line}): PDO->query()\n` +
+  `#1 /app/vendor/router/run.php(9): {closure}()\n#2 /app/index.php(3): Router->run()\n#3 {main}`;
+const goHandle = (type: string, message: string) =>
+  traced(type, message, "main.handle(...)\n\t/app/main.go:9\nmain.main(...)\n\t/app/main.go:3\n");
+const rubyHttp = (folder: string, file: string) =>
+  `${folder}/lib/ruby/3.3.0/net/http.rb:1603:in \`initialize': execution expired (Net::OpenTimeout)\n` +
+  `\tfrom ${folder}/lib/ruby/3.3.0/timeout.rb:186:in \`block in timeout'\n\tfrom ${folder}/lib/ruby/3.3.0/net/http.rb:1601:in \`connect'\n` +
+  `\tfrom ${folder}/lib/ruby/3.3.0/net/http.rb:1580:in \`do_start'\n\tfrom /app/${file}.rb:3:in \`send_it'`;
+const rubyBlock = (method: string) =>
+  `/app/cart.rb:5:in \`block (2 levels) in ${method}': no (RuntimeError)\n\tfrom /app/cart.rb:5:in \`each'`;
+
+test("Go, Python, Ruby and PHP: different problems stay apart", () => {
+  const apart: Record<string, Event[]> = {
+    "Go, errors.New in one helper": [
+      goHandle("*errors.errorString", "no disk"),
+      goHandle("*errors.errorString", "card refused"),
+    ],
+    "Go, an app in a folder named after Go": ["/golang/src", "/home/user/Go/src"].flatMap(
+      (folder) =>
+        ["pay", "mail"].map((name) =>
+          traced(
+            folder,
+            "x",
+            `main.${name}()\n\t${folder}/shop/cart.go:3 +0x1\nmain.main()\n\t/app/main.go:3`,
+          ),
+        ),
+    ),
+    "Go, with -trimpath": [
+      traced("panic", "x", "main.a()\n\tshop/main.go:3 +0x1d"),
+      traced("panic", "x", "main.b()\n\tshop/main.go:3 +0x1d"),
+    ],
+    "Python, other errors in a group": [
+      traced("ExceptionGroup", "x", group("pay ValueError")),
+      traced("ExceptionGroup", "x", group("mail ValueError")),
+      traced("ExceptionGroup", "x", group("mail KeyError")),
+    ],
+    "Python, errors with one cause in a group": [
+      traced(
+        "ExceptionGroup",
+        "x",
+        group("pay ValueError").replace("    | Traceback", `${cause}$&`),
+      ),
+      traced(
+        "ExceptionGroup",
+        "x",
+        group("pay TypeError").replace("    | Traceback", `${cause}$&`),
+      ),
+    ],
+    "Python, groups raised while one group is handled": [
+      traced("ExceptionGroup", "x", during(group("sync KeyError"), "report")),
+      traced("ExceptionGroup", "x", during(group("sync KeyError"), "retry")),
+    ],
+    "Ruby, blocks in two methods": [
+      traced("RuntimeError", "no", rubyBlock("total")),
+      traced("RuntimeError", "no", rubyBlock("refund")),
+    ],
+    "Ruby, blocks outside a method, as in a Rakefile": [
+      traced("RuntimeError", "no disk", rubyBlock("<top (required)>")),
+      traced("RuntimeError", "card refused", rubyBlock("<top (required)>")),
+    ],
+    "Ruby, a library called from two places": [
+      traced("Net::OpenTimeout", "x", rubyHttp("/usr/local", "pay")),
+      traced("Net::OpenTimeout", "x", rubyHttp("/usr/local", "mail")),
+    ],
+    "PHP, two jobs in one file": [
+      traced("RuntimeException", "no disk", phpJob(5)),
+      traced("RuntimeException", "card refused", phpJob(9)),
+    ],
+    "PHP, two routes in one file": [
+      traced("PDOException", "no table", phpRoute(5)),
+      traced("PDOException", "server has gone away", phpRoute(9)),
+    ],
+    "PHP, a warning in two closures": [
+      traced("ErrorException", "no key a", phpWarning("{closure}", false)),
+      traced("ErrorException", "no key b", phpWarning("{closure}", false)),
+    ],
+    "PHP, two closures from Sentry's SDK": ["no disk", "card refused"].map((message) =>
+      sentry("E", message, [{ filename: "/app/jobs.php", function: "App\\{closure}", lineno: 5 }]),
+    ),
+    "Go, other errors joined": [
+      goHandle("*errors.joinError", "no disk\ncard refused"),
+      goHandle("*errors.joinError", "no disk\ntoo late"),
+    ],
+    "PHP, methods as jobs": ["no disk", "card refused"].map((message) =>
+      traced("E", message, phpJob(5).replaceAll("Shop\\{closure}", "Cart->total")),
+    ),
+  };
+  for (const [name, events] of Object.entries(apart))
+    assert.equal(new Set(events.map((event) => describe(event).hash)).size, events.length, name);
+});
+
+test("Go, Python, Ruby and PHP: one problem stays together", () => {
+  const goLibrary = (file: string) =>
+    traced(
+      "*net.OpError",
+      "x",
+      `net/http.(*conn).serve(0x1)\n\t${file}:2161 +0x6dc\nmain.handle(...)\n\t/app/main.go:9`,
+    );
+  const together: Record<string, Event[]> = {
+    "Go, errors.New with another number": [
+      goHandle("*errors.errorString", "order 12 failed"),
+      goHandle("*errors.errorString", "order 7 failed"),
+    ],
+    "Go, more errors joined": [
+      goHandle("*errors.joinError", "order 1 failed\nno disk"),
+      goHandle("*errors.joinError", "no disk\norder 2 failed\norder 3 failed"),
+    ],
+    "Go, a name written with %q": [
+      goHandle("*errors.errorString", 'user "kim" not found'),
+      goHandle("*errors.errorString", 'user "sam o\'neil" not found'),
+    ],
+    "PHP, a warning in a method, with a closure of the framework": [
+      traced("ErrorException", "no key kim", phpWarning("Cart->total", true)),
+      traced("ErrorException", "no key sam", phpWarning("Cart->total", true)),
+    ],
+    "PHP, a warning in a method, with a closure of the app": [
+      traced("ErrorException", "no key kim", phpWarning("Cart->total", false)),
+      traced("ErrorException", "no key sam", phpWarning("Cart->total", false)),
+    ],
+    "Go, fmt.Errorf with a name": [
+      goHandle("*fmt.wrapError", "load user kim: no disk"),
+      goHandle("*fmt.wrapError", "load user sam: no disk"),
+    ],
+    "Python, a group raised while others are handled": [
+      traced("ExceptionGroup", "x", during(group("sync KeyError"), "report")),
+      traced("ExceptionGroup", "x", during(group("poll OSError"), "report")),
+    ],
+    "Go, a type that says something": [
+      goHandle("*errors.PaymentError", "no disk"),
+      goHandle("*errors.PaymentError", "card refused"),
+    ],
+    "Go, installed elsewhere": [
+      "/usr/local/go/src/net/http/server.go",
+      "/usr/local/go1.27.5/src/net/http/server.go",
+      "/usr/lib/go-1.22/src/net/http/server.go",
+      "/opt/hostedtoolcache/go/1.27.5/x64/src/net/http/server.go",
+      "C:/Program Files/Go/src/net/http/server.go",
+      "net/http/server.go",
+      "/gopath/pkg/mod/github.com/x/router@v1.2.3/router.go",
+      "github.com/x/router@v1.2.3/router.go",
+    ].map(goLibrary),
+    "Go, one app built in three ways": [
+      "/app/cart/cart.go",
+      "C:/my app/cart.go",
+      "shop/cart.go",
+    ].map((file) =>
+      traced("panic", "x", `shop/cart.(*Cart[...]).Total(0x6f, 0x3)\n\t${file}:4 +0xd9`),
+    ),
+    "Python, more errors in a group": [
+      traced("ExceptionGroup", "x", group("pay ValueError")),
+      traced("ExceptionGroup", "y", group("pay ValueError", "pay ValueError")),
+      traced("ExceptionGroup", "z", group("mail KeyError", "pay ValueError")),
+    ],
+    "Ruby, installed elsewhere": [
+      "/usr/local",
+      "/usr",
+      "/opt/rbenv/versions/3.3.6",
+      "/home/app/.rvm/rubies/ruby-3.3.6",
+      "/home/app/.asdf/installs/ruby/3.3.6",
+    ].map((folder) => traced("Net::OpenTimeout", "x", rubyHttp(folder, "pay"))),
+    "PHP, a closure that moved": [
+      traced("RuntimeException", "no disk 1", phpJob(5)),
+      traced("RuntimeException", "no disk 2", phpJob(9)),
+    ],
+  };
+  for (const [name, events] of Object.entries(together))
+    assert.equal(new Set(events.map((event) => describe(event).hash)).size, 1, name);
+});
+
+test("a stack trace or a fingerprint that isn't text is no reason to fail", async (t) => {
+  const { store } = await setup(t);
+  const hostile = JSON.parse('{"toString":null}') as object;
+  const event = { ...traced("E", "m", ""), time: Date.now() };
+  await store.write(() =>
+    store.addEvents(1, [
+      { ...event, data: { attributes: { "exception.stacktrace": hostile } } },
+      { ...event, data: { fingerprint: [hostile] } },
+    ]),
+  );
+  assert.equal(store.issues("open").length, 2);
+});
+
+test("Go, Python, Ruby and PHP: the place", () => {
+  const place = (stack: string) => describe(traced("E", "m", stack)).place;
+  const generic = (file: string) => place(`main.(*Cart[...]).Total(0x6f, 0x3)\n\t${file}:4 +0xd9`);
+  assert.equal(generic("/app/cart.go"), "main.Cart.Total in cart.go");
+  assert.equal(generic("shop/cart/cart.go"), "main.Cart.Total in cart.go");
+  assert.equal(generic("C:/app/cart.go"), "main.Cart.Total in cart.go");
+  assert.equal(place(group("pay ValueError")), "pay in jobs.py");
+  assert.equal(place(rubyBlock("total")), "block in total in cart.rb");
+  assert.equal(place(rubyBlock("<main>")), "cart.rb");
+  assert.equal(place(rubyHttp("/usr/local", "pay")), "send_it in pay.rb");
+  assert.equal(place(phpJob(5)), "jobs.php");
+  assert.equal(place(phpRoute(5)), "routes.php");
+});
+
+test("an update of the server doesn't make new issues of old ones", () => {
+  const firefox = "total@https://shop.example/cart.js:12:7\n@https://shop.example/a.js:1:1";
+  const rubyClass = "/app/a.rb:8:in `block in <class:Cart>': dyn (E)\n\tfrom /app/a.rb:3:in `show'";
+  const chained = `${python(1, 3)}\n\nThe above exception was the direct cause of the following exception:\n\n${python(2, 9)}`;
+  const events = [
+    traced("TypeError", "a", js(12)),
+    traced("Error", "x", node),
+    traced("Error", "card declined", "Error: x\n    at /app/routes.js:12:5"),
+    traced("Error", "x", "Error: x\n    at Object.<anonymous> (/srv/internal/net/http.js:50:5)"),
+    // An error of a build has lines that look like Go's.
+    traced("Error", "x", "Error: x\n  shop/a.go:3:5: undefined: y\n    at run (/app/a.js:1:2)"),
+    traced("TypeError", "x", firefox),
+    traced("Error", "disk full", ""),
+    logged("payment failed 7 for kim"),
+    sentry("E", "a", [{ filename: "/app/a.js", function: "run", lineno: 1 }]),
+    sentry("A", "a", [], ["{{ default }}", "eu"]),
+    traced("KeyError", "a", python(1, 3)),
+    traced("RuntimeError", "a", chained),
+    traced("RuntimeError", "a", `${group("pay ValueError")}\n\n${python(1, 3)}`),
+    traced("IOOBE", "a", java(5)),
+    traced("Range", "a", csharp(4)),
+    traced("panic", "a", go(12)),
+    traced("*fs.PathError", "a", "shop/cart.Sum[...](...)\n\t/src/internal/cart/cart.go:4 +0x1"),
+    traced("panic", "a", `main._Cfunc_run()\n\t_cgo_gotypes.go:46 +0x3a\n${go(12)}`),
+    traced("*fmt.wrapError", "load user kim: no disk", go(12)),
+    traced("ArgumentError", "a", ruby(1)),
+    traced("RuntimeError", "a", rubyClass),
+    traced("Exception", "a", php(4)),
+    traced("Exception", "a", `Exception: a in /app/db.php:3\nStack trace:\n${php(4)}`),
+    traced("Exception", "a", "Exception: a in /app/top.php:3\nStack trace:\n#0 {main}"),
+  ];
+  const hashes = events.map((event) => describe(event).hash.slice(0, 8));
+  // If this fails, everyone gets a message for each error that they already know.
+  assert.deepEqual(
+    hashes.join(" "),
+    "04e10397 d3a78a05 95b7d99b dc423d80 34cc6535 c622d12c f4f0232e 8eddf6b3 488dd270 4a17d8ae " +
+      "3bb5710b 48088388 41bb7302 ea6238c9 042e161d a4faba63 63e92187 a4faba63 89882f72 100082db " +
+      "008f23b0 f182fd8c f182fd8c b75fa2d4",
+  );
+});
+
 test("a hostile stack doesn't hold up the server", () => {
   const started = performance.now();
   for (const part of ["at ", "at a (", "\n  at a", "(", ":", 'File "', "'", "a@", "0", "\n#1 a"])
     describe(traced("E", part.repeat(10_000), part.repeat(300_000)));
+  for (const part of [" ", " | ", " +", "+-", " in ", "/go/1", "block (2 levels) in "]) {
+    describe(traced("E", "x", `${part.repeat(100_000)}\n+${"-".repeat(40)}`));
+    describe(traced("E", "x", `x${part.repeat(100_000)} in /a.php:1\nStack trace:\n#0 ${part}`));
+    describe(traced("E", "x", `\t${part.repeat(80)}/src/a.go:1\n`.repeat(400)));
+  }
   const filename = "-".repeat(900_000);
   const slow = `  at f (${"0-----".repeat(70)}1.x.js:1:1)\n`.repeat(400);
   for (let index = 0; index < 20; index++) describe(traced("E", "x", slow));

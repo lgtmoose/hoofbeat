@@ -7,18 +7,21 @@ import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
+import { DEFAULTS } from "../src/rules.ts";
+import { save } from "../src/setup.ts";
+import { attempt, type Site } from "../src/checks.ts";
 import { Store } from "../src/store.ts";
 
 const NOW = "2026-07-28";
 const VERSION = "io.modelcontextprotocol/protocolVersion";
 
-async function start(t: TestContext) {
+async function start(t: TestContext, allowPrivate = false) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
   await store.write(() => store.addProject("test"));
   const alerts = new Alerts(store, [], { remindMs: 3_600_000 });
   const url = new URL("https://hoof.example");
-  const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
+  const server = serve(store, alerts, "admin", url, Date.now, allowPrivate).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -32,7 +35,7 @@ async function start(t: TestContext) {
     fetch(`${origin}/mcp`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${/^(read|write)$/.test(token) ? agentToken("admin", token as "read") : token}`,
+        authorization: `Bearer ${/^(read|write|setup)$/.test(token) ? agentToken("admin", token as "read") : token}`,
         ...headers,
       },
       body: typeof body === "string" ? body : JSON.stringify(body),
@@ -94,7 +97,10 @@ test("an agent finds a problem, says it is on it, and marks it as fixed", async 
   const { id } = found.alerts.find((alert: any) => alert.about[0].issue);
   const acknowledged = await call("acknowledge_alert", { id, by: "Claude", hours: 2 });
   assert.equal(acknowledged.acknowledged_by, "Claude");
-  assert.ok(Date.parse(acknowledged.snoozed_until) > Date.now());
+  assert.equal(acknowledged.snoozed_until, null, "an error has no reminders");
+  const broken = found.alerts.find((alert: any) => alert.id !== id).id;
+  const snoozed = await call("acknowledge_alert", { id: broken, by: "Claude", hours: 2 });
+  assert.ok(Date.parse(snoozed.snoozed_until) > Date.now());
   assert.equal(alerts.get(id)?.acked_by, "Claude");
 
   const fixed = await call("set_issue_status", { id: issue.id, status: "fixed", by: "Claude" });
@@ -193,6 +199,12 @@ test("only an agent token gets in, and one that reads can't change anything", as
   const reads = "list_problems get_issue list_jobs get_job search_events recent_changes".split(" ");
   assert.deepEqual(await names("read"), reads);
   assert.deepEqual(await names("write"), [...reads, "acknowledge_alert", "set_issue_status"]);
+  const sets = ["set_job", "set_check", "pause_job", "resume_job"];
+  const writes = ["acknowledge_alert", "set_issue_status"];
+  assert.deepEqual(await names("setup"), [...reads, ...writes, ...sets]);
+  for (const token of ["read", "write"])
+    assert.equal((await call("set_job", { name: "a", by: "x" }, token)).code, -32602);
+  assert.equal(store.find(1, "a", "production"), undefined);
   const input = { id: 1, status: "ignored", by: "Claude" };
   assert.equal((await call("set_issue_status", input, "read")).code, -32602);
   assert.equal(store.issue(1)?.status, "open");
@@ -320,4 +332,165 @@ test("an issue that came back is a recent change", async (t) => {
   await store.write(() => alerts.group(now + 400_000));
   assert.equal(store.movedIssues(now + 300_000, 10)[0]?.status, "open");
   assert.equal(store.movedIssues(now + 500_000, 10).length, 0);
+});
+
+test("an agent with the setup token sets up a job and a check, under its own name", async (t) => {
+  const { store, call } = await start(t);
+  const by = "Claude, for Sam";
+  const setUp = (name: string, input: object) => call(name, { by, ...input }, "setup");
+  const job = await setUp("set_job", { name: "nightly", schedule: "0 2 * * *", grace: 60 });
+  assert.deepEqual([job.status, job.config.schedule, job.config.grace], ["new", "0 2 * * *", 60]);
+  const site = await setUp("set_check", {
+    name: "shop",
+    url: "https://shop.example/",
+    status: 204,
+  });
+  assert.equal(site.check.status, 204);
+  assert.equal(store.job(site.id)?.config.schedule, "every 5 minutes");
+
+  const until = new Date(Date.now() + 3_600_000).toISOString();
+  const paused = await setUp("pause_job", { id: site.id, until });
+  assert.deepEqual([paused.status, paused.paused_until, paused.next], ["paused", until, null]);
+  assert.match(paused.reason, /^Paused by Claude, for Sam until /);
+  assert.equal((await setUp("resume_job", { id: site.id })).status, "new");
+
+  for (const [name, input, expected] of [
+    ["set_job", { name: "nightly", graec: 5 }, /Unknown field "graec"/],
+    ["set_job", { name: "nightly", public: "Buy now" }, /Unknown field "public"/],
+    ["set_check", { name: "shop", public: "Buy now" }, /Unknown field "public"/],
+    ["set_job", { name: "nightly", by: " \n" }, /needs a by/],
+    ["set_job", { name: "nightly", schedule: "sometimes" }, /settings/],
+    ["set_job", { name: "shop" }, /belongs to a website check/],
+    ["set_check", { name: "new" }, /needs a url/],
+    ["pause_job", { id: 99 }, /There is no job 99/],
+    ["pause_job", { id: 1, until: "tomorrow" }, /until must be a time with a zone/],
+  ] as const)
+    assert.match(await setUp(name, input), expected);
+  assert.equal(store.jobs().length, 2);
+
+  await store.flush();
+  const { events } = await call("search_events", { service: "hoofbeat" });
+  assert.deepEqual(events.map((event: any) => event.message).toReversed(), [
+    `${by} added the job nightly`,
+    `${by} added the check shop`,
+    `${by} paused the check shop`,
+    `${by} resumed the check shop`,
+  ]);
+});
+
+test("an agent can't reach a private address, or break a check that asks one", async (t) => {
+  const { store, call, origin } = await start(t, true);
+  const url = `${origin}/health`;
+  const agent = (input: object) => call("set_check", { by: "Claude", ...input }, "setup");
+  const person = (input: object) =>
+    save(store, "check", { ...input }, { by: "Sam", now: Date.now() });
+  const isRead = async (name: string) => {
+    const { site } = store.find(1, name, "production") ?? {};
+    return !(await attempt(site as Site, { allowPrivate: true })).problem;
+  };
+  await agent({ name: "one", url });
+  assert.equal(await isRead("one"), false);
+  const { id } = store.find(1, "one", "production") ?? {};
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const headers = { cookie: String(login.headers.get("set-cookie")).split(";")[0] as string };
+  for (const path of [`/checks/${id}`, `/jobs/${id}`])
+    assert.match(
+      await (await fetch(origin + path, { headers })).text(),
+      /never asks a private address/,
+    );
+  // As a form does, which sends every field again.
+  await person({ name: "one", url, timeout: 5 });
+  assert.equal(await isRead("one"), false, "it is still the address of the agent");
+  await agent({ name: "one", contains: "x" });
+  await person({ name: "one", url: `${url}?a=1`, contains: null });
+  assert.equal(await isRead("one"), true);
+
+  await agent({ name: "one", schedule: "every 1 hour", failures: 3 });
+  assert.equal(store.find(1, "one", "production")?.config.failures, 3);
+  for (const input of [{ contains: "x" }, { status: 204 }, { url: "https://shop.example/" }])
+    assert.match(await agent({ name: "one", ...input }), /Only a person can change what/);
+  assert.equal(await isRead("one"), true);
+});
+
+test("where private addresses are refused, agents can change any check", async (t) => {
+  const { store, call } = await start(t);
+  const who = { by: "Sam", now: Date.now() };
+  const { job } = await save(store, "check", { name: "a", url: "https://a.example/" }, who);
+  const agent = (input: object) =>
+    call("set_check", { by: "Claude", name: "a", ...input }, "setup");
+  await agent({ contains: "[comment removed" });
+  assert.equal(store.job(job.id)?.site?.publicOnly, undefined);
+  await agent({ url: "https://b.example/" });
+  assert.equal(store.job(job.id)?.site?.publicOnly, true);
+  // It is no secret that was hidden from a person.
+  await save(store, "check", { name: "a", contains: "[comment removed]" }, who);
+  assert.equal(store.job(job.id)?.site?.contains, "[comment removed]");
+  assert.match(await agent({ contains: "[comment removed]" }), /shown without its secret/);
+});
+
+test("agents don't see the secrets in a check's address", async (t) => {
+  const { store, call } = await start(t);
+  const site = {
+    url: "https://shop.example/health?token=s3cr3t-value&page=2",
+    timeout: 10,
+    certificateDays: 14,
+  };
+  const ping = { job: "shop", env: "production", state: "ok" as const, config: DEFAULTS };
+  const id = await store.write(() => store.addCheck(1, ping, site, Date.now()));
+  const { check } = await call("get_job", { id }, "read");
+  assert.equal(
+    check.url,
+    "https://shop.example/health?token=[secret removed]&page=[value removed]",
+  );
+  for (const token of ["read", "write", "setup"]) {
+    await store.write(() =>
+      store.setSite(id, {
+        ...site,
+        url: "https://shop.example/a?code=zebra1&sig=zebra2=&zebra3",
+      }),
+    );
+    const seen = (await call("get_job", { id }, token)).check.url;
+    const gone = "[value removed]";
+    assert.equal(seen, `https://shop.example/a?code=${gone}&sig=${gone}&${gone}`);
+  }
+  await store.write(() => store.setSite(id, site));
+  const back = { name: "shop", url: check.url, by: "Claude" };
+  assert.match(await call("set_check", back, "setup"), /shown without its secret/);
+  assert.equal(store.job(id)?.site?.url, site.url);
+
+  // An address of a server is shown whole, so an agent can change a part of it.
+  const secret = {
+    url: "https://203.0.113.7/health?to=ops@shop.example",
+    contains: "2001:db8:1:2::7 ops@shop.example",
+  };
+  const made = await save(
+    store,
+    "check",
+    { name: "ip", ...secret },
+    { by: "Sam", now: Date.now() },
+  );
+  const other = made.job.id;
+  const shown = (await call("get_job", { id: other }, "read")).check;
+  assert.match(shown.url, /^https:\/\/203\.0\.113\.7\/health\?to=\[value removed\]$/);
+  assert.match(shown.contains, /^2001:db8:1:2::7 \[email \w{10}\]$/);
+  for (const [name, sent] of [
+    ["url", shown.url],
+    ["url", shown.url.replace("health", "healthz")],
+    ["url", encodeURI(shown.url)],
+    ["contains", shown.contains],
+    ["contains", `${shown.contains} is here`],
+  ])
+    assert.match(
+      await call("set_check", { name: "ip", [name]: sent, by: "Claude" }, "setup"),
+      new RegExp(`This ${name} was shown without its secret`),
+      sent,
+    );
+  assert.equal(store.job(other)?.site?.url, secret.url);
+  assert.equal(store.job(other)?.site?.contains, secret.contains);
+  const all = { name: "ip\n", timeout: 5, by: "Claude" };
+  assert.equal((await call("set_check", all, "setup")).id, other, "text is trimmed");
 });
