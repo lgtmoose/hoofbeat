@@ -190,6 +190,15 @@ const group = (...errors: string[]) =>
     })
     .join("") +
   `    +------------------------------------\n`;
+const cause =
+  `    | Traceback (most recent call last):\n    |   File "/app/db.py", line 7, in read\n    |     {}["a"]\n    | KeyError: 'a'\n    | \n` +
+  `    | The above exception was the direct cause of the following exception:\n    | \n`;
+/** A group with an error that was never raised, so it has no frames of its own. */
+const during = (handled: string, name: string) =>
+  `${handled}\nDuring handling of the above exception, another exception occurred:\n\n` +
+  `  + Exception Group Traceback (most recent call last):\n  |   File "/app/main.py", line 13, in ${name}\n` +
+  `  |     raise ExceptionGroup("x", [TypeError("t")])\n  | ExceptionGroup: x (1 sub-exception)\n` +
+  `  +-+---------------- 1 ----------------\n    | TypeError: t\n    +------------------------------------\n`;
 const phpJob = (line: number, from = "/app/vendor/lgtmoose/hoofbeat/src/Hoofbeat.php(73)") =>
   `RuntimeException: no\ndisk in /app/jobs.php:${line}\nStack trace:\n#0 ${from}: Shop\\{closure}()\n` +
   `#1 /app/jobs.php(${line}): Hoofbeat\\Hoofbeat::beat()\n#2 {main}`;
@@ -210,9 +219,17 @@ test("Go, Python, Ruby and PHP: different problems stay apart", () => {
     "Go, errors.New in one helper": [
       goHandle("*errors.errorString", "no disk"),
       goHandle("*errors.errorString", "card refused"),
-      goHandle("*fmt.wrapError", "no disk"),
-      goHandle("*fmt.wrapError", "card refused"),
     ],
+    "Go, an app in a folder named after Go": ["/golang/src", "/home/user/Go/src"].flatMap(
+      (folder) =>
+        ["pay", "mail"].map((name) =>
+          traced(
+            folder,
+            "x",
+            `main.${name}()\n\t${folder}/shop/cart.go:3 +0x1\nmain.main()\n\t/app/main.go:3`,
+          ),
+        ),
+    ),
     "Go, with -trimpath": [
       traced("panic", "x", "main.a()\n\tshop/main.go:3 +0x1d"),
       traced("panic", "x", "main.b()\n\tshop/main.go:3 +0x1d"),
@@ -221,6 +238,22 @@ test("Go, Python, Ruby and PHP: different problems stay apart", () => {
       traced("ExceptionGroup", "x", group("pay ValueError")),
       traced("ExceptionGroup", "x", group("mail ValueError")),
       traced("ExceptionGroup", "x", group("mail KeyError")),
+    ],
+    "Python, errors with one cause in a group": [
+      traced(
+        "ExceptionGroup",
+        "x",
+        group("pay ValueError").replace("    | Traceback", `${cause}$&`),
+      ),
+      traced(
+        "ExceptionGroup",
+        "x",
+        group("pay TypeError").replace("    | Traceback", `${cause}$&`),
+      ),
+    ],
+    "Python, groups raised while one group is handled": [
+      traced("ExceptionGroup", "x", during(group("sync KeyError"), "report")),
+      traced("ExceptionGroup", "x", during(group("sync KeyError"), "retry")),
     ],
     "Ruby, blocks in two methods": [
       traced("RuntimeError", "no", rubyBlock("total")),
@@ -261,6 +294,14 @@ test("Go, Python, Ruby and PHP: one problem stays together", () => {
     "Go, errors.New with another number": [
       goHandle("*errors.errorString", "order 12 failed"),
       goHandle("*errors.errorString", "order 7 failed"),
+    ],
+    "Go, fmt.Errorf with a name": [
+      goHandle("*fmt.wrapError", "load user kim: no disk"),
+      goHandle("*fmt.wrapError", "load user sam: no disk"),
+    ],
+    "Python, a group raised while others are handled": [
+      traced("ExceptionGroup", "x", during(group("sync KeyError"), "report")),
+      traced("ExceptionGroup", "x", during(group("poll OSError"), "report")),
     ],
     "Go, a type that says something": [
       goHandle("*errors.PaymentError", "no disk"),
@@ -341,6 +382,8 @@ test("an update of the server doesn't make new issues of old ones", () => {
     traced("Range", "a", csharp(4)),
     traced("panic", "a", go(12)),
     traced("*fs.PathError", "a", "shop/cart.Sum[...](...)\n\t/src/internal/cart/cart.go:4 +0x1"),
+    traced("panic", "a", `main._Cfunc_run()\n\t_cgo_gotypes.go:46 +0x3a\n${go(12)}`),
+    traced("*fmt.wrapError", "load user kim: no disk", go(12)),
     traced("ArgumentError", "a", ruby(1)),
     traced("RuntimeError", "a", rubyClass),
     traced("Exception", "a", php(4)),
@@ -351,8 +394,9 @@ test("an update of the server doesn't make new issues of old ones", () => {
   // If this fails, everyone gets a message for each error that they already know.
   assert.deepEqual(
     hashes.join(" "),
-    "04e10397 d3a78a05 95b7d99b dc423d80 34cc6535 c622d12c f4f0232e 8eddf6b3 488dd270 4a17d8ae 3bb5710b " +
-      "48088388 41bb7302 ea6238c9 042e161d a4faba63 63e92187 100082db 008f23b0 f182fd8c f182fd8c b75fa2d4",
+    "04e10397 d3a78a05 95b7d99b dc423d80 34cc6535 c622d12c f4f0232e 8eddf6b3 488dd270 4a17d8ae " +
+      "3bb5710b 48088388 41bb7302 ea6238c9 042e161d a4faba63 63e92187 a4faba63 89882f72 100082db " +
+      "008f23b0 f182fd8c f182fd8c b75fa2d4",
   );
 });
 

@@ -32,18 +32,18 @@ const LINES = [
   // Go: /app/cart.go:12 +0x1d
   /^\s+(?<file>\/\S+\.go):(?<line>\d+)/,
   // Go on Windows, and built with -trimpath: C:/app/cart.go:12 +0x1d, shop/cart.go:12
-  /^\t(?<file>(?:[A-Za-z]:\/[^:]+|[^\s:/][^\s:]*)\.go):(?<line>\d+)(?: \+0x[\da-f]+)?$/,
+  // Go's own made-up files have no folder: _cgo_gotypes.go:46
+  /^\t(?<file>(?:[A-Za-z]:\/[^:]+|[^\s:/]+\/[^\s:]*)\.go):(?<line>\d+)(?: \+0x[\da-f]+)?$/,
   // Firefox and Safari: total@https://shop.example/cart.js:12:7
   /^(?<function>[^@\s]*)@(?<file>\S+?):(?<line>\d+):\d+$/,
 ];
 const LIBRARY =
   /node_modules|^node:|^internal\/|(?:site|dist)-packages|\/lib\/python\d|\/gems\/|\/vendor\/|\/go\/(?:src|pkg)\/|^<|\[native/;
-/** Installed Ruby and Go, wherever they are, and Go's modules. */
-const INSTALLED =
-  /\/lib\/ruby\/(?:\d|\w+_ruby\/).*\.rb$|\/[Gg]o(?:lang)?[-\d.]*(?:\/(?:[\d.]+|x64|x86|arm64|libexec))*\/src\/.+\.go$|@v\d.*\.go$/;
-/** Built with -trimpath, Go's own source has only its package: net/http/server.go */
+/** Installed Ruby, wherever it is, and Go's modules. */
+const INSTALLED = /\/lib\/ruby\/(?:\d|\w+_ruby\/).*\.rb$|@v\d.*\.go$/;
+/** Go's own packages, wherever Go is. Built with -trimpath, only net/http/server.go is left. */
 const GO_SOURCE =
-  /^(?:archive|bufio|bytes|cmp|compress|container|context|crypto|database|debug|embed|encoding|errors|expvar|flag|fmt|go|hash|html|image|index|internal|io|iter|log|maps|math|mime|net|os|path|plugin|reflect|regexp|runtime|simd|slices|sort|strconv|strings|sync|syscall|testing|text|time|unicode|unique|uuid|vendor|weak)\/.+\.go$/;
+  /^(?:.*\/[Gg]o(?:lang)?[-\d.]*(?:\/(?:[\d.]+|x64|x86|arm64|libexec))*\/src\/)?(?:archive|bufio|bytes|cmp|compress|container|context|crypto|database|debug|embed|encoding|errors|expvar|flag|fmt|go|hash|html|image|index|internal|io|iter|log|maps|math|mime|net|os|path|plugin|reflect|regexp|runtime|simd|slices|sort|strconv|strings|sync|syscall|testing|text|time|unicode|unique|uuid|vendor|weak)\/.+\.go$/;
 const LIBRARY_FUNCTION =
   /^(?:[\w.]+\/)?(?:java|javax|jakarta|jdk|sun|kotlin|scala|org\.(?:springframework|apache|hibernate|junit)|io\.netty|System|Microsoft)\./;
 
@@ -52,11 +52,13 @@ const isLibrary = (file: string, name: string) =>
 
 /**
  * Splits the trace of a Python ExceptionGroup into the group and the errors in it, without the
- * "  | " before each line. Any other trace stays whole.
+ * "  | " before each line. Any other trace stays whole. Of a group raised while another was handled,
+ * only the last raised counts.
  */
 const membersOf = (stack: string) =>
   /\+-{30,}\s*$/.test(stack.slice(-100))
     ? stack
+        .slice(stack.lastIndexOf("\n  + Exception Group Traceback (most recent") + 1)
         .split(/^ *\+(?:-\+)?-{16} \d+ -{16}$/m)
         .map((part) => part.replace(/^ *[|+] (?:Exception Group )?/gm, ""))
     : [stack];
@@ -171,9 +173,9 @@ const shape = (message: string) =>
 
 /** Names that don't tell one place from another: a PHP closure, and the SDK that runs a job. */
 const NAMELESS = /^ in |^[^(]*\{closure|^Hoofbeat\\Hoofbeat::/;
-/** The types of errors.New and fmt.Errorf in Go, and of github.com/pkg/errors. */
-const SAYS_NOTHING =
-  /^\*(?:fmt\.|errors\.(?:errorString|joinError|fundamental|withStack|withMessage)$)/;
+/** The types of errors.New and errors.Join in Go. fmt.Errorf's isn't here: it wraps an error, and
+ * often adds a name to the message. */
+const SAYS_NOTHING = /^\*errors\.(?:errorString|joinError|fundamental)$/;
 
 export interface Problem {
   hash: string;
@@ -198,8 +200,9 @@ export function describe(event: Event): Problem {
   // Some scripts have no spaces between words.
   const isClear = words && (words.length > 1 || /[^\p{ASCII}]{4}/u.test(template));
   const members = membersOf(String(data?.["attributes"]?.["exception.stacktrace"] ?? ""));
-  // "app.PaymentError: refused"
-  const inner = members.length > 1 && /^([^\s:]+)(?::|$)/m.exec(members.at(-1) ?? "")?.[1];
+  // "app.PaymentError: refused", after the errors that caused it.
+  const raised = members.at(-1)?.split("Traceback (most recent call last):").at(-1) ?? "";
+  const inner = members.length > 1 && /^([^\s:]+)(?::|$)/m.exec(raised)?.[1];
   const usual = [event.type, ...(inner ? [inner] : []), ...names.slice(0, FRAMES)];
   // A function without a name says too little: a file can hold many of them. So does a library:
   // every refused connection fails at the same place in Node.
