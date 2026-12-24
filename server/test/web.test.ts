@@ -680,8 +680,6 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
   assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
   assert.match(await see("/?status=late&project=1"), /href="\/\?project=1">Show all of them/);
-  store.run("UPDATE jobs SET state = json_remove(state, '$.last') WHERE name = 'mail'");
-  assert.match(await see("/"), />mail<\/a[^]*?<span><\/span>/, "not known, which isn't none");
   // This page is where somebody looks when the event database fails.
   store.query = () => Promise.reject(new Error("no disk"));
   for (const path of ["/", "/checks"])
@@ -711,6 +709,10 @@ test("many errors can be marked at once", async (t) => {
   );
   await mark("/errors?status=fixed", ["1"], "open");
   assert.equal(store.issue(1)?.status, "open");
+  await mark("/errors?status=fixed", ["3"], "ignored");
+  const late = await mark("/errors?status=fixed", ["3"], "open");
+  assert.equal(store.issue(3)?.status, "ignored", "somebody was faster");
+  assert.equal(late.headers.get("location"), "/errors?status=fixed");
   assert.equal((await mark("/errors", [], "fixed")).headers.get("location"), "/errors?");
 });
 

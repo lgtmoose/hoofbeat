@@ -1046,9 +1046,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/errors" && form) {
       const to = STATUSES.find((name) => name === form.get("status"));
       const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
-      if (to)
-        await store.write(() => ids.forEach((one) => store.resolve(one, to, user.name, clock())));
-      if (to && ids.length) searchParams.set("done", "marked");
+      const from = searchParams.get("status") ?? "open";
+      // Somebody else may have marked one since the list was shown.
+      const mark = () => {
+        const left = ids.filter((one) => store.issue(one)?.status === from);
+        for (const one of left) if (to) store.resolve(one, to, user.name, clock());
+        return left.length;
+      };
+      if (to && (await store.write(mark))) searchParams.set("done", "marked");
       return redirect(`/errors?${searchParams.toString()}`);
     }
     if (pathname === "/errors") return errors(user, searchParams);
@@ -1120,13 +1125,13 @@ function strip(name: string, marks: Mark[]): Html {
   </svg>`;
 }
 
-/** The latest runs of a job in a list, newest on the right. Unknown until the first run since 0.3. */
-export function lately(runs?: Recent[]): Html {
-  if (!runs) return html`<span></span>`;
+/** The latest runs of a job in a list, newest on the right. */
+export function lately(runs: Recent[] = []): Html {
   const most = Math.max(...runs.map(({ seconds }) => seconds ?? 0));
   const marks = Array.from({ length: RECENT }, (_, index) => {
     const run = runs[RECENT - 1 - index];
-    if (!run) return { look: "none", height: 0, words: "No run" };
+    // There may have been more, before Hoofbeat kept them for this.
+    if (!run) return { look: "none", height: 0, words: "No run known" };
     const words = `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.ok ? "ok" : "failed"} ${took(run.seconds)}`;
     return { look: run.ok ? "ok" : "fail", height: most ? (run.seconds ?? 0) / most : 0.5, words };
   });
