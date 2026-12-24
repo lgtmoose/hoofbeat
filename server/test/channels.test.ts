@@ -287,12 +287,13 @@ test("chats: one thread for each problem", async (t) => {
   const of = (sent: Received[], host: string) => sent.filter(({ url }) => url.includes(host));
 
   assert.equal(of(first, "discord")[0]?.url, `${DISCORD}?wait=true`);
-  const [reply, edit] = of(later, "discord");
-  assert.deepEqual([reply?.method, reply?.url], ["POST", `${DISCORD}?wait=true`]);
-  assert.equal(edit?.method, "PATCH");
-  assert.match(edit?.url ?? "", new RegExp(`^${DISCORD}/messages/90\\d$`));
-  assert.match(edit?.body.content, /^✅ `a recovered`/);
-  assert.deepEqual(edit?.body.allowed_mentions, { parse: [] });
+  // A webhook can't reply, so what is new is a message of its own, and the first one is left alone.
+  assert.deepEqual(
+    of(later, "discord").map(({ method, url }) => [method, url]),
+    [["POST", `${DISCORD}?wait=true`]],
+  );
+  assert.match(of(later, "discord")[0]?.body.content, /^✅ `a recovered`/);
+  assert.deepEqual(of(later, "discord")[0]?.body.allowed_mentions, { parse: [] });
 
   const google = [...of(first, "googleapis"), ...of(later, "googleapis")];
   assert.deepEqual(
@@ -315,7 +316,7 @@ test("Discord: a thread that is part of the address is kept", async (t) => {
   await kit.step({ a: "ok" });
   assert.deepEqual(
     kit.take().map(({ url }) => url.slice(DISCORD.length)),
-    ["?thread_id=5&wait=true", "?thread_id=5&wait=true", "/messages/901?thread_id=5"],
+    ["?thread_id=5&wait=true", "?thread_id=5&wait=true"],
   );
 });
 
@@ -380,8 +381,22 @@ test("long texts stay inside every limit", async (t) => {
     if (url.includes("pushover"))
       assert.ok(body.message.length <= 1024 && body.title.length <= 250 && body.url.length <= 512);
   }
-  // Two for each, and one more to update Discord's first message.
-  assert.equal(sent.length, 15);
+  assert.equal(sent.length, 14);
+});
+
+test("one long error doesn't hide the other jobs", async (t) => {
+  const kit = await setup(t, ALL);
+  await kit.step({ first: "fail" }, SECOND, "x".repeat(5000));
+  kit.take();
+  await kit.step({ long: "fail" }, 0, "y".repeat(5000));
+  await kit.step({ second: "fail", third: "fail" }, SECOND, "z".repeat(5000));
+  const sent = kit.take().filter(({ body }) => JSON.stringify(body).includes("third"));
+  assert.equal(sent.length, 7);
+  for (const { url, body } of sent) {
+    const text = JSON.stringify(body);
+    assert.match(text, /second: .*zzz.*third: .*zzz/, url);
+    if (url.includes("pagerduty")) assert.match(text, /first: .*xxx.*long: .*yyy.*second: /);
+  }
 });
 
 test("a cut never leaves half of a character, which a service could refuse", async (t) => {
@@ -698,6 +713,116 @@ test("PagerDuty: nobody is called about a problem that was over in the meantime"
   answer = undefined;
   for (let round = 0; round < 3; round++) await step({});
   assert.deepEqual(actions(), ["resolve 3"]);
+});
+
+test("PagerDuty: nobody is called about a problem that somebody answered", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let isDown = true;
+  const kit = await setup(t, env("pagerduty", "ntfy"), (url, count) =>
+    isDown && url.includes("pagerduty") ? [429, {}, { "retry-after": "600" }] : usual(url, count),
+  );
+  const { step, store, alerts, now } = kit;
+  const actions = () =>
+    kit
+      .take()
+      .flatMap(({ body }) => (body.event_action ? [`${body.event_action} ${body.dedup_key}`] : []));
+  const start = now();
+  const key = (alert: number, opened: number) => `hoof.example.com-alert-${alert}-${opened}`;
+  // Answered while PagerDuty was down.
+  await step({ a: "fail" });
+  await step({ b: "fail" });
+  await kit.acknowledge();
+  await step({}, HOUR);
+  assert.deepEqual(actions(), [`trigger ${key(1, start)}`]);
+  isDown = false;
+  for (let round = 0; round < 4; round++) await step({});
+  assert.deepEqual(actions(), [`acknowledge ${key(1, start)}`]);
+  // What breaks after the answer does call somebody.
+  await step({ b: "ok" });
+  await step({ b: "fail" });
+  const [again, ...rest] = actions();
+  assert.match(again ?? "", /^trigger .*-\d+-\d+$/);
+  assert.equal(rest.length, 1);
+  await step({ a: "ok", b: "ok" }, HOUR);
+  kit.take();
+
+  // PagerDuty is set up while somebody is already on it.
+  const all = alerts.channels;
+  alerts.channels = all.filter(({ name }) => name === "ntfy");
+  await step({ d: "fail", e: "fail" });
+  await store.write(() => alerts.acknowledge(2, "Sam", undefined, now()));
+  await step({});
+  alerts.channels = all;
+  kit.take();
+  await step({ d: "ok" });
+  await step({});
+  assert.deepEqual(actions(), []);
+  await step({ f: "fail" });
+  assert.match(actions().join(), /^trigger [^,]*$/);
+});
+
+test("a job that was failing and is late now calls nobody again", async (t) => {
+  const kit = await setup(t, env("pagerduty", "ntfy", "pushover"));
+  const { step, store, alerts, now } = kit;
+  const config = { schedule: "every 1 hour" };
+  const ping = (job: string, state: "ok" | "fail") =>
+    store.write(() => store.ping(1, { job, env: "production", state, config }, now()));
+  await ping("a", "fail");
+  await step({}, 3 * HOUR);
+  await kit.acknowledge();
+  await step({});
+  kit.take();
+  const urgent = () =>
+    kit
+      .take()
+      .filter(({ body }) => body.event_action === "trigger" || [1, 5].includes(body.priority))
+      .map(({ url }) => new URL(url).host)
+      .toSorted();
+  await store.write(() => store.tick(now()));
+  await step({});
+  assert.equal(alerts.changes(1, true)[0]?.status, "late");
+  assert.equal(kit.received.length, 2); // Both chats still say so.
+  assert.deepEqual(urgent(), []);
+  await ping("a", "fail");
+  await step({});
+  assert.equal(alerts.changes(1, true)[0]?.status, "failing");
+  assert.deepEqual(urgent(), []);
+  assert.equal(alerts.get(1)?.acked_by, "Sam");
+  // It was good for a while, next to a job that wasn't. So this is a new problem.
+  await ping("b", "fail");
+  await step({ c: "fail" });
+  await store.write(() => alerts.acknowledge(2, "Sam", undefined, now()));
+  await ping("b", "ok");
+  for (let round = 0; round < 4; round++) await step({});
+  kit.take();
+  await ping("b", "fail");
+  await step({});
+  assert.deepEqual(urgent(), ["api.pushover.net", "events.pagerduty.com", "ntfy.sh"]);
+  assert.equal(alerts.get(2)?.acked, null);
+});
+
+test("PagerDuty: a test that can't be closed is tried again, and then says so", async (t) => {
+  let refused = 1;
+  const kit = await setup(t, env("pagerduty"), (url, count, { body }) =>
+    body.event_action === "resolve" && refused-- > 0 ? [500, ""] : usual(url, count),
+  );
+  const actions = () => kit.take().map(({ body }) => body.event_action);
+  assert.deepEqual(await kit.alerts.test(), { pagerduty: "sent" });
+  assert.deepEqual(actions(), ["trigger", "resolve", "resolve"]);
+  refused = 9;
+  assert.match(
+    String((await kit.alerts.test())["pagerduty"]),
+    /a test incident is still open there.*500/,
+  );
+  assert.deepEqual(actions(), ["trigger", "resolve", "resolve", "resolve"]);
+});
+
+test("PagerDuty: a test whose answer was lost is closed", async (t) => {
+  const kit = await setup(t, env("pagerduty"), (url, count, { body }) =>
+    body.event_action === "trigger" ? [500, ""] : usual(url, count),
+  );
+  assert.deepEqual(await kit.alerts.test(), { pagerduty: "Error: it answered 500" });
+  assert.deepEqual(incidents(kit.take()).open, []);
 });
 
 test("an incident is closed even when the service refused that for days", async (t) => {

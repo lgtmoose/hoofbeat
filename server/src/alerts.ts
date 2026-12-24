@@ -13,7 +13,7 @@ const JOIN_MS = 5 * 60_000;
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
 const TIMEOUT = 10_000;
-const MAX_LINES = 10;
+export const MAX_LINES = 10;
 /** The most that an LGTMoose routine webhook reads, in characters. */
 const MAX_WEBHOOK = 10_000;
 
@@ -41,6 +41,8 @@ export interface Message {
   changes: Change[];
   /** The latest state of every job in the alert. */
   jobs: Change[];
+  /** Did something break that wasn't broken before, or is this a reminder? */
+  urgent?: boolean;
 }
 
 export interface Channel {
@@ -159,7 +161,7 @@ export class Alerts {
       const over = !this.#changes(alert, 0, last, true).some((job) => isBroken(job.status));
       if (over) store.run("UPDATE alerts SET closed = ? WHERE id = ?", now, alert);
       // Whoever answered did so for what was broken then, not for what broke since.
-      else if (this.#changes(alert, first, last).some((job) => isBroken(job.status)))
+      else if (this.#broke(alert, first, last))
         store.run(
           "UPDATE alerts SET acked = NULL, acked_by = NULL, remind = ? WHERE id = ? AND acked > 0",
           remind,
@@ -185,6 +187,17 @@ export class Alerts {
       this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
     }
     this.#closeIncidents(now);
+  }
+
+  /** Did a job break from `first` to `last` that wasn't already broken in this alert? One that was
+   * failing and is late now didn't. */
+  #broke(alert: number, first: number, last: number): boolean {
+    const broken = (from: number, to: number) =>
+      this.#changes(alert, from, to, true)
+        .filter(({ status }) => isBroken(status))
+        .map(({ job }) => job);
+    const before = new Set(broken(0, first - 1));
+    return broken(first, last).some((job) => !before.has(job));
   }
 
   /** An alert can also end without a message, such as when an error is marked as fixed or a job is
@@ -321,7 +334,7 @@ export class Alerts {
     const jobs = this.#changes(alert, 0, last, true);
     // An incident is still closed when nothing is left of what it was about.
     const isOver = event === "recovered" && channel.reserve;
-    const { opened = 0, closed } = this.get(alert) ?? {};
+    const { opened = 0, closed, acked } = this.get(alert) ?? {};
     const before = this.#unsaved.get(id);
     const stored = store.rows(
       "SELECT ref FROM threads WHERE alert = ? AND channel = ?",
@@ -339,6 +352,10 @@ export class Alerts {
         ? jobs.filter((job) => isBroken(job.status))
         : this.#changes(alert, first, last),
       jobs,
+      urgent:
+        event === "opened" ||
+        event === "reminder" ||
+        (event === "updated" && this.#broke(alert, first, last)),
     };
     const remember = () => {
       if (thread === "")
@@ -358,9 +375,11 @@ export class Alerts {
         console.error(`Can't store what became of an alert to ${channel.name}:`, error);
       }
     };
-    // Its jobs were deleted while it waited, or it would call people about what is over by now.
-    // What may be open is closed later. It must not look as if it was sent.
-    if (!isOver && (!jobs.length || (channel.reserve && closed && !before?.sent)))
+    // Its jobs were deleted while it waited, or it would call people about what is over or answered
+    // by now. What may be open is closed or acknowledged later. It must not look as if it was sent.
+    const isLate =
+      channel.reserve && !before?.sent && (closed || (acked && event !== "acknowledged"));
+    if (!isOver && (!jobs.length || isLate))
       return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
     try {
       if (!before?.sent) {
@@ -548,8 +567,15 @@ export function title(jobs: Change[]): string {
   return `${broken.length} of ${jobs.length} jobs still ${broken.length === 1 ? "needs" : "need"} attention`;
 }
 
-export function lines(changes: Change[]): string {
-  const shown = changes.slice(0, MAX_LINES).map((change) => `${label(change)}: ${change.reason}`);
+/** Cuts a text, and leaves no half of a character, which a service could refuse for a day. */
+export const cut = (text: string, most: number) =>
+  (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
+
+/** One line for each change, or for the first ones, with no more than `most` characters each. */
+export function lines(changes: Change[], most = Infinity): string {
+  const shown = changes
+    .slice(0, MAX_LINES)
+    .map((change) => cut(`${label(change)}: ${change.reason}`, most));
   if (changes.length > MAX_LINES) shown.push(`And ${changes.length - MAX_LINES} more.`);
   return shown.join("\n");
 }

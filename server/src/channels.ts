@@ -1,7 +1,7 @@
 // The services that take an alert as one JSON request: where to send it, what to say, and what
 // their answer means. Written from each service's public documentation. Slack, email and the signed
 // webhook are in alerts.ts.
-import { lines, type Channel, type Message } from "./alerts.ts";
+import { cut, lines, MAX_LINES, type Channel, type Message } from "./alerts.ts";
 import { isBroken } from "./rules.ts";
 
 const TIMEOUT = 10_000;
@@ -34,7 +34,7 @@ interface Facts {
   stale: string[];
   action: "open" | "acknowledge" | "close";
   isTest: boolean;
-  /** Is this about something broken that nobody has answered? */
+  /** Did something break, or is this a reminder? */
   urgent: boolean;
   /** What `ref` found in the answer to the first message. */
   thread: string | undefined;
@@ -43,7 +43,6 @@ interface Facts {
 interface Request {
   url: string;
   body: object;
-  method?: "POST" | "PATCH";
   headers?: Record<string, string>;
 }
 
@@ -51,8 +50,8 @@ interface Service {
   name: string;
   /** What each variable must look like, and in words. One with a usual value can be left out. */
   settings: Record<string, [form: RegExp, words: string, usual?: string]>;
-  /** The first request is the message. If a later one fails, the message still counts as sent,
-   * unless the service `closes`: then all of them are sent again, which must do no harm. */
+  /** The first request is the message. If a later one fails, all of them are sent again, which must
+   * do no harm. */
   requests: (facts: Facts, ...settings: string[]) => Request[];
   /** Finds what later messages need to join the first one. */
   ref?: (answer: Answer, facts: Facts) => string | undefined;
@@ -70,7 +69,6 @@ interface Incident {
 
 /** The fields of the answers that are read. None of them is sure to be there. */
 interface Answer {
-  id?: string;
   ok?: boolean;
   status?: unknown;
   result?: { message_id?: number };
@@ -85,13 +83,12 @@ interface Answer {
 /** For chats that read markup: inside a code block without its signs, nothing is a link, a mention
  * or a format. */
 const code = (text: string) => text.replaceAll("`", "ˋ").replaceAll("<", "‹");
-const chat = (facts: Facts, text: string, link: string) =>
-  `${facts.icon} \`${code(facts.title)}\`\n\`\`\`\n${code(text)}\n\`\`\`${facts.url && `\n${link}`}`;
+const chat = (facts: Facts, link: string) =>
+  `${facts.icon} \`${code(facts.title)}\`\n\`\`\`\n${code(facts.text)}\n\`\`\`${facts.url && `\n${link}`}`;
 
 /** The same address with other parameters. A topic or thread in it is kept. */
-function withParams(address: string, params: Record<string, string>, path = ""): string {
+function withParams(address: string, params: Record<string, string>): string {
   const url = new URL(address);
-  url.pathname += path;
   for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
   return url.href;
 }
@@ -168,18 +165,12 @@ const SERVICES: Service[] = [
         "the address of a webhook, such as https://discord.com/api/webhooks/1/x",
       ],
     },
-    // A webhook can't reply, so the first message always shows how things stand now.
-    requests(facts, address = "") {
-      const body = (text: string) => ({
-        content: chat(facts, text, `<${facts.url}>`),
-        allowed_mentions: { parse: [] },
-      });
-      const post = { url: withParams(address, { wait: "true" }), body: body(facts.text) };
-      if (!facts.thread) return [post];
-      const first = withParams(address, {}, `/messages/${encodeURIComponent(facts.thread)}`);
-      return [post, { url: first, method: "PATCH", body: body(facts.now) }];
-    },
-    ref: ({ id }, { thread }) => thread ?? (id && String(id)),
+    requests: (facts, address = "") => [
+      {
+        url: withParams(address, { wait: "true" }), // Without it, Discord doesn't say what it refused.
+        body: { content: chat(facts, `<${facts.url}>`), allowed_mentions: { parse: [] } },
+      },
+    ],
   },
   {
     name: "google chat",
@@ -193,7 +184,7 @@ const SERVICES: Service[] = [
       {
         url: withParams(address, { messageReplyOption: "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" }),
         body: {
-          text: chat(facts, facts.text, `<${facts.url}|Open or acknowledge>`),
+          text: chat(facts, `<${facts.url}|Open or acknowledge>`),
           thread: { threadKey: facts.key },
         },
       },
@@ -263,18 +254,11 @@ const SERVICES: Service[] = [
   },
 ];
 
-/** Cuts a text, and leaves no half of a character, which a service could refuse for a day. */
-const cut = (text: string, most: number) =>
-  (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
-
 function actionOf({ event, jobs }: Message): Facts["action"] {
   if (event === "test") return "open";
   if (event === "recovered" || !jobs.some((job) => isBroken(job.status))) return "close";
   return event === "acknowledged" ? "acknowledge" : "open";
 }
-
-const isUrgent = (message: Message) =>
-  actionOf(message) === "open" && message.changes.some((job) => isBroken(job.status));
 
 /** Names a problem. With the time, because the number of an alert comes again after a restore or
  * with an empty data folder. Without the path of the link, which has a key. */
@@ -288,7 +272,7 @@ function reserve(message: Message, thread: string | undefined, opened: number): 
   const base = keyOf(message, opened);
   if (!thread) return JSON.stringify({ keys: [base], acknowledged: false } satisfies Incident);
   const { keys, acknowledged } = JSON.parse(thread) as Incident;
-  if (!acknowledged || !isUrgent(message)) return thread;
+  if (!acknowledged || actionOf(message) !== "open") return thread;
   const next: Incident = { keys: [...keys, `${base}-${message.id}`], acknowledged: false };
   return JSON.stringify(next);
 }
@@ -298,9 +282,10 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
   const isTest = message.event === "test";
   const key = keys.at(-1) ?? "";
   const title = cut(message.title.replace(/[\s\p{Cc}]+/gu, " ").trim(), MAX_TITLE);
+  // Each job has its share, so one long error can't hide the others.
   const say = (changes: Message["jobs"]) =>
     cut(
-      lines(changes)
+      lines(changes, Math.floor(MAX_TEXT / Math.min(changes.length, MAX_LINES + 1)) - 1)
         .replace(/(?!\n)\p{Cc}/gu, " ")
         .trim(),
       MAX_TEXT,
@@ -315,17 +300,17 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
     stale: isTest ? [key] : keys.slice(0, -1),
     action: actionOf(message),
     isTest,
-    urgent: isUrgent(message),
+    urgent: !!message.urgent && broken,
     thread,
   };
 }
 
 /** Sends one request. An error has the reason that the service gave, without `secrets`. */
-async function call({ url, body, headers, method = "POST" }: Request, secrets: string[]) {
+async function call({ url, body, headers }: Request, secrets: string[]) {
   let response: Response;
   try {
     response = await fetch(url, {
-      method,
+      method: "POST",
       headers: { "content-type": "application/json; charset=utf-8", ...headers },
       body: JSON.stringify(body),
       redirect: "manual",
@@ -391,12 +376,25 @@ export function servicesFrom(
         const keys = incident?.keys ?? [thread ?? keyOf(message, opened)];
         const facts = factsOf(message, keys, thread);
         const [first, ...rest] = requests(facts, ...values) as [Request, ...Request[]];
-        const answer = await send(first);
+        const answer = await send(first).catch(async (error: unknown) => {
+          // A test isn't tried again, and it may have arrived though its answer was lost.
+          if (facts.isTest) for (const request of rest) await send(request).catch(() => undefined);
+          throw error;
+        });
         for (const request of rest)
-          await send(request).catch((error: unknown) => {
-            if (closes) throw error;
-            console.error(`${name} did not update the first message:`, String(error));
-          });
+          for (let tries = 1; ; tries++)
+            try {
+              await send(request);
+              break;
+            } catch (error) {
+              if (!facts.isTest) throw error;
+              if (tries === 3)
+                throw new Error(
+                  `a test incident is still open there, so resolve it by hand: ${(error as Error).message}`,
+                  { cause: error },
+                );
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+            }
         if (!incident) return ref?.(answer, facts);
         if (facts.action === "close") return "";
         const acknowledged = incident.acknowledged || facts.action === "acknowledge";
