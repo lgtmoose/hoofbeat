@@ -218,6 +218,8 @@ test("projects and keys are managed", async (t) => {
     /^\d{8,15}$/,
     "a number, for Sentry's SDKs, that isn't the project's",
   );
+  for (const project of [2, Number(number(first.dsn))])
+    assert.equal((await call("PUT", "/jobs", { name: "job", project }))[1].project, 2);
   const ping = async (key: string) => (await fetch(`${origin}/p/${key}/job`)).status;
   assert.equal(await ping(first.key), 202);
   assert.equal((await call("POST", "/projects", { name: "shop" }))[0], 409);

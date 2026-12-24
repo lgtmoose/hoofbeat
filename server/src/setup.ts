@@ -287,12 +287,20 @@ export function withoutQuery(address: string): string {
   return `${start}?${hidden}`;
 }
 
-/** A project by its name or number, or the only one there is. */
+/** Sentry's SDKs want a number at the end of a DSN. This one tells nothing about projects. */
+const numberOf = (key: string) => createHash("sha256").update(key).digest().readUIntBE(0, 6);
+export const dsnOf = (url: URL, key: string) =>
+  `${url.protocol}//${key}@${url.host}/${numberOf(key)}`;
+
+/** A project by its name or number, by the number of one of its DSNs, or the only one there is. */
 export function projectOf(store: Store, given: unknown): Project {
   const all = store.projects();
   if (given === undefined && all.length === 1) return all[0] as Project;
   const found =
-    all.find(({ name }) => name === given) ?? all.find(({ id }) => String(id) === String(given));
+    all.find(({ name }) => name === given) ??
+    all.find(({ id }) => String(id) === String(given)) ??
+    // The command-line tool has only a DSN.
+    all.find(({ keys }) => keys.some(({ key }) => String(numberOf(key)) === String(given)));
   if (found) return found;
   const names = all.slice(0, 20).map(({ name }) => name);
   const start = given === undefined ? "This needs a project" : "There is no such project";
@@ -498,7 +506,3 @@ export const removeKey = (store: Store, id: number, key: string) =>
     if (!store.run("DELETE FROM keys WHERE key = ? AND project = ?", key, id).changes)
       throw new BadInput("This project has no such key.", 404);
   });
-
-/** Only the key counts. Sentry's SDKs want a number at the end, and it tells nothing about projects. */
-export const dsnOf = (url: URL, key: string) =>
-  `${url.protocol}//${key}@${url.host}/${createHash("sha256").update(key).digest().readUIntBE(0, 6)}`;
