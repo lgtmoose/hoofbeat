@@ -4,7 +4,6 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import { setTimeout } from "node:timers/promises";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import type { Secrets, Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
@@ -94,17 +93,6 @@ export interface Run {
   broke?: string;
   numbers: Map<string, number>;
 }
-
-/** A run in a list of jobs. */
-export interface Recent {
-  time: number;
-  seconds: number | null;
-  ok: boolean;
-}
-/** How many runs a list of jobs shows for each. */
-export const RECENT = 24;
-/** The most time that they may be apart, so that no list reads all of the history. */
-const RECENT_TIME = 30 * 86_400_000;
 
 /** Errors that are the same problem, in one environment. */
 export interface Issue {
@@ -341,7 +329,6 @@ export class Store {
   #duck: DuckDBConnection;
   /** Searches have their own connection, so a slow one holds up nothing else. */
   #reader: DuckDBConnection;
-  #recent = { until: 0, rows: Promise.resolve<Record<string, unknown>[]>([]) };
   #searches = 0;
   #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
@@ -642,41 +629,6 @@ export class Store {
       const numbers = Object.entries(sent).filter(([, value]) => typeof value === "number");
       return { ...row, broke, seconds, numbers: new Map(numbers) } as unknown as Run;
     });
-  }
-
-  /** The latest runs of every job, newest first, by the job's number. Without them if they can't be read soon. */
-  async recentRuns(now: number): Promise<Map<number, Recent[]>> {
-    // Every open first page asks for this again and again, and it reads a lot.
-    if (this.#recent.until < now)
-      this.#recent = { until: now + 20_000, rows: this.#readRecent(now) };
-    const rows = await Promise.race([this.#recent.rows, setTimeout(2000, [], { ref: false })]);
-    const name = (...parts: unknown[]) => JSON.stringify(parts.map(String));
-    const found = new Map(
-      rows.map((row) => [name(row["project"], row["type"], row["env"]), row["runs"] as string]),
-    );
-    return new Map(
-      this.jobs().map((job) => [
-        job.id,
-        JSON.parse(found.get(name(job.project, job.name, job.env)) ?? "[]") as Recent[],
-      ]),
-    );
-  }
-
-  async #readRecent(now: number): Promise<Record<string, unknown>[]> {
-    const found = this.#read(
-      `SELECT project, type, env, list({'time': epoch_ms(time)::DOUBLE, 'ok': level = 'ok'
-           AND data->>'broke' IS NULL, 'seconds': (data->>'seconds')::DOUBLE} ORDER BY seq DESC)::JSON::VARCHAR AS runs
-       FROM (SELECT * FROM events WHERE kind = 'ping' AND level IN ('ok', 'fail')
-               AND time > epoch_ms($1::BIGINT)
-             QUALIFY row_number() OVER (PARTITION BY project, type, env ORDER BY seq DESC) <= ${RECENT})
-       GROUP BY ALL`,
-      [now - RECENT_TIME],
-    );
-    return (found as Promise<unknown[]>).catch((error: unknown) => {
-      // The page must still say what is wrong.
-      console.error("The latest runs could not be read:", error);
-      return [];
-    }) as Promise<Record<string, unknown>[]>;
   }
 
   /** Searches what was sent, the last to arrive first. */

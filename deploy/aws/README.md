@@ -3,7 +3,7 @@
 One CloudFormation template, [`hoofbeat.yaml`](hoofbeat.yaml). There is nothing to build, and no server to log in to.
 
 > [!WARNING]
-> Nobody has run this on AWS yet. The template passes `cfn-lint`, and the instance's setup script ran in an Amazon Linux 2023 container with a stand-in for AWS. [What was tried](#what-was-tried) has the details. Do the first install with time to spare, and [practise a restore](#restore-a-snapshot) before you rely on it.
+> This has run on AWS only since 24 December 2026. [What was tried](#what-was-tried) has the details. Do the first install with time to spare, and [practise a restore](#restore-a-snapshot) before you rely on it.
 
 ## The plan
 
@@ -95,7 +95,7 @@ Delete the empty volume too. To see what went wrong, add `--disable-rollback` to
 aws cloudformation describe-stacks --stack-name hoofbeat --query 'Stacks[0].Outputs' --output table
 ```
 
-Make an `A` record for the domain with the `Address`. Once it works everywhere, `https://hoofbeat.example.com` opens, and you can sign in. Caddy asks for a certificate again and again, but waits longer each time. If the record is right and the page still doesn't open, run `sudo systemctl restart caddy` in a shell.
+Make an `A` record for the domain with the `Address`. Once it works everywhere, `https://hoofbeat.example.com` opens, and you can sign in. The certificate can take a minute or two, and until then the browser shows an error. Caddy asks for it again and again, but waits longer each time. If the record is right and the page still doesn't open, run `sudo systemctl restart caddy` in a shell.
 
 ### 4. Set up alerts, and other settings
 
@@ -153,11 +153,11 @@ aws ssm start-session --target "$(aws ec2 describe-instances --output text --que
 | An upgrade that doesn't start      | Half a minute to a minute                             | What is sent more than 30 seconds before it is back     |
 | Rollback                           | 3 to 30 seconds                                       | If the database changed: what came in since the upgrade |
 | Another size, newer template or OS | Expect 3 to 5 minutes                                 | What is sent meanwhile                                  |
-| The machine breaks                 | Expect 5 to 10 minutes, without anyone doing anything | The same                                                |
+| The machine breaks                 | Expect 2 to 10 minutes, without anyone doing anything | The same                                                |
 | Restoring a snapshot               | Expect 3 to 5 minutes                                 | What came in since the snapshot, up to a day            |
 | A bigger volume                    | 3 to 10 seconds                                       | Nothing                                                 |
 
-The first three were measured, on a small database. The others are estimates. After an outage of more than a minute Hoofbeat doesn't blame jobs for runs that it couldn't have seen.
+The first three were measured, on a small database. An instance that we terminated was replaced in 2 minutes, but AWS can take longer to notice one that breaks. The others are estimates. After an outage of more than a minute Hoofbeat doesn't blame jobs for runs that it couldn't have seen.
 
 ### Upgrade
 
@@ -207,7 +207,7 @@ aws cloudformation deploy --stack-name hoofbeat --template-file hoofbeat.yaml --
   --parameter-overrides VolumeId=<the new volume>
 ```
 
-The old volume stays, so you can go back with `VolumeId=<the old volume>`. Delete it when you are sure, as it costs money and gets snapshots too. After a restore, an alert that was open back then may be sent again.
+The old volume stays, so you can go back with `VolumeId=<the old volume>`. Don't make `VolumeId` empty instead: that makes a new, empty volume. Delete it when you are sure, as it costs money and gets snapshots too. After a restore, an alert that was open back then may be sent again.
 
 **To practise,** make a second stack with another name, its own `/<name>/HOOFBEAT_TOKEN` and `VolumeId`. Give that volume the tag `hoofbeat` with the second stack's name. Don't copy the Slack and email settings, or it sends real alerts. Look at it with `sudo hoofbeat status`, then delete the stack and its volumes.
 
@@ -232,12 +232,19 @@ Turn off termination protection and delete the stack. The volumes, the snapshots
 
 ## What was tried
 
-Without an AWS account, so with a fake `aws` command, a local disk image as the volume, and another container as the instance:
+On AWS, in `us-east-2`, with version 0.2.0:
+
+- The stack was ready in 6 minutes. Let's Encrypt gave the certificate at the second try, a minute later.
+- A restart with a new setting, and commands through Systems Manager.
+- The instance was terminated. 2 minutes later another one had the volume and the address, and answered. No job was missing.
+- A snapshot, made by hand, was restored in a second stack. The jobs and the error were there.
+
+Not tried on AWS yet: the daily snapshots, a shell with Session Manager, an upgrade, a rollback, a bigger instance or volume, another `VolumeId` in a stack that already runs, and an instance that breaks by itself.
+
+Without an AWS account, with version 0.1.0, so with a fake `aws` command, a local disk image as the volume, and another container as the instance:
 
 - The template's own setup script, from start to finish, with systemd, Docker, XFS and HTTPS from Caddy's own test authority.
 - Settings, a wrong setting, restarts under load, an upgrade, an upgrade with a database change, a broken upgrade, both kinds of rollback, a version that doesn't exist, and Parameter Store being away.
 - A restart, a rollback and an upgrade at once, and a rollback without the registry, with an old version that is broken, and cut off in the middle. An upgrade after a rollback or an upgrade that was cut off.
 - A process that hangs, a session that is cut off during an upgrade, and a bigger volume.
 - The disk copied while Hoofbeat was receiving, without a clean stop, and started on a new "instance": none of 11,220 accepted events was missing or doubled.
-
-Only AWS can show whether the permissions are enough, the instance finds its volume and address, a replacement works and how long it takes, the snapshots are made, Session Manager connects, and Let's Encrypt gives a certificate. The released image for Arm has not been tried either.

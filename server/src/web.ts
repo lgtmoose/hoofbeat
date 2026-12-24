@@ -15,17 +15,16 @@ import { agentToken } from "./mcp.ts";
 import { passkeys } from "./passkeys.ts";
 import { may, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
-import { duration, isBroken, MAX_RULE_TEXT, type Status } from "./rules.ts";
+import { duration, isBroken, MAX_RULE_TEXT, RECENT, type Recent, type Status } from "./rules.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
-  RECENT,
   STATUS_DAYS,
   type Filter,
   type Issue,
   type IssueStatus,
   type Job,
-  type Recent,
+  type Run,
   type Store,
 } from "./store.ts";
 
@@ -158,6 +157,9 @@ export const LOOK: Record<Status, string> = {
 };
 
 const STATUSES: IssueStatus[] = ["open", "fixed", "ignored"];
+/** The status that a list of errors is for. */
+const statusIn = (params: URLSearchParams) =>
+  STATUSES.find((name) => name === params.get("status")) ?? "open";
 const times = (count: number) => (count === 1 ? "once" : `${count.toLocaleString("en")} times`);
 
 const PUBLIC: Record<Status, string> = {
@@ -341,14 +343,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const listed = [...broken, ...jobs.filter((job) => !broken.includes(job))].filter(
       ({ state }) => !status || state.status === status,
     );
-    const recent = await store.recentRuns(clock());
     const line = (job: Job) =>
       html`<li class="job">
         <div>
           <a class="${LOOK[job.state.status]} short" href="/jobs/${job.id}">${job.name}</a>
           <small>${tags(job)}</small>
         </div>
-        ${bars(recent.get(job.id))}
+        ${lately(job.state.last)}
         <small>
           ${job.state.status}${
             job.state.lastPing && html`, heard from ${ago(job.state.lastPing, job.config.timezone)}`
@@ -414,7 +415,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${
         jobs.length > 0 &&
         !listed.length &&
-        html`<p>No job is like this. <a href="/">Show all of them</a></p>`
+        html`<p>No job is like this. <a href="/?${place.toString()}">Show all of them</a></p>`
       }
       <ul>
         ${listed.map(line)}
@@ -460,8 +461,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     );
     const [newest] = runs;
     const isBad = isBroken(state.status);
-    const shown = runs.map((run) => ({ ...run, ok: run.level === "ok" && !run.broke }));
-    const failed = shown.filter(({ ok }) => !ok).length;
+    const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
     const usual = usually(runs.filter(({ level }) => level === "ok"));
     const fact = (name: string, value: Html | string) =>
       html`<div>
@@ -493,7 +493,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
       ${job.site ? responseTime(charted) : numberCharts(job, runs)}
       <h2>Last ${runs.length} runs</h2>
-      ${runs.length > 0 && html`${bars(shown, 60)} <small>Taller bars took longer. Newest on the right.</small>`}
+      ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
       ${
         newest?.message &&
         isBad &&
@@ -662,7 +662,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   function errors(user: User, params: URLSearchParams): Page {
-    const status = STATUSES.find((name) => name === params.get("status")) ?? "open";
+    const status = statusIn(params);
     const text = params.get("text")?.trim().slice(0, 200) ?? "";
     const issues = store.issues(status, { ...filterOf(params), text }, MAX_ISSUES);
     const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
@@ -1060,9 +1060,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/errors" && form) {
       const to = STATUSES.find((name) => name === form.get("status"));
       const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
-      if (to)
-        await store.write(() => ids.forEach((one) => store.resolve(one, to, user.name, clock())));
-      if (to && ids.length) searchParams.set("done", "marked");
+      const from = statusIn(searchParams);
+      // Somebody else may have marked one since the list was shown.
+      const mark = () => {
+        const left = ids.filter((one) => store.issue(one)?.status === from);
+        for (const one of left) if (to) store.resolve(one, to, user.name, clock());
+        return left.length;
+      };
+      if (to && (await store.write(mark))) searchParams.set("done", "marked");
       return redirect(`/errors?${searchParams.toString()}`);
     }
     if (pathname === "/errors") return errors(user, searchParams);
@@ -1134,15 +1139,37 @@ function strip(name: string, marks: Mark[]): Html {
   </svg>`;
 }
 
-/** The latest runs, newest on the right. There is room for `room` of them. */
-export function bars(runs: Recent[] = [], room = RECENT): Html {
+/** The latest runs of a job in a list, newest on the right. There can be a thousand lists on a page, so
+ * each kind of bar is one shape. */
+export function lately(runs: Recent[] = []): Html {
   const most = Math.max(...runs.map(({ seconds }) => seconds ?? 0));
-  const marks = Array.from({ length: room }, (_, index) => {
-    const run = runs[room - 1 - index];
-    if (!run) return { look: "none", height: 0, words: "No run" };
-    const words = `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.ok ? "ok" : "failed"} ${took(run.seconds)}`;
-    return { look: run.ok ? "ok" : "fail", height: most ? (run.seconds ?? 0) / most : 0.5, words };
-  });
+  const shapes = { none: "", ok: "", fail: "" };
+  for (let index = 0; index < RECENT; index++) {
+    const run = runs[RECENT - 1 - index];
+    const height = run && most ? (run.seconds ?? 0) / most : 0.5;
+    const tall = run ? Math.max(8, Math.round(height * 56)) : 8;
+    const look = run?.ok ? "ok" : "fail";
+    shapes[run ? look : "none"] += `M${index * 40 + 1} 56v-${tall}h38v${tall}z`;
+  }
   const failed = runs.filter(({ ok }) => !ok).length;
-  return strip(`${failed} of the last ${runs.length} runs failed`, marks);
+  const words = `${failed} of the last ${runs.length} finished runs failed`;
+  return html`<svg viewBox="0 0 960 56" preserveAspectRatio="none" role="img" aria-label="${words}">
+    <title>${words}</title>
+    ${Object.entries(shapes).map(([look, d]) => d && html`<path class="${look}" d="${d}" />`)}
+  </svg>`;
+}
+
+function bars(runs: Run[]): Html {
+  const longest = Math.max(...runs.map((run) => run.seconds ?? 0));
+  const empty = Array.from({ length: 60 - runs.length }, () => ({
+    look: "none",
+    height: 0,
+    words: "No run",
+  }));
+  const marks = runs.toReversed().map((run) => ({
+    look: run.broke ? "fail" : run.level,
+    height: longest ? (run.seconds ?? 0) / longest : 0.5,
+    words: `${new Date(run.time).toISOString().slice(0, 16).replace("T", " ")} UTC: ${run.level} ${took(run.seconds)}`,
+  }));
+  return strip(`Last ${runs.length} runs`, [...empty, ...marks]);
 }

@@ -666,14 +666,12 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   await send("import", { metrics: { rows: 0 } }, 38);
   await send("mail", { state: "run" }, 2);
   await send("mail", { duration: 60 }, 1);
-  await send("old", {}, 24 * 40);
   await store.flush();
   const text = await see("/");
   const runsOf = (job: string) =>
     new RegExp(`>${job}</a[^]*?aria-label="([^"]*)"`).exec(text)?.[1] ?? "";
-  assert.equal(runsOf("import"), "2 of the last 3 runs failed");
-  assert.equal(runsOf("mail"), "0 of the last 1 runs failed", "a start is not a run");
-  assert.equal(runsOf("old"), "0 of the last 0 runs failed", "too long ago");
+  assert.equal(runsOf("import"), "2 of the last 3 finished runs failed");
+  assert.equal(runsOf("mail"), "0 of the last 1 finished runs failed", "a start is not a run");
   const failing = await see("/?status=failing");
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
   assert.match(failing, /href="\/\?" aria-current="page"/, "the same tile shows all again");
@@ -681,10 +679,9 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
   assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
-  assert.equal(runsOf("import"), "2 of the last 3 runs failed");
-  time.now += 60_000;
-  // Too little time to read anything.
-  store.searchMs = 0;
+  assert.match(await see("/?status=late&project=1"), /href="\/\?project=1">Show all of them/);
+  // This page is where somebody looks when the event database fails.
+  store.query = () => Promise.reject(new Error("no disk"));
   for (const path of ["/", "/checks"])
     assert.equal((await ask(path, undefined, { cookie })).status, 200);
 });
@@ -712,6 +709,13 @@ test("many errors can be marked at once", async (t) => {
   );
   await mark("/errors?status=fixed", ["1"], "open");
   assert.equal(store.issue(1)?.status, "open");
+  await mark("/errors?status=fixed", ["3"], "ignored");
+  const late = await mark("/errors?status=fixed", ["3"], "open");
+  assert.equal(store.issue(3)?.status, "ignored", "somebody was faster");
+  await mark("/errors?status=ignored", ["3"], "open");
+  await mark("/errors?status=other", ["3"], "ignored");
+  assert.equal(store.issue(3)?.status, "ignored", "an unknown status lists the open ones");
+  assert.equal(late.headers.get("location"), "/errors?status=fixed");
   assert.equal((await mark("/errors", [], "fixed")).headers.get("location"), "/errors?");
 });
 
