@@ -50,6 +50,46 @@ jobs:
             done
           done
 
+  ruby:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        ruby: ["3.3", "4.0"] # The oldest that the SDK supports, and the newest.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - run: pnpm install --frozen-lockfile
+      - run: ruby -w sdks/ruby/test/sdk_test.rb
+      - run: ruby -w sdks/ruby/test/conformance_test.rb # With the real server.
+      - run: gem build hoofbeat.gemspec
+        working-directory: sdks/ruby
+
+  php:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: composer validate --strict sdks/php/composer.json
+      # The oldest that the SDK supports, and the newest.
+      - run: docker run --rm -v "$PWD/sdks/php:/sdk:ro" php:8.1-cli-alpine php /sdk/test/sdk.php
+      - run: docker run --rm -v "$PWD/sdks/php:/sdk:ro" php:8.5-cli-alpine php /sdk/test/sdk.php
+      - run: php sdks/php/test/sdk.php # Those images can't fork.
+      - run: php sdks/php/test/conformance.php # With the real server.
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 10
