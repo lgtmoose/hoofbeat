@@ -12,7 +12,10 @@ Every Hoofbeat SDK does the same few things, in its own language's style. `js/` 
    `ping(job, options)` and `flush()` cover jobs that can't be wrapped and programs that exit early.
 
 4. **Never break the program.** Nothing throws except the job's own error, unchanged. Each request stops after 2 seconds, is tried once more, then dropped with one warning per process. A 4xx answer is not retried. **Never follow a redirect:** it can turn a POST into a GET without a body, which the server would read as `ok`. Warn instead.
-5. **Send only what was given:** the error's type, message and stack trace, and the caller's attributes. No environment variables, request bodies or host names.
+5. **Send only what was given:** the error's type, message and stack trace, the caller's attributes, and the context below. No environment variables, host names, request bodies, cookies, query strings or header values.
+6. **Context belongs to one request or job:** `setUser(id)`, `setTag(name, value)` and `addStep(text)`. It never leaks into another that runs at the same time. A new one starts with the program's tags, and nothing else.
+7. **A web framework's error is reported only if its answer isn't 400 to 499.** The answer itself doesn't change.
+8. **A job library's schedule is read from the library.** Send the machine's own timezone when the library has none, because Hoofbeat's default is UTC. When a schedule can't be written as five cron fields or `every 5 minutes`, or ends by itself, say so and send an empty one: `"schedule": ""`.
 
 ## Wire format
 
@@ -23,11 +26,30 @@ Send JSON with `Authorization: Bearer <key>`.
 | Field                                                | When                                   |
 | ---------------------------------------------------- | -------------------------------------- |
 | `state`                                              | Always: `run`, `ok`, `fail` or `log`   |
-| `run`                                                | Always from `beat`: a new UUID per run |
+| `run`                                                | Always from `beat`: an ID for each run |
 | `env`                                                | On every ping                          |
 | `schedule`, `timezone`, `grace`, `limit`, `failures` | On `run`, when the caller gave them    |
 | `message`                                            | On `fail`: the error's message         |
 
+An empty `schedule` takes away the one that the server has, so the job can't be late any more. Without the field, the server keeps what it has.
+
 `beat` starts the job without waiting for the `run` request, but sends the end only after that request is done. Otherwise the two could arrive in the wrong order.
 
+A job that its library puts back in the queue, because it isn't done yet, sends no end. When it is picked up again it sends `run` with the same ID, so the server sees one run. That ID comes from the library, with the number of the try.
+
 **Errors:** `POST /v1/logs`, one OpenTelemetry log record in OTLP JSON, with `exception.type`, `exception.message` and `exception.stacktrace`. The stack trace is the language's usual text, causes included. An error that doesn't know where it was made, such as one that a Go job returns, has only its causes there: the SDK's own place would make all of them one issue. The resource has `service.name`, `service.version` and `deployment.environment.name`. An error from a job also has `hoofbeat.job` and `hoofbeat.run`.
+
+**Context** is sent as attributes of the same record. All values are strings, except for the steps:
+
+| Attribute                   | Meaning                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------ |
+| `user.id`                   | Who is affected: an ID, never a name or address                                            |
+| the tag's own name          | At most 50, with 200 characters each                                                       |
+| `http.request.method`       | `GET`                                                                                      |
+| `http.route`                | The route's pattern, `/orders/:id`. Left out when it isn't known, never the address itself |
+| `http.response.status_code` | The status that was sent                                                                   |
+| `hoofbeat.steps`            | An array of strings, oldest first: at most 30, with 200 characters each after the time     |
+| `hoofbeat.uncaught`         | `true` when nothing caught the error                                                       |
+| `hoofbeat.component_stack`  | React's component stack, at most 2,000 characters                                          |
+
+The first five are OpenTelemetry's names where it has them. A step is a time in UTC and a short text: `2026-12-24T10:31:04.120Z fetch POST /api/orders 503`. Browsers write `click button#pay`, `page /cart` and `fetch <method> <path> <status or "failed">`, with the host in front of the path when it is another site.

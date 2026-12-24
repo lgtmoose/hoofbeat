@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 
 const LIMIT = 10_000;
-const lines = readdirSync("server/src", { recursive: true })
+const lines = readdirSync("server/src", { recursive: true, encoding: "utf8" })
   .filter((file) => /\.(ts|css)$/.test(file))
   .reduce(
     (sum, file) => sum + readFileSync(`server/src/${file}`, "utf8").split("\n").length - 1,

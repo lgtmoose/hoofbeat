@@ -331,6 +331,8 @@ export function parsePing(
 
   const settings = parseConfig({ ...input, ...sentryConfig(input["monitor_config"]) });
   if (settings.config) ping.config = settings.config;
+  // Empty takes the job's schedule away: it no longer has one, or not one that can be said here.
+  if (input["schedule"] === "") ping.config = { ...ping.config, schedule: undefined };
   return settings.warning ? { ping, warning: settings.warning } : { ping };
 }
 

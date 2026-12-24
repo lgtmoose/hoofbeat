@@ -3,6 +3,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
+import { Refused, servicesFrom } from "./channels.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
@@ -12,7 +13,7 @@ const JOIN_MS = 5 * 60_000;
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
 const TIMEOUT = 10_000;
-const MAX_LINES = 10;
+export const MAX_LINES = 10;
 /** The most that an LGTMoose routine webhook reads, in characters. */
 const MAX_WEBHOOK = 10_000;
 
@@ -40,12 +41,19 @@ export interface Message {
   changes: Change[];
   /** The latest state of every job in the alert. */
   jobs: Change[];
+  /** Did something break that wasn't broken before, or is this a reminder? Not once it is over or
+   * answered. */
+  urgent?: boolean;
 }
 
 export interface Channel {
   name: string;
-  /** Sends a message, into `thread` when there is one. A new thread's reference is returned. */
-  send(message: Message, thread: string | undefined): Promise<string | undefined>;
+  /** For a service that keeps an incident open until it is told that the problem is over: what to
+   * remember as the thread before a message is sent. */
+  reserve?: (message: Message, thread: string | undefined, opened: number) => string;
+  /** Sends a message, into `thread` when there is one, and returns what to remember as the thread.
+   * Empty is to forget it. `opened` is when the alert began. */
+  send(message: Message, thread: string | undefined, opened: number): Promise<string | undefined>;
 }
 
 interface Delivery {
@@ -99,7 +107,10 @@ export class Alerts {
   #store: Store;
   #options: Required<AlertOptions>;
   #busy = new Set<string>();
-  /** What a full disk kept from being stored: which messages were sent, or when to try again. */
+  /** Until when a channel that asked for a pause is left alone. */
+  #paused = new Map<string, number>();
+  /** What a full disk kept from being stored: which messages were sent, their threads, and when to
+   * try again. */
   #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
 
   constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
@@ -151,7 +162,7 @@ export class Alerts {
       const over = !this.#changes(alert, 0, last, true).some((job) => isBroken(job.status));
       if (over) store.run("UPDATE alerts SET closed = ? WHERE id = ?", now, alert);
       // Whoever answered did so for what was broken then, not for what broke since.
-      else if (this.#changes(alert, first, last).some((job) => isBroken(job.status)))
+      else if (this.#broke(alert, first, last))
         store.run(
           "UPDATE alerts SET acked = NULL, acked_by = NULL, remind = ? WHERE id = ? AND acked > 0",
           remind,
@@ -175,6 +186,35 @@ export class Alerts {
         id,
       );
       this.#queue(id, "reminder", 0, Number.MAX_SAFE_INTEGER, now, note);
+    }
+    this.#closeIncidents(now);
+  }
+
+  /** Did a job break from `first` to `last` that wasn't already broken in this alert? One that was
+   * failing and is late now didn't. */
+  #broke(alert: number, first: number, last: number): boolean {
+    const broken = (from: number, to: number) =>
+      this.#changes(alert, from, to, true)
+        .filter(({ status }) => isBroken(status))
+        .map(({ job }) => job);
+    const before = new Set(broken(0, first - 1));
+    return broken(first, last).some((job) => !before.has(job));
+  }
+
+  /** An alert can also end without a message, such as when an error is marked as fixed or a job is
+   * deleted. Chats aren't told, but an incident would stay open and go on calling people. What has
+   * a thread may be open, and only a close that was accepted takes that away. */
+  #closeIncidents(now: number) {
+    for (const channel of this.channels) {
+      if (!channel.reserve) continue;
+      const left = this.#store.rows(
+        `SELECT alert FROM threads JOIN alerts ON alerts.id = alert
+         WHERE channel = ?1 AND closed IS NOT NULL AND alert NOT IN (
+           SELECT alert FROM deliveries WHERE channel = ?1 AND done IS NULL)`,
+        channel.name,
+      );
+      for (const { alert } of left)
+        this.#queue(Number(alert), "recovered", 0, Number.MAX_SAFE_INTEGER, now, null, [channel]);
     }
   }
 
@@ -218,9 +258,10 @@ export class Alerts {
     last: number,
     now: number,
     note: string | null = null,
+    only?: Channel[],
   ) {
-    if (this.isQuiet(this.get(alert)?.env ?? "")) return;
-    for (const { name } of this.channels)
+    if (!only && this.isQuiet(this.get(alert)?.env ?? "")) return;
+    for (const { name } of only ?? this.channels)
       this.#store.run(
         `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -279,9 +320,11 @@ export class Alerts {
             now,
             channel.name,
           );
-          for (const delivery of due as unknown as Delivery[])
+          for (const delivery of due as unknown as Delivery[]) {
+            if ((this.#paused.get(channel.name) ?? 0) > now) break;
             if ((this.#unsaved.get(delivery.id)?.next ?? 0) <= now)
               await this.#send(channel, delivery);
+          }
         } finally {
           this.#busy.delete(channel.name);
         }
@@ -293,16 +336,16 @@ export class Alerts {
     const store = this.#store;
     const { id, alert, event, first, last, note } = delivery;
     const jobs = this.#changes(alert, 0, last, true);
-    if (!jobs.length) {
-      // Its jobs were deleted while it waited. It must not look as if it was sent.
-      await store.write(() => store.run("DELETE FROM deliveries WHERE id = ?", id));
-      return;
-    }
-    const thread = store.rows(
+    // An incident is still closed when nothing is left of what it was about.
+    const isOver = event === "recovered" && channel.reserve;
+    const { opened = 0, closed, acked } = this.get(alert) ?? {};
+    const before = this.#unsaved.get(id);
+    const stored = store.rows(
       "SELECT ref FROM threads WHERE alert = ? AND channel = ?",
       alert,
       channel.name,
     )[0]?.["ref"] as string | undefined;
+    let thread = before?.ref ?? stored;
     const message: Message = {
       id: String(id),
       event,
@@ -313,40 +356,64 @@ export class Alerts {
         ? jobs.filter((job) => isBroken(job.status))
         : this.#changes(alert, first, last),
       jobs,
+      urgent:
+        !closed &&
+        !acked &&
+        (event === "opened" ||
+          event === "reminder" ||
+          (event === "updated" && this.#broke(alert, first, last))),
     };
-    const save = async (work: () => void, sent: boolean, ref?: string) => {
+    const remember = () => {
+      if (thread === "")
+        store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
+      else if (thread && thread !== stored)
+        store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, thread);
+    };
+    const save = async (sent: boolean, sql?: string, ...values: (string | number | null)[]) => {
       try {
-        await store.write(work);
+        await store.write(() => {
+          if (sql) store.run(sql, ...values, id);
+          remember();
+        });
         this.#unsaved.delete(id);
       } catch (error) {
-        this.#unsaved.set(id, { sent, ref, next: Date.now() + 60_000 });
+        this.#unsaved.set(id, { sent, ref: thread, next: Date.now() + 60_000 });
         console.error(`Can't store what became of an alert to ${channel.name}:`, error);
       }
     };
+    // Its jobs were deleted while it waited, or it would call people about what is over or answered
+    // by now. What may be open is closed or acknowledged later. It must not look as if it was sent.
+    const isLate =
+      channel.reserve && !before?.sent && (closed || (acked && event !== "acknowledged"));
+    if (!isOver && (!jobs.length || isLate))
+      return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
     try {
-      const before = this.#unsaved.get(id);
-      const ref = before?.sent ? before.ref : await channel.send(message, thread);
-      const work = () => {
-        store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
-        if (ref && !thread)
-          store.run("INSERT INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
-      };
-      await save(work, true, ref);
+      if (!before?.sent) {
+        if (channel.reserve) {
+          thread = channel.reserve(message, thread, opened);
+          // On a full disk it is sent all the same: calling people matters more.
+          if (thread !== stored) await save(false);
+        }
+        thread = await channel.send(message, thread, opened);
+      }
+      await save(true, "UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now());
     } catch (error) {
       const now = Date.now();
-      const giveUp = now - delivery.created > GIVE_UP_MS;
-      const wait = Math.min(10_000 * 2 ** delivery.attempts, 600_000);
+      const isOld = now - delivery.created > GIVE_UP_MS;
+      // The end of an incident is tried until the alert is deleted, but only once an hour.
+      const giveUp = isOld && !isOver;
+      const wait = Math.min(10_000 * 2 ** delivery.attempts, isOld ? 3_600_000 : 600_000);
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
-      const work = () =>
-        void store.run(
-          "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
-          now + wait,
-          giveUp ? now : null,
-          (error instanceof Error ? error.message : String(error)).slice(0, 500),
-          id,
-        );
-      await save(work, false);
+      const pause = error instanceof Refused ? (error.wait ?? 0) : 0;
+      if (pause) this.#paused.set(channel.name, now + pause);
+      await save(
+        false,
+        "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
+        now + Math.max(wait, pause),
+        giveUp ? now : null,
+        (error instanceof Error ? error.message : String(error)).slice(0, 500),
+      );
     }
   }
 
@@ -430,12 +497,14 @@ export class Alerts {
 
   isQuiet = (env: string) => this.#options.quiet.includes(env);
 
-  /** Has a message been refused at least four times (over a minute)? */
+  /** Has a message been refused at least four times (over a minute)? Or once, over five minutes
+   * ago? A service that asks for a long pause isn't tried that often. */
   overdue(): boolean {
     return (
       this.#store.rows(
-        `SELECT 1 FROM deliveries WHERE done IS NULL AND attempts > 3
+        `SELECT 1 FROM deliveries WHERE done IS NULL AND (attempts > 3 OR attempts > 0 AND created < ?)
            AND channel IN (SELECT value FROM json_each(?)) LIMIT 1`,
+        Date.now() - 5 * 60_000,
         // A channel that was removed since can't take its messages any more.
         JSON.stringify(this.channels.map(({ name }) => name)),
       ).length > 0
@@ -458,7 +527,7 @@ export class Alerts {
     };
     const send = async (channel: Channel) => {
       try {
-        await channel.send(message, undefined);
+        await channel.send(message, undefined, time);
         return [channel.name, "sent"];
       } catch (error) {
         return [channel.name, String(error)];
@@ -504,8 +573,15 @@ export function title(jobs: Change[]): string {
   return `${broken.length} of ${jobs.length} jobs still ${broken.length === 1 ? "needs" : "need"} attention`;
 }
 
-function lines(changes: Change[]): string {
-  const shown = changes.slice(0, MAX_LINES).map((change) => `${label(change)}: ${change.reason}`);
+/** Cuts a text, and leaves no half of a character, which a service could refuse for a day. */
+export const cut = (text: string, most: number) =>
+  (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
+
+/** One line for each change, or for the first ones, with no more than `most` characters each. */
+export function lines(changes: Change[], most = Infinity): string {
+  const shown = changes
+    .slice(0, MAX_LINES)
+    .map((change) => cut(`${label(change)}: ${change.reason}`, most));
   if (changes.length > MAX_LINES) shown.push(`And ${changes.length - MAX_LINES} more.`);
   return shown.join("\n");
 }
@@ -626,7 +702,10 @@ export function email(smtp: string, from: string, to: string): Channel {
 }
 
 /** The channels that are set up. A half-finished setup stops the start: silence is worse. */
-export function channelsFrom(env: Record<string, string | undefined>): Channel[] {
+export function channelsFrom(
+  env: Record<string, string | undefined>,
+  via?: (url: string) => string,
+): Channel[] {
   const all = <T extends string>(...names: T[]): string[] | undefined => {
     const missing = names.filter((name) => !env[name]);
     if (missing.length === names.length) return undefined;
@@ -656,5 +735,5 @@ export function channelsFrom(env: Record<string, string | undefined>): Channel[]
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));
-  return channels;
+  return [...channels, ...servicesFrom(env, via)];
 }

@@ -13,7 +13,7 @@
   },
   "overrides": [
     {
-      "files": ["**/test/**"],
+      "files": ["**/test/**", "**/*.test.*"],
       "rules": { "typescript/no-floating-promises": "off" }
     }
   ]
