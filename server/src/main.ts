@@ -53,9 +53,8 @@ const checker = new Checker(store, { allowPrivate });
 const ways = waysFrom(process.env);
 const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways).listen(port, () => {
   console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
-  for (const { id, name, keys } of store.projects())
-    for (const { key } of keys)
-      console.log(`HOOFBEAT_DSN=${dsnOf(url, id, key)}  (project: ${name})`);
+  for (const { name, keys } of store.projects())
+    for (const { key } of keys) console.log(`HOOFBEAT_DSN=${dsnOf(url, key)}  (project: ${name})`);
 });
 
 const timer = setInterval(() => {

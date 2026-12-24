@@ -1,5 +1,6 @@
 // What people, the API and coding agents can set up. All of them use the checks and functions here.
 // The fields are JSON Schemas, which the API and MCP also publish, so what they say is what counts.
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
@@ -498,5 +499,6 @@ export const removeKey = (store: Store, id: number, key: string) =>
       throw new BadInput("This project has no such key.", 404);
   });
 
-export const dsnOf = (url: URL, project: number, key: string) =>
-  `${url.protocol}//${key}@${url.host}/${project}`;
+/** Only the key counts. Sentry's SDKs want a number at the end, and it tells nothing about projects. */
+export const dsnOf = (url: URL, key: string) =>
+  `${url.protocol}//${key}@${url.host}/${createHash("sha256").update(key).digest().readUIntBE(0, 6)}`;

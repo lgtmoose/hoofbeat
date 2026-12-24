@@ -211,7 +211,13 @@ test("projects and keys are managed", async (t) => {
   const [made, shop] = await call("POST", "/projects", { name: "shop" });
   assert.equal(made, 201);
   const [first] = shop.keys;
-  assert.equal(first.dsn, `https://${first.key}@hoof.example/2`);
+  const number = (dsn: string) => dsn.split("@hoof.example/")[1] ?? "";
+  assert.equal(first.dsn, `https://${first.key}@hoof.example/${number(first.dsn)}`);
+  assert.match(
+    number(first.dsn),
+    /^\d{8,15}$/,
+    "a number, for Sentry's SDKs, that isn't the project's",
+  );
   const ping = async (key: string) => (await fetch(`${origin}/p/${key}/job`)).status;
   assert.equal(await ping(first.key), 202);
   assert.equal((await call("POST", "/projects", { name: "shop" }))[0], 409);
@@ -220,6 +226,8 @@ test("projects and keys are managed", async (t) => {
   assert.equal((await call("PUT", "/projects/2", { name: "web" }))[1].name, "web");
   const [added, more] = await call("POST", "/projects/2/keys");
   assert.deepEqual([added, more.keys.length], [201, 2]);
+  assert.equal(more.keys[0].dsn, first.dsn, "a DSN stays the same");
+  assert.notEqual(number(more.keys[1].dsn), number(first.dsn));
   assert.equal((await call("DELETE", `/projects/1/keys/${first.key}`))[0], 404);
   assert.equal((await call("DELETE", `/projects/2/keys/${first.key}`))[0], 200);
   assert.deepEqual([await ping(first.key), await ping(more.keys[1].key)], [401, 202]);
