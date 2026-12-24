@@ -1771,6 +1771,18 @@ test("a domain name that expires soon is told once, and is looked up once a day"
   await tomorrow();
   await run(id);
   assert.equal(store.issues("open").length, 0);
+
+  // After a long pause, the date that was saved before it says nothing.
+  const save = (asked: number) =>
+    store.write(() =>
+      store.run("UPDATE domains SET asked = ?, expires = ? WHERE expires > 0", asked, now - DAY),
+    );
+  await save(now - 3 * DAY);
+  await run(id);
+  assert.equal(store.issues("open").length, 0);
+  await save(now);
+  await run(id);
+  assert.match(String(store.issues("open")[0]?.title), /example\.co\.test expired on/);
 });
 
 test("the page of a check has a chart of its response time", async (t) => {

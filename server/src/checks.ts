@@ -754,9 +754,14 @@ export class Checker {
       days: site.certificateDays,
       what: `The certificate of ${host}`,
     }));
-    const domain = domainsOf(site).find((one) => store.domain(one)?.expires);
+    // After a long pause, the saved date may be from before it was renewed. A lookup comes soon.
+    const known = (name: string) => {
+      const { asked = 0, expires = null } = store.domain(name) ?? {};
+      return now - asked < 2 * DAY ? Number(expires) : 0;
+    };
+    const domain = domainsOf(site).find(known);
     if (domain) {
-      const expires = Number(store.domain(domain)?.expires);
+      const expires = known(domain);
       const [host, what] = [`domain ${domain}`, `The domain name ${domain}`];
       ends.push({ host, expires, days: site.domainDays ?? 14, what });
     }
