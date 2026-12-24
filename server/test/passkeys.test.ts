@@ -574,7 +574,8 @@ test("a link that an admin made for somebody else ends with that admin", async (
   await change(lee.id, { action: "end" });
   assert.equal(await open(token), 200, "a member can't have made it");
   await change(lee.id, { action: "role", role: "admin" });
-  assert.equal(await open(token), 200);
+  await change(lee.id, { action: "role", role: "admin" });
+  assert.equal(await open(token), 200, "the same role changes nothing");
   await change(lee.id, { action: "role", role: "member" });
   assert.equal(await open(token), 410);
   for (const action of ["end", "remove"]) {

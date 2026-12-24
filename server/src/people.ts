@@ -100,7 +100,7 @@ export function endHanded(store: Store, by?: number) {
 
 export const setRole = (store: Store, id: number, role: unknown) =>
   store.write(() => {
-    endHanded(store, id);
+    if (role !== "admin") endHanded(store, id);
     if (!store.run("UPDATE people SET role = ? WHERE id = ?", String(role), id).changes)
       throw new BadInput("This person was removed.", 404);
   });
