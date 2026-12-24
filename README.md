@@ -61,7 +61,7 @@ Good to know:
 - `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
 - `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
 
-Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library and an API that can change jobs. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
 
 ## What it accepts
 
@@ -140,6 +140,38 @@ The Events page searches everything that was sent: errors, logs and job runs, by
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.
 - **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
+## API
+
+Everything under `/api/v1` takes the admin token and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request.
+
+```bash
+api=http://localhost:4417/api/v1
+auth="Authorization: Bearer <admin token>"
+
+# Add a job or a website check, or change the one with this name
+curl -X PUT -H "$auth" --json '{"name": "nightly-backup", "schedule": "0 2 * * *", "grace": 600}' $api/jobs
+curl -X PUT -H "$auth" --json '{"name": "shop", "url": "https://example.com/health"}' $api/checks
+
+# Pause a job, until a time or until you resume it, and delete it
+curl -H "$auth" --json '{"until": "<such as 2026-01-31T09:30:00Z>", "by": "Deploy"}' $api/jobs/1/pause
+curl -X POST -H "$auth" $api/jobs/1/resume
+curl -X DELETE -H "$auth" $api/jobs/1
+
+# Snooze an alert, and mark an issue as fixed
+curl -H "$auth" --json '{"hours": 4, "by": "Sam"}' $api/alerts/1/acknowledge
+curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
+```
+
+`--json` needs curl 7.82. With an older one, use `-d` and `-H "Content-Type: application/json"`.
+
+- **A job is known by its name, `env` and `project`.** Without `env` that is `production`. `project` is a name or a number, and is needed once there are several. The same request twice changes nothing.
+- **What you leave out stays as it is,** and `null` sets it back to its default. A field that Hoofbeat doesn't know is refused.
+- **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule sent with a ping still replaces the one you set.
+- **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
+- **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
+
+Not covered: alert channels, a limit on how often you may ask, and more tokens than the one.
+
 ## Coding agents
 
 An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol.io), read the stack trace or a job's output, search events, see what changed lately, tell the team it's on it, and mark an issue as fixed. In Claude Code, for example:
@@ -148,7 +180,15 @@ An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol
 claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
 ```
 
-The Projects page shows two tokens: one that only reads, and one that can also acknowledge alerts and change issues. Neither can sign in or change projects or jobs. The team sees which agent did what, by the name it gives.
+The Projects page shows three tokens, and none of them can sign in, change projects or delete anything:
+
+| Token   | What an agent can do with it                                                     |
+| ------- | -------------------------------------------------------------------------------- |
+| Reads   | Ask and search                                                                   |
+| Writes  | Also acknowledge alerts and change issues                                        |
+| Sets up | Also add, change, pause and resume jobs and website checks, such as for new code |
+
+The team sees which agent did what, by the name it gives.
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 
