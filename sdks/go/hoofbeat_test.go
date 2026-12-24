@@ -387,6 +387,22 @@ func TestABurstStaysUnderTheLimit(t *testing.T) {
 	equal(t, len(r.errors()), 100)
 }
 
+func TestALongMessage(t *testing.T) {
+	r := start(t)
+	hoofbeat.Ping("job", hoofbeat.PingOptions{State: "fail", Message: strings.Repeat("x", 2_000_000)})
+	equal(t, len(r.bodies[0]["message"].(string)), 10_000)
+}
+
+func TestANumberThatIsNotOne(t *testing.T) {
+	r := start(t)
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		number := hoofbeat.Number(value)
+		hoofbeat.Ping("job", hoofbeat.PingOptions{Count: number, JobOptions: hoofbeat.JobOptions{Grace: number}})
+	}
+	ping := body{"env": "test", "state": "ok"}
+	equal(t, r.bodies, []body{ping, ping, ping})
+}
+
 type odd struct{}
 
 func (odd) Error() string { panic("odd") }
@@ -403,7 +419,6 @@ func TestOddValues(t *testing.T) {
 	equal(t, len(sent), 4)
 	equal(t, sent[0]["c"]+sent[0]["d"], "[1]true")
 	contains(t, sent[0]["exception.stacktrace"], "go_test.TestOddValues(...)\n\t")
-	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: hoofbeat.Number(math.NaN())})
 	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: hoofbeat.Number(0), Message: "\xff"})
 	equal(t, r.states(), []string{"ok"})
 	equal(t, r.bodies[len(r.bodies)-1]["count"], 0.0)

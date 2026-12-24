@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -158,11 +159,8 @@ func (s *settings) try(path string, body []byte) (problem string, again bool) {
 // Just before that it calls release.
 func (s *settings) send(path string, body any, after <-chan struct{}, release func()) <-chan struct{} {
 	done := make(chan struct{})
-	data, err := json.Marshal(body)
-	if err != nil { // A count that isn't a number.
-		warn("a report can't be sent: " + err.Error())
-	}
-	if err != nil || s.origin == "" {
+	data, _ := json.Marshal(body) // It holds only text and numbers, so this can't fail.
+	if s.origin == "" {
 		release()
 		close(done)
 		return done
@@ -206,6 +204,13 @@ func Flush() {
 func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) <-chan struct{} {
 	if options.State == "" {
 		options.State = "ok"
+	}
+	// The server refuses a very long message, and the signal with it.
+	options.Message = options.Message[:min(len(options.Message), 10_000)]
+	for _, number := range []**float64{&options.Count, &options.Grace} {
+		if *number != nil && (math.IsNaN(**number) || math.IsInf(**number, 0)) {
+			*number = nil // JSON has no such numbers.
+		}
 	}
 	body := struct {
 		Env string `json:"env"`
