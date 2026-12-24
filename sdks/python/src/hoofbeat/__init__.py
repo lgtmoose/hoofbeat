@@ -5,7 +5,7 @@ It must never break the program it watches, so nothing here raises, and every wa
 
 from __future__ import annotations
 
-import asyncio, atexit, functools, inspect, json, os, re, sys, threading, time, traceback, uuid
+import asyncio, atexit, contextvars, functools, inspect, json, os, re, sys, threading, time, traceback, uuid
 import encodings.idna  # noqa: F401 (Loaded by the first request otherwise, and a fork can break that.)
 import urllib.request
 from concurrent.futures import Future, wait
@@ -20,6 +20,7 @@ TRY = 2  # Seconds for one try. Every request gets two.
 REQUEST = 2 * TRY
 END = 2 * REQUEST  # A job's end first waits for its start.
 MAX_ERRORS = 100  # On their way at once. A loop of errors must not start endless threads.
+Run = tuple[str, "Future[None]"]  # Its ID, and the request that reports its start.
 
 
 class _AnyAnswer(urllib.request.HTTPErrorProcessor):
@@ -32,11 +33,13 @@ class _AnyAnswer(urllib.request.HTTPErrorProcessor):
 
 
 _opener = urllib.request.build_opener(_AnyAnswer)
-_settings: dict[str, Any] = {}
+_settings: dict[str, dict[str, Any]] = {}  # "now" has those in use.
+_open: contextvars.ContextVar[tuple[Run, ...]] = contextvars.ContextVar("hoofbeat", default=())
 _sending: set[Future[None]] = set()
 _hooks: list[Any] = []
 # Taking the only item out works once, whichever thread is first. A lock could stay locked in a fork.
 _may_warn, _may_hook = [1], [1]
+_free = [1] * MAX_ERRORS
 
 
 def _text(value: Any) -> str:
@@ -58,12 +61,17 @@ def _warn(problem: str) -> None:
 def init(*, dsn: str | None = None, env: str | None = None, release: str | None = None,
          service: str | None = None, uncaught: bool = True) -> None:
     """Optional: what isn't given comes from HOOFBEAT_DSN, _ENV, _RELEASE and _SERVICE."""
-    global _settings
+    _settings["now"] = _read(dsn, env, release, service, uncaught)
+    _hook()
+
+
+def _read(dsn: str | None = None, env: str | None = None, release: str | None = None,
+          service: str | None = None, uncaught: bool = True) -> dict[str, Any]:
     given = str(dsn or os.environ.get("HOOFBEAT_DSN") or "").strip()
     found = re.match(r"(https?://)(\w+)@([\w.:\[\]-]+)(?:/|$)", given, re.ASCII)
     if not found:
         _warn(f"HOOFBEAT_DSN is {'not a valid address' if given else 'not set'}, so nothing is sent")
-    _settings = {
+    return {
         "origin": found and found[1] + found[3],
         "key": found and found[2],
         "env": env or os.environ.get("HOOFBEAT_ENV") or "production",
@@ -71,7 +79,10 @@ def init(*, dsn: str | None = None, env: str | None = None, release: str | None 
         "service": service or os.environ.get("HOOFBEAT_SERVICE"),
         "uncaught": found and uncaught,
     }
-    if _settings["uncaught"]:
+
+
+def _hook() -> None:
+    if _settings["now"]["uncaught"]:
         try:
             _may_hook.pop()  # Twice, and the hooks would call themselves.
         except IndexError:
@@ -82,8 +93,9 @@ def init(*, dsn: str | None = None, env: str | None = None, release: str | None 
 
 def _ready() -> dict[str, Any]:
     if not _settings:
-        init()
-    return _settings
+        _settings.setdefault("now", _read())  # Never replaces what init() set in the meantime.
+        _hook()
+    return _settings["now"]
 
 
 def _post(url: str, key: str, body: Any) -> None:
@@ -112,7 +124,8 @@ def _post(url: str, key: str, body: Any) -> None:
     _warn(problem.replace(key, "<key>"))
 
 
-def _send(path: str, body: Any, after: Future[None] | None = None) -> Future[None]:
+def _send(path: str, body: Any, after: Future[None] | None = None,
+          release: Callable[[], None] = lambda: None) -> Future[None]:
     """Sends in a thread of its own, because only that can be left behind when a request hangs."""
     settings, done = _ready(), Future()  # type: ignore[var-annotated]
     done.set_running_or_notify_cancel()  # From here on, nobody can cancel it.
@@ -126,6 +139,7 @@ def _send(path: str, body: Any, after: Future[None] | None = None) -> Future[Non
                 _post(url, settings["key"], body)
         finally:
             _sending.discard(done)
+            release()
             done.set_result(None)
 
     _sending.add(done)
@@ -167,17 +181,28 @@ class beat:
         self._job = job
         self._options = dict(schedule=schedule, timezone=timezone, grace=grace, limit=limit,
                              failures=failures)
-        self._runs: list[tuple[str, Future[None]]] = []
+        self._runs: list[Run] = []
+        self._may_close = True  # A generator that isn't read to its end is closed: no failure.
 
     def __enter__(self) -> None:
         run = str(uuid.uuid4())
         # Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
         started = _ping(self._job, {"state": "run", "run": run, **self._options})
         self._runs.append((run, started))
+        _open.set((*_open.get(), (run, started)))
 
     def _end(self, error: BaseException | None) -> list[Future[None]]:
-        run, started = self._runs.pop()
-        if error is None or (isinstance(error, SystemExit) and error.code in (None, 0)):
+        # This thread's or task's own run. A run may also end in another one than it started in.
+        mine = [one for one in _open.get() if one in self._runs]
+        try:
+            last = mine[-1]
+            self._runs.remove(last)
+        except (IndexError, ValueError):
+            last = self._runs.pop()
+        run, started = last
+        _open.set(tuple(one for one in _open.get() if one != last))
+        if error is None or (isinstance(error, GeneratorExit) and self._may_close) or (
+                isinstance(error, SystemExit) and error.code in (None, 0)):
             return [_ping(self._job, {"state": "ok", "run": run}, started)]
         message = (_text(error) or type(error).__name__)[:10_000]
         sent = [_ping(self._job, {"state": "fail", "run": run, "message": message}, started)]
@@ -193,6 +218,8 @@ class beat:
 
     async def __aexit__(self, _type: Any, error: BaseException | None, _trace: Any) -> None:
         sent = self._end(error)
+        if isinstance(error, GeneratorExit):
+            return  # What is being closed must not wait. It is sent in the background.
         try:
             await asyncio.wait([asyncio.wrap_future(one) for one in sent], timeout=END)
         except RuntimeError:
@@ -201,21 +228,25 @@ class beat:
     def __call__(self, work: Work) -> Work:
         @functools.wraps(work)
         async def run_async(*args: Any, **named: Any) -> Any:
-            async with beat(self._job, **self._options):  # type: ignore[arg-type]
+            new = beat(self._job, **self._options)  # type: ignore[arg-type]
+            new._may_close = False  # An async function that is closed didn't finish.
+            async with new:
                 return await work(*args, **named)
 
         @functools.wraps(work)
         def run(*args: Any, **named: Any) -> Any:
             with beat(self._job, **self._options):  # type: ignore[arg-type]
                 result = work(*args, **named)
-                if inspect.isawaitable(result) or inspect.isgenerator(result):
+                late = inspect.isawaitable, inspect.isgenerator, inspect.isasyncgen
+                if any(check(result) for check in late):
                     _warn(f"{_text(self._job)} was reported before it ran. See the README")
                 return result
 
         return run_async if inspect.iscoroutinefunction(work) else run  # type: ignore[return-value]
 
 
-def _capture(error: Any, attributes: dict[str, Any]) -> Future[None]:
+def _capture(error: Any, attributes: dict[str, Any],
+             release: Callable[[], None] = lambda: None) -> Future[None]:
     settings, kind, message, stack = _ready(), type(error), _text(error)[:10_000], ""
     name = kind.__qualname__ if isinstance(error, BaseException) else "Error"
     if isinstance(error, BaseException):
@@ -242,21 +273,25 @@ def _capture(error: Any, attributes: dict[str, Any]) -> Future[None]:
                              "exception.stacktrace": stack}),
     }
     return _send("/v1/logs", {"resourceLogs": [{"resource": {"attributes": pairs(resource)},
-                                                "scopeLogs": [{"logRecords": [record]}]}]})
+                                                "scopeLogs": [{"logRecords": [record]}]}]},
+                 release=release)
 
 
 def capture(error: Any, attributes: dict[str, Any] | None = None) -> None:
     """Reports an error that you handle yourself. Doesn't wait: it is sent in the background."""
-    if len(_sending) >= MAX_ERRORS:
+    try:
+        _free.pop()
+    except IndexError:
         return _warn(f"more than {MAX_ERRORS} reports are waiting, so an error was dropped")
     try:
-        _capture(error, attributes or {})
+        _capture(error, attributes or {}, lambda: _free.append(1))
     except Exception as problem:  # Such as attributes that aren't a dictionary.
+        _free.append(1)
         _warn(f"an error can't be reported: {_text(problem)}")
 
 
 def _report_uncaught(error: Any) -> None:
-    if _settings["uncaught"] and isinstance(error, Exception) and "_hoofbeat" not in vars(error):
+    if _ready()["uncaught"] and isinstance(error, Exception) and "_hoofbeat" not in vars(error):
         capture(error, {"hoofbeat.uncaught": True})
 
 
@@ -274,8 +309,17 @@ def _on_uncaught_in_thread(args: Any) -> None:
         _report_uncaught(args.exc_value)
 
 
+def _forked() -> None:  # The parent's threads aren't in its child.
+    _sending.clear()
+    _free[:] = [1] * MAX_ERRORS
+
+
+def _at_exit(_: Any = None) -> None:  # Older Pythons skip atexit in a child of multiprocessing.
+    processes.Finalize(None, flush, exitpriority=0)
+
+
 atexit.register(flush)
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_sending.clear)  # The parent's threads aren't in its child.
-# A child of multiprocessing exits without atexit.
-processes.register_after_fork(flush, lambda _: processes.Finalize(None, flush, exitpriority=0))
+    os.register_at_fork(after_in_child=_forked)
+_at_exit()  # For a child that imports this itself. One that gets it from its parent forgets it.
+processes.register_after_fork(flush, _at_exit)

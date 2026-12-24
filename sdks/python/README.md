@@ -32,8 +32,8 @@ except PaymentError as error:
 - **Celery** ends its worker processes without the usual exit, so the last errors from `capture()` can get lost. `beat` has no such problem, because it waits. Otherwise call `flush()` in a handler of Celery's `worker_process_shutdown` signal.
 - **Errors that nothing catches** are reported from the first call on, in the main thread and in others. Call `init()` when the program starts to have this from the beginning, or `init(uncaught=False)` to turn it off. Not reported: errors in asyncio tasks that nobody awaits, and in processes that `multiprocessing` starts. Use `beat` there.
 - **For a job that can't be wrapped,** send the signals yourself: `ping("import", "ok")`.
-- **`@beat` goes right above the function.** A decorator in between can hide that a function is async, and then the job seems done before it ran. You get a warning. Generators have the same problem: use `with` inside them.
-- **`sys.exit()`** counts as a success without a code or with 0, and as a failure otherwise.
+- **`@beat` goes right above the function.** A decorator in between can hide that a function is async, and then the job seems done before it ran. You get a warning. Generators have the same problem: use `with` inside them, or `async with` in async ones.
+- **`sys.exit()`** counts as a success without a code or with 0, and as a failure otherwise. A generator that is closed before its end is a success too.
 
 `beat()` and `ping()` take `schedule` (five cron fields, or `every 5 minutes`), `timezone`, `grace` (seconds that a run may start late), `limit` (seconds that it may take) and `failures` (bad results in a row before you hear about it).
 

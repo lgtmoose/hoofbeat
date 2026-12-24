@@ -171,6 +171,80 @@ class Jobs(Case):
         gaps = [after - before for before, after in zip(ticks, ticks[1:])]
         self.assertLess(max(gaps), 0.4, "the event loop goes on while a report is sent")
 
+    def test_a_shared_beat_keeps_its_runs_apart(self):
+        shared = beat("shared")
+
+        def overlap(name, enter, leave, fail):
+            with shared:
+                enter.set()
+                leave.wait(5)
+                if fail:
+                    raise ValueError(name)
+
+        def ends():
+            flush()
+            sent = [body for _, body in self.server.requests if "state" in body]
+            self.server.requests.clear()
+            starts = [body["run"] for body in sent if body["state"] == "run"]
+            return {starts.index(b["run"]): b["state"] for b in sent if b["state"] != "run"}
+
+        entered, leave = [threading.Event(), threading.Event()], threading.Event()
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(overlap, "first", entered[0], leave, True)
+            entered[0].wait(5)
+            while not self.server.requests:
+                time.sleep(0.01)
+            second = pool.submit(overlap, "second", entered[1], threading.Event(), False)
+            entered[1].wait(5)
+            leave.set()
+            self.assertIsInstance(first.exception(), ValueError)
+            second.result()
+        self.assertEqual(ends(), {0: "fail", 1: "ok"})
+
+        async def task(seconds, fail):
+            async with shared:
+                await asyncio.sleep(seconds)
+                if fail:
+                    raise ValueError
+
+        async def main():
+            first = asyncio.ensure_future(task(0.4, True))
+            await asyncio.sleep(0.2)
+            await asyncio.gather(first, task(0.6, False), return_exceptions=True)
+
+        asyncio.run(main())
+        self.assertEqual(ends(), {0: "fail", 1: "ok"})
+        with shared, shared:
+            pass
+        self.assertEqual(ends(), {0: "ok", 1: "ok"})
+        shared.__enter__()  # Ends in another thread than it started in.
+        threading.Thread(target=shared.__exit__, args=(None, None, None)).start()
+        while len(self.server.requests) < 2:
+            time.sleep(0.01)
+        self.assertEqual(ends(), {0: "ok"})
+
+    def test_a_generator_that_is_closed_early(self):
+        def rows():
+            with beat("job"):
+                yield 1
+                yield 2
+
+        unfinished = rows()
+        next(unfinished)
+        unfinished.close()
+        self.assertEqual(self.server.states(), ["run", "ok"])
+
+        self.server.requests.clear()
+        abandoned = beat("job")(asyncio.sleep)(9)
+
+        async def main():
+            abandoned.send(None)
+
+        asyncio.run(main())
+        abandoned.close()  # As Python does with a task that nobody holds on to.
+        flush()
+        self.assertEqual(self.server.states(), ["run", "fail"], "it never finished")
+
     def test_exit_codes(self):
         for code, state in [(None, "ok"), (0, "ok"), (2, "fail"), ("no disk", "fail")]:
             self.server.requests.clear()
@@ -277,6 +351,46 @@ class Trouble(Case):
         flush()
         self.assertLess(time.monotonic() - begin, 9)
 
+    def test_a_burst_of_errors_stays_under_the_limit(self):
+        self.server.mode = "hang"
+        together = threading.Barrier(150)
+
+        def one(number):
+            together.wait()
+            capture(ValueError(number))
+
+        # Slow enough that all of them are past a check before the first is counted.
+        slow = hoofbeat._text
+        with mock.patch.object(hoofbeat, "_text", lambda value: time.sleep(0.05) or slow(value)):
+            with ThreadPoolExecutor(150) as pool:
+                list(pool.map(one, range(150)))
+        self.assertEqual(len(hoofbeat._sending), 100)
+        flush()
+        self.server.mode = "ok"
+        self.server.requests.clear()
+        for number in range(100):  # Every place is free again.
+            capture(ValueError(number))
+        flush()
+        self.assertEqual(len(self.server.errors()), 100)
+
+    def test_init_wins_over_the_automatic_one(self):
+        hoofbeat._settings.clear()
+
+        class Environment(dict):
+            """Somebody calls init() while the first call reads the settings."""
+
+            def get(self, name, default=None):
+                if name == "HOOFBEAT_ENV" and "busy" not in self:
+                    self["busy"] = "yes"
+                    init(dsn=dsn, env="explicit", uncaught=False)
+                return super().get(name, default)
+
+        dsn = self.server.dsn
+        with mock.patch.object(os, "environ", Environment(HOOFBEAT_DSN=dsn)):
+            ping("job")
+        ping("job")
+        self.assertEqual([body["env"] for _, body in self.server.requests], ["explicit"] * 2)
+
     def test_odd_values(self):
         class Odd(Exception):
             def __str__(self):
@@ -302,6 +416,10 @@ class Trouble(Case):
             "import hoofbeat, asyncio\n"
             "async def work(): pass\n"
             "asyncio.run(hoofbeat.beat('job')(lambda: work())())"
+        )
+        self.assertIn("job was reported before it ran", done.stderr)
+        done, _ = self.script(
+            "import hoofbeat\n@hoofbeat.beat('job')\nasync def rows(): yield 1\nrows()"
         )
         self.assertIn("job was reported before it ran", done.stderr)
 
@@ -358,6 +476,20 @@ class Processes(Case):
         done, _ = self.script("import hoofbeat; hoofbeat.ping('5ec2e7')", HOOFBEAT_DSN=dsn)
         self.assertIn("the server answered 401", done.stderr)
         self.assertNotIn("5ec2e7", done.stderr)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_child_that_imports_it_itself(self):
+        done, _ = self.script(
+            "import multiprocessing\n"
+            "def work():\n"
+            "    import hoofbeat, time\n"
+            "    post = hoofbeat._post\n"  # A slow network, so that it can't arrive by luck.
+            "    hoofbeat._post = lambda *all: (time.sleep(0.5), post(*all))\n"
+            "    hoofbeat.capture(ValueError('child'))\n"
+            "child = multiprocessing.get_context('fork').Process(target=work)\n"
+            "child.start(); child.join()\n"
+        )
+        self.assertEqual(len(self.server.errors()), 1, done.stderr)
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_fork(self):
