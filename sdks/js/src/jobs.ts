@@ -1,6 +1,7 @@
 // What the job libraries share: how a job is run, and how its schedule is said to Hoofbeat.
-import { beat, currentContext, report, reported, withContext } from "./core.ts";
+import { beat, currentContext, withContext } from "./core.ts";
 import type { JobOptions } from "./core.ts";
+import { reportFailure } from "./http.ts";
 import "./index.ts";
 
 export type AnyFunction = (...input: any[]) => any;
@@ -21,6 +22,50 @@ function interval(schedule: string): number {
   return unit ? (Number(count) || 1) * (UNITS[unit] ?? 1) : Number(schedule) / 60_000;
 }
 
+/** The first and last value of each field, and its longest step. */
+const FIELDS = [
+  [0, 59, 60],
+  [0, 23, 24],
+  [1, 31, 31],
+  [1, 12, 12],
+  [0, 7, 7],
+] as const;
+const NAMES = ["", "", "", "janfebmaraprmayjunjulaugsepoctnovdec", "sunmontuewedthufrisat"];
+
+/** A field in the words that Hoofbeat's server knows, or nothing. The libraries know more. */
+function plain(field: string, index: number): string {
+  const [least, most, longest] = FIELDS[index] ?? FIELDS[0];
+  const numbers = field.replace(/([a-z]{3})([a-z]*)/gi, (_, name: string, rest: string) => {
+    const place = (NAMES[index] ?? "").indexOf(name.toLowerCase()) / 3;
+    return `${place + (index === 3 ? 1 : 0)}${/^l$/i.test(rest) ? "L" : ""}`;
+  });
+  const parts = numbers.split(",").map((part) => {
+    const [all, from, to, step] = /^(?:\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part) ?? [];
+    const special = index === 2 ? /^(?:LW?|\d+W)$/i : /^\d(?:L|#\d)$/i;
+    if (!all) return (index === 2 || index === 4) && special.test(part) ? part : "";
+    if (Number(step) > longest) return "";
+    if (from && step && !to) return `${from}-${most}/${step}`;
+    if (Number(from) > Number(to)) return step ? "" : `${from}-${most},${least}-${to}`;
+    return part;
+  });
+  return parts.every(Boolean) ? parts.join(",") : "";
+}
+
+function cron(schedule: string): string {
+  if (/^@(?:yearly|annually|monthly|weekly|daily|midnight|hourly)$/i.test(schedule))
+    return schedule;
+  const fields = schedule.replaceAll("?", "*").split(/\s+/);
+  // Some libraries start with a field for seconds. A run may start late anyway.
+  if (fields.length === 6 && /^\d+$/.test(fields[0] ?? "")) fields.shift();
+  const all = fields.map(plain);
+  const [, , date = "", , day = ""] = all;
+  // With both kinds of day, the libraries don't agree on what a star or # means.
+  if (date !== "*" && day !== "*" && /[*#]/.test(date + day)) return "";
+  const text = all.join(" ");
+  // The server keeps 200 characters.
+  return all.length === 5 && all.every(Boolean) && text.length <= 200 ? text : "";
+}
+
 /**
  * A library's schedule in Hoofbeat's words. `ends` is set when the library stops or skips days by
  * itself, because Hoofbeat would then wait for a run that never comes.
@@ -31,12 +76,9 @@ export function options(
   timezone: unknown,
   ends?: unknown,
 ): JobOptions {
-  const schedule = `${given as string}`;
+  const schedule = `${given as string}`.trim();
   const minutes = interval(schedule);
-  const fields = schedule.trim().replaceAll("?", "*").split(/\s+/);
-  // Some libraries start with a field for seconds. A run may start late anyway.
-  if (fields.length === 6 && /^\d+$/.test(fields[0] ?? "")) fields.shift();
-  let text = fields.length === 5 || /^@\w+$/.test(fields[0] ?? "") ? fields.join(" ") : "";
+  let text = cron(schedule);
   if (minutes > 0) text = Number.isInteger(minutes) ? `every ${minutes} minutes` : "";
   if (text && !ends) {
     // These libraries use the server's own timezone when none is given, and Hoofbeat uses UTC.
@@ -45,7 +87,7 @@ export function options(
   }
   const why = ends ? "its schedule ends or skips days" : `can't use the schedule "${schedule}"`;
   tell(job, `${why}, so you hear about it when it fails, but not when it doesn't run`);
-  return {};
+  return { schedule: "" }; // Takes away the one that the server may still have from before.
 }
 
 /** `work`, watched as a job. If that can't be done, it stays as it is. */
@@ -66,14 +108,7 @@ export const once = <T>(job: string, work: () => T | Promise<T>): Promise<T> =>
     try {
       return await work();
     } catch (error) {
-      const isKnown = error instanceof Error && (reported.has(error) || isMoved(error));
-      if (!isKnown) await report(error, { "hoofbeat.job": job }, currentContext());
+      await reportFailure(error, { "hoofbeat.job": job }, currentContext());
       throw error;
     }
   });
-
-/** BullMQ's way to say that a job isn't done yet: it goes back to the queue. */
-export const isMoved = (error: unknown): boolean =>
-  error instanceof Error &&
-  (/^(?:Delayed|RateLimit|Waiting|WaitingChildren)Error$/.test(error.name) ||
-    error.message.startsWith("bullmq:"));

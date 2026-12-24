@@ -12,9 +12,11 @@ import { Agenda } from "agenda";
 import { Queue, Worker } from "bullmq";
 import nodeCron from "node-cron";
 import nodeSchedule from "node-schedule";
-import { addStep, setUser } from "../src/index.ts";
+import { DEFAULTS, nextDue } from "../../../server/src/rules.ts";
+import { addStep, capture, setUser } from "../src/index.ts";
 import { watch as watchAgenda } from "../src/agenda.ts";
 import { watch as watchWorker } from "../src/bullmq.ts";
+import { once as runOnce } from "../src/jobs.ts";
 import { watch as watchCron } from "../src/node-cron.ts";
 import { watch as watchSchedule } from "../src/node-schedule.ts";
 import { errors, pings, requests, until } from "./receiver.ts";
@@ -75,10 +77,10 @@ test("node-schedule: every way to write a schedule", async () => {
     ["seconds", "30 0 2 ? * 1", "0 2 * * 1", own],
     ["rule", rule, "0,10-39/10 9-17/1 * 1 *", "Asia/Tokyo"],
     ["object", { hour: 14, minute: 30, dayOfWeek: 0 }, "30 14 * * 0", own],
-    ["date", new Date(Date.now() + 60_000), undefined, undefined],
-    ["text date", new Date(Date.now() + 60_000).toISOString(), undefined, undefined],
-    ["two days", { date: 1, dayOfWeek: 1, hour: 1, minute: 1 }, undefined, undefined],
-    ["ends", { rule: "0 2 * * *", end: new Date(Date.now() + 1e10) }, undefined, undefined],
+    ["date", new Date(Date.now() + 60_000), "", undefined],
+    ["text date", new Date(Date.now() + 60_000).toISOString(), "", undefined],
+    ["two days", { date: 1, dayOfWeek: 1, hour: 1, minute: 1 }, "", undefined],
+    ["ends", { rule: "0 2 * * *", end: new Date(Date.now() + 1e10) }, "", undefined],
   ];
   const text = await printed(async () => {
     for (const [name, spec, expected, timezone] of cases) {
@@ -96,8 +98,58 @@ test("node-schedule: every way to write a schedule", async () => {
   const job = schedule.scheduleJob("moved", "0 2 * * *", () => {});
   schedule.rescheduleJob(job, "0 3 * * *");
   await job.invoke();
+  schedule.rescheduleJob(job, new Date(Date.now() + 60_000));
+  await job.invoke();
   job.cancel();
-  assert.equal((await pings())[0].schedule, "0 3 * * *");
+  const [first, , second] = await pings();
+  assert.equal(first.schedule, "0 3 * * *");
+  assert.equal(second.schedule, "", "the server forgets the schedule that it had");
+});
+
+test("the server expects each run when the library starts it", async () => {
+  const schedule = watchSchedule(nodeSchedule);
+  const cron = watchCron(nodeCron);
+  const all =
+    "0/15 * * * *|5/10 8-18/2 * * *|0 2 1/10 * *|0 2 * 2/5 *|0 2 * * 1/2|0 2 * * fri-7|0 2 * * 5L|@daily";
+  const both = "0 2 1 * 1|0 2 31 1-3 0,3|0 2 * * 1#2|0 2 L * *";
+  const own =
+    "0 2 * * Monday-Friday|0 2 * november,December *|*/20 22-2 * * *|0 2 * * fri-mon|0 2 */2 * *";
+  const next = async (at: Date | null | undefined) => {
+    const [run] = await pings();
+    const config = { ...DEFAULTS, schedule: run.schedule, timezone: "Asia/Tokyo" };
+    assert.ok(run.schedule, "it could be used");
+    assert.equal(nextDue(config, Date.now()), at?.getTime(), `${run.schedule}`);
+    requests.length = 0;
+  };
+  const text = await printed(async () => {
+    for (const rule of `${all}|${both}`.split("|")) {
+      const job = schedule.scheduleJob(rule, { rule, tz: "Asia/Tokyo" }, () => {});
+      await job.invoke();
+      await next(job.nextInvocation());
+      job.cancel();
+    }
+    for (const rule of `${own}|${both}`.split("|")) {
+      const task = cron.schedule(rule, () => {}, { name: rule, timezone: "Asia/Tokyo" });
+      await task.execute();
+      await next(task.getNextRun());
+      await task.destroy();
+    }
+  });
+  assert.equal(text, "");
+});
+
+test("a schedule that the server would refuse is told, and takes the old one away", async () => {
+  const schedule = watchSchedule(nodeSchedule);
+  for (const rule of ["*/90 * * * *", "0 2 */2 * 1", `${"1/2,".repeat(60)}5 * * * *`]) {
+    requests.length = 0;
+    const text = await printed(async () => {
+      const job = schedule.scheduleJob(rule, rule, () => {});
+      await job.invoke();
+      job.cancel();
+    });
+    assert.ok(text.includes(`can't use the schedule "${rule}"`), text);
+    assert.equal((await pings())[0].schedule, "");
+  }
 });
 
 test("node-schedule: a job without a name, or a generator, still runs", async () => {
@@ -143,6 +195,12 @@ test("node-cron: a job runs with its result, schedule and timezone", async () =>
   await failing.destroy();
   assert.equal((await pings())[0].timezone, own);
   assert.equal((await errors()).length, 1);
+
+  requests.length = 0;
+  const late = cron.schedule("0 2 * * *", () => {}, { name: "late", maxRandomDelay: 600_500 });
+  await late.execute();
+  await late.destroy();
+  assert.equal((await pings())[0].grace, 901, "the delay comes on top of the usual 300 seconds");
 
   requests.length = 0;
   const text = await printed(async () => {
@@ -212,7 +270,7 @@ test("Agenda: repeated jobs are watched, and others only report errors", async (
   const runs = (await pings()).filter(({ state }) => state === "run");
   const found = runs.map(({ job, schedule, timezone }) => `${job}: ${schedule} ${timezone}`);
   assert.deepEqual(found.sort(), [
-    "before: undefined undefined",
+    "before:  undefined",
     `report: every 5 minutes ${own}`,
     "with callback: every 1440 minutes Asia/Tokyo",
   ]);
@@ -317,4 +375,45 @@ test("BullMQ: a job that goes back to the queue is no error", async () => {
     ["mail/x", "ok"],
   ]);
   assert.match(text, /its schedule ends/);
+});
+
+test("BullMQ: only its own errors mean that a job goes back", async () => {
+  const run = (error: unknown, opts: object = { repeat: { pattern: "0 2 * * *" } }) =>
+    watchWorker(async (_job: object) => Promise.reject(error))({
+      queueName: "mail",
+      name: "x",
+      opts,
+    });
+  const own = Worker.RateLimitError();
+  await assert.rejects(run(own), (error) => error === own);
+  await assert.rejects(run(own, {}), (error) => error === own);
+  assert.deepEqual((await states()).at(-1), ["mail/x", "ok"]);
+  assert.deepEqual(await errors(), []);
+
+  // Other libraries have an error with this name, and some errors have a message that is no text.
+  const named = Object.assign(new Error("too many requests"), { name: "RateLimitError" });
+  const odd = Object.assign(new Error("x"), { message: 429 });
+  for (const error of [named, odd, null]) {
+    requests.length = 0;
+    for (const opts of [undefined, {}]) {
+      await assert.rejects(run(error, opts), (thrown) => thrown === error);
+      if (!opts) assert.deepEqual((await states()).at(-1), ["mail/x", "fail"]);
+    }
+    assert.ok((await errors()).length >= 1);
+  }
+});
+
+test("a job without a schedule: whatever it fails with is reported, unless the app did", async () => {
+  const error = Object.assign(new Error("not now"), { name: "DelayedError" });
+  const fail = () => Promise.reject(error);
+  for (let index = 0; index < 2; index++) await assert.rejects(runOnce("mail", fail));
+  assert.equal((await errors()).length, 2, "each job counts, also with the same error object");
+  const other = new Error("told");
+  await assert.rejects(
+    runOnce("mail", async () => {
+      await capture(other);
+      throw other;
+    }),
+  );
+  assert.equal((await errors()).length, 3);
 });

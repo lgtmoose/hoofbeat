@@ -69,17 +69,18 @@ import { watch } from "hoofbeat/express"; // or hoofbeat/fastify, hoofbeat/nestj
 watch(app);
 ```
 
-| Framework | Where `watch(app)` goes                                | Tested with      |
-| --------- | ------------------------------------------------------ | ---------------- |
-| Express   | After all routes, before your own error handlers       | 4.22 and 5.3     |
-| Fastify   | Anywhere before `listen()`                             | 4 and 5          |
-| NestJS    | In `main.ts`, before `listen()`, on Express or Fastify | 10, 11 and 12    |
-| Next.js   | Not used: see below                                    | 16.5 (Turbopack) |
+| Framework | Where `watch(app)` goes                          | Tested with      |
+| --------- | ------------------------------------------------ | ---------------- |
+| Express   | After all routes, before your own error handlers | 4.22 and 5.3     |
+| Fastify   | Before `listen()`                                | 4 and 5          |
+| NestJS    | In `main.ts`, before `init()` and `listen()`     | 10, 11 and 12    |
+| Next.js   | Not used: see below                              | 16.5 (Turbopack) |
 
 - **Errors that the client caused** (400 to 499) aren't reported. The status that was really sent decides, so an error that your own handler turns into a 404 doesn't count either.
 - **Not seen:** an error that you catch and answer yourself, and in Express one that a router's own error handler answers. Use `capture()` there.
 - **Express:** a router that is mounted on a regular expression without groups has no pattern, so there the route has the part of the address that matched.
-- **NestJS** has no public place where all errors pass, so this uses an internal one. If a new version changes it, you get a warning and no reports.
+- **Fastify:** hooks that were there before `watch(app)` also run in the request's context. That uses an internal part of Fastify. If a new version changes it, you get a warning, and then `watch(app)` must come before your own `onRequest` hooks. Otherwise a user or tag that they set belongs to the whole program.
+- **NestJS** runs on Express or Fastify. It has no public place where all errors pass, so this uses an internal one. If a new version changes it, you get a warning and no reports.
 
 **Next.js:** make `instrumentation.ts` with one line. Pages, route handlers and the `pages` folder are covered.
 
@@ -87,7 +88,13 @@ watch(app);
 export { onRequestError } from "hoofbeat/next";
 ```
 
+On the edge runtime, only what you `capture()` yourself has the user, tags and steps. An error that nothing catches arrives there without them.
+
 Next.js doesn't say when a request starts. So `setUser()`, `setTag()` and `addStep()` only work in a route handler that you wrap: `export const GET = watch(async (request) => { ... })`, with `watch` from `hoofbeat/next`. It doesn't tell the status either, so that is missing. Use the variables below and not `init()`, because Next.js can load this package more than once.
+
+## Cloudflare Workers
+
+`capture()`, `beat()` and `withContext()` work in Workers with the `nodejs_compat` flag. Call `init({ dsn })` first, wrap each request in `withContext()`, and await what you send. Errors that nothing catches aren't reported there. Tried with `wrangler dev`, not on Cloudflare itself.
 
 ## Job libraries
 
@@ -110,7 +117,8 @@ cron.schedule("0 2 * * *", sendPayouts, { name: "payout-report" });
 
 - **A job needs a name** in node-cron (`name`) and node-schedule (the first argument). Without one it runs as usual, and you get a warning.
 - **Hoofbeat knows a job from its first run on.** One that has never run can't be late.
-- **Schedules that can't be used** are those with more than one run a minute, Agenda's `repeatAt` and long texts such as `3 days and 4 hours`, rules with a year or with both kinds of day, and any schedule that ends or skips days. You get a warning, and then only hear about a job that fails or takes too long.
+- **Schedules that can't be used** are those with more than one run a minute, Agenda's `repeatAt` and long texts such as `3 days and 4 hours`, rules with a year or with both kinds of day, a few rare cron forms such as `*/90` or `22-2/2`, and any schedule that ends or skips days. You get a warning, and then only hear about a job that fails or takes too long. A schedule that you set for such a job on its page in Hoofbeat is taken away by its next run.
+- **node-cron's `maxRandomDelay`** is added to the usual 300 seconds that a run may start late. With both kinds of day, node-cron runs only when both are right, so Hoofbeat shows the second one with a `+`: `0 2 1 * +1`.
 - **BullMQ and Agenda jobs without a schedule,** such as an email to send, aren't watched as jobs. Their errors are reported, each try separately. In BullMQ a job is called after its queue and its scheduler: `mail/nightly`.
 - **Not covered:** BullMQ workers in a file of their own, Agenda jobs that run in a process of their own, node-cron tasks in a file, and `new Job()` in node-schedule.
 

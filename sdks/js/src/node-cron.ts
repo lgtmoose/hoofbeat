@@ -8,10 +8,19 @@ export function watch<T extends { schedule: AnyFunction; createTask?: AnyFunctio
     (
       expression: unknown,
       work: unknown,
-      given: { name?: string; timezone?: string; maxExecutions?: number } = {},
+      given: {
+        name?: string;
+        timezone?: string;
+        maxExecutions?: number;
+        maxRandomDelay?: number;
+      } = {},
     ) => {
-      const { name, timezone, maxExecutions } = given;
+      const { name, timezone, maxExecutions, maxRandomDelay: delay } = given;
       const settings = name ? options(name, expression, timezone, maxExecutions) : {};
+      // With both kinds of day node-cron runs when both are right, and others when one is.
+      if (settings.schedule)
+        settings.schedule = settings.schedule.replace(/^(\S+ \S+ (?!\* )\S+ \S+ )(?!\*$)/, "$1+");
+      if (delay && delay > 0) settings.grace = 300 + Math.ceil(delay / 1000);
       return make(expression, watched(name, work, settings), given);
     };
   const { schedule, createTask } = cron;

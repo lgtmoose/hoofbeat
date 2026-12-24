@@ -13,7 +13,7 @@ function field(value: any, add = 0): string {
 
 function read(job: string, spec: any) {
   const rule = spec?.rule ?? spec;
-  if (!rule || rule instanceof Date || /:|^\d{4}/.test(rule)) return {}; // A date: one run.
+  if (!rule || rule instanceof Date || /:|^\d{4}/.test(rule)) return { schedule: "" }; // A date: one run.
   if (typeof rule === "string") return options(job, rule, spec.tz, spec.end);
   const [date, day] = [field(rule.date), field(rule.dayOfWeek)];
   const cron = [field(rule.minute), field(rule.hour), date, field(rule.month, 1), day].join(" ");
@@ -31,7 +31,7 @@ export function watch<T extends { scheduleJob: AnyFunction }>(library: T): T {
     const job = library.scheduleJob(...(name ? [name] : []), ...input);
     const { reschedule } = job ?? {};
     const change = (next: unknown) => {
-      Object.assign(settings, { schedule: undefined }, read(name, next));
+      Object.assign(settings, read(name, next));
       return reschedule.call(job, next);
     };
     return name && job ? Object.assign(job, { reschedule: change }) : job;
