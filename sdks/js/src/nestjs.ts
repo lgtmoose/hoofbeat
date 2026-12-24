@@ -14,8 +14,12 @@ interface Filters {
 
 const watched = new WeakSet<object>();
 
-/** Reports the errors of a NestJS app, on Express or Fastify. Call it before `listen()`. */
+/** Reports the errors of a NestJS app, on Express or Fastify. Call it before `init()` and `listen()`. */
 export function watch<T extends App>(app: T): T {
+  if ((app as { isInitialized?: boolean }).isInitialized) {
+    warn("watch(app) came after app.init(), so no errors are reported. Call it before");
+    return app;
+  }
   const adapter = app.getHttpAdapter();
   if (adapter.getType() === "fastify") watchFastify(adapter.getInstance());
   else followRequests(adapter.getInstance());

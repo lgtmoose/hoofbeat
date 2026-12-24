@@ -1,8 +1,10 @@
 import "reflect-metadata";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { request as call } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as nest from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
@@ -11,7 +13,7 @@ import { FastifyAdapter } from "@nestjs/platform-fastify";
 import express5 from "express";
 import express4 from "express4";
 import fastify from "fastify";
-import { addStep, capture, setUser } from "../src/index.ts";
+import { addStep, capture, setTag, setUser } from "../src/index.ts";
 import { watch as watchExpress } from "../src/express.ts";
 import { watch as watchFastify } from "../src/fastify.ts";
 import { watch as watchNest } from "../src/nestjs.ts";
@@ -169,6 +171,24 @@ for (const [name, express] of [
     await left;
     assert.deepEqual((await errors()).map(what), [["GET", "/slow", "500"]]);
   });
+
+  test(`${name}: one error object counts for each request, but once if the app reported it`, async () => {
+    const shared = failed("shared");
+    const foreign = runInNewContext("new Error('from another realm')");
+    const base = start((app) => {
+      app.get("/shared", (_request: any, _response: any, next: any) => next(shared));
+      app.get("/foreign", (_request: any, _response: any, next: any) => {
+        void capture(foreign);
+        next(foreign);
+      });
+    });
+    for (const path of ["/shared", "/shared", "/shared", "/foreign"])
+      await fetch(base + path).then((response) => response.text());
+    assert.deepEqual(
+      (await errors()).map((error) => error["exception.message"]),
+      ["failed shared", "failed shared", "failed shared", "from another realm"],
+    );
+  });
 }
 
 test("Fastify: each request has its own context, also after its body is read", async () => {
@@ -214,6 +234,39 @@ test("Fastify: answers stay the same, and errors of the client are not reported"
   }
   assert.deepEqual(answers.slice(0, 5), answers.slice(5));
   assert.deepEqual((await errors()).map(what), [["GET", "/a", "500"]]);
+});
+
+test("Fastify: hooks that were added earlier run in the request's context too", async () => {
+  const app = fastify();
+  const mark = (name: string) => (request: any, _reply: unknown, done: () => void) => {
+    setUser(request.query.user);
+    setTag(name, request.query.user);
+    done();
+  };
+  app.addHook("onRequest", mark("early"));
+  app.register(async (inner) => {
+    inner.addHook("onRequest", mark("inner"));
+    inner.get("/inner", () => Promise.reject(new Error("inner")));
+  });
+  await app.after();
+  watchFastify(app);
+  app.addHook("onRequest", mark("late"));
+  app.get("/outer", () => Promise.reject(new Error("outer")));
+  for (const [path, user] of [
+    ["/inner", 1],
+    ["/outer", 2],
+  ])
+    await app.inject(`${path}?user=${user}`);
+  await capture(new Error("outside"));
+  await app.close();
+  const found = (await errors()).map((error) =>
+    ["user.id", "early", "inner", "late"].map((name) => error[name]),
+  );
+  assert.deepEqual(found, [
+    ["1", "1", "1", "1"],
+    ["2", "2", undefined, "2"],
+    [undefined, undefined, undefined, undefined],
+  ]);
 });
 
 /** Node runs these tests without a compiler, so decorators are called by hand. */
@@ -292,6 +345,31 @@ for (const [name, adapter] of [
     assert.equal(rest[0]?.["http.route"], "/shops/:shop/guarded/:id");
     assert.doesNotMatch(String(rest[1]?.["http.route"]), /7/);
   });
+
+test("NestJS: watching an app too late says so", async (t) => {
+  // In a process of its own, because a warning like this is shown once.
+  const code = `
+    import "reflect-metadata";
+    import { Module } from "@nestjs/common";
+    import { NestFactory } from "@nestjs/core";
+    import { watch } from ${JSON.stringify(import.meta.resolve("../src/nestjs.ts"))};
+    class App {}
+    Module({})(App);
+    const app = await NestFactory.create(App, { logger: false });
+    if (process.argv[1] === "late") await app.init();
+    watch(app);
+    await app.listen(0);
+    await app.close();`;
+  const run = (when: string) =>
+    spawnSync(process.execPath, ["--input-type=module", "-e", code, when], {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+  t.diagnostic(run("late").stderr);
+  assert.match(run("late").stderr, /watch\(app\) came after app\.init\(\)/);
+  assert.doesNotMatch(run("early").stderr, /Hoofbeat/);
+});
 
 test("Next.js: the hook sends the route, the method and the handler's own context", async () => {
   await onRequestError(
