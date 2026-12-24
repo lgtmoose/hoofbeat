@@ -110,11 +110,21 @@ Not covered: checks from more than one place, TCP and DNS checks, steps in a bro
 
 Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
 
-| Channel        | Variables                                                                                                 |
-| -------------- | --------------------------------------------------------------------------------------------------------- |
-| Slack          | `HOOFBEAT_SLACK_TOKEN` (a bot token with `chat:write`) and `HOOFBEAT_SLACK_CHANNEL`. Invite the bot first |
-| Email          | `HOOFBEAT_SMTP_URL` (`smtps://user:password@host`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`         |
-| Signed webhook | `HOOFBEAT_WEBHOOK_URL` and `HOOFBEAT_WEBHOOK_SECRET`                                                      |
+| Channel         | Variables                                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Slack           | `HOOFBEAT_SLACK_TOKEN` (a bot token with `chat:write`) and `HOOFBEAT_SLACK_CHANNEL`. Invite the bot first                                        |
+| Email           | `HOOFBEAT_SMTP_URL` (`smtps://user:password@host`), `HOOFBEAT_EMAIL_FROM` and `HOOFBEAT_EMAIL_TO`                                                |
+| Signed webhook  | `HOOFBEAT_WEBHOOK_URL` and `HOOFBEAT_WEBHOOK_SECRET`                                                                                             |
+| PagerDuty       | `HOOFBEAT_PAGERDUTY_KEY`, the integration key of an "Events API v2" integration, and `HOOFBEAT_PAGERDUTY_REGION=eu` if your account is in the EU |
+| Microsoft Teams | `HOOFBEAT_TEAMS_URL`, from the Workflows template "Send webhook alerts to a channel"                                                             |
+| Discord         | `HOOFBEAT_DISCORD_URL`, the address of a webhook                                                                                                 |
+| Google Chat     | `HOOFBEAT_GOOGLE_CHAT_URL`, the address of a webhook                                                                                             |
+| Telegram        | `HOOFBEAT_TELEGRAM_TOKEN` (from @BotFather) and `HOOFBEAT_TELEGRAM_CHAT`, the chat's number or a channel's `@name`                               |
+| ntfy            | `HOOFBEAT_NTFY_URL` (`https://ntfy.sh/<topic>` or your own server), and `HOOFBEAT_NTFY_TOKEN` if the topic needs one                             |
+| Pushover        | `HOOFBEAT_PUSHOVER_TOKEN` (an app's) and `HOOFBEAT_PUSHOVER_USER` (a user or group)                                                              |
+
+> [!NOTE]
+> The channels from PagerDuty to Pushover were written from each service's public documentation and tested with a local stand-in. None was tried against the real service yet, so send a test first. The addresses of webhooks and the ntfy topic are secrets too.
 
 Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
 
@@ -122,6 +132,13 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
 - **No answer** means a reminder every 4 hours until someone answers or it recovers. Errors have no reminders, so nothing to snooze.
 - **Refused messages are tried again** for a day, in order. The Alerts page shows what happened to each and why, and the first page names a channel that refuses them. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
+- **PagerDuty** keeps one incident for each problem. An answer in Hoofbeat acknowledges it there, and it is resolved when the problem is over. PagerDuty calls nobody again about an acknowledged incident. So when a snooze ends, or another job breaks, Hoofbeat opens a new incident and resolves the old one. Answers given in PagerDuty don't come back to Hoofbeat: its reminders go on, but they call nobody after such an answer. If someone resolves it there while the problem goes on, the next message opens a new one. Deleting a job closes its incident, but deleting a project leaves its open incidents open, so resolve those by hand. Closing an incident is tried until its alert is deleted as old data, after the first day once an hour. If PagerDuty can't be reached until a problem is over or somebody answered, it calls nobody about it later. A test opens an incident and resolves it at once. If that fails three times, the answer says that the incident may still be open.
+- **Before you change the PagerDuty key or the Telegram chat,** resolve open incidents in PagerDuty by hand. Hoofbeat closes them only with the new key, which doesn't reach the old ones. In a new Telegram chat, messages about an open problem don't find the first one.
+- **Other incident tools** have no channel of their own. Use the signed webhook, with something of yours that passes it on.
+- **Threads:** Slack, email, Google Chat and Telegram keep a problem together. Discord, Teams, ntfy and Pushover get a new message each time.
+- **ntfy and Pushover** are urgent when something breaks that wasn't broken before and in reminders, and normal for the rest, or when the problem was over or answered before the message could be sent. Urgent goes past Pushover's quiet hours.
+- **PagerDuty and Teams** only say that they took a message, not that it was shown.
+- **Long errors are cut** in these channels: a message has at most 1,000 characters, and each job has the same share of them. The link leads to the rest. Text from jobs can't mention anyone or hide a link behind other words, but an app may still make an address that is written out in an error clickable.
 - **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
 
 ## Errors
