@@ -34,8 +34,6 @@ interface Facts {
   stale: string[];
   action: "open" | "acknowledge" | "close";
   isTest: boolean;
-  /** Is this the first message about the problem? */
-  isFirst: boolean;
   /** Is this about something broken that nobody has answered? */
   urgent: boolean;
   /** What `ref` found in the answer to the first message. */
@@ -44,8 +42,8 @@ interface Facts {
 
 interface Request {
   url: string;
-  body?: object;
-  method?: "GET" | "POST" | "PATCH";
+  body: object;
+  method?: "POST" | "PATCH";
   headers?: Record<string, string>;
 }
 
@@ -60,8 +58,6 @@ interface Service {
   ref?: (answer: Answer, facts: Facts) => string | undefined;
   /** Does it keep an incident open until it is told that the problem is over? */
   closes?: boolean;
-  /** Asks whether the first request was handled, if the service only says that it took it. */
-  settled?: (answer: Answer, ...settings: string[]) => Request;
 }
 
 /** What is remembered of a problem at a service that `closes`. */
@@ -84,8 +80,6 @@ interface Answer {
   errors?: unknown;
   retry_after?: unknown;
   parameters?: { retry_after?: unknown };
-  requestId?: string;
-  data?: { isSuccess?: boolean; status?: string };
 }
 
 /** For chats that read markup: inside a code block without its signs, nothing is a link, a mention
@@ -101,9 +95,6 @@ function withParams(address: string, params: Record<string, string>, path = ""):
   for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
   return url.href;
 }
-
-const opsgenie = (region?: string) =>
-  `https://api.${region === "eu" ? "eu." : ""}opsgenie.com/v2/alerts`;
 
 const SERVICES: Service[] = [
   {
@@ -136,39 +127,6 @@ const SERVICES: Service[] = [
         body,
       }));
     },
-  },
-  {
-    name: "opsgenie",
-    settings: {
-      HOOFBEAT_OPSGENIE_KEY: [/^[\w-]{30,}$/, "the key of an API integration"],
-      HOOFBEAT_OPSGENIE_REGION: [/^(us|eu)$/, "us or eu", "us"],
-    },
-    closes: true,
-    requests({ key, stale, action, title, now, url, isFirst }, apiKey, region) {
-      const api = opsgenie(region);
-      const headers = { authorization: `GenieKey ${apiKey}` };
-      const one = (alias: string, verb: string, body: object = { note: title }) => ({
-        url: `${api}/${encodeURIComponent(alias)}/${verb}?identifierType=alias`,
-        headers,
-        body: { source: "Hoofbeat", ...body },
-      });
-      const description = `${code(now)}\n${url}`;
-      const alert = { message: cut(title, 130), alias: key, description, source: "Hoofbeat" };
-      const open = { url: api, headers, body: alert };
-      const requests = [action === "open" ? open : one(key, action)];
-      // It keeps the text of the first request for an alias.
-      if (action === "open" && !isFirst && !stale.length)
-        requests.push(
-          one(key, "message", { message: alert.message }),
-          one(key, "description", { description }),
-        );
-      return [...requests, ...stale.map((alias) => one(alias, "close"))];
-    },
-    settled: ({ requestId = "" }, apiKey, region) => ({
-      url: `${opsgenie(region)}/requests/${encodeURIComponent(requestId)}`,
-      method: "GET",
-      headers: { authorization: `GenieKey ${apiKey}` },
-    }),
   },
   {
     name: "teams",
@@ -357,7 +315,6 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
     stale: isTest ? [key] : keys.slice(0, -1),
     action: actionOf(message),
     isTest,
-    isFirst: isTest || message.event === "opened",
     urgent: isUrgent(message),
     thread,
   };
@@ -370,7 +327,7 @@ async function call({ url, body, headers, method = "POST" }: Request, secrets: s
     response = await fetch(url, {
       method,
       headers: { "content-type": "application/json; charset=utf-8", ...headers },
-      ...(body && { body: JSON.stringify(body) }),
+      body: JSON.stringify(body),
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT),
     });
@@ -407,7 +364,7 @@ export function servicesFrom(
   env: Record<string, string | undefined>,
   via = (url: string) => url,
 ): Channel[] {
-  return SERVICES.flatMap(({ name, settings, requests, ref, closes, settled }) => {
+  return SERVICES.flatMap(({ name, settings, requests, ref, closes }) => {
     const names = Object.keys(settings);
     const given = names.map((variable) => env[variable]?.trim() ?? "");
     if (!given.some(Boolean)) return [];
@@ -425,17 +382,6 @@ export function servicesFrom(
       (value) => value.replace(/%\w\w/g, " ").match(/[\w-]{8,}/g) ?? [],
     );
     const send = (request: Request) => call({ ...request, url: via(request.url) }, secrets);
-    /** Waits until a test was handled: closed before that, it would stay open. */
-    const settle = async (answer: Answer) => {
-      for (let tries = 0; settled && answer.requestId && tries < 20; tries++) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        // Until then, it may say that it doesn't know the request.
-        const { data } = await send(settled(answer, ...values)).catch((): Answer => ({}));
-        if (data?.isSuccess === false) throw new Refused(`it took the test, but then failed`);
-        if (data) return;
-      }
-      if (settled) throw new Refused("it took the test, but didn't say that it opened an alert");
-    };
     const channel: Channel = {
       name,
       ...(closes && { reserve }),
@@ -446,13 +392,11 @@ export function servicesFrom(
         const facts = factsOf(message, keys, thread);
         const [first, ...rest] = requests(facts, ...values) as [Request, ...Request[]];
         const answer = await send(first);
-        const problem = facts.isTest ? await settle(answer).catch((error: Error) => error) : null;
         for (const request of rest)
           await send(request).catch((error: unknown) => {
-            if (closes || facts.isTest) throw error;
+            if (closes) throw error;
             console.error(`${name} did not update the first message:`, String(error));
           });
-        if (problem) throw problem;
         if (!incident) return ref?.(answer, facts);
         if (facts.action === "close") return "";
         const acknowledged = incident.acknowledged || facts.action === "acknowledge";

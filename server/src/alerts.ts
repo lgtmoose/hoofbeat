@@ -106,7 +106,8 @@ export class Alerts {
   #busy = new Set<string>();
   /** Until when a channel that asked for a pause is left alone. */
   #paused = new Map<string, number>();
-  /** What a full disk kept from being stored: which messages were sent, or when to try again. */
+  /** What a full disk kept from being stored: which messages were sent, their threads, and when to
+   * try again. */
   #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
 
   constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
@@ -320,17 +321,14 @@ export class Alerts {
     const jobs = this.#changes(alert, 0, last, true);
     // An incident is still closed when nothing is left of what it was about.
     const isOver = event === "recovered" && channel.reserve;
-    if (!jobs.length && !isOver) {
-      // Its jobs were deleted while it waited. It must not look as if it was sent.
-      await store.write(() => store.run("DELETE FROM deliveries WHERE id = ?", id));
-      this.#unsaved.delete(id);
-      return;
-    }
-    let thread = store.rows(
+    const { opened = 0, closed } = this.get(alert) ?? {};
+    const before = this.#unsaved.get(id);
+    const stored = store.rows(
       "SELECT ref FROM threads WHERE alert = ? AND channel = ?",
       alert,
       channel.name,
     )[0]?.["ref"] as string | undefined;
+    let thread = before?.ref ?? stored;
     const message: Message = {
       id: String(id),
       event,
@@ -342,37 +340,38 @@ export class Alerts {
         : this.#changes(alert, first, last),
       jobs,
     };
-    const remember = (ref: string | undefined) => {
-      if (ref === "")
+    const remember = () => {
+      if (thread === "")
         store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
-      else if (ref && ref !== thread)
-        store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
+      else if (thread && thread !== stored)
+        store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, thread);
     };
-    const save = async (work: () => void, sent: boolean, ref?: string) => {
+    const save = async (sent: boolean, sql?: string, ...values: (string | number | null)[]) => {
       try {
-        await store.write(work);
+        await store.write(() => {
+          if (sql) store.run(sql, ...values, id);
+          remember();
+        });
         this.#unsaved.delete(id);
-        return true;
       } catch (error) {
-        this.#unsaved.set(id, { sent, ref, next: Date.now() + 60_000 });
+        this.#unsaved.set(id, { sent, ref: thread, next: Date.now() + 60_000 });
         console.error(`Can't store what became of an alert to ${channel.name}:`, error);
-        return false;
       }
     };
-    const opened = this.get(alert)?.opened ?? 0;
-    const before = this.#unsaved.get(id);
-    if (channel.reserve && !before?.sent) {
-      const ref = channel.reserve(message, thread, opened);
-      if (ref !== thread && !(await save(() => remember(ref), false))) return;
-      thread = ref;
-    }
+    // Its jobs were deleted while it waited, or it would call people about what is over by now.
+    // What may be open is closed later. It must not look as if it was sent.
+    if (!isOver && (!jobs.length || (channel.reserve && closed && !before?.sent)))
+      return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
     try {
-      const ref = before?.sent ? before.ref : await channel.send(message, thread, opened);
-      const work = () => {
-        store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
-        remember(ref);
-      };
-      await save(work, true, ref);
+      if (!before?.sent) {
+        if (channel.reserve) {
+          thread = channel.reserve(message, thread, opened);
+          // On a full disk it is sent all the same: calling people matters more.
+          if (thread !== stored) await save(false);
+        }
+        thread = await channel.send(message, thread, opened);
+      }
+      await save(true, "UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now());
     } catch (error) {
       const now = Date.now();
       const isOld = now - delivery.created > GIVE_UP_MS;
@@ -383,16 +382,13 @@ export class Alerts {
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
       const pause = error instanceof Refused ? (error.wait ?? 0) : 0;
       if (pause) this.#paused.set(channel.name, now + pause);
-      const work = () => {
-        store.run(
-          "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
-          now + Math.max(wait, pause),
-          giveUp ? now : null,
-          (error instanceof Error ? error.message : String(error)).slice(0, 500),
-          id,
-        );
-      };
-      await save(work, false);
+      await save(
+        false,
+        "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
+        now + Math.max(wait, pause),
+        giveUp ? now : null,
+        (error instanceof Error ? error.message : String(error)).slice(0, 500),
+      );
     }
   }
 
