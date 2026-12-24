@@ -130,7 +130,7 @@ Errors with the same type, thrown at the same place in your own code, are one is
 
 The Errors page searches titles, places and services.
 
-Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and `errors.New` in Go. Of a Python `ExceptionGroup`, only the last error in it counts.
+Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
 Minified code can't be grouped well yet, because its names change with every build.
 

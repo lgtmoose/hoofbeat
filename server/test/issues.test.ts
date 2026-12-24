@@ -202,6 +202,13 @@ const during = (handled: string, name: string) =>
 const phpJob = (line: number, from = "/app/vendor/lgtmoose/hoofbeat/src/Hoofbeat.php(73)") =>
   `RuntimeException: no\ndisk in /app/jobs.php:${line}\nStack trace:\n#0 ${from}: Shop\\{closure}()\n` +
   `#1 /app/jobs.php(${line}): Hoofbeat\\Hoofbeat::beat()\n#2 {main}`;
+/** A PHP warning that a closure of the framework, or of the app, turns into an exception. */
+const phpWarning = (method: string, isLibrary: boolean) =>
+  `ErrorException: x in /app/Cart.php:4\nStack trace:\n` +
+  (isLibrary
+    ? `#0 /app/vendor/laravel/Handler.php(5): Handler->handleError()\n#1 /app/Cart.php(4): Handler->Handler\\{closure}()\n`
+    : `#0 /app/Cart.php(4): {closure}()\n`) +
+  `#2 /app/routes.php(5): ${method}()\n#3 /app/vendor/laravel/Router.php(7): {closure}()\n#4 {main}`;
 const phpRoute = (line: number) =>
   `PDOException: x in /app/routes.php:${line}\nStack trace:\n#0 /app/routes.php(${line}): PDO->query()\n` +
   `#1 /app/vendor/router/run.php(9): {closure}()\n#2 /app/index.php(3): Router->run()\n#3 {main}`;
@@ -275,6 +282,17 @@ test("Go, Python, Ruby and PHP: different problems stay apart", () => {
       traced("PDOException", "no table", phpRoute(5)),
       traced("PDOException", "server has gone away", phpRoute(9)),
     ],
+    "PHP, a warning in two closures": [
+      traced("ErrorException", "no key a", phpWarning("{closure}", false)),
+      traced("ErrorException", "no key b", phpWarning("{closure}", false)),
+    ],
+    "PHP, two closures from Sentry's SDK": ["no disk", "card refused"].map((message) =>
+      sentry("E", message, [{ filename: "/app/jobs.php", function: "App\\{closure}", lineno: 5 }]),
+    ),
+    "Go, other errors joined": [
+      goHandle("*errors.joinError", "no disk\ncard refused"),
+      goHandle("*errors.joinError", "no disk\ntoo late"),
+    ],
     "PHP, methods as jobs": ["no disk", "card refused"].map((message) =>
       traced("E", message, phpJob(5).replaceAll("Shop\\{closure}", "Cart->total")),
     ),
@@ -294,6 +312,22 @@ test("Go, Python, Ruby and PHP: one problem stays together", () => {
     "Go, errors.New with another number": [
       goHandle("*errors.errorString", "order 12 failed"),
       goHandle("*errors.errorString", "order 7 failed"),
+    ],
+    "Go, more errors joined": [
+      goHandle("*errors.joinError", "order 1 failed\nno disk"),
+      goHandle("*errors.joinError", "no disk\norder 2 failed\norder 3 failed"),
+    ],
+    "Go, a name written with %q": [
+      goHandle("*errors.errorString", 'user "kim" not found'),
+      goHandle("*errors.errorString", 'user "sam o\'neil" not found'),
+    ],
+    "PHP, a warning in a method, with a closure of the framework": [
+      traced("ErrorException", "no key kim", phpWarning("Cart->total", true)),
+      traced("ErrorException", "no key sam", phpWarning("Cart->total", true)),
+    ],
+    "PHP, a warning in a method, with a closure of the app": [
+      traced("ErrorException", "no key kim", phpWarning("Cart->total", false)),
+      traced("ErrorException", "no key sam", phpWarning("Cart->total", false)),
     ],
     "Go, fmt.Errorf with a name": [
       goHandle("*fmt.wrapError", "load user kim: no disk"),
@@ -343,6 +377,19 @@ test("Go, Python, Ruby and PHP: one problem stays together", () => {
   };
   for (const [name, events] of Object.entries(together))
     assert.equal(new Set(events.map((event) => describe(event).hash)).size, 1, name);
+});
+
+test("a stack trace or a fingerprint that isn't text is no reason to fail", async (t) => {
+  const { store } = await setup(t);
+  const hostile = JSON.parse('{"toString":null}') as object;
+  const event = { ...traced("E", "m", ""), time: Date.now() };
+  await store.write(() =>
+    store.addEvents(1, [
+      { ...event, data: { attributes: { "exception.stacktrace": hostile } } },
+      { ...event, data: { fingerprint: [hostile] } },
+    ]),
+  );
+  assert.equal(store.issues("open").length, 2);
 });
 
 test("Go, Python, Ruby and PHP: the place", () => {

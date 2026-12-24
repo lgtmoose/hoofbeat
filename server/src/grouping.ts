@@ -63,7 +63,7 @@ const membersOf = (stack: string) =>
         .map((part) => part.replace(/^ *[|+] (?:Exception Group )?/gm, ""))
     : [stack];
 
-/** PHP names the place that threw only above the frames. It counts if that is in a closure. */
+/** PHP names the place that threw only above the frames. It counts if an app's closure threw. */
 function closureOf(lines: string[]): Frame[] {
   const start = lines.indexOf("Stack trace:");
   const thrown = / in (?<file>(?:(?! in ).)+):(?<line>\d+)$/.exec(
@@ -71,10 +71,11 @@ function closureOf(lines: string[]): Frame[] {
   );
   const { file = "", line } = thrown?.groups ?? {};
   if (!file || LIBRARY.test(file)) return [];
-  // A function of PHP itself throws where it is called, so the closure is one line further.
-  const isBuiltIn = lines[start + 1]?.startsWith(`#0 ${file}(${line}): `);
-  const callers = lines.slice(start + 1, start + (isBuiltIn ? 3 : 2));
-  return callers.some((caller) => /^#\d+ .*: [^(]*\{closure/.test(caller.slice(0, 500)))
+  // PHP's own functions, and handlers of its warnings, throw where they are called. What called
+  // them is one line further.
+  const isCalled = lines[start + 1]?.startsWith(`#0 ${file}(${line}): `);
+  const thrower = lines[start + (isCalled ? 2 : 1)] ?? "";
+  return /^#\d+ .*: [^(]*\{closure/.test(thrower.slice(0, 500))
     ? [{ function: "", file, line, own: true }]
     : [];
 }
@@ -171,10 +172,13 @@ const shape = (message: string) =>
     .replace(/\d+/g, "*")
     .slice(0, 300);
 
-/** Names that don't tell one place from another: a PHP closure, and the SDK that runs a job. */
-const NAMELESS = /^ in |^[^(]*\{closure|^Hoofbeat\\Hoofbeat::/;
-/** The types of errors.New and errors.Join in Go. fmt.Errorf's isn't here: it wraps an error, and
- * often adds a name to the message. */
+/** Names that don't tell one place from another: none, and the SDK that runs a PHP job. */
+const NAMELESS = /^ in |^Hoofbeat\\Hoofbeat::/;
+/**
+ * The types of errors.New and errors.Join in Go. fmt.Errorf without %w gives the first one too, so
+ * a name in its message makes an issue for each name. That is better than hiding a new error.
+ * With %w it has a type of its own, which isn't here: its message often repeats what it wraps.
+ */
 const SAYS_NOTHING = /^\*errors\.(?:errorString|joinError|fundamental)$/;
 
 export interface Problem {
@@ -199,7 +203,8 @@ export function describe(event: Event): Problem {
   const words = template.replace(/%[^a-z\s]{0,20}[a-z]|\{[^}]{0,50}\}/gi, "").match(/\p{L}{2,}/gu);
   // Some scripts have no spaces between words.
   const isClear = words && (words.length > 1 || /[^\p{ASCII}]{4}/u.test(template));
-  const members = membersOf(String(data?.["attributes"]?.["exception.stacktrace"] ?? ""));
+  const stack: unknown = data?.["attributes"]?.["exception.stacktrace"];
+  const members = typeof stack === "string" ? membersOf(stack) : [];
   // "app.PaymentError: refused", after the errors that caused it.
   const raised = members.at(-1)?.split("Traceback (most recent call last):").at(-1) ?? "";
   const inner = members.length > 1 && /^([^\s:]+)(?::|$)/m.exec(raised)?.[1];
@@ -207,18 +212,25 @@ export function describe(event: Event): Problem {
   // A function without a name says too little: a file can hold many of them. So does a library:
   // every refused connection fails at the same place in Node.
   // And errors.New in Go: all its errors have one type.
-  if (!own.length || NAMELESS.test(names[0] ?? "") || SAYS_NOTHING.test(event.type ?? ""))
-    usual.push(shape(isClear ? template : message));
+  const [place = ""] = names;
+  // Sentry's frames have the function that the line is in, and PHP's text the one that it calls.
+  const isClosure = typeof stack !== "string" && /^[^(]*\{closure/.test(place);
+  if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? "")) {
+    const said = isClear ? template : message;
+    // One line for each error, and how many there are changes each time.
+    const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
+    usual.push(event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
+  }
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = data?.["fingerprint"];
   const parts: unknown[] =
     Array.isArray(chosen) && chosen.length
-      ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(String(part)) ? usual : [part]))
+      ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(short(part)) ? usual : [part]))
       : usual;
   const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
   return {
     hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),
     title: title.slice(0, 200),
-    place: names[0]?.replace(/^ in /, "").slice(0, 200) ?? "",
+    place: place.replace(/^ in /, "").slice(0, 200),
   };
 }
