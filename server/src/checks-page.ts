@@ -1,7 +1,8 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
-import { KINDS, METHODS, RECORDS, RULES, SAVED, saveCheck, USUAL } from "./check-fields.ts";
+import { addressOf, KINDS, METHODS, RECORDS, RULES, SAVED } from "./check-fields.ts";
 import { duration } from "./rules.ts";
-import { StoreError, type Job, type Run, type Store } from "./store.ts";
+import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
+import type { Job, Run, Store } from "./store.ts";
 import { html, LOOK, page, redirect, took, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
@@ -9,6 +10,15 @@ const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
 );
 /** How many runs the chart shows. */
 export const CHARTED = 300;
+/** What a refusal calls the fields. */
+const WORDS = {
+  timeout: "The timeout",
+  status: "The expected status",
+  slowest: "The slowest answer",
+  certificateDays: "Days",
+  domainDays: "Days",
+  failures: "Failures in a row",
+};
 
 /** What a check does, on its job page. */
 export const aboutCheck = ({ id, site }: Job) =>
@@ -202,12 +212,24 @@ export async function checksPage(
   const job = id ? store.job(id) : undefined;
   if (id && !job?.site) return undefined;
   if (!form) return show(store, user, job);
+  const shape = SHAPES.check;
+  // An empty field is the default, also when it wasn't sent.
+  const none = Object.fromEntries(Object.keys(SITE).map((name) => [name, null]));
   try {
-    const input = Object.fromEntries(form);
-    const saved = await store.write(() => saveCheck(store, job?.id, input, now));
-    return redirect(`/jobs/${saved}`);
+    const { project, name, env, ...settings } = { ...none, ...fromText(shape, form) };
+    // By its number: a name could be another one's number.
+    const place = { name, env, project: project ? Number(project) : store.projects()[0]?.id };
+    // An empty name is that of the host.
+    if (!job && form.get("name") === "") {
+      const kind = Object.hasOwn(KINDS, String(settings["kind"])) ? settings["kind"] : "http";
+      const address = addressOf(kind as keyof typeof KINDS, form.get("url")?.trim());
+      place.name = new URL(address).host.slice(0, 200);
+    }
+    const given = check(shape, job ? [] : ["name"], { ...settings, ...(!job && place) }, WORDS);
+    const target = job ? { id: job.id } : { isNew: true };
+    const saved = await save(store, "check", given, { by: user, now }, target);
+    return redirect(`/jobs/${saved.job.id}`);
   } catch (error) {
-    if (!(error instanceof StoreError)) throw error;
-    return show(store, user, job, form, error.message);
+    return show(store, user, job, form, refusal(error));
   }
 }

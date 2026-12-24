@@ -61,7 +61,7 @@ Good to know:
 - `discover` names jobs after their command. Two machines that send the same name count as one job, so change one.
 - `discover` believes a `CRON_TZ` line. Debian's and Ubuntu's cron ignores it.
 
-Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library and an API that can change jobs. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
+Not yet: `hoofbeat sync` with a `.hoofbeat.yaml`. It needs a YAML library. Tested on Linux only, with a stand-in for `crontab`, `systemctl` and `kubectl`. The macOS and Windows versions are built but haven't been run.
 
 ## What it accepts
 
@@ -96,9 +96,9 @@ Hoofbeat can also ask for a web page or an API itself, as often as every 30 seco
 
 - **What is right:** any status from 200 to 299 after up to 5 redirects, or the one status that you expect. You can also ask for a text in the page's source, for an answer within some seconds, for a header of the answer, and for a value in a JSON answer. The value has a path such as `data.items[0].state` and equals something, contains something, or only exists. A name that has a dot in it can't be reached.
 - **A failure is tried again at once,** and counts only if it fails twice. The reason says what happened, such as "Answered 503, expected 200", and the start of the answer is kept with the run. A `POST`, `PUT`, `PATCH` or `DELETE` may change something each time, so it is tried again only if no connection was made. Set "Failures in a row" to 2 if one failure of those shouldn't alert you.
-- **Own headers and a body** let you check an API behind a key. Set `Content-Type` yourself. Once saved, the values are not shown again anywhere, but they are in the database and its backups as they are, so protect those. An answer can repeat a secret, so the answers of such a check aren't kept. After a redirect to another scheme, host or port, the headers and the body aren't sent on, and a request that isn't `GET`, `HEAD` or `OPTIONS` fails there. When you change the address to another server, fill them in again.
+- **Own headers and a body** let you check an API behind a key. Set `Content-Type` yourself. Once saved, the values are not shown again anywhere, also not by the API or to agents, but they are in the database and its backups as they are, so protect those. An answer can repeat a secret, so the answers of such a check aren't kept. After a redirect to another scheme, host or port, the headers and the body aren't sent on, and a request that isn't `GET`, `HEAD` or `OPTIONS` fails there. When you change the address to another server, fill them in again.
 - **Before a certificate expires,** 14 days unless you change it, you hear about it once, as an error on the Errors page. The site still counts as working. The same goes for the **domain name** of an `https://` address. Hoofbeat asks its registry for the date, once a day, through [RDAP](https://about.rdap.org), and gets the list of registries from `data.iana.org`. Many country domains, such as `.de` and `.io`, aren't in that list, and some registries don't answer or give no date. You then hear nothing. A name that renews itself may renew only on its last day, so you may be warned for nothing. 0 days turns this off, and then nothing is asked for that check.
-- **An MCP server** is checked as an agent uses it: Hoofbeat connects over streamable HTTP, initializes and lists the tools. When a tool is gone or its input schema has changed, you hear about it once, as an error. Mark it as fixed when you have seen it. Saving the check starts from the tools of that moment. Servers with only the older HTTP and SSE transport, or only the newer protocol without `initialize`, can't be checked. No tool is called.
+- **An MCP server** is checked as an agent uses it: Hoofbeat connects over streamable HTTP, initializes and lists the tools. When a tool is gone or its input schema has changed, you hear about it once, as an error. Mark it as fixed when you have seen it. After you change the check, it starts from the tools of that moment. Servers with only the older HTTP and SSE transport, or only the newer protocol without `initialize`, can't be checked. No tool is called.
 - **A TCP port,** such as `db.example.com:5432`, is right when it accepts a connection. Nothing is sent. **A DNS record** (`A`, `AAAA`, `CNAME`, `MX`, `TXT` or `NS`) is right when it exists, or when one of the records has the value that you expect. Hoofbeat asks the name servers of its own machine, which may remember an old answer.
 - **Private addresses are refused** for every kind of check, also when a name or a redirect leads to one, so nobody can use a check to look around your network. `HOOFBEAT_CHECK_PRIVATE=true` allows them, but not the addresses where AWS, Google Cloud, Azure, Oracle, Alibaba, Linode and Scaleway keep a server's own keys. Another cloud may use one that isn't in that list.
 - **50 checks run at the same time,** and slow sites get at most half of the places. If checks fall 5 minutes behind, `/health` says so.
@@ -143,6 +143,39 @@ The Events page searches everything that was sent: errors, logs and job runs, by
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.
 - **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
+## API
+
+Everything under `/api/v1` takes the admin token and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request.
+
+```bash
+api=http://localhost:4417/api/v1
+auth="Authorization: Bearer <admin token>"
+
+# Add a job or a website check, or change the one with this name
+curl -X PUT -H "$auth" --json '{"name": "nightly-backup", "schedule": "0 2 * * *", "grace": 600}' $api/jobs
+curl -X PUT -H "$auth" --json '{"name": "shop", "url": "https://example.com/health"}' $api/checks
+
+# Pause a job, until a time or until you resume it, and delete it
+curl -H "$auth" --json '{"until": "<such as 2026-01-31T09:30:00Z>", "by": "Deploy"}' $api/jobs/1/pause
+curl -X POST -H "$auth" $api/jobs/1/resume
+curl -X DELETE -H "$auth" $api/jobs/1
+
+# Snooze an alert, and mark an issue as fixed
+curl -H "$auth" --json '{"hours": 4, "by": "Sam"}' $api/alerts/1/acknowledge
+curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
+```
+
+`--json` needs curl 7.82. With an older one, use `-d` and `-H "Content-Type: application/json"`.
+
+- **A job is known by its name, `env` and `project`.** Without `env` that is `production`. `project` is a name or a number, and is needed once there are several. The same request twice changes nothing.
+- **What you leave out stays as it is,** and `null` sets it back to its default. A field that Hoofbeat doesn't know is refused.
+- **A check has all fields of its page,** such as `kind`, `method`, `headers`, `body` and `jsonPath`. `headers` replaces all of them: `{"Authorization": "Bearer abc"}`, with the value `(saved)` for one that stays. An answer has only their names, and `"body": true` when there is a body.
+- **A new job is expected from its first scheduled time,** so you hear about one that never runs. A schedule sent with a ping still replaces the one you set.
+- **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
+- **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
+
+Not covered: alert channels, a limit on how often you may ask, and more tokens than the one.
+
 ## Coding agents
 
 An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol.io), read the stack trace or a job's output, search events, see what changed lately, tell the team it's on it, and mark an issue as fixed. In Claude Code, for example:
@@ -151,7 +184,15 @@ An agent can ask Hoofbeat what is broken over [MCP](https://modelcontextprotocol
 claude mcp add --transport http hoofbeat https://hoofbeat.example.com/mcp --header "Authorization: Bearer $HOOFBEAT_AGENT_TOKEN"
 ```
 
-The Projects page shows two tokens: one that only reads, and one that can also acknowledge alerts and change issues. Neither can sign in or change projects or jobs. The team sees which agent did what, by the name it gives.
+The Projects page shows three tokens, and none of them can sign in, change projects or delete anything:
+
+| Token   | What an agent can do with it                                                     |
+| ------- | -------------------------------------------------------------------------------- |
+| Reads   | Ask and search                                                                   |
+| Writes  | Also acknowledge alerts and change issues                                        |
+| Sets up | Also add, change, pause and resume jobs and website checks, such as for new code |
+
+The team sees which agent did what, by the name it gives.
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 

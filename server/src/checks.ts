@@ -17,10 +17,10 @@ import type { Event, Job, Store } from "./store.ts";
 
 export type Rule = "equals" | "contains" | "exists";
 /** What a check asks for and expects. How often it runs is its job's schedule. The fields are
- * read and checked in check-fields.ts. Everybody in the team sees them. */
+ * checked in setup.ts and check-fields.ts. Everybody in the team sees them. */
 export interface Site {
-  /** Without it, a web page or an API. */
-  kind?: "mcp" | "tcp" | "dns";
+  /** Without it, "http", which is a web page or an API. */
+  kind?: "http" | "mcp" | "tcp" | "dns";
   /** Also tcp://host:port and dns://name */
   url: string;
   /** Without it, GET. */

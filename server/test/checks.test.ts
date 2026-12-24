@@ -26,9 +26,10 @@ import {
   type Secrets,
   type Site,
 } from "../src/checks.ts";
-import { readCheck } from "../src/check-fields.ts";
 import { problems } from "../src/health.ts";
 import { serve } from "../src/http.ts";
+import { agentToken } from "../src/mcp.ts";
+import { check, save, SHAPES } from "../src/setup.ts";
 import { Store } from "../src/store.ts";
 
 const DAY = 86_400_000;
@@ -830,19 +831,32 @@ async function browser(t: TestContext, store: Store) {
   const login = await post("/login", { name: "Sam", token: "admin" });
   const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
   return {
+    /** With the token of an admin, or of an agent. */
+    call: async (method: string, path: string, body: object) => {
+      const token = path === "/mcp" ? agentToken("admin", "setup") : "admin";
+      const headers = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      };
+      return (await fetch(origin + path, { method, headers, body: JSON.stringify(body) })).text();
+    },
     post: (path: string, form: Record<string, string>) => post(path, form, cookie),
     see: async (path: string) =>
       (await fetch(origin + path, { headers: { cookie, authorization: "Bearer admin" } })).text(),
   };
 }
 
-test("an address is enough, and every field is checked in one place", () => {
-  const good = (more: object) => readCheck({ url: "https://a.example/x", ...more });
-  assert.deepEqual(readCheck({ url: "https://a.example" }), {
-    site: { url: "https://a.example/", timeout: 10, certificateDays: 14 },
-    secrets: {},
-    config: { schedule: "every 5 minutes", failures: 1 },
-  });
+test("the fields of each kind are checked, and what is saved is kept", async (t) => {
+  const { store } = await start(t);
+  const put = async (input: object) => {
+    const given = check(SHAPES.check, ["name"], { ...input } as Record<string, unknown>);
+    const { job } = await save(store, "check", given, { by: "Sam", now: Date.now() });
+    return { site: job.site, secrets: store.secrets(job.id) };
+  };
+  let made = 0;
+  const add = (input: object) => put({ name: `check ${made++}`, ...input });
+  const usual = { timeout: 10, certificateDays: 14 };
   const addresses: [string, string, string | undefined][] = [
     ["tcp", "DB.example.com:5432", "tcp://db.example.com:5432"],
     ["tcp", "tcp://[::1]:80", "tcp://[::1]:80"],
@@ -859,58 +873,72 @@ test("an address is enough, and every field is checked in one place", () => {
     ["mcp", "tcp://example.com", undefined],
   ];
   for (const [kind, url, expected] of addresses)
-    if (expected) assert.equal(readCheck({ kind, url }).site.url, expected);
-    else assert.throws(() => readCheck({ kind, url }), /^Error: The address must/, url);
+    if (expected) assert.equal((await add({ kind, url })).site?.url, expected);
+    else await assert.rejects(add({ kind, url }), /^Error: The address must/, url);
 
-  const sent = { headers: { "X-Key": "abc" }, method: "POST", body: "a\r\nb", jsonPath: "a.b" };
-  const { site: saved, secrets } = good({
-    ...sent,
-    jsonValue: 5,
-    headerName: "etag",
-    headerIs: "exists",
-  });
-  assert.deepEqual(saved, {
-    url: "https://a.example/x",
-    timeout: 10,
-    certificateDays: 14,
-    headers: ["X-Key"],
+  const url = "https://a.example/x";
+  const name = "shop";
+  const first = await put({
+    name,
+    url,
+    headers: { "X-Key": "abc" },
     method: "POST",
-    body: true,
+    body: "a\r\nb",
     jsonPath: "a.b",
-    jsonIs: "equals",
     jsonValue: "5",
     headerName: "etag",
     headerIs: "exists",
   });
-  assert.deepEqual(secrets, { headers: { "X-Key": "abc" }, body: "a\nb" });
-  // What is saved can be sent back, and then the secrets stay.
-  const again = readCheck({ ...saved }, { site: saved, secrets });
-  assert.deepEqual([again.site, again.secrets], [saved, secrets]);
-  // But not to a server that somebody else chose.
-  for (const url of ["https://b.example/x", "http://a.example/x", "https://a.example:8443/x"])
-    assert.throws(() => readCheck({ ...saved, url }, { site: saved, secrets }), /another server/);
+  assert.deepEqual(first, {
+    site: {
+      url,
+      ...usual,
+      headers: ["X-Key"],
+      method: "POST",
+      body: true,
+      jsonPath: "a.b",
+      jsonIs: "equals",
+      jsonValue: "5",
+      headerName: "etag",
+      headerIs: "exists",
+    },
+    secrets: { headers: { "X-Key": "abc" }, body: "a\nb" },
+  });
+  // What is left out stays, also the secrets. But not on a server that somebody else chose.
+  assert.deepEqual(await put({ name, url, timeout: 10 }), first);
+  for (const other of ["https://b.example/x", "http://a.example/x", "https://a.example:8443/x"])
+    for (const more of [{}, { headers: null }, { body: null }])
+      await assert.rejects(put({ name, url: other, ...more }), /another server/);
+  const moved = await put({ name, url: "https://b.example/", headers: null, body: null });
+  assert.deepEqual(moved.secrets, {});
+  // Another kind has no use for most of it.
+  const plain = await put({ name, url: "b.example:443", kind: "tcp" });
+  assert.deepEqual(plain.site, { url: "tcp://b.example:443", kind: "tcp", ...usual });
 
   const wrong: [object, RegExp][] = [
     ...["Host", "content-length", "Transfer-Encoding", "CONNECTION", "Upgrade", "Expect"].map(
-      (name): [object, RegExp] => [{ headers: `${name}: 1` }, /can't be set/],
+      (header): [object, RegExp] => [{ headers: { [header]: "1" } }, /can't be set/],
     ),
     [{ headers: { "X-Key": "a\r\nHost: b" } }, /can't be sent/],
     [{ headers: { "X-Key": "a\nb" } }, /can't be sent/],
     [{ headers: { "X-Key: a\r\nHost": "b" } }, /needs a name and a value/],
-    [{ headers: "X-Key: \u20ac" }, /can't be sent/],
-    [{ headers: "a-secret-in-the-wrong-place" }, /^Error: Each header needs a name and a value/],
-    [{ headers: "X-Key: 1\nx-key: 2" }, /there twice/],
-    [{ headers: "X-Key: (saved)" }, /no saved value/],
-    [{ method: "TRACE" }, /The method must be one of/],
+    [{ headers: { "X-Key": "\u20ac" } }, /can't be sent/],
+    [{ headers: { "a secret": "" } }, /^Error: Each header needs a name and a value/],
+    [{ headers: { "X-Key": "1", "x-key": "2" } }, /there twice/],
+    [{ headers: { "X-Key": "(saved)" } }, /no saved value/],
+    [{ headers: { "X-Key": 5 } }, /must be an object that holds only text/],
+    [{ headers: ["X-Key"] }, /must be an object that holds only text/],
+    [{ headers: "X-Key: 5" }, /must be an object that holds only text/],
+    [{ method: "TRACE" }, /method must be one of/],
     [{ body: "a" }, /GET request has no body/],
     [{ method: "HEAD", contains: "a" }, /HEAD has no content/],
     [{ jsonPath: "a" }, /needs a value/],
     [{ jsonValue: "a" }, /is missing/],
     [{ jsonPath: "a", jsonIs: "matches", jsonValue: "a" }, /must be one of/],
     [{ kind: "dns", url: "a.example", recordValue: "b.example" }, /must be an IP address/],
-    [{ kind: "ping" }, /The kind must be one of/],
+    [{ kind: "ping" }, /kind must be one of/],
   ];
-  for (const [more, expected] of wrong) assert.throws(() => good(more), expected);
+  for (const [more, expected] of wrong) await assert.rejects(add({ url, ...more }), expected);
 });
 
 test("a check sends its method, headers and body, but not to another site", async (t) => {
@@ -1042,11 +1070,12 @@ test("the values of headers and the body are never shown again", async (t) => {
     }),
   );
   const { store, run, sent } = await start(t);
-  const { post, see } = await browser(t, store);
+  const { post, see, call } = await browser(t, store);
   const secret = /zebra|walrus|ostrich/;
   const logged: string[] = [];
   t.mock.method(console, "error", (...all: unknown[]) => void logged.push(all.join(" ")));
   const form = {
+    name: "",
     url: `${url}/api`,
     method: "POST",
     headers: "Authorization: Bearer zebra-1\r\nX-Key: walrus-2",
@@ -1072,6 +1101,52 @@ test("the values of headers and the body are never shown again", async (t) => {
   for (const text of await everything()) assert.doesNotMatch(text, secret);
   assert.match(String(store.job(1)?.state.reason), /^Answered 500/);
 
+  // The API and agents see and change them no better.
+  const change1 = { name: new URL(url).host, headers: { "X-Key": "walrus-9" }, body: "ostrich-9" };
+  const answer = await call("PUT", "/api/v1/checks", change1);
+  assert.deepEqual(JSON.parse(answer).site.headers, ["X-Key"]);
+  const again = await call("PUT", "/api/v1/checks", {
+    ...form,
+    name: "b",
+    headers: { "X-Key": "zebra\n5" },
+  });
+  assert.match(again, /can't be sent/);
+  const agent = {
+    ...change1,
+    headers: { "X-Key": "(saved)", Authorization: "zebra-9" },
+    by: "Bot",
+  };
+  const params = { name: "set_check", arguments: agent };
+  const told = await call("POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params });
+  assert.match(told, /Authorization/);
+  const read1 = { name: "get_job", arguments: { id: 1 } };
+  const seen = await call("POST", "/mcp", {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: read1,
+  });
+  await run(1);
+  assert.equal(got.at(-1), "zebra-9 walrus-9 ostrich-9");
+  await store.flush();
+  const logs = await see("/api/v1/events?kind=log");
+  assert.match(logs, /Bot changed the check/);
+  // A name of a header that isn't one may be a secret too, and this kind doesn't look at it.
+  const odd = { name: "tcp", kind: "tcp", url: "a.example:1", headers: { "Bearer zebra": "1" } };
+  await call("PUT", "/api/v1/checks", odd);
+  await store.flush();
+  for (const text of [
+    ...(await everything()),
+    await see("/api/v1/events?kind=log"),
+    answer,
+    again,
+    told,
+    seen,
+    logs,
+  ])
+    assert.doesNotMatch(text, secret);
+  await post("/checks/1", form);
+
   // One is kept, one is replaced, and the body goes.
   const next = { ...form, headers: "Authorization: (saved)\r\nX-Key: walrus-4", body: "" };
   assert.equal((await post("/checks/1", next)).status, 303);
@@ -1084,7 +1159,7 @@ test("the values of headers and the body are never shown again", async (t) => {
   assert.equal(store.job(1)?.site?.url, `${url}/api`);
   for (const text of await everything()) assert.doesNotMatch(text, secret);
   await post("/jobs/1", { action: "delete" });
-  assert.deepEqual(store.rows("SELECT * FROM check_state"), []);
+  assert.deepEqual(store.rows("SELECT * FROM check_state WHERE job = 1"), []);
 });
 
 test("a TCP check connects, and never to a private address", async (t) => {

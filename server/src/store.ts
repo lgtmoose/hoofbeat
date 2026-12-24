@@ -20,6 +20,7 @@ import {
   onOutage,
   onPing,
   onTick,
+  wake,
   type JobConfig,
   type JobState,
   type PingInput,
@@ -404,8 +405,10 @@ export class Store {
     }));
   }
 
-  addProject(name: string) {
-    this.addKey(Number(this.run("INSERT INTO projects (name) VALUES (?)", name).lastInsertRowid));
+  addProject(name: string): number {
+    const id = Number(this.run("INSERT INTO projects (name) VALUES (?)", name).lastInsertRowid);
+    this.addKey(id);
+    return id;
   }
 
   addKey(project: number) {
@@ -710,7 +713,7 @@ export class Store {
     ];
     const message = parts.filter(Boolean).join("\n").slice(0, MAX_MESSAGE);
     const ping = { ...sent, ...(message && { message }), ...(why && { why }) };
-    const found = this.#find(project, ping.job, ping.env);
+    const found = this.find(project, ping.job, ping.env);
     // The key may be public, and only Hoofbeat knows how its own checks went.
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
@@ -741,7 +744,7 @@ export class Store {
     return { ...job, config, state };
   }
 
-  #find(...place: [project: number, name: string, env: string]): Job | undefined {
+  find(...place: [project: number, name: string, env: string]): Job | undefined {
     return this.#jobs("WHERE project = ? AND name = ? AND env = ?", place)[0];
   }
 
@@ -761,13 +764,18 @@ export class Store {
     this.#save(job, config, moved && state.due === job.state.due ? { ...state, due } : state, now);
   }
 
-  /** Adds a website check, which runs at once. */
-  addCheck(project: number, ping: Ping, site: Site, now: number, secrets?: Secrets): number {
-    if (this.#find(project, ping.job, ping.env))
+  /** Adds a job before its first ping. */
+  addJob(project: number, ping: Ping, now: number, due?: number): Job {
+    if (this.find(project, ping.job, ping.env))
       throw new StoreError("This project already has a job with this name.");
     const config = { ...DEFAULTS, ...ping.config };
-    const state = { ...newJob(config, now), due: now };
-    const { id } = this.#createJob(project, ping, config, state, now);
+    const state = newJob(config, now);
+    return this.#createJob(project, ping, config, { ...state, due: due ?? state.due }, now);
+  }
+
+  /** Adds a website check, which runs at once. */
+  addCheck(project: number, ping: Ping, site: Site, now: number, secrets?: Secrets): number {
+    const { id } = this.addJob(project, ping, now, now);
     this.setSite(id, site, secrets);
     return id;
   }
@@ -874,7 +882,7 @@ export class Store {
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
-        let { state } = job;
+        let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;

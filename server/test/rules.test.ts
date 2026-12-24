@@ -6,6 +6,9 @@ import {
   onOutage,
   onPing,
   onTick,
+  pause,
+  resume,
+  wake,
   type JobConfig,
   type JobState,
   type PingInput,
@@ -254,4 +257,28 @@ test("results count when a script sends only those, all with one ID", () => {
     "2026-01-05T03:01Z",
   );
   assert.equal(state.status, "failing");
+});
+
+test("a pause that ends just after a run started early for its slot expects the next one", () => {
+  const config = { ...DEFAULTS, schedule: "0 * * * *" };
+  const start = at("2026-01-05T01:00:00Z");
+  const until = at("2026-01-05T01:59:59Z");
+  const paused = pause(config, newJob(config, start), "Sam", start, until);
+  assert.equal(paused.reason, "Paused by Sam until 5 Jan, 01:59 UTC.");
+  const ran = onPing(config, paused, { state: "ok" }, until - 1000);
+  assert.equal(ran.status, "paused");
+  assert.equal(wake(config, ran, until - 1), ran);
+  assert.equal(wake(config, ran, until).due, at("2026-01-05T03:00:00Z"));
+  // An older ping says nothing about the next slot.
+  const older = resume(config, { ...paused, lastPing: start }, until);
+  assert.equal(older.due, at("2026-01-05T02:00:00Z"));
+  // Paused again without a time, it stays so.
+  assert.equal(wake(config, pause(config, paused, "Sam", start), until).status, "paused");
+});
+
+test("a failure in the second in which a pause ends counts", () => {
+  const until = at("2026-01-05T02:00:00Z");
+  const paused = pause(DEFAULTS, newJob(DEFAULTS, until - MINUTE), "Sam", until - MINUTE, until);
+  assert.equal(onPing(DEFAULTS, paused, { state: "fail" }, until - 1).status, "paused");
+  assert.equal(onPing(DEFAULTS, paused, { state: "fail" }, until + 1).status, "failing");
 });

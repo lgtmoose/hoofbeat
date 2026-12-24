@@ -39,6 +39,8 @@ export interface JobState {
   done?: { id: string; state: PingState; at: number };
   lastPing: number | null;
   lastGood: number | null;
+  /** When a paused job resumes by itself. */
+  until?: number;
 }
 
 export const DEFAULTS: JobConfig = {
@@ -94,20 +96,34 @@ export function newJob(config: JobConfig, now: number): JobState {
 }
 
 /** Stops the checks, and closes the job's open alert. */
-export const pause = (state: JobState, by: string, now: number): JobState => ({
-  ...state,
-  status: "paused",
-  reason: `Paused by ${by}.`,
-  since: now,
-  due: null,
-  runs: [],
-});
+export function pause(
+  config: JobConfig,
+  { until: _, ...state }: JobState,
+  by: string,
+  now: number,
+  until?: number,
+): JobState {
+  const end = until ? ` until ${clock(config, until).slice(3)}` : "";
+  const reason = `Paused by ${by}${end}.`;
+  const paused = { ...state, status: "paused" as const, reason, since: now, due: null, runs: [] };
+  return until ? { ...paused, until } : paused;
+}
 
-export const resume = (config: JobConfig, state: JobState, now: number): JobState => ({
-  ...newJob(config, now),
-  lastPing: state.lastPing,
-  lastGood: state.lastGood,
-});
+/** Starts again from now. `atOnce` is for what Hoofbeat runs itself. */
+export function resume(config: JobConfig, state: JobState, now: number, atOnce = false): JobState {
+  const { lastPing, lastGood } = state;
+  const next = newJob(config, now);
+  let { due } = next;
+  // The run for the next slot may have started a little early, during the pause.
+  if (due && lastPing) due = Math.max(due, dueAfterPing(config, Math.min(lastPing, now)) ?? 0);
+  return { ...next, due: atOnce ? now : due, lastPing, lastGood };
+}
+
+/** Resumes a job whose pause is over. */
+export const wake = (config: JobConfig, state: JobState, now: number, atOnce = false): JobState =>
+  state.status === "paused" && state.until && state.until <= now
+    ? resume(config, state, now, atOnce)
+    : state;
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 
@@ -145,7 +161,8 @@ export interface PingInput {
 export const matchRun = (state: JobState, run: string | undefined) =>
   run === undefined ? state.runs.at(-1) : state.runs.find((open) => open.id === run);
 
-export function onPing(config: JobConfig, before: JobState, ping: PingInput, now: number) {
+export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number) {
+  const before = wake(config, sent, now);
   let state: JobState = { ...before, lastPing: now };
   if (state.status === "paused") return { ...state, due: null };
   const open = matchRun(before, ping.run);
