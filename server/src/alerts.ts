@@ -45,10 +45,11 @@ export interface Message {
 
 export interface Channel {
   name: string;
-  /** Does it keep an incident open until it is told that the problem is over? */
-  closes?: boolean;
+  /** For a service that keeps an incident open until it is told that the problem is over: what to
+   * remember as the thread before a message is sent. */
+  reserve?: (message: Message, thread: string | undefined, opened: number) => string;
   /** Sends a message, into `thread` when there is one, and returns what to remember as the thread.
-   * `opened` is when the alert began. */
+   * Empty is to forget it. `opened` is when the alert began. */
   send(message: Message, thread: string | undefined, opened: number): Promise<string | undefined>;
 }
 
@@ -186,10 +187,11 @@ export class Alerts {
   }
 
   /** An alert can also end without a message, such as when an error is marked as fixed or a job is
-   * deleted. Chats aren't told, but an incident would stay open and go on calling people. */
+   * deleted. Chats aren't told, but an incident would stay open and go on calling people. What has
+   * a thread may be open, and only a close that was accepted takes that away. */
   #closeIncidents(now: number) {
     for (const channel of this.channels) {
-      if (!channel.closes) continue;
+      if (!channel.reserve) continue;
       const left = this.#store.rows(
         `SELECT alert FROM threads JOIN alerts ON alerts.id = alert
          WHERE channel = ?1 AND closed IS NOT NULL AND alert NOT IN (
@@ -317,18 +319,14 @@ export class Alerts {
     const { id, alert, event, first, last, note } = delivery;
     const jobs = this.#changes(alert, 0, last, true);
     // An incident is still closed when nothing is left of what it was about.
-    const isOver = event === "recovered" && channel.closes;
+    const isOver = event === "recovered" && channel.reserve;
     if (!jobs.length && !isOver) {
-      // Its jobs were deleted while it waited. It must not look as if it was sent. But if it was
-      // tried, only the answer may have been lost, and then an incident is open.
-      const work =
-        channel.closes && delivery.attempts
-          ? "UPDATE deliveries SET event = 'recovered', note = NULL WHERE id = ?"
-          : "DELETE FROM deliveries WHERE id = ?";
-      await store.write(() => store.run(work, id));
+      // Its jobs were deleted while it waited. It must not look as if it was sent.
+      await store.write(() => store.run("DELETE FROM deliveries WHERE id = ?", id));
+      this.#unsaved.delete(id);
       return;
     }
-    const thread = store.rows(
+    let thread = store.rows(
       "SELECT ref FROM threads WHERE alert = ? AND channel = ?",
       alert,
       channel.name,
@@ -344,34 +342,43 @@ export class Alerts {
         : this.#changes(alert, first, last),
       jobs,
     };
-    // Without its thread, an incident isn't closed twice.
-    const forget = () =>
-      store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
+    const remember = (ref: string | undefined) => {
+      if (ref === "")
+        store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
+      else if (ref && ref !== thread)
+        store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
+    };
     const save = async (work: () => void, sent: boolean, ref?: string) => {
       try {
         await store.write(work);
         this.#unsaved.delete(id);
+        return true;
       } catch (error) {
         this.#unsaved.set(id, { sent, ref, next: Date.now() + 60_000 });
         console.error(`Can't store what became of an alert to ${channel.name}:`, error);
+        return false;
       }
     };
+    const opened = this.get(alert)?.opened ?? 0;
+    const before = this.#unsaved.get(id);
+    if (channel.reserve && !before?.sent) {
+      const ref = channel.reserve(message, thread, opened);
+      if (ref !== thread && !(await save(() => remember(ref), false))) return;
+      thread = ref;
+    }
     try {
-      const before = this.#unsaved.get(id);
-      const ref = before?.sent
-        ? before.ref
-        : await channel.send(message, thread, this.get(alert)?.opened ?? 0);
+      const ref = before?.sent ? before.ref : await channel.send(message, thread, opened);
       const work = () => {
         store.run("UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now(), id);
-        if (ref && ref !== thread)
-          store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, ref);
-        if (isOver) forget();
+        remember(ref);
       };
       await save(work, true, ref);
     } catch (error) {
       const now = Date.now();
-      const giveUp = now - delivery.created > GIVE_UP_MS;
-      const wait = Math.min(10_000 * 2 ** delivery.attempts, 600_000);
+      const isOld = now - delivery.created > GIVE_UP_MS;
+      // The end of an incident is tried until the alert is deleted, but only once an hour.
+      const giveUp = isOld && !isOver;
+      const wait = Math.min(10_000 * 2 ** delivery.attempts, isOld ? 3_600_000 : 600_000);
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
       const pause = error instanceof Refused ? (error.wait ?? 0) : 0;
@@ -384,7 +391,6 @@ export class Alerts {
           (error instanceof Error ? error.message : String(error)).slice(0, 500),
           id,
         );
-        if (isOver && giveUp) forget();
       };
       await save(work, false);
     }
@@ -470,12 +476,14 @@ export class Alerts {
 
   isQuiet = (env: string) => this.#options.quiet.includes(env);
 
-  /** Has a message been refused at least four times (over a minute)? */
+  /** Has a message been refused at least four times (over a minute)? Or once, over five minutes
+   * ago? A service that asks for a long pause isn't tried that often. */
   overdue(): boolean {
     return (
       this.#store.rows(
-        `SELECT 1 FROM deliveries WHERE done IS NULL AND attempts > 3
+        `SELECT 1 FROM deliveries WHERE done IS NULL AND (attempts > 3 OR attempts > 0 AND created < ?)
            AND channel IN (SELECT value FROM json_each(?)) LIMIT 1`,
+        Date.now() - 5 * 60_000,
         // A channel that was removed since can't take its messages any more.
         JSON.stringify(this.channels.map(({ name }) => name)),
       ).length > 0

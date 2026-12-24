@@ -43,7 +43,10 @@ type Answer = [status: number, body: unknown, headers?: Record<string, string>];
 /** What each service says when all is well, from its documentation. */
 function usual(url: string, count: number): Answer {
   if (url.includes("pagerduty")) return [202, { status: "success", message: "Event processed" }];
-  if (url.includes("opsgenie")) return [202, { result: "Request will be processed", took: 0.3 }];
+  if (url.includes("opsgenie"))
+    return url.includes("/requests/")
+      ? [200, { data: { success: true, isSuccess: true, status: "Created alert" } }]
+      : [202, { result: "Request will be processed", took: 0.3, requestId: `r-${count}` }];
   if (url.includes("azure")) return [202, ""];
   if (url.includes("discord")) return [200, { id: `${900 + count}`, content: "" }];
   if (url.includes("googleapis")) return [200, { name: "spaces/A/messages/B" }];
@@ -64,7 +67,7 @@ async function setup(
     const reply = async () => {
       const url = decodeURIComponent(request.url?.slice(1) ?? "");
       const { method = "", headers } = request;
-      const one = { method, url, headers, body: JSON.parse(text) };
+      const one = { method, url, headers, body: JSON.parse(text || "{}") };
       received.push(one);
       const [status, body, more] = await answer(url, received.length, one);
       const out = typeof body === "string" ? body : JSON.stringify(body);
@@ -101,7 +104,7 @@ async function setup(
   const acknowledge = () => store.write(() => alerts.acknowledge(1, "Sam", undefined, now));
   /** What arrived since the last call. */
   const take = () => received.splice(0);
-  return { store, alerts, step, acknowledge, take, now: () => now };
+  return { store, alerts, step, acknowledge, take, received, now: () => now };
 }
 
 const env = (...names: string[]) =>
@@ -123,12 +126,10 @@ test("PagerDuty: one incident is opened, acknowledged and resolved", async (t) =
   const sent = kit.take();
   assert.deepEqual(
     sent.map(({ body }) => body.event_action),
-    // The last one is about an incident that isn't there, and PagerDuty drops it.
-    ["trigger", "trigger", "acknowledge", "resolve", "resolve"],
+    ["trigger", "trigger", "acknowledge", "resolve"],
   );
   const key = sent[0]?.body.dedup_key;
   assert.match(key, /^hoof\.example\.com-alert-1-\d{13}$/);
-  assert.notEqual(sent.pop()?.body.dedup_key, key);
   for (const { url, body } of sent) {
     assert.equal(url, "https://events.pagerduty.com/v2/enqueue");
     assert.equal(body.dedup_key, key);
@@ -229,7 +230,8 @@ test("an incident is closed when its job is deleted and the answer was lost", as
   await step({}, HOUR);
   await step({}, HOUR);
   assert.deepEqual(left(), []);
-  assert.ok(alerts.deliveries(1).every(({ event }) => event === "recovered"));
+  // The page says that it was closed, and not that the first message was sent.
+  assert.deepEqual(new Set(alerts.deliveries(1).map(({ event }) => event)), new Set(["recovered"]));
 
   // The same when the lost answer was about the incident that replaced an acknowledged one.
   await step({ b: "fail" });
@@ -278,8 +280,7 @@ test("Opsgenie: one alert is opened, acknowledged and closed, also in the EU", a
   assert.match(alias, /^hoof\.example\.com-alert-1-\d{13}$/);
   const verbs = ["message", "description", "acknowledge", "close"];
   assert.deepEqual(
-    // Without the last one, which is about an alert that isn't there.
-    sent.slice(0, -1).map(({ url }) => url),
+    sent.map(({ url }) => url),
     [api, api, ...verbs.map((verb) => `${api}/${alias}/${verb}?identifierType=alias`)],
   );
   assert.equal(sent[0]?.headers.authorization, `GenieKey ${SECRET}`);
@@ -566,7 +567,122 @@ test("the test alert reaches every channel, and leaves no incident open", async 
   );
   assert.equal(pager[0].dedup_key, pager[1].dedup_key);
   const genie = sent.filter(({ url }) => url.includes("opsgenie"));
-  assert.ok(genie[1]?.url.includes(`${genie[0]?.body.alias}/close`));
+  // Closed only after it said that it had opened it.
+  assert.deepEqual(
+    genie.map(({ method }) => method),
+    ["POST", "GET", "POST"],
+  );
+  assert.match(genie[1]?.url ?? "", /\/v2\/alerts\/requests\/r-\d+$/);
+  assert.equal(genie[1]?.headers.authorization, `GenieKey ${SECRET}`);
+  assert.ok(genie[2]?.url.includes(`${genie[0]?.body.alias}/close`));
+});
+
+test("Opsgenie: a test waits until it was handled, and says when that failed", async (t) => {
+  let asked = 0;
+  let isSuccess = true;
+  const kit = await setup(t, env("opsgenie"), (url, count) => {
+    if (!url.includes("/requests/")) return usual(url, count);
+    if (++asked < 3)
+      return [404, { message: "Request not found. It might not be processed, yet." }];
+    return [200, { data: { success: isSuccess, isSuccess, status: "x" } }];
+  });
+  assert.deepEqual(await kit.alerts.test(), { opsgenie: "sent" });
+  const sent = kit.take().map(({ method }) => method);
+  assert.deepEqual(sent, ["POST", "GET", "GET", "GET", "POST"]);
+  isSuccess = false;
+  assert.match(String((await kit.alerts.test())["opsgenie"]), /but then failed/);
+});
+
+test("an incident whose answer was lost is closed, though its reason to open is gone", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let lost = false;
+  const kit = await setup(t, env("pagerduty"), (url, count) =>
+    lost ? [500, ""] : usual(url, count),
+  );
+  const { step, store } = kit;
+  await step({ b: "fail", c: "fail" });
+  await kit.acknowledge();
+  await step({});
+  lost = true;
+  await step({ d: "fail" }, HOUR);
+  await store.write(() => {
+    store.run("DELETE FROM changes WHERE job = (SELECT id FROM jobs WHERE name = 'd')");
+    store.run("DELETE FROM jobs WHERE name = 'd'");
+  });
+  lost = false;
+  await step({});
+  const all = kit.take();
+  assert.deepEqual(incidents(all).open, ["open"]);
+  await step({ b: "ok", c: "ok" });
+  assert.deepEqual(incidents([...all, ...kit.take()]).open, []);
+});
+
+test("an incident that was opened on a full disk is closed when its job is deleted", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const kit = await setup(t, env("pagerduty"));
+  const { step, store, alerts, now } = kit;
+  await store.write(() => {
+    store.ping(1, { job: "a", env: "production", state: "fail" }, now());
+    alerts.group(now());
+  });
+  // The disk is full as soon as the service has its first request.
+  const write = store.write.bind(store);
+  const full = t.mock.method(store, "write", (work: () => unknown) =>
+    kit.received.length ? Promise.reject(new Error("disk is full")) : write(work),
+  );
+  await alerts.deliver(now());
+  full.mock.restore();
+  assert.deepEqual(incidents(kit.received).open, ["open"]);
+  await store.write(() => {
+    store.run("DELETE FROM changes");
+    store.run("UPDATE alerts SET closed = ?", now());
+  });
+  await step({}, 2 * 60 * SECOND);
+  await step({}, 2 * 60 * SECOND);
+  await step({});
+  assert.deepEqual(incidents(kit.received).open, []);
+  assert.equal(kit.received.length, 2);
+});
+
+test("an incident is closed even when the service refused that for days", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let refuses = false;
+  const kit = await setup(t, env("pagerduty"), (url, count) =>
+    refuses ? [400, { message: "Invalid key" }] : usual(url, count),
+  );
+  const { step, store, alerts } = kit;
+  await step({ a: "fail" });
+  refuses = true;
+  await step({ a: "ok" });
+  // As if that was two days ago.
+  store.run("UPDATE deliveries SET created = created - ?", 48 * HOUR);
+  const next = () => Number(store.rows("SELECT max(next) AS next FROM deliveries")[0]?.["next"]);
+  await alerts.deliver(next());
+  store.run("UPDATE deliveries SET attempts = 20");
+  await alerts.deliver(next());
+  const [waiting] = alerts.deliveries(1).filter(({ done }) => !done);
+  assert.equal(waiting?.event, "recovered");
+  assert.ok(next() - Date.now() > 0.9 * HOUR && next() - Date.now() <= HOUR);
+  kit.take();
+  refuses = false;
+  await alerts.deliver(next());
+  assert.deepEqual(
+    kit.take().map(({ body }) => body.event_action),
+    ["resolve"],
+  );
+  await alerts.deliver(next() + 48 * HOUR);
+  assert.equal(kit.take().length, 0);
+});
+
+test("a channel that asks for a long pause is noticed after five minutes", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  const kit = await setup(t, env("ntfy"), () => [429, {}, { "retry-after": "3600" }]);
+  await kit.step({ a: "fail" });
+  assert.equal(kit.alerts.overdue(), false);
+  kit.store.run("UPDATE deliveries SET created = created - ?", 6 * 60 * SECOND);
+  assert.equal(kit.alerts.overdue(), true);
+  kit.store.run("UPDATE deliveries SET attempts = 0"); // It waits, but nothing was refused.
+  assert.equal(kit.alerts.overdue(), false);
 });
 
 test("an accepted message isn't sent again when the answer can't be read", async (t) => {

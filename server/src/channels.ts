@@ -30,12 +30,12 @@ interface Facts {
   url: string;
   /** Names the problem: the same in all of its messages, until it needs a new incident. */
   key: string;
-  /** An incident that must not stay open: one that `key` replaces, or that may have been opened. */
-  stale: string | undefined;
-  /** Has somebody answered the incident called `key`? */
-  acknowledged: boolean;
+  /** Incidents that must not stay open: those that `key` replaces, or the one of a test. */
+  stale: string[];
   action: "open" | "acknowledge" | "close";
   isTest: boolean;
+  /** Is this the first message about the problem? */
+  isFirst: boolean;
   /** Is this about something broken that nobody has answered? */
   urgent: boolean;
   /** What `ref` found in the answer to the first message. */
@@ -44,8 +44,8 @@ interface Facts {
 
 interface Request {
   url: string;
-  body: object;
-  method?: "POST" | "PATCH";
+  body?: object;
+  method?: "GET" | "POST" | "PATCH";
   headers?: Record<string, string>;
 }
 
@@ -60,6 +60,16 @@ interface Service {
   ref?: (answer: Answer, facts: Facts) => string | undefined;
   /** Does it keep an incident open until it is told that the problem is over? */
   closes?: boolean;
+  /** Asks whether the first request was handled, if the service only says that it took it. */
+  settled?: (answer: Answer, ...settings: string[]) => Request;
+}
+
+/** What is remembered of a problem at a service that `closes`. */
+interface Incident {
+  /** Every incident that may be open. The last one is in use, and the others must be closed. */
+  keys: string[];
+  /** Has somebody answered the one in use? */
+  acknowledged: boolean;
 }
 
 /** The fields of the answers that are read. None of them is sure to be there. */
@@ -74,6 +84,8 @@ interface Answer {
   errors?: unknown;
   retry_after?: unknown;
   parameters?: { retry_after?: unknown };
+  requestId?: string;
+  data?: { isSuccess?: boolean; status?: string };
 }
 
 /** For chats that read markup: inside a code block without its signs, nothing is a link, a mention
@@ -90,9 +102,8 @@ function withParams(address: string, params: Record<string, string>, path = ""):
   return url.href;
 }
 
-/** What is remembered of an incident: its key, and whether it was acknowledged. */
-const incident = (_: Answer, { key, acknowledged }: Facts) =>
-  acknowledged ? `${key} acknowledged` : key;
+const opsgenie = (region?: string) =>
+  `https://api.${region === "eu" ? "eu." : ""}opsgenie.com/v2/alerts`;
 
 const SERVICES: Service[] = [
   {
@@ -102,7 +113,7 @@ const SERVICES: Service[] = [
       HOOFBEAT_PAGERDUTY_REGION: [/^(us|eu)$/, "us or eu", "us"],
     },
     closes: true,
-    requests({ key, stale, action, title, now, url, isTest }, routing_key = "", region) {
+    requests({ key, stale, action, title, now, url }, routing_key = "", region) {
       const event = { routing_key, dedup_key: key };
       const close = (dedup_key: string) => ({ routing_key, dedup_key, event_action: "resolve" });
       const open = {
@@ -120,13 +131,11 @@ const SERVICES: Service[] = [
       };
       const acknowledge = { ...event, event_action: "acknowledge" };
       const first = { open, acknowledge, close: close(key) }[action];
-      const over = isTest ? key : stale;
-      return [first, ...(over ? [close(over)] : [])].map((body) => ({
+      return [first, ...stale.map(close)].map((body) => ({
         url: `https://events.${region === "eu" ? "eu." : ""}pagerduty.com/v2/enqueue`,
         body,
       }));
     },
-    ref: incident,
   },
   {
     name: "opsgenie",
@@ -135,8 +144,8 @@ const SERVICES: Service[] = [
       HOOFBEAT_OPSGENIE_REGION: [/^(us|eu)$/, "us or eu", "us"],
     },
     closes: true,
-    requests({ key, stale, action, title, now, url, isTest, thread }, apiKey, region) {
-      const api = `https://api.${region === "eu" ? "eu." : ""}opsgenie.com/v2/alerts`;
+    requests({ key, stale, action, title, now, url, isFirst }, apiKey, region) {
+      const api = opsgenie(region);
       const headers = { authorization: `GenieKey ${apiKey}` };
       const one = (alias: string, verb: string, body: object = { note: title }) => ({
         url: `${api}/${encodeURIComponent(alias)}/${verb}?identifierType=alias`,
@@ -148,15 +157,18 @@ const SERVICES: Service[] = [
       const open = { url: api, headers, body: alert };
       const requests = [action === "open" ? open : one(key, action)];
       // It keeps the text of the first request for an alias.
-      if (action === "open" && thread && !stale)
+      if (action === "open" && !isFirst && !stale.length)
         requests.push(
           one(key, "message", { message: alert.message }),
           one(key, "description", { description }),
         );
-      const over = isTest ? key : stale;
-      return over ? [...requests, one(over, "close")] : requests;
+      return [...requests, ...stale.map((alias) => one(alias, "close"))];
     },
-    ref: incident,
+    settled: ({ requestId = "" }, apiKey, region) => ({
+      url: `${opsgenie(region)}/requests/${encodeURIComponent(requestId)}`,
+      method: "GET",
+      headers: { authorization: `GenieKey ${apiKey}` },
+    }),
   },
   {
     name: "teams",
@@ -297,9 +309,36 @@ const SERVICES: Service[] = [
 const cut = (text: string, most: number) =>
   (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
 
-function factsOf(message: Message, thread: string | undefined, opened: number): Facts {
+function actionOf({ event, jobs }: Message): Facts["action"] {
+  if (event === "test") return "open";
+  if (event === "recovered" || !jobs.some((job) => isBroken(job.status))) return "close";
+  return event === "acknowledged" ? "acknowledge" : "open";
+}
+
+const isUrgent = (message: Message) =>
+  actionOf(message) === "open" && message.changes.some((job) => isBroken(job.status));
+
+/** Names a problem. With the time, because the number of an alert comes again after a restore or
+ * with an empty data folder. Without the path of the link, which has a key. */
+const keyOf = ({ url, alert }: Message, opened: number) =>
+  `${url ? new URL(url).host : "hoofbeat"}-alert-${alert}-${opened}`;
+
+/** Every incident that may be open once `message` is sent. It is stored before that, so a lost
+ * answer can't leave one behind. Nobody is called again about an acknowledged incident, so a new
+ * one takes its place, with another key: a service may handle "close" and "open" in any order. */
+function reserve(message: Message, thread: string | undefined, opened: number): string {
+  const base = keyOf(message, opened);
+  if (!thread) return JSON.stringify({ keys: [base], acknowledged: false } satisfies Incident);
+  const { keys, acknowledged } = JSON.parse(thread) as Incident;
+  if (!acknowledged || !isUrgent(message)) return thread;
+  const next: Incident = { keys: [...keys, `${base}-${message.id}`], acknowledged: false };
+  return JSON.stringify(next);
+}
+
+function factsOf(message: Message, keys: string[], thread: string | undefined): Facts {
   const broken = message.jobs.some((job) => isBroken(job.status));
   const isTest = message.event === "test";
+  const key = keys.at(-1) ?? "";
   const title = cut(message.title.replace(/[\s\p{Cc}]+/gu, " ").trim(), MAX_TITLE);
   const say = (changes: Message["jobs"]) =>
     cut(
@@ -308,33 +347,18 @@ function factsOf(message: Message, thread: string | undefined, opened: number): 
         .trim(),
       MAX_TEXT,
     ) || title;
-  let action: Facts["action"] = message.event === "acknowledged" ? "acknowledge" : "open";
-  if (message.event === "recovered" || (!broken && !isTest)) action = "close";
-  // Without the path, which has a key. Two Hoofbeats can share a service.
-  const host = message.url ? new URL(message.url).host : "hoofbeat";
-  // With the time, because the number comes again after a restore or with an empty data folder.
-  const base = `${host}-alert-${message.alert}-${opened}`;
-  const [current = base, answer] = thread?.split(" ") ?? [];
-  const urgent =
-    message.event !== "acknowledged" && message.changes.some((job) => isBroken(job.status));
-  // Nobody is called again about an acknowledged incident, so a new one takes its place. It has
-  // another key, because a service may handle "close" and "open" in any order. The same on every
-  // try, so if its answer was lost and the problem is over by then, it can still be closed.
-  const fresh = `${base}-${message.id}`;
-  const again = Boolean(answer) && urgent && action === "open";
-  const maybe = answer && action === "close" ? fresh : undefined;
   return {
     icon: broken ? "🔴" : "✅",
     title,
     text: say(message.changes),
     now: say(message.jobs),
     url: message.url,
-    key: again || isTest ? fresh : current,
-    stale: again ? current : maybe,
-    acknowledged: action === "acknowledge" || (Boolean(answer) && !again),
-    action,
+    key,
+    stale: isTest ? [key] : keys.slice(0, -1),
+    action: actionOf(message),
     isTest,
-    urgent,
+    isFirst: isTest || message.event === "opened",
+    urgent: isUrgent(message),
     thread,
   };
 }
@@ -346,7 +370,7 @@ async function call({ url, body, headers, method = "POST" }: Request, secrets: s
     response = await fetch(url, {
       method,
       headers: { "content-type": "application/json; charset=utf-8", ...headers },
-      body: JSON.stringify(body),
+      ...(body && { body: JSON.stringify(body) }),
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT),
     });
@@ -383,7 +407,7 @@ export function servicesFrom(
   env: Record<string, string | undefined>,
   via = (url: string) => url,
 ): Channel[] {
-  return SERVICES.flatMap(({ name, settings, requests, ref, closes = false }) => {
+  return SERVICES.flatMap(({ name, settings, requests, ref, closes, settled }) => {
     const names = Object.keys(settings);
     const given = names.map((variable) => env[variable]?.trim() ?? "");
     if (!given.some(Boolean)) return [];
@@ -401,19 +425,38 @@ export function servicesFrom(
       (value) => value.replace(/%\w\w/g, " ").match(/[\w-]{8,}/g) ?? [],
     );
     const send = (request: Request) => call({ ...request, url: via(request.url) }, secrets);
+    /** Waits until a test was handled: closed before that, it would stay open. */
+    const settle = async (answer: Answer) => {
+      for (let tries = 0; settled && answer.requestId && tries < 20; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        // Until then, it may say that it doesn't know the request.
+        const { data } = await send(settled(answer, ...values)).catch((): Answer => ({}));
+        if (data?.isSuccess === false) throw new Refused(`it took the test, but then failed`);
+        if (data) return;
+      }
+      if (settled) throw new Refused("it took the test, but didn't say that it opened an alert");
+    };
     const channel: Channel = {
       name,
-      closes,
+      ...(closes && { reserve }),
       async send(message, thread, opened) {
-        const facts = factsOf(message, thread, opened);
+        const saved = closes ? (thread ?? reserve(message, thread, opened)) : undefined;
+        const incident = saved ? (JSON.parse(saved) as Incident) : undefined;
+        const keys = incident?.keys ?? [thread ?? keyOf(message, opened)];
+        const facts = factsOf(message, keys, thread);
         const [first, ...rest] = requests(facts, ...values) as [Request, ...Request[]];
         const answer = await send(first);
+        const problem = facts.isTest ? await settle(answer).catch((error: Error) => error) : null;
         for (const request of rest)
           await send(request).catch((error: unknown) => {
             if (closes || facts.isTest) throw error;
             console.error(`${name} did not update the first message:`, String(error));
           });
-        return ref?.(answer, facts);
+        if (problem) throw problem;
+        if (!incident) return ref?.(answer, facts);
+        if (facts.action === "close") return "";
+        const acknowledged = incident.acknowledged || facts.action === "acknowledge";
+        return JSON.stringify({ keys: [facts.key], acknowledged } satisfies Incident);
       },
     };
     return [channel];
