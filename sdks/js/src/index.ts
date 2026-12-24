@@ -6,4 +6,4 @@ import type { Context } from "./core.ts";
 platform.storage = new AsyncLocalStorage<Context>();
 
 export { addStep, beat, capture, flush, init, ping, setTag, setUser, withContext } from "./core.ts";
-export type { Attributes, JobOptions, Options, PingOptions } from "./core.ts";
+export type { Attributes, BeatOptions, JobOptions, Numbers, Options, PingOptions } from "./core.ts";

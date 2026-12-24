@@ -6,7 +6,7 @@ Every Hoofbeat SDK does the same few things, in its own language's style. `js/` 
 2. **One setting:** `HOOFBEAT_DSN`, `https://<key>@<host>/<project>`. Without it, warn once and do nothing.
 3. **Three main calls:**
    - `init(options)`: optional. Sets the DSN, environment, release and service, and reports uncaught errors.
-   - `beat(job, work, options)`: runs `work` as a job and returns its result.
+   - `beat(job, work, options)`: runs `work` as a job and returns its result. The option `numbers` is a function that gets this result and returns the run's numbers by name, such as `{ rows: 1200 }`. It is called only after `work` has succeeded. If it fails, warn, and send the `ok` without numbers.
    - `capture(error, attributes)`: reports an error.
 
    `ping(job, options)` and `flush()` cover jobs that can't be wrapped and programs that exit early.
@@ -23,13 +23,18 @@ Send JSON with `Authorization: Bearer <key>`.
 
 **Jobs:** `POST /p/<key>/<job>`.
 
-| Field                                                | When                                   |
-| ---------------------------------------------------- | -------------------------------------- |
-| `state`                                              | Always: `run`, `ok`, `fail` or `log`   |
-| `run`                                                | Always from `beat`: an ID for each run |
-| `env`                                                | On every ping                          |
-| `schedule`, `timezone`, `grace`, `limit`, `failures` | On `run`, when the caller gave them    |
-| `message`                                            | On `fail`: the error's message         |
+| Field                                                         | When                                                     |
+| ------------------------------------------------------------- | -------------------------------------------------------- |
+| `state`                                                       | Always: `run`, `ok`, `fail` or `log`                     |
+| `run`                                                         | Always from `beat`: an ID for each run                   |
+| `env`                                                         | On every ping                                            |
+| `schedule`, `timezone`, `grace`, `limit`, `failures`, `rules` | On `run`, when the caller gave them                      |
+| `numbers`                                                     | On `ok`, when the caller gave them: an object of numbers |
+| `message`                                                     | On `fail`: the error's message                           |
+
+`numbers` holds what JSON can't write as a number, such as NaN, as text or `null`. The server then ignores that one, and still counts the run. `ping` takes `numbers` as an object, and `count` for a single one.
+
+`rules` is one text, such as `rows > 0, duration < 600`. An empty one takes the rules away.
 
 An empty `schedule` takes away the one that the server has, so the job can't be late any more. Without the field, the server keeps what it has.
 

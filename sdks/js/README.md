@@ -37,6 +37,19 @@ Each [release](https://github.com/lgtmoose/hoofbeat/releases) also has the packa
 | `grace`            | Seconds that a run may start late (300)             |
 | `limit`            | Seconds that a run may take (a day)                 |
 | `failures`         | Bad results in a row before you hear about it (1)   |
+| `rules`            | What the numbers of a run must be                   |
+| `numbers`          | Makes those numbers from the result                 |
+
+A job can also report numbers. Hoofbeat draws them, and alerts when a run breaks one of the [rules](https://github.com/lgtmoose/hoofbeat#numbers-of-a-run). `numbers` gets what the job returned:
+
+```ts
+await beat("import", importRows, {
+  rules: "rows > 0, duration < 600",
+  numbers: (rows) => ({ rows: rows.length }),
+});
+```
+
+If `numbers` throws, the run still counts as finished, without numbers. By hand it is `await ping("import", { state: "ok", numbers: { rows: 5 } })`. The wrappers for job libraries can't send numbers yet.
 
 | Setting for `init()` | Variable           | Default                    |
 | -------------------- | ------------------ | -------------------------- |
