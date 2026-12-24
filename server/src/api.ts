@@ -5,7 +5,8 @@ import type { Alerts } from "./alerts.ts";
 import { VERSION } from "./health.ts";
 import { BadInput } from "./ingest.ts";
 import * as setup from "./setup.ts";
-import type { Fields, Kind, Shape } from "./setup.ts";
+import { may, type Caller, type Role } from "./people.ts";
+import type { Fields, Kind, Shape, Who } from "./setup.ts";
 import type { IssueStatus, Project, Store } from "./store.ts";
 import type { Page } from "./web.ts";
 
@@ -13,7 +14,12 @@ const BASE = "/api/v1";
 const MAX_ANSWER = 20_000_000;
 const NOBODY = "the API";
 
-const BY = { type: "string", maxLength: 60, default: NOBODY, description: "Shown to the team" };
+const BY = {
+  type: "string",
+  maxLength: 60,
+  default: NOBODY,
+  description: "Shown to the team. With a person's token, that is always the person's name",
+};
 const LIMIT = { type: "integer", minimum: 1, maximum: 1000, default: 100 };
 const STATUSES = ["open", "fixed", "ignored"];
 /** What stands for each part of a path. */
@@ -26,6 +32,8 @@ interface Call {
   id: number;
   key: string;
   input: Fields;
+  /** Who does this, and when. The name of an account counts more than the one that was sent. */
+  who: (by?: unknown) => Who;
   /** Answers with 201. */
   created: () => void;
 }
@@ -37,9 +45,14 @@ interface Route {
   run: (call: Call) => unknown;
 }
 
-/** Answers a request that has the admin token. `read` gives its body. */
+/** The role that a route needs. A new one that changes something is never for a reader. */
+const roleFor = (method: string, path: string): Role => {
+  if (method === "GET") return "reader";
+  return method === "DELETE" || path.startsWith("/projects") ? "admin" : "member";
+};
+
+/** Answers a request that has a token. `read` gives its body. */
 export function api(store: Store, alerts: Alerts, url: URL, clock: () => number) {
-  const who = (by: unknown = NOBODY) => ({ by: String(by), now: clock() });
   const view = ({ keys, ...project }: Project) => ({
     ...project,
     keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(url, project.id, one.key) })),
@@ -68,7 +81,7 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       summary: `Adds a ${kind}, or changes the one with this name, environment and project. What you leave out stays as it is, and null is the default`,
       fields: setup.SHAPES[kind],
       needed: ["name"],
-      run: async ({ input, created }) => {
+      run: async ({ input, created, who }) => {
         const saved = await setup.save(store, kind, input, who());
         if (saved.created) created();
         return saved.job;
@@ -80,17 +93,17 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     },
     [`DELETE /${path}/{id}`]: {
       summary: `Deletes a ${kind}. Its past runs stay`,
-      run: ({ id }) => setup.removeJob(store, kind, id, who()),
+      run: ({ id, who }) => setup.removeJob(store, kind, id, who()),
     },
     [`POST /${path}/{id}/pause`]: {
       summary: `Pauses a ${kind}`,
       fields: { until: setup.UNTIL, by: BY },
-      run: ({ id, input: { until, by } }) =>
+      run: ({ id, who, input: { until, by } }) =>
         setup.pauseJob(store, kind, id, who(by), until ? setup.timeOf(until as string) : undefined),
     },
     [`POST /${path}/{id}/resume`]: {
       summary: `Resumes a ${kind}`,
-      run: ({ id }) => setup.resumeJob(store, kind, id, who()),
+      run: ({ id, who }) => setup.resumeJob(store, kind, id, who()),
     },
   });
 
@@ -142,7 +155,7 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       summary:
         "Says that somebody is on it. With hours, the reminder of a job comes back after that long; errors have none",
       fields: { hours: { type: "integer", minimum: 1, maximum: 168 }, by: BY },
-      run: ({ id, input: { by, hours } }) =>
+      run: ({ id, who, input: { by, hours } }) =>
         store.write(() => {
           const alert = alerts.get(id);
           if (!alert) throw new BadInput(`There is no alert ${id}.`, 404);
@@ -166,7 +179,7 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       summary: "Marks an issue as fixed, ignored or open",
       fields: { status: { type: "string", enum: STATUSES }, by: BY },
       needed: ["status"],
-      run: ({ id, input: { status, by } }) =>
+      run: ({ id, who, input: { status, by } }) =>
         store.write(() => {
           if (!store.issue(id)) throw new BadInput(`There is no issue ${id}.`, 404);
           store.resolve(id, status as IssueStatus, who(by).by, clock());
@@ -214,12 +227,18 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     const pattern = path
       .replaceAll(".", "\\.")
       .replace(/\{(\w+)\}/g, (_, part: string) => `(?<${part}>${PARTS[part]?.pattern})`);
-    return { method, path, pattern: new RegExp(`^${pattern}$`), ...route };
+    return {
+      method,
+      path,
+      role: roleFor(method, path),
+      pattern: new RegExp(`^${pattern}$`),
+      ...route,
+    };
   });
 
   function describe() {
     const paths: Record<string, Fields> = {};
-    for (const { method, path, summary, fields = {}, needed = [] } of table) {
+    for (const { method, path, role, summary, fields = {}, needed = [] } of table) {
       const parts = [...path.matchAll(/\{(\w+)\}/g)].map(([, name = ""]) => ({
         name,
         in: "path",
@@ -235,6 +254,7 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       const takesBody = method !== "GET" && Object.keys(fields).length > 0;
       (paths[BASE + path] ??= {})[method.toLowerCase()] = {
         summary,
+        description: `Needs the role ${role}`,
         parameters: [...parts, ...query],
         ...(takesBody && { requestBody: { required: needed.length > 0, content } }),
         responses: {
@@ -248,7 +268,15 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       info: { title: "Hoofbeat", version: VERSION },
       servers: [{ url: url.origin }],
       security: [{ token: [] }],
-      components: { securitySchemes: { token: { type: "http", scheme: "bearer" } } },
+      components: {
+        securitySchemes: {
+          token: {
+            type: "http",
+            scheme: "bearer",
+            description: "The admin token, or a person's own, which has their role or only reads",
+          },
+        },
+      },
       paths,
     };
   }
@@ -272,6 +300,7 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     request: IncomingMessage,
     { pathname, searchParams }: URL,
     read: () => Promise<Buffer>,
+    caller: Caller,
   ): Promise<Page> => {
     let status = 200;
     const answer = (body: unknown, headers = {}): Page => ({
@@ -288,7 +317,12 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       const allow = found.map((one) => one.method).join(", ");
       return answer({ error: `Only ${allow} is supported here.` }, { allow });
     }
-    const { fields = {}, needed = [], pattern, run } = route;
+    const { fields = {}, needed = [], pattern, role, run } = route;
+    if (!may(caller, role))
+      throw new BadInput(
+        `This needs the role ${role}, and this token has the role ${caller.role}.`,
+        403,
+      );
     if (method !== "GET" && searchParams.size)
       throw new BadInput("Send the fields in the body, not in the address.");
     const input =
@@ -301,6 +335,7 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       id: Number(id),
       key,
       input: setup.check(fields, needed, input),
+      who: (by = NOBODY) => ({ by: caller.name ?? String(by), now: clock() }),
       created,
     });
     return answer(result);
