@@ -1053,6 +1053,28 @@ test("a check sends its method, headers and body, but not to another site", asyn
     ]);
 });
 
+test("a body keeps its last new line, which some APIs need", async (t) => {
+  const got: string[] = [];
+  const url = await web(
+    t,
+    slowly(async (request, response) => {
+      got.push(await read(request));
+      response.end("ok");
+    }),
+  );
+  const { store, run } = await start(t);
+  const { call } = await browser(t, store);
+  const body = ' {"index":{}}\n{"a":1}\n';
+  const given = { name: " bulk ", url, method: "POST", body };
+  await call("PUT", "/api/v1/checks", given);
+  assert.equal(store.job(1)?.name, "bulk");
+  assert.equal((await run(1))?.status, "ok");
+  assert.deepEqual(got, [body]);
+  const params = { name: "set_check", arguments: { ...given, name: "agent", by: "Bot" } };
+  await call("POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params });
+  assert.equal(store.secrets(2).body, body);
+});
+
 test("only a method that changes nothing is tried again once it was sent", async (t) => {
   let asked = 0;
   const url = await web(t, (_, response) => {

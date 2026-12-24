@@ -191,7 +191,7 @@ function wrong(field: Field, value: unknown): string | undefined {
   return undefined;
 }
 
-/** Refuses what isn't right, and trims text. `words` are what a page calls the fields. */
+/** Refuses what isn't right, and trims text, but not what a check sends. `words` are what a page calls the fields. */
 export function check(
   shape: Shape,
   needed: string[],
@@ -201,7 +201,7 @@ export function check(
   const given: Fields = Object.fromEntries(
     Object.entries(input).map(([name, value]) => [
       name,
-      typeof value === "string" ? value.trim() : value,
+      typeof value === "string" && name !== "body" ? value.trim() : value,
     ]),
   );
   const missing = needed.find((name) => (given[name] ?? "") === "");
