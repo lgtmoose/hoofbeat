@@ -11,8 +11,8 @@ require "uri"
 # watches, so nothing here raises, and every request gives up after 2 seconds.
 module Hoofbeat
   TIMEOUT = 2
-  # Two tries, and a little more for a thread that is slow to start.
-  LIMIT = 4.5
+  # Two tries for a request, twice when it follows another, and a little more.
+  LIMIT = 9
   # More errors than this at once wait for each other.
   MAX_SENDING = 20
   MAX_ANSWER = 10_000
@@ -46,19 +46,16 @@ module Hoofbeat
     def beat(job, **options)
       run = SecureRandom.uuid
       pid = Process.pid
-      # Not waited for: the job starts at once. The end waits for it, so the two arrive in order.
-      started = signal(job, **options, state: "run", run: run)
       begin
+        # Not waited for: the job starts at once.
+        started = signal(job, **options, state: "run", run: run)
         yield
       rescue Exception => error
         raise
       ensure
         # Also reached by `return` and `break` in the block, which are not failures, and by a child
         # that the job forked, which doesn't speak for the job.
-        if Process.pid == pid
-          wait(started)
-          ended(job, run, error)
-        end
+        ended(job, run, error, options[:env], started) if Process.pid == pid
       end
     end
 
@@ -70,6 +67,8 @@ module Hoofbeat
 
     # Reports an error, without waiting for it.
     def capture(error, attributes = {})
+      busy = sending
+      wait(busy.first) if busy.size >= MAX_SENDING
       sent = report(error, attributes)
       wait(sent) if @finished
       nil
@@ -116,7 +115,8 @@ module Hoofbeat
         error.class.name == "Timeout::ExitException")
     end
 
-    def ended(job, run, error)
+    # Everything is on its way before this waits, so nothing that stops the waiting can lose it.
+    def ended(job, run, error, env, started)
       problem = case error
                 # A thread that is killed also gets here, without an error.
                 when nil then "The job's thread was stopped" if Thread.current.status == "aborting"
@@ -124,8 +124,9 @@ module Hoofbeat
                 when SignalException then "Stopped by SIG#{Signal.signame(error.signo)}"
                 else message(error)
                 end
-      sent = [signal(job, state: problem ? "fail" : "ok", run: run, message: problem)]
-      sent << report(error, { "hoofbeat.job" => job, "hoofbeat.run" => run }) if bug?(error)
+      state = problem ? "fail" : "ok"
+      sent = [signal(job, after: started, state: state, run: run, message: problem, env: env)]
+      sent << report(error, { "hoofbeat.job" => job, "hoofbeat.run" => run }, env) if bug?(error)
       sent.each { |thread| wait(thread) }
     end
 
@@ -135,13 +136,13 @@ module Hoofbeat
       flush
     end
 
-    def signal(job, **options)
+    def signal(job, after: nil, **options)
       init unless @settings
-      body = { env: @settings[:env], **options }.compact.transform_values { |v| v.is_a?(Numeric) ? v : text(v) }
-      post(body) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
+      body = { env: @settings[:env], **options.compact }.transform_values { |v| v.is_a?(Numeric) ? v : text(v) }
+      post(body, after) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
     end
 
-    def report(error, attributes)
+    def report(error, attributes, env = nil)
       init unless @settings
       @reported[error] = true if Exception === error
       type, message, stack = describe(error)
@@ -153,7 +154,7 @@ module Hoofbeat
         ))
       }
       resource = pairs("service.name" => @settings[:service], "service.version" => @settings[:release],
-                       "deployment.environment.name" => @settings[:env])
+                       "deployment.environment.name" => env || @settings[:env])
       logs = [{ resource: { attributes: resource }, scopeLogs: [{ logRecords: [record] }] }]
       post({ resourceLogs: logs }) { "/v1/logs" }
     rescue *FAILURES => e
@@ -205,28 +206,41 @@ module Hoofbeat
     end
 
     def wait(thread, limit = LIMIT)
-      thread.join(limit) || thread.kill if thread
+      return unless thread
+
+      thread.join(limit) || thread.kill
       nil
+    ensure
+      # Ruby ends the program by killing its threads, the one that sends too. It waits for what this
+      # one still does, but allows no new threads.
+      if thread && !Thread.main.alive?
+        thread.join
+        thread[:hoofbeat].call(true) unless thread[:sent]
+      end
     end
 
-    def post(body)
+    # Sends in a thread, once the thread `after` is done, so the end of a run never comes first.
+    def post(body, after = nil)
       target = @target or return
       json = JSON.generate(body)
       path = yield(target.user)
-      busy = sending
-      wait(busy.first) if busy.size >= MAX_SENDING
-      thread = Thread.new { deliver(target, path, json) }
-      thread[:hoofbeat] = true
+      work = lambda do |alone|
+        after&.join
+        deliver(target, path, json, alone)
+      end
+      thread = Thread.new do
+        work.call(false)
+        Thread.current[:sent] = true
+      end
+      thread[:hoofbeat] = work
       thread
-    rescue ThreadError
-      # Ruby is ending the program and kills its threads, this one too. It waits for this, but
-      # doesn't start another thread.
-      deliver(target, path, json, alone: true)
+    rescue ThreadError # The program is ending, or has too many threads.
+      work.call(true)
     rescue StandardError => e
       warn_once(e.message)
     end
 
-    def deliver(target, path, json, alone: false)
+    def deliver(target, path, json, alone)
       tries ||= 0
       # Timeout needs a thread of its own.
       limit = alone ? nil : TIMEOUT
@@ -260,10 +274,20 @@ module Hoofbeat
       end
     end
 
-    # Without Timeout, each step gets the limit. Net::HTTP uses Timeout to connect, so that is tried
-    # before, and open_timeout is off. It would also be the limit of the TLS handshake.
+    # Without Timeout, each step gets the limit. Net::HTTP uses Timeout to connect, so an address that
+    # answers is found before, and open_timeout is off. It would also limit the TLS handshake.
+    # Socket.tcp would do, but since Ruby 3.4 it can start threads.
     def limit_steps(http)
-      Addrinfo.tcp(http.proxy_address || http.address, http.proxy_port || http.port).connect(timeout: TIMEOUT).close
+      found = Addrinfo.getaddrinfo(http.proxy_address || http.address, http.proxy_port || http.port, nil, :STREAM)
+      answering = found.find do |address|
+        address.connect(timeout: TIMEOUT).close
+        true
+      rescue SystemCallError
+        false
+      end
+      raise "can't connect" unless answering
+
+      http.ipaddr = answering.ip_address unless http.proxy?
       http.open_timeout = nil
       http.read_timeout = http.write_timeout = TIMEOUT
       http.define_singleton_method(:ssl_socket_connect) { |socket, _| super(socket, TIMEOUT) }

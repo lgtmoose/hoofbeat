@@ -169,6 +169,50 @@ class SdkTest < Minitest::Test
     assert_equal ["Timeout::Error"], @server.errors.map { |sent| sent["exception.type"] }
   end
 
+  def test_what_stops_the_waiting_does_not_lose_the_end
+    # Both the start and the end are slow, so each is waited for.
+    @server.answer = ->(socket) { sleep(0.6) && Receiver::GOOD.call(socket) }
+    [0.2, 1].each do |seconds|
+      _, problem, = program("Timeout.timeout(#{seconds}) { Hoofbeat.beat('job') { 1 } }")
+      assert_match(/Timeout::Error/, problem)
+    end
+    program('Thread.new { sleep 0.2; Process.kill("TERM", $$) }; Hoofbeat.beat("job") { 1 }')
+    assert_equal %w[run ok] * 3, @server.states
+  end
+
+  def test_a_job_that_finishes_as_the_program_ends_keeps_its_ok
+    # The thread that sends is started after flush has looked, and is killed while it connects.
+    program(<<~RUBY)
+      Net::HTTP.prepend(Module.new { def start = [(sleep 0.3 if Thread.main.alive?), super].last })
+      at_exit { $go = true; sleep 0.15 }
+      Hoofbeat.init
+      Thread.new { Hoofbeat.beat("job") { sleep 0.01 until $go } }
+      sleep 0.5
+    RUBY
+    assert_equal %w[run ok], @server.states
+  end
+
+  def test_the_end_of_the_program_finds_an_address_that_answers
+    # The start can't be sent, as only the line below knows this name.
+    dsn = @server.dsn.sub("127.0.0.1", "hoofbeat.invalid")
+    program(<<~RUBY)
+      # As a DNS server would answer for a name with a dead address.
+      def Addrinfo.getaddrinfo(_, port, *) = [Addrinfo.tcp("127.0.0.1", 1), Addrinfo.tcp("127.0.0.1", port)]
+      Hoofbeat.init(dsn: #{dsn.dump})
+      Thread.new { Hoofbeat.beat("job") { sleep } }
+      sleep 0.5
+    RUBY
+    assert_equal %w[fail], @server.states
+  end
+
+  def test_an_environment_goes_with_all_of_a_run
+    assert_raises(IOError) { Hoofbeat.beat("job", env: "staging") { raise IOError } }
+    Hoofbeat.beat("job", env: nil) { 1 }
+    assert_equal %w[staging staging test test], @server.pings.map { |_, body| body["env"] }
+    _, logs = @server.requests.find { |path,| path == "/v1/logs" }
+    assert_includes logs["resourceLogs"][0]["resource"].to_s, "staging"
+  end
+
   def test_what_is_captured_at_the_very_end_is_sent
     program('at_exit { Hoofbeat.capture(RuntimeError.new("late")) }; Hoofbeat.init')
     assert_equal ["late"], @server.errors.map { |sent| sent["exception.message"] }
