@@ -303,6 +303,7 @@ export class Store {
   #instance: DuckDBInstance;
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
+  #redactSettings: ReturnType<typeof redactor>;
   #last = 0;
   #queue: { work: () => unknown; resolve: (value: never) => void; reject: (e: unknown) => void }[] =
     [];
@@ -324,6 +325,7 @@ export class Store {
     const salt = this.meta("salt") ?? randomBytes(16).toString("hex");
     this.meta("salt", salt);
     this.#redact = redactor(salt, options);
+    this.#redactSettings = redactor(salt, { ...options, keepIps: true });
   }
 
   static async open(folder: string, options: RedactOptions = {}): Promise<Store> {
@@ -689,9 +691,9 @@ export class Store {
     );
   }
 
-  /** Without the secrets that it may hold. */
-  redact<T>(value: T): T {
-    return this.#redact.clean(value);
+  /** Settings without the secrets that they may hold. The team's own servers are no secret. */
+  redact<T>(settings: T): T {
+    return this.#redactSettings.clean(settings);
   }
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */

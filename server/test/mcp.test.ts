@@ -396,6 +396,8 @@ test("an agent's check never reads a private address, and a person can allow it"
   assert.equal(await isRead("one"), true);
   await agent({ name: "one", url, timeout: 5 });
   assert.equal(await isRead("one"), true, "nothing changed");
+  await agent({ name: "one", schedule: "every 1 hour", failures: 3 });
+  assert.equal(await isRead("one"), true, "it asks for the same");
   // Such as to make it fail, and read what it got.
   await agent({ name: "one", contains: "x" });
   await agent({ name: "one", contains: null });
@@ -417,8 +419,11 @@ test("agents don't see the secrets in a check's address", async (t) => {
   assert.match(await call("set_check", back, "setup"), /shown without its secret/);
   assert.equal(store.job(id)?.site?.url, site.url);
 
-  // Some of what is hidden still looks like a setting that is right.
-  const secret = { url: "https://203.0.113.7/", contains: "ops@shop.example" };
+  // An address of a server is shown whole, so an agent can change a part of it.
+  const secret = {
+    url: "https://203.0.113.7/health?to=ops@shop.example",
+    contains: "2001:db8:1:2::7 ops@shop.example",
+  };
   const made = await save(
     store,
     "check",
@@ -427,13 +432,22 @@ test("agents don't see the secrets in a check's address", async (t) => {
   );
   const other = made.job.id;
   const shown = (await call("get_job", { id: other }, "read")).check;
-  assert.equal(shown.url, "https://203.0.113.0/");
-  for (const name of ["url", "contains"]) {
-    const sent = { name: "ip", [name]: shown[name], by: "Claude" };
-    assert.match(await call("set_check", sent, "setup"), /shown without its secret/, name);
-  }
-  assert.equal(store.job(other)?.site?.url, "https://203.0.113.7/");
-  assert.equal(store.job(other)?.site?.contains, "ops@shop.example");
+  assert.match(shown.url, /^https:\/\/203\.0\.113\.7\/health\?to=\[email \w{10}\]$/);
+  assert.match(shown.contains, /^2001:db8:1:2::7 \[email \w{10}\]$/);
+  for (const [name, sent] of [
+    ["url", shown.url],
+    ["url", shown.url.replace("health", "healthz")],
+    ["url", encodeURI(shown.url)],
+    ["contains", shown.contains],
+    ["contains", `${shown.contains} is here`],
+  ])
+    assert.match(
+      await call("set_check", { name: "ip", [name]: sent, by: "Claude" }, "setup"),
+      new RegExp(`This ${name} was shown without its secret`),
+      sent,
+    );
+  assert.equal(store.job(other)?.site?.url, secret.url);
+  assert.equal(store.job(other)?.site?.contains, secret.contains);
   const all = { name: "ip\n", timeout: 5, by: "Claude" };
   assert.equal((await call("set_check", all, "setup")).id, other, "text is trimmed");
 });
