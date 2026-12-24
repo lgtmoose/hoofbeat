@@ -574,6 +574,12 @@ export class Store {
     ) as unknown as Issue[];
   }
 
+  countIssues({ env, project }: Filter): number {
+    const sql = `SELECT count(*) AS n FROM issues WHERE status = 'open'
+      AND (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)`;
+    return Number(this.rows(sql, env ?? null, project ?? null)[0]?.["n"]);
+  }
+
   issue(id: number): Issue | undefined {
     return this.rows("SELECT * FROM issues WHERE id = ?", id)[0] as unknown as Issue | undefined;
   }

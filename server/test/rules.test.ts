@@ -337,6 +337,11 @@ test("a pause keeps the history of a job, and forgets how it was judged", () => 
   assert.deepEqual(wake(DEFAULTS, bad, now), {
     ...newJob(DEFAULTS, now),
     lastGood: 5 * MINUTE,
+    last: [
+      { time: last, ok: false, seconds: null },
+      { time: 5 * MINUTE, ok: true, seconds: null },
+      { time: MINUTE, ok: false, seconds: null },
+    ],
     lastPing: last,
     done: { id: "c", state: "fail", at: last },
   });
@@ -509,4 +514,26 @@ test("a rule that can't be read is refused with a message that names it", () => 
   assert.throws(() => parseRules(`${"n".repeat(51)} > 5`), /is not a rule/);
   assert.throws(() => parseRules("a > 1,".repeat(21)), /a job can have 20 rules/);
   assert.throws(() => parseRules(`a > ${"0".repeat(3000)}`), /in 2000 characters/);
+});
+
+test("a job remembers its latest finished runs, also while it is paused", () => {
+  const config = { ...DEFAULTS, rules: "rows > 0" };
+  let state = newJob(config, 0);
+  const send = (ping: Partial<PingInput>, at: number) => {
+    state = onPing(config, state, { state: "ok", ...ping }, at);
+  };
+  send({ metrics: { rows: 1 }, duration: 0 }, 1);
+  send({ state: "run" }, 2);
+  send({ metrics: { rows: 0 }, duration: 9 }, 3);
+  send({ state: "log" }, 4);
+  state = pause(config, state, "Sam", 5);
+  send({ state: "fail" }, 6);
+  assert.deepEqual(state.last, [
+    { time: 6, ok: false, seconds: null },
+    { time: 3, ok: false, seconds: 9 },
+    { time: 1, ok: true, seconds: 0 },
+  ]);
+  for (let at = 7; at < 99; at++) send({}, at);
+  assert.equal(state.last?.length, 24);
+  assert.equal(state.last?.[0]?.time, 98);
 });

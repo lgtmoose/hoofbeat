@@ -5,7 +5,7 @@ import { may, type User } from "./people.ts";
 import { duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import type { Job, Store } from "./store.ts";
-import { html, LOOK, page, redirect, type Html, type Page } from "./web.ts";
+import { html, lately, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
   (seconds) => `every ${duration(seconds)}`,
@@ -137,26 +137,32 @@ function show(
   const checks = store.jobs().filter(({ site }) => site);
   const canChange = may(user, "member");
   const body = html`${wrong}
-    <p>
+    <p class="muted">
       Hoofbeat asks for a web page or an API again and again, and alerts you when the answer is
-      wrong, slow or missing. An address is all it needs.
+      wrong, slow or missing.
     </p>
     <ul>
       ${checks.map(({ id, project, name, env, state, config, site }) => {
         const owner = store.projectName(project);
-        return html`<li>
-          <div class="row">
-            <a class="${LOOK[state.status]}" href="/jobs/${id}">${name}</a>
-            <span class="muted">
-              ${owner && html`<span class="tag">${owner}</span>`}
-              <span class="tag">${env}</span> ${state.status}, ${config.schedule},
-              ${canChange && html`<a href="/checks/${id}">change</a>`}
-            </span>
+        const runs = state.last ?? [];
+        const usual = usually(runs.filter(({ ok }) => ok));
+        return html`<li class="job">
+          <div>
+            <a class="${LOOK[state.status]} short" href="/jobs/${id}">${name}</a>
+            <small>
+              ${owner && html`<span class="tag">${owner}</span>`} <span class="tag">${env}</span>
+              ${site?.url}
+            </small>
           </div>
-          <small>${site?.url}</small>
+          ${lately(state.last)}
+          <small>
+            ${state.status}${usual && `, usually ${usual}`}<br />
+            ${config.schedule} ${canChange && html`<a href="/checks/${id}">change</a>`}
+          </small>
         </li>`;
       })}
     </ul>
+    ${!checks.length && html`<p>Nothing is checked yet.</p>`}
     ${canChange && html`<h2>New check</h2>`} ${canChange && fields(store, undefined, sent)}`;
   return page({ heading: "Website checks", body, ...shared });
 }
