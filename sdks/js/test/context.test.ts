@@ -3,7 +3,8 @@ import { execFile } from "node:child_process";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { addStep, beat, capture, setTag, setUser, withContext } from "../src/index.ts";
+import { addStep, beat, capture, init, setTag, setUser, withContext } from "../src/index.ts";
+import { init as startBrowser } from "../src/browser.ts";
 import { dsn, errors, requests } from "./receiver.ts";
 
 test("jobs that run at the same time never see each other's context", async () => {
@@ -92,4 +93,41 @@ test("an error that nothing catches has its own context or none, never another's
   }
   const known = all.filter((error) => error["user.id"]).length;
   assert.ok(known >= 25, `only ${known} errors knew their user`);
+});
+
+test("servers that aren't Node get the part with contexts, and browsers the small one", async () => {
+  const resolve = async (...conditions: string[]) => {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        ...conditions.map((one) => `--conditions=${one}`),
+        "--input-type=module",
+        "-e",
+        'console.log(import.meta.resolve("hoofbeat"))',
+      ],
+      { cwd: import.meta.dirname },
+    );
+    return stdout.trim().split("/dist/")[1];
+  };
+  for (const one of ["workerd", "worker", "edge-light"])
+    assert.equal(await resolve(one, "browser"), "index.js", one);
+  assert.equal(await resolve("browser"), "esm/core.js");
+});
+
+test("the browser's init() on a server that renders the page changes nothing", async () => {
+  startBrowser({ dsn: "http://other@localhost:1/1", env: "browser" });
+  await capture(new Error("on the server"));
+  const [error] = await errors();
+  assert.equal(error?.["exception.message"], "on the server");
+  assert.match(JSON.stringify(requests), /"test"/);
+});
+
+test("a runtime that refuses to listen for uncaught errors still reports the others", async (t) => {
+  t.mock.method(process, "removeListener", () => {
+    throw new Error("not supported in the Edge Runtime");
+  });
+  init({ dsn, env: "test", uncaught: false });
+  t.mock.restoreAll();
+  await capture(new Error("on the edge"));
+  assert.equal((await errors()).length, 1);
 });

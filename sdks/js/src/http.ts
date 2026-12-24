@@ -1,5 +1,6 @@
 // What the web frameworks share: which errors are reported, and what is said about the request.
-import { currentContext, report, reported, warn } from "./core.ts";
+import { currentContext, isError, report, reported, warn } from "./core.ts";
+import type { Attributes, Context } from "./core.ts";
 
 /** The part of Node's response that is used here. */
 interface Answer {
@@ -10,7 +11,23 @@ interface Answer {
   once(event: string, listener: () => void): unknown;
 }
 
-const waiting = new WeakSet<object>();
+/** The errors of each answer: a framework can pass on one error more than once. */
+const passed = new WeakMap<object, WeakSet<object>>();
+const failures = new WeakSet<object>();
+
+/**
+ * Reports what a request or job failed with, unless the app did so itself. An app can keep one
+ * error object and fail many of them with it, and each of those counts.
+ */
+export async function reportFailure(
+  error: unknown,
+  attributes: Attributes,
+  context: Context,
+): Promise<void> {
+  if (reported.has(error as object) && !failures.has(error as object)) return;
+  if (isError(error)) failures.add(error);
+  await report(error, attributes, context);
+}
 
 /** What the frameworks answer when no handler of the app decides. */
 function statusOf(error: unknown): number {
@@ -31,8 +48,9 @@ export function reportAnswer(
 ): void {
   try {
     if (typeof error === "object" && error !== null) {
-      if (waiting.has(error)) return; // A framework can pass on one error more than once.
-      waiting.add(error);
+      const errors = passed.get(answer) ?? new WeakSet();
+      if (errors.has(error)) return;
+      passed.set(answer, errors.add(error));
     }
     const [context, given] = [currentContext(), statusOf(error)];
     let done = false;
@@ -40,14 +58,13 @@ export function reportAnswer(
       if (done) return;
       done = true;
       const status = answer.headersSent ? answer.statusCode : given;
-      if ((status >= 400 && status < 500) || (error instanceof Error && reported.has(error)))
-        return;
+      if (status >= 400 && status < 500) return;
       const attributes = {
         "http.request.method": method,
         "http.route": route,
         "http.response.status_code": status,
       };
-      void report(error, attributes, context);
+      void reportFailure(error, attributes, context);
     };
     // Once the answer has started its status is known. An answer that is over tells nothing more.
     if (answer.headersSent || answer.destroyed || answer.writableEnded) return finish();

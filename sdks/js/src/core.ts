@@ -59,7 +59,7 @@ export const platform = {
 };
 
 const TIMEOUT = 2000;
-/** A browser refuses more than 64 KB for requests that outlive the page. */
+/** A browser refuses more than 64 KB for all requests that may outlive the page, together. */
 const MAX_KEEPALIVE = 60_000;
 const node = typeof process === "object" ? process : undefined;
 let target: { origin: string; key: string } | undefined;
@@ -96,8 +96,10 @@ export function init(options: Options = {}): void {
   } catch {
     warn("HOOFBEAT_DSN is not a valid URL, so nothing is sent");
   }
-  node?.removeListener?.("uncaughtException", onUncaught);
-  if (target && options.uncaught !== false) node?.on?.("uncaughtException", onUncaught);
+  try {
+    node?.removeListener?.("uncaughtException", onUncaught);
+    if (target && options.uncaught !== false) node?.on?.("uncaughtException", onUncaught);
+  } catch {} // eslint-disable-line no-empty -- Next.js's edge runtime has these, and they throw.
   ready = true;
 }
 
@@ -105,10 +107,9 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
   if (!ready) init();
   if (!target) return Promise.resolve();
   const { origin, key } = target;
-  const attempt = async () => {
+  const attempt = async (mayOutlive: boolean) => {
     const json = JSON.stringify(body);
-    const keepalive =
-      platform.keepalive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
+    const keepalive = mayOutlive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
     const response = await platform.fetch(origin + path(key), {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
@@ -122,7 +123,9 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
     if (!response.ok || answer.includes('"warnings"'))
       warn(answer || `the server answered ${response.status || "with a redirect"}`);
   };
-  const request = attempt().catch(attempt).catch(warn);
+  const request = attempt(platform.keepalive)
+    .catch(() => attempt(false))
+    .catch(warn);
   sending.add(request);
   return request.finally(() => sending.delete(request));
 }
@@ -210,7 +213,7 @@ function print(value: unknown): string {
 }
 
 /** Next.js's edge runtime and iframes have an Error of their own. */
-const isError = (value: unknown): value is Error =>
+export const isError = (value: unknown): value is Error =>
   value instanceof Error || Object.prototype.toString.call(value) === "[object Error]";
 
 function describe(error: unknown) {
@@ -240,7 +243,7 @@ export async function report(
   { user, tags, steps }: Context,
 ): Promise<void> {
   if (!ready) init();
-  if (error instanceof Error) reported.add(error);
+  if (isError(error)) reported.add(error);
   const { type, message, stack } = describe(error);
   if (!platform.allows(type, message, stack)) return;
   const pairs = (values: Record<string, unknown>) =>
@@ -284,8 +287,11 @@ export async function report(
 function onUncaught(error: unknown): void {
   const onlyUs = node?.listenerCount("uncaughtException") === 1;
   if (onlyUs) console.error(error);
-  const known = error instanceof Error && reported.has(error);
-  void (known ? Promise.resolve() : capture(error, { "hoofbeat.uncaught": true }))
+  void (
+    reported.has(error as object)
+      ? Promise.resolve()
+      : capture(error, { "hoofbeat.uncaught": true })
+  )
     .then(flush)
     .then(() => {
       if (onlyUs) node?.exit(1);

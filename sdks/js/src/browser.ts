@@ -49,7 +49,7 @@ function quietly<T extends unknown[]>(work: (...input: T) => void) {
 }
 
 function report(error: unknown): void {
-  if (error instanceof Error && reported.has(error)) return;
+  if (reported.has(error as object)) return;
   void capture(error, { "hoofbeat.uncaught": true });
 }
 
@@ -112,8 +112,10 @@ function watchFetch(): void {
 
 /** Call it once, before the rest of the page starts. */
 export function init(options: Omit<Options, "uncaught">): void {
+  // A server that renders the page may load this too, and has settings of its own.
+  if (typeof window === "undefined") return;
   start({ ...options, uncaught: false });
-  if (started || typeof window === "undefined") return;
+  if (started) return;
   started = true;
   Object.assign(platform, { keepalive: true, stack: shorten, allows });
   addEventListener("error", (event) => {
@@ -143,7 +145,7 @@ export function errorBoundary(React: {
     }
     componentDidCatch(error: unknown, info?: { componentStack?: string | null }) {
       // In development, React also passes it to the window first.
-      if (error instanceof Error && reported.has(error)) return;
+      if (reported.has(error as object)) return;
       const stack = shorten(info?.componentStack ?? "")
         .trim()
         .slice(0, 2000);

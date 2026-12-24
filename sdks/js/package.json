@@ -26,6 +26,9 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "workerd": "./dist/index.js",
+      "worker": "./dist/index.js",
+      "edge-light": "./dist/index.js",
       "browser": {
         "import": "./dist/esm/core.js",
         "default": "./dist/core.js"

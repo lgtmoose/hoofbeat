@@ -185,6 +185,26 @@ await test("a big error still arrives while the page is left", async (page) => {
   assert.equal(got.length, 1);
 });
 
+await test("many big errors at once all arrive, though the browser limits their sum", async (page) => {
+  await page.evaluate(() => {
+    for (let index = 0; index < 15; index++)
+      void Promise.reject(new Error(`number ${index} ${"x".repeat(9000)}`));
+  });
+  await wait(500);
+  assert.equal(got.length, 15);
+});
+
+await test("an error from a frame that the page reported itself arrives once", async (page) => {
+  await page.evaluate(() => {
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const error = new frame.contentWindow.Error("in a frame");
+    void hoofbeat.capture(error);
+    void Promise.reject(error);
+  });
+  await wait(300);
+  assert.equal(got.length, 1);
+});
+
 await test("at most 20 errors a minute, and one error at most 5 times", async (page) => {
   await page.evaluate(async () => {
     const error = () => {
