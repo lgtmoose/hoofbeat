@@ -33,6 +33,8 @@ await beat("payout-report", sendPayouts, { schedule: "0 2 * * *", timezone: "Ame
 
 If Hoofbeat is down, your job still runs.
 
+The same package has one line each for Express, Fastify, NestJS and Next.js, for node-cron, node-schedule, BullMQ and Agenda, and for [errors in the browser](sdks/js/README.md#browsers).
+
 ## Command line
 
 `hoofbeat` watches any command, in any language. It is one file without dependencies, for Linux, macOS and Windows:

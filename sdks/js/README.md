@@ -1,6 +1,6 @@
 # Hoofbeat for JavaScript
 
-Know when a job didn't run, ran too long or failed, and why. Sends to your own [Hoofbeat](https://github.com/lgtmoose/hoofbeat) server. For Node 20 and later, without dependencies.
+Know when a job didn't run, ran too long or failed, and why. Sends to your own [Hoofbeat](https://github.com/lgtmoose/hoofbeat) server. For Node 20 and later, and for [browsers](#browsers), without dependencies.
 
 ```bash
 npm install hoofbeat
@@ -44,6 +44,109 @@ Each [release](https://github.com/lgtmoose/hoofbeat/releases) also has the packa
 | `env`                | `HOOFBEAT_ENV`     | `NODE_ENV` or `production` |
 | `release`            | `HOOFBEAT_RELEASE` | None                       |
 | `service`            | `HOOFBEAT_SERVICE` | None                       |
+
+## What was going on
+
+```ts
+import { addStep, setTag, setUser } from "hoofbeat";
+
+setUser(user.id); // Only an ID, never the whole user.
+setTag("plan", "pro"); // 50 at most.
+addStep("asked the price list"); // The last 30 are sent, with 200 characters each.
+```
+
+All of it goes along with the errors that follow in the same request or job, and never with those of another one that runs at the same time. The web frameworks and job libraries below give each request and job its own context, and so does `beat()`. For anything else there is `withContext(work)`.
+
+Outside a request or job, it belongs to the whole program. The program's tags also go with the errors of each request and job, but its user and steps don't. If a library loses Node's own [`AsyncLocalStorage`](https://nodejs.org/api/async_context.html), such as an old one with callbacks, what you set after it also counts as the program's.
+
+## Web frameworks
+
+An error carries the pattern of its route (`/orders/:id`), the method and the status. It never carries the address, body, cookies, query or header values. Answers stay as they are.
+
+```ts
+import { watch } from "hoofbeat/express"; // or hoofbeat/fastify, hoofbeat/nestjs
+
+watch(app);
+```
+
+| Framework | Where `watch(app)` goes                                | Tested with      |
+| --------- | ------------------------------------------------------ | ---------------- |
+| Express   | After all routes, before your own error handlers       | 4.22 and 5.3     |
+| Fastify   | Anywhere before `listen()`                             | 4 and 5          |
+| NestJS    | In `main.ts`, before `listen()`, on Express or Fastify | 10, 11 and 12    |
+| Next.js   | Not used: see below                                    | 16.5 (Turbopack) |
+
+- **Errors that the client caused** (400 to 499) aren't reported. The status that was really sent decides, so an error that your own handler turns into a 404 doesn't count either.
+- **Not seen:** an error that you catch and answer yourself, and in Express one that a router's own error handler answers. Use `capture()` there.
+- **Express:** a router that is mounted on a regular expression without groups has no pattern, so there the route has the part of the address that matched.
+- **NestJS** has no public place where all errors pass, so this uses an internal one. If a new version changes it, you get a warning and no reports.
+
+**Next.js:** make `instrumentation.ts` with one line. Pages, route handlers and the `pages` folder are covered.
+
+```ts
+export { onRequestError } from "hoofbeat/next";
+```
+
+Next.js doesn't say when a request starts. So `setUser()`, `setTag()` and `addStep()` only work in a route handler that you wrap: `export const GET = watch(async (request) => { ... })`, with `watch` from `hoofbeat/next`. It doesn't tell the status either, so that is missing. Use the variables below and not `init()`, because Next.js can load this package more than once.
+
+## Job libraries
+
+One line watches the jobs, with the schedule and timezone that the library already knows.
+
+```ts
+import nodeCron from "node-cron";
+import { watch } from "hoofbeat/node-cron";
+
+const cron = watch(nodeCron);
+cron.schedule("0 2 * * *", sendPayouts, { name: "payout-report" });
+```
+
+| Library       | The line                                                                    | Tested with |
+| ------------- | --------------------------------------------------------------------------- | ----------- |
+| node-cron     | `const cron = watch(nodeCron)`                                              | 3 and 4     |
+| node-schedule | `const schedule = watch(nodeSchedule)`, from `hoofbeat/node-schedule`       | 2.1         |
+| BullMQ        | `new Worker("mail", watch(async (job) => { ... }))`, from `hoofbeat/bullmq` | 6.9         |
+| Agenda        | `watch(agenda)` before `agenda.start()`, from `hoofbeat/agenda`             | 6.2         |
+
+- **A job needs a name** in node-cron (`name`) and node-schedule (the first argument). Without one it runs as usual, and you get a warning.
+- **Hoofbeat knows a job from its first run on.** One that has never run can't be late.
+- **Schedules that can't be used** are those with more than one run a minute, Agenda's `repeatAt` and long texts such as `3 days and 4 hours`, rules with a year or with both kinds of day, and any schedule that ends or skips days. You get a warning, and then only hear about a job that fails or takes too long.
+- **BullMQ and Agenda jobs without a schedule,** such as an email to send, aren't watched as jobs. Their errors are reported, each try separately. In BullMQ a job is called after its queue and its scheduler: `mail/nightly`.
+- **Not covered:** BullMQ workers in a file of their own, Agenda jobs that run in a process of their own, node-cron tasks in a file, and `new Job()` in node-schedule.
+
+## Browsers
+
+```ts
+import { init } from "hoofbeat/browser";
+
+init({ dsn: "https://<key>@hoofbeat.example.com/1", release: "1.2.3" });
+```
+
+This reports errors and promise rejections that nothing catches, with the steps before them:
+
+- **Clicks,** by the name of the element (`button#pay`), never its text or what was typed. The name is its `id`, `name` or `data-testid`, so keep personal data out of those.
+- **Pages,** by path without the query.
+- **Failed `fetch` requests,** by method, path without the query, and status. `XMLHttpRequest`, which axios uses, isn't covered.
+
+`capture()`, `setUser()`, `setTag()` and `addStep()` are there too. In React, wrap a part of the page to report what goes wrong in it:
+
+```tsx
+import * as React from "react";
+import { errorBoundary } from "hoofbeat/browser";
+
+const Boundary = errorBoundary(React);
+<Boundary fallback={<p>Something went wrong.</p>}>...</Boundary>;
+```
+
+- **Small:** 3 KB, minified and gzipped.
+- **Private:** no cookies, no storage and no visitor ID. The key in the page can only send.
+- **Limited:** at most 20 errors a minute, and the same error at most 5 times until the page is loaded again. Errors from browser extensions are dropped.
+- **Errors while the page is left** still arrive.
+- **If your site has a content security policy,** add Hoofbeat's address to `connect-src`.
+
+Tested in Chromium only, with React 19. Firefox and Safari haven't been tried. Minified code shows as it is, because there are no source maps yet.
+
+## The server
 
 Alerts, the dashboard and what is removed from errors before they are stored: see the [server's README](https://github.com/lgtmoose/hoofbeat#readme).
 
