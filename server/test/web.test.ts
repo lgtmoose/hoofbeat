@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { save } from "../src/setup.ts";
-import { Store, type Event, type Job, type Ping } from "../src/store.ts";
+import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
@@ -680,6 +680,8 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
   assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
   assert.match(await see("/?status=late&project=1"), /href="\/\?project=1">Show all of them/);
+  store.run("UPDATE jobs SET state = json_remove(state, '$.last') WHERE name = 'mail'");
+  assert.match(await see("/"), />mail<\/a[^]*?<span><\/span>/, "not known, which isn't none");
   // This page is where somebody looks when the event database fails.
   store.query = () => Promise.reject(new Error("no disk"));
   for (const path of ["/", "/checks"])
@@ -723,23 +725,4 @@ test("what was saved is said on the next page", async (t) => {
   assert.equal(refused.status, 400);
   assert.ok(!text.includes('role="status"'), "it was not saved");
   assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
-});
-
-test("jobs from before 0.3 get their latest runs when Hoofbeat starts", async () => {
-  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
-  let store = await Store.open(folder);
-  await store.write(() => store.addProject("test"));
-  const send = (more: Partial<Ping>, at: number) =>
-    store.write(() => store.ping(1, { job: "a", env: "production", state: "ok", ...more }, at));
-  await send({ duration: 5, config: { rules: "rows > 0" }, metrics: { rows: 1 } }, 1000);
-  await send({ metrics: { rows: 0 } }, 2000);
-  await send({ state: "fail" }, 3000);
-  const { state } = store.jobs()[0] as Job;
-  store.run("UPDATE jobs SET state = json_remove(state, '$.last')");
-  assert.equal(store.jobs()[0]?.state.last, undefined);
-  await store.close();
-  store = await Store.open(folder);
-  assert.deepEqual(store.jobs()[0]?.state, state);
-  await store.close();
-  rmSync(folder, { recursive: true });
 });

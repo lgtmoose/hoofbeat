@@ -154,7 +154,7 @@ function show(
               ${site?.url}
             </small>
           </div>
-          ${lately(runs)}
+          ${lately(state.last)}
           <small>
             ${state.status}${usual && `, usually ${usual}`}<br />
             ${config.schedule} ${canChange && html`<a href="/checks/${id}">change</a>`}

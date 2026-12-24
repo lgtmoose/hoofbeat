@@ -1120,8 +1120,9 @@ function strip(name: string, marks: Mark[]): Html {
   </svg>`;
 }
 
-/** The latest runs of a job in a list, newest on the right. */
-export function lately(runs: Recent[] = []): Html {
+/** The latest runs of a job in a list, newest on the right. Unknown until the first run since 0.3. */
+export function lately(runs?: Recent[]): Html {
+  if (!runs) return html`<span></span>`;
   const most = Math.max(...runs.map(({ seconds }) => seconds ?? 0));
   const marks = Array.from({ length: RECENT }, (_, index) => {
     const run = runs[RECENT - 1 - index];
