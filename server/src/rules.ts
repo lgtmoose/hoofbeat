@@ -73,7 +73,7 @@ const MAX_BROKEN = 5;
 /** What Hoofbeat itself stores next to the numbers of a run. */
 const TAKEN = ["run", "seconds", "broke"];
 export const isNumberName = (name: string) =>
-  /^[\p{L}_][\p{L}\p{N}_.-]{0,49}$/u.test(name) && !TAKEN.includes(name);
+  /^[\p{L}\p{N}_.-]{1,50}$/u.test(name) && !TAKEN.includes(name);
 
 export interface Rule {
   name: string;

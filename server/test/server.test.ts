@@ -867,12 +867,13 @@ test("names from outside are limited, and what is ignored is said", async (t) =>
   );
   const odd = JSON.parse(
     `{"__proto__": 1, "constructor": 2, "seconds": 3, "run": 4, "a b": 5, "${"x".repeat(51)}": 6,
-      "list": [7], "yes": true, "words": "many", "none": null, "<b>": 8, "ok": 9}`,
+      "5xx": 1, "list": [7], "yes": true, "words": "many", "none": null, "<b>": 8, "ok": 9}`,
   );
   const { numbers, warning } = await send(odd);
   assert.deepEqual(numbers, [
     ["__proto__", 1],
     ["constructor", 2],
+    ["5xx", 1],
     ["ok", 9],
   ]);
   assert.match(warning, /^Ignored 8 numbers: "seconds", "run", "a b" and more/);

@@ -366,7 +366,7 @@ export function parsePing(
   const names = refused.slice(0, 3).map((name) => `"${name.slice(0, 50)}"`);
   const ignored =
     names.length &&
-    `Ignored ${refused.length === 1 ? "a number" : `${refused.length} numbers`}: ${names.join(", ")}${refused.length > 3 ? " and more" : ""}. A run can have ${MAX_NUMBERS}, sent as name:value. A name has up to 50 letters, digits, "_", "." and "-", starts with a letter, and isn't run, seconds or broke`;
+    `Ignored ${refused.length === 1 ? "a number" : `${refused.length} numbers`}: ${names.join(", ")}${refused.length > 3 ? " and more" : ""}. A run can have ${MAX_NUMBERS}, sent as name:value. A name has up to 50 letters, digits, "_", "." and "-", and isn't run, seconds or broke`;
 
   const settings = parseConfig({ ...input, ...sentryConfig(input["monitor_config"]) });
   if (settings.config) ping.config = settings.config;
