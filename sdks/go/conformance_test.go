@@ -90,7 +90,7 @@ func TestConformance(t *testing.T) {
 		defer func() { _ = recover() }()
 		_ = hoofbeat.Beat(context.Background(), job, options, work)
 	}
-	beat("good", hoofbeat.JobOptions{Schedule: "0 2 * * *", Timezone: "America/New_York", Grace: 60, Limit: 600}, succeed)
+	beat("good", hoofbeat.JobOptions{Schedule: "0 2 * * *", Timezone: "America/New_York", Grace: hoofbeat.Number(0), Limit: 600}, succeed)
 	for _, message := range []string{"no disk", "no network"} { // Two errors with the same type.
 		beat("bad", hoofbeat.JobOptions{}, func(context.Context) error { return errors.New(message) })
 	}
@@ -111,7 +111,7 @@ func TestConformance(t *testing.T) {
 	equal(t, jobs["bad"]["state"].(body)["status"], "failing")
 	config := jobs["good"]["config"].(body)
 	equal(t, []any{config["schedule"], config["timezone"], config["grace"], config["limit"]},
-		[]any{"0 2 * * *", "America/New_York", 60.0, 600.0})
+		[]any{"0 2 * * *", "America/New_York", 0.0, 600.0})
 
 	runs := map[any]string{}
 	for _, ping := range read(t, origin+"/api/v1/events?kind=ping", "events", 8) { // The newest first.

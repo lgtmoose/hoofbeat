@@ -37,20 +37,23 @@ type Options struct {
 
 // JobOptions say when a job should run. An empty one is left as it is on the server.
 type JobOptions struct {
-	Schedule string `json:"schedule,omitempty"` // Five cron fields, or "every 5 minutes"
-	Timezone string `json:"timezone,omitempty"` // The schedule's, such as "Europe/Amsterdam"
-	Grace    int    `json:"grace,omitempty"`    // Seconds a run may start late
-	Limit    int    `json:"limit,omitempty"`    // Seconds a run may take
-	Failures int    `json:"failures,omitempty"` // Bad results in a row before you hear about it
+	Schedule string   `json:"schedule,omitempty"` // Five cron fields, or "every 5 minutes"
+	Timezone string   `json:"timezone,omitempty"` // The schedule's, such as "Europe/Amsterdam"
+	Grace    *float64 `json:"grace,omitempty"`    // Seconds a run may start late: Number(60), or Number(0)
+	Limit    int      `json:"limit,omitempty"`    // Seconds a run may take
+	Failures int      `json:"failures,omitempty"` // Bad results in a row before you hear about it
 }
+
+// Number is for the options where 0 means something else than nothing: Grace and Count.
+func Number(value float64) *float64 { return &value }
 
 // PingOptions are the parts of one signal.
 type PingOptions struct {
 	JobOptions
-	State   string  `json:"state"`         // "run", "ok" (when empty), "fail" or "log"
-	Run     string  `json:"run,omitempty"` // The same for the start and the end of one run
-	Message string  `json:"message,omitempty"`
-	Count   float64 `json:"count,omitempty"`
+	State   string   `json:"state"`         // "run", "ok" (when empty), "fail" or "log"
+	Run     string   `json:"run,omitempty"` // The same for the start and the end of one run
+	Message string   `json:"message,omitempty"`
+	Count   *float64 `json:"count,omitempty"` // How much the job did: Number(3), or Number(0)
 }
 
 type settings struct{ origin, key, env, release, service string }
@@ -58,6 +61,7 @@ type settings struct{ origin, key, env, release, service string }
 var (
 	mu      sync.Mutex
 	current *settings
+	places  = make(chan struct{}, maxErrors) // One for each error on its way.
 	sending = map[chan struct{}]bool{}
 	warned  sync.Once
 	client  = http.Client{
@@ -83,6 +87,13 @@ func warn(problem string) {
 
 // Init is optional: without it, the first call reads the environment variables.
 func Init(options Options) {
+	s := read(options)
+	mu.Lock()
+	defer mu.Unlock()
+	current = s
+}
+
+func read(options Options) *settings {
 	first := func(values ...string) string {
 		for _, value := range values {
 			if value = strings.TrimSpace(value); value != "" {
@@ -106,20 +117,16 @@ func Init(options Options) {
 	default:
 		s.origin, s.key = at.Scheme+"://"+at.Host, at.User.Username()
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	current = s
+	return s
 }
 
 func ready() *settings {
 	mu.Lock()
-	s := current
-	mu.Unlock()
-	if s == nil {
-		Init(Options{})
-		return ready()
+	defer mu.Unlock()
+	if current == nil { // Under the lock, so it never replaces what Init set in the meantime.
+		current = read(Options{})
 	}
-	return s
+	return current
 }
 
 // try reports what went wrong, and whether another try can help.
@@ -148,13 +155,15 @@ func (s *settings) try(path string, body []byte) (problem string, again bool) {
 }
 
 // send works in the background. The channel closes when it is done, 4 seconds after `after` at most.
-func (s *settings) send(path string, body any, after <-chan struct{}) <-chan struct{} {
+// Just before that it calls release.
+func (s *settings) send(path string, body any, after <-chan struct{}, release func()) <-chan struct{} {
 	done := make(chan struct{})
 	data, err := json.Marshal(body)
 	if err != nil { // A count that isn't a number.
 		warn("a report can't be sent: " + err.Error())
 	}
 	if err != nil || s.origin == "" {
+		release()
 		close(done)
 		return done
 	}
@@ -175,6 +184,7 @@ func (s *settings) send(path string, body any, after <-chan struct{}) <-chan str
 		mu.Lock()
 		delete(sending, done)
 		mu.Unlock()
+		release()
 		close(done)
 	}()
 	return done
@@ -201,7 +211,7 @@ func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) 
 		Env string `json:"env"`
 		PingOptions
 	}{s.env, options}
-	return s.send("/p/"+url.PathEscape(s.key)+"/"+url.PathEscape(job), body, after)
+	return s.send("/p/"+url.PathEscape(s.key)+"/"+url.PathEscape(job), body, after, func() {})
 }
 
 // Ping sends one signal by hand, for a job that Beat can't wrap. It waits, 4 seconds at most.
@@ -217,7 +227,7 @@ func Beat(ctx context.Context, job string, options JobOptions, work func(context
 	started := s.ping(job, PingOptions{JobOptions: options, State: "run", Run: run}, nil)
 	fail := func(kind, message, stack string) {
 		sent := s.ping(job, PingOptions{State: "fail", Run: run, Message: message}, started)
-		<-s.capture(kind, message, stack, map[string]any{"hoofbeat.job": job, "hoofbeat.run": run})
+		<-s.capture(kind, message, stack, map[string]any{"hoofbeat.job": job, "hoofbeat.run": run}, func() {})
 		<-sent
 	}
 	returned := false
@@ -251,18 +261,17 @@ func Capture(err error, attributes map[string]any) {
 	if err == nil {
 		return
 	}
-	mu.Lock()
-	waiting := len(sending)
-	mu.Unlock()
-	if waiting >= maxErrors {
+	select {
+	case places <- struct{}{}:
+	default:
 		warn(fmt.Sprintf("more than %d reports are waiting, so an error was dropped", maxErrors))
 		return
 	}
 	kind, message, causes := describe(err)
-	ready().capture(kind, message, stack()+causes, attributes)
+	ready().capture(kind, message, stack()+causes, attributes, func() { <-places })
 }
 
-func (s *settings) capture(kind, message, stack string, attributes map[string]any) <-chan struct{} {
+func (s *settings) capture(kind, message, stack string, attributes map[string]any, release func()) <-chan struct{} {
 	pairs := func(values map[string]any) []any {
 		list := []any{}
 		for key, value := range values {
@@ -288,7 +297,7 @@ func (s *settings) capture(kind, message, stack string, attributes map[string]an
 		"service.version": s.release, "deployment.environment.name": s.env})}
 	scopes := []any{map[string]any{"logRecords": []any{record}}}
 	return s.send("/v1/logs", map[string]any{"resourceLogs": []any{
-		map[string]any{"resource": resource, "scopeLogs": scopes}}}, nil)
+		map[string]any{"resource": resource, "scopeLogs": scopes}}}, nil, release)
 }
 
 // describe never fails, though an error's own methods may panic.

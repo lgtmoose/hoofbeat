@@ -149,7 +149,7 @@ func TestSuccess(t *testing.T) {
 	r := start(t)
 	type key struct{}
 	ctx := context.WithValue(context.Background(), key{}, 7)
-	options := hoofbeat.JobOptions{Schedule: "0 2 * * *", Grace: 60}
+	options := hoofbeat.JobOptions{Schedule: "0 2 * * *", Grace: hoofbeat.Number(0)}
 	err := hoofbeat.Beat(ctx, "nightly report/é", options, func(got context.Context) error {
 		equal(t, got.Value(key{}), 7)
 		return nil
@@ -159,7 +159,7 @@ func TestSuccess(t *testing.T) {
 	run := r.bodies[0]["run"]
 	equal(t, len(run.(string)), 36)
 	equal(t, r.bodies, []body{
-		{"env": "test", "state": "run", "run": run, "schedule": "0 2 * * *", "grace": 60.0},
+		{"env": "test", "state": "run", "run": run, "schedule": "0 2 * * *", "grace": 0.0},
 		{"env": "test", "state": "ok", "run": run},
 	})
 }
@@ -361,6 +361,32 @@ func TestErrorsNeverPileUp(t *testing.T) {
 	}
 }
 
+func TestABurstStaysUnderTheLimit(t *testing.T) {
+	r := start(t)
+	r.set("hang")
+	begin := make(chan struct{})
+	var group sync.WaitGroup
+	for i := 0; i < 2000; i++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			<-begin
+			hoofbeat.Capture(errors.New("burst"), nil)
+		}()
+	}
+	close(begin)
+	group.Wait()
+	time.Sleep(time.Second) // Before the second try.
+	equal(t, len(r.errors()), 100)
+	hoofbeat.Flush()
+	r.set("202")
+	for i := 0; i < 100; i++ { // Every place is free again.
+		hoofbeat.Capture(errors.New("later"), nil)
+	}
+	hoofbeat.Flush()
+	equal(t, len(r.errors()), 100)
+}
+
 type odd struct{}
 
 func (odd) Error() string { panic("odd") }
@@ -377,7 +403,8 @@ func TestOddValues(t *testing.T) {
 	equal(t, len(sent), 4)
 	equal(t, sent[0]["c"]+sent[0]["d"], "[1]true")
 	contains(t, sent[0]["exception.stacktrace"], "go_test.TestOddValues(...)\n\t")
-	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: math.NaN()})
-	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: 3, Message: "\xff"})
+	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: hoofbeat.Number(math.NaN())})
+	hoofbeat.Ping("half \xff", hoofbeat.PingOptions{Count: hoofbeat.Number(0), Message: "\xff"})
 	equal(t, r.states(), []string{"ok"})
+	equal(t, r.bodies[len(r.bodies)-1]["count"], 0.0)
 }

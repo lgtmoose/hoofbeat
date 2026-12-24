@@ -33,9 +33,9 @@ func main() {
 - **A panic in a job** is reported, and then goes on with the same value. Go can't report a panic outside `Beat`, also not one in a goroutine that the job starts.
 - **Go's errors don't know where they were made.** `Capture` sends the place that calls it, so call it close to the problem. Errors of the same type from the same place count as one issue, whatever they say. An error that a job returns is sent without a place, and there the message tells them apart.
 - **Built with `-trimpath`,** a program's places can't be read by the server yet. Then errors with the same type and message are one issue.
-- **For a job that can't be wrapped,** send the signals yourself: `hoofbeat.Ping("import", hoofbeat.PingOptions{State: "ok"})`.
+- **For a job that can't be wrapped,** send the signals yourself: `hoofbeat.Ping("import", hoofbeat.PingOptions{State: "ok"})`. `Count` says how much the job did: `hoofbeat.Number(0)` is sent, and leaving it out sends nothing.
 
-`JobOptions` has `Schedule` (five cron fields, or `every 5 minutes`), `Timezone`, `Grace` (seconds that a run may start late), `Limit` (seconds that it may take) and `Failures` (bad results in a row before you hear about it).
+`JobOptions` has `Schedule` (five cron fields, or `every 5 minutes`), `Timezone`, `Grace` (seconds that a run may start late, such as `hoofbeat.Number(60)`), `Limit` (seconds that it may take) and `Failures` (bad results in a row before you hear about it).
 
 | Setting for `Init()` | Variable           | Default               |
 | -------------------- | ------------------ | --------------------- |
