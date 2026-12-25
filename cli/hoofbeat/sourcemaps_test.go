@@ -34,6 +34,9 @@ func TestSourcemaps(t *testing.T) {
 		command.Dir = folder
 		return finish(t, command), s.all()[before:]
 	}
+	for _, name := range []string{"dist/assets/a b.js", "dist/b.mjs", "web/js/plain.js", "links/l.js", "out/a.js", "out/b.js", "out/c.js", "out/d.js", "out/e.js"} {
+		write(name, "")
+	}
 	write("dist/assets/a b.js.map", `{"version":3,"sources":["a.ts"],"sourcesContent":["my code"],"mappings":"AAAA"}`)
 	write("dist/b.mjs.map", `{"version":3,"sections":[{"offset":{},"map":{"sourcesContent":["my code"],"mappings":"AAAA"}}]}`)
 	write("dist/site.css.map", `{}`)
@@ -79,6 +82,10 @@ func TestSourcemaps(t *testing.T) {
 	write("web/js/main.js", "x\n//# sourceMappingURL=../maps/m.map")
 	write("web/js/copy.js", "x\n//# sourceMappingURL=../maps/m.map\n")
 	write("web/js/far.js", "x\n//# sourceMappingURL=https://cdn.example/x/far.js.map")
+	write("web/js/root.js", "x\n//# sourceMappingURL=/maps/root.js.map")
+	write("web/maps/root.js.map", `{"mappings":""}`)
+	write("web/js/plain.map", `{"mappings":""}`)
+	write("web/maps/alone.js.map", `{"mappings":""}`)
 	write("web/js/out.js", "x\n//# sourceMappingURL=../../secret.map")
 	write("web/maps/m.map", `{"mappings":""}`)
 	write("web/js/main.js.map", `{"mappings":"old"}`)
@@ -87,13 +94,15 @@ func TestSourcemaps(t *testing.T) {
 	write("web/js/only.js.map.br", "")
 	write("web/js/far.js.map", `{"mappings":""}`)
 	write("secret.map", `{"mappings":""}`)
-	_, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "web", "--delete")
+	got, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "web", "--delete")
+	contains(t, got.stderr, "alone.js.map isn't sent")
+	contains(t, got.stderr, "city.map.gz is kept")
 	names := ""
 	for _, one := range sent {
 		names += one.query.Get("file") + " "
 	}
-	equal(t, "files", names, "js/copy.js js/far.js js/main.js ")
-	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/only.js.map.br": false, "web/js/far.js.map": false, "web/js/main.js.map": false, "web/js/main.js": true, "secret.map": true} {
+	equal(t, "files", names, "js/copy.js js/far.js js/main.js js/plain.js js/root.js ")
+	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/only.js.map.br": false, "web/js/far.js.map": false, "web/js/main.js.map": false, "web/js/plain.map": false, "web/maps/alone.js.map": false, "web/js/main.js": true, "secret.map": true} {
 		equal(t, name, exists(name), want)
 	}
 
@@ -124,7 +133,7 @@ func TestSourcemaps(t *testing.T) {
 	s.mutex.Unlock()
 	got, sent = send([]string{"GITHUB_SHA=abc"}, "out")
 	equal(t, "code", got.code, 0)
-	equal(t, "sent", len(sent), 1)
+	equal(t, "sent", len(sent), 3)
 	contains(t, got.stdout, "sent 0 of 5 source maps")
 
 	// A map that the server refuses doesn't stop the others, and a warning is no refusal.

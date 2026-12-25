@@ -13,14 +13,12 @@ type Fields = Record<string, any>;
 const MAX_MAP = 10_000_000;
 /** Parsed, an empty object takes 60 times the memory. A map has a few, and names with a bracket. */
 const MAX_BRACKETS = 100_000;
-/** In bytes, for the maps that were used last. */
+/** In bytes, for the maps that were used last, and for those that one error may need. */
 const MAX_CACHED = 100_000_000;
 const MAX_PLACES = 4_000_000;
 const MAX_SOURCES = 100_000;
 /** The places of a map that isn't in order, which takes long to sort. */
 const MAX_SORTED = 300_000;
-/** How many files one error may need. The same ones each time, or it would change its group. */
-const MAX_FILES = 8;
 /**
  * In milliseconds: how long all new errors of a project may take in a minute. Anyone can send
  * errors. Beyond that they are grouped as they were sent.
@@ -115,8 +113,8 @@ class Table {
   readonly #sources: string[] = [];
   readonly #names: string[] = [];
   readonly size: number;
-  /** A person writes lines with few places. One long line can be a table, or a small script. */
-  readonly isMinified: boolean;
+  /** Lines have many places, on average. */
+  readonly #isDense: boolean;
 
   constructor(parts: Part[]) {
     let most = 0;
@@ -132,7 +130,7 @@ class Table {
     }
     if (most > MAX_PLACES) throw new BadInput("The source map is too large.", 413);
     const cells = new Int32Array(most * WIDTH);
-    let [end, longest, inLine] = [0, 0, 0];
+    let end = 0;
     for (const { line: first, column, sources, names, mappings } of parts) {
       // Column, file, line, column and name. Each number is the difference to the one before.
       const now = [column, this.#sources.length, 0, 0, this.#names.length];
@@ -156,14 +154,13 @@ class Table {
             const isBefore = cells[end - WIDTH] === line && (cells[end - WIDTH + 1] ?? 0) > at;
             if (shift) throw new Error("not a number");
             if (isBefore) isSorted = false;
-            longest = Math.max(longest, ++inLine);
             cells.set([line, at, field > 3 ? file : -1, row, col, field > 4 ? name : -1], end);
             end += WIDTH;
           }
           field = 0;
           if (code === 59) {
             line += 1;
-            now[0] = inLine = 0;
+            now[0] = 0;
           }
           continue;
         }
@@ -182,24 +179,9 @@ class Table {
     }
     this.#cells = cells.subarray(0, end);
     const lines = (cells[end - WIDTH] ?? 0) + 1;
-    this.isMinified = longest > 100 || end / WIDTH / lines > 15;
+    this.#isDense = end / WIDTH / lines > 15;
     const texts = [...this.#sources, ...this.#names];
     this.size = cells.byteLength + texts.reduce((sum, text) => sum + text.length + 40, 0);
-  }
-
-  /**
-   * Node can have read the map itself: /app/src/cart.js is the source src/cart.js, rather than the
-   * script /cart.js.
-   */
-  isSource(path: string, script: string) {
-    for (const source of this.#sources)
-      if (
-        source.length >= script.length &&
-        path.endsWith(source) &&
-        path.at(-source.length - 1) === "/"
-      )
-        return true;
-    return false;
   }
 
   /** The last place at or before that one, in the same line. All count from 0. */
@@ -220,9 +202,12 @@ class Table {
     );
     const file = this.#sources[source];
     if (start < 0 || at !== line || file === undefined) return undefined;
+    // A person writes lines with few places.
+    const near = [start - 50 * WIDTH, start + 50 * WIDTH];
+    const isMinified = this.#isDense || near.some((other) => cells[other] === line);
     // Only a name at exactly that place is the one of what is there.
     const called = from === column ? this.#names[name] : undefined;
-    return { file, line: row, column: col, name: called };
+    return { file, line: row, column: col, name: called, isMinified };
   }
 }
 
@@ -240,7 +225,6 @@ function pathOf(file: string): string | undefined {
 
 interface Found {
   id: number;
-  file: string;
   hash: string;
   used: number;
 }
@@ -314,19 +298,19 @@ export class SourceMaps {
     );
     this.#found.clear();
     this.#cache.delete(hash);
-    if (Number(kept?.["n"]) > this.maxKept) this.#makeRoom(project, release);
+    if (Number(kept?.["n"]) > this.maxKept) this.#makeRoom(project, release, now);
     if (other) this.dropUnused();
     return (
       other && `Release ${release} had another source map of ${name}, which this one replaces.`
     );
   }
 
-  /** Keeps this release, which isn't deployed yet. A map that several releases share counts once. */
-  #makeRoom(project: number, release: string) {
+  /** Keeps this release and those of the last hour, which may not be deployed yet. A map that several releases share counts once. */
+  #makeRoom(project: number, release: string, now: number) {
     this.#store.run(
       `WITH ranked AS (
          SELECT rowid AS id, hash, size, row_number() OVER (
-           ORDER BY release = ?2 DESC, ${RUNS} DESC, used DESC, rowid DESC) AS place
+           ORDER BY release = ?2 DESC, (${RUNS} OR used > ?4) DESC, used DESC, rowid DESC) AS place
          FROM map_files WHERE project = ?1),
        counted AS (
          SELECT id, place, iif(row_number() OVER (PARTITION BY hash ORDER BY place) = 1, size, 0) AS n
@@ -337,6 +321,7 @@ export class SourceMaps {
       project,
       release,
       this.maxKept,
+      now - HOUR,
     );
     this.dropUnused();
   }
@@ -360,7 +345,7 @@ export class SourceMaps {
     const key = JSON.stringify([project, release, path]);
     if (this.#found.has(key)) return this.#found.get(key);
     const [row] = this.#store.rows(
-      `SELECT rowid AS id, file, hash, used FROM map_files
+      `SELECT rowid AS id, hash, used FROM map_files
        WHERE project = ?1 AND release = ?2 AND substr(?3, -length(file)) = file
        ORDER BY length(file) DESC LIMIT 1`,
       project,
@@ -425,26 +410,19 @@ export class SourceMaps {
     const files = new Map<string, { found?: Found | undefined; table?: Table | undefined }>();
     const known = new Map<string, Original | undefined>();
     let missing: string | undefined;
-    let loaded = 0;
+    let size = 0;
     const read = ({ file, line, column }: Place): Original | undefined => {
       let script = files.get(file);
       if (!script) {
         const found = this.#find(project, event.release, file);
-        script = {
-          found,
-          table: found && ++loaded <= MAX_FILES ? this.#load(found.hash) : undefined,
-        };
+        script = { found, table: found && size < MAX_CACHED ? this.#load(found.hash) : undefined };
+        size += script.table?.size ?? 0;
         files.set(file, script);
       }
-      const { found, table } = script;
       // Only a minifier writes such long lines.
-      const isLong = column > 500;
-      if (!found && isLong && pathOf(file)) missing ??= file;
-      if (!found || !table || (!isLong && table.isSource(pathOf(file) ?? "", found.file)))
-        return undefined;
-      const there = table.find(line - 1, column - 1);
-      const { isMinified } = table;
-      return there && { ...there, line: there.line + 1, column: there.column + 1, isMinified };
+      if (!script.found && column > 500 && pathOf(file)) missing ??= file;
+      const there = script.table?.find(line - 1, column - 1);
+      return there && { ...there, line: there.line + 1, column: there.column + 1 };
     };
     /** A function that calls itself without end is at the same place each time. */
     const original = (place: Place | undefined) => {
@@ -461,12 +439,13 @@ export class SourceMaps {
         // t.submit [as onClick]. The class can have a new name in each build, and the method hasn't.
         const [sent = "", property] = places[index]?.name.slice(0, 200).split(/ \[as |\]/) ?? [];
         const own = sent.replace(/^.*[. ]/, "");
-        if (/\w{4,}$/.test(own)) return { ...one, name: own };
+        // A minifier's own names are short, and change with each build too.
+        const isName = /^[\w$]+$/.test(own);
+        if (isName && (own.length > 3 || !one.isMinified)) return { ...one, name: own };
         // The place before says what it called. For a function without a name, that is only what the
         // caller calls it, such as "callback".
-        const called = /^[\w$]+$/.test(own) ? found[index + 1]?.name : "";
-        // A minifier's own names are short and change with each build too.
-        return { ...one, name: called ?? property ?? (one.isMinified ? "" : own) };
+        const called = isName && found[index + 1]?.name;
+        return { ...one, name: called || property || (one.isMinified ? "" : own) };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);

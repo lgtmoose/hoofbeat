@@ -83,33 +83,31 @@ func runSourcemaps(args []string) int {
 	// A script says at its end where its map is, or has one with its own name. Next.js calls the two
 	// differently, and several scripts can share one.
 	var pairs [][2]string
-	paired := map[string]bool{}
 	for _, script := range scripts {
-		source := mapOf(script)
-		isMap[source] = true
-		if !exists[source] {
-			source = script + ".map"
-		}
-		if exists[source] {
-			isMap[source] = true
-			pairs = append(pairs, [2]string{script, source})
-			paired[script] = true
+		for _, source := range mapsOf(folder, script) {
+			if exists[source] {
+				isMap[source] = true
+				pairs = append(pairs, [2]string{script, source})
+				break
+			}
 		}
 	}
 	for _, file := range files {
-		if script := strings.TrimSuffix(file, ".map"); !isMap[file] && !paired[script] && mapFile.MatchString(file) && strings.HasSuffix(script, "js") {
-			pairs = append(pairs, [2]string{script, file})
+		if strings.HasSuffix(file, "js.map") && !isMap[file] {
+			fmt.Fprintln(os.Stderr, "hoofbeat: "+short(file+" isn't sent, because no script in the folder belongs to it"))
 		}
 	}
-	sent, works := 0, *release != "" && client.origin != ""
+	sent, failed := 0, 0
+	if *release == "" || client.origin == "" {
+		failed = 3
+	}
 	for _, pair := range pairs {
 		body, err := packed(pair[1])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "hoofbeat: "+short(pair[1]+" is not a source map: "+err.Error()))
-		} else if works {
-			var problem string
+		} else if failed < 3 {
 			name, _ := filepath.Rel(folder, pair[0])
-			problem, works = client.deliver("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body)
+			problem, works := client.deliver("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body)
 			if problem != "" {
 				client.print(pair[1] + ": " + problem)
 			}
@@ -117,12 +115,20 @@ func runSourcemaps(args []string) int {
 			if problem == "" || strings.HasPrefix(problem, "{") {
 				sent++
 			}
+			// One that fails says little, and several that the server has a problem.
+			failed++
+			if works {
+				failed = 0
+			} else if failed < 3 {
+				time.Sleep(time.Second)
+			}
 		}
 	}
 	// Also when they couldn't be sent: whoever asks for this doesn't want them on the site.
 	if *remove {
 		for _, file := range files {
 			if plain := compressed.ReplaceAllString(file, ""); !isMap[plain] && !mapFile.MatchString(plain) {
+				fmt.Fprintln(os.Stderr, "hoofbeat: "+short(file+" is kept, because no script says that it is a source map"))
 				continue
 			}
 			if err := os.Remove(file); err != nil {
@@ -167,11 +173,12 @@ func withoutCode(parsed map[string]any) {
 	}
 }
 
-// mapOf reads from a script's last line where its map is.
-func mapOf(script string) string {
+// mapsOf returns where the map of a script can be: where its last line says, or next to it.
+func mapsOf(folder, script string) []string {
+	places := []string{script + ".map", strings.TrimSuffix(script, filepath.Ext(script)) + ".map"}
 	file, err := os.Open(script)
 	if err != nil {
-		return ""
+		return places
 	}
 	defer file.Close()
 	if info, err := file.Stat(); err == nil && info.Size() > 1000 {
@@ -180,14 +187,16 @@ func mapOf(script string) string {
 	end, _ := io.ReadAll(file)
 	found := mapComment.FindSubmatch(end)
 	if found == nil {
-		return ""
+		return places
 	}
 	name, err := url.PathUnescape(string(found[1]))
 	if err != nil {
-		return ""
+		return places
 	}
-	if strings.Contains(name, "://") || strings.HasPrefix(name, "/") {
-		name = filepath.Base(name)
+	next := filepath.Dir(script)
+	said := []string{filepath.Join(next, filepath.FromSlash(name)), filepath.Join(next, filepath.Base(name))}
+	if strings.HasPrefix(name, "/") {
+		said[0] = filepath.Join(folder, filepath.FromSlash(name))
 	}
-	return filepath.Join(filepath.Dir(script), filepath.FromSlash(name))
+	return append(said, places...)
 }

@@ -309,6 +309,7 @@ test("makes room for a new release with the maps that are needed least", async (
   await upload("3", "a.js", ONE.map);
   assert.deepEqual(files(), ["1/a.js", "2/a.js", "3/a.js"]);
   // What runs stays for longer than what doesn't, and the new one stays in any case.
+  store.run("UPDATE map_files SET used = used - ? + rowid", 2 * 3_600_000);
   await upload("4", "a.js", { ...ONE.map, sources: ["x.ts", "y.ts"] });
   assert.deepEqual(files(), ["1/a.js", "3/a.js", "4/a.js"]);
   store.maps.maxKept =
@@ -336,7 +337,7 @@ test("a flood of errors with ever new maps can't keep the server busy", async (t
   assert.match(JSON.stringify(store.maps.resolve(project, event).event), /a\.js\.ts:1:1/);
 });
 
-test("keeps the names of code that isn't minified, and what is readable already", async (t) => {
+test("keeps the names of code that isn't minified, and goes on without a broken map", async (t) => {
   const { store, project, upload, add, latest } = await start(t);
   // As tsc writes it, without names.
   const plain = {
@@ -351,9 +352,6 @@ test("keeps the names of code that isn't minified, and what is readable already"
     await read("x\n    at add (/app/dist/cart.js:2:9)"),
     "x\n    at add (src/cart.js:2:1)",
   );
-  // Node read the map itself.
-  const known = "x\n    at add (/app/src/cart.js:2:9)";
-  assert.equal(await read(known), known);
   // A map that is broken in the database doesn't cost the error.
   store.run("UPDATE maps SET body = ?", Buffer.from("broken"));
   const event = {
@@ -407,6 +405,11 @@ test("leaves out what a minifier or a long message adds", async (t) => {
         (await readable(`Error: x\n    at ${line}`))[1],
         line.endsWith("200") ? /at src\/\w+\.ts:/ : /a\.js:1:1/,
       );
+  // What the object calls it doesn't change.
+  assert.match(
+    (await readable(`x\n    at e.<computed> [as append] (${at})`))[1],
+    /at append \(src/,
+  );
   // A handler that is called on an element, and a function that calls itself without end.
   assert.match((await readable(`x\n    at HTMLButtonElement.n (${at})`))[1], /at src\/price/);
   const deep = Array(150).fill(`    at n (${at})`).join("\n");
