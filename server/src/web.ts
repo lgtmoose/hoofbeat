@@ -846,6 +846,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${link}
       </details>`;
     };
+    const atMost = (count: number) => (count > 100 ? "more than 100" : count);
     const line = (deploy: Deploy) => {
       const { release, service, time, by, url } = deploy;
       const errors = store.brought(deploy.id);
@@ -865,8 +866,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${
           errors.length > 0 &&
           html`<p class="${open > 0 ? "bad" : "muted"}">
-              ${errors.length > 100 ? "More than 100" : errors.length} new or returned
-              ${errors.length === 1 ? "error" : "errors"}, ${open} still open
+              ${atMost(errors.length)} new or returned ${errors.length === 1 ? "error" : "errors"},
+              ${atMost(open)} still open
             </p>
             <ul>
               ${errors

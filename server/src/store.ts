@@ -1051,7 +1051,7 @@ export class Store {
   deploy(project: number, sent: DeployInput, now: number) {
     const { release, env, service = "", commits: all } = sent;
     let [last, before] = this.rows(
-      `SELECT id, release, head, time FROM deploys WHERE project = ? AND env = ? AND service = ?
+      `SELECT id, release, head, time, commits FROM deploys WHERE project = ? AND env = ? AND service = ?
        ORDER BY id DESC LIMIT 2`,
       project,
       env,
@@ -1059,12 +1059,15 @@ export class Store {
     );
     const head = all[0]?.id ?? release;
     const time = Math.min(sent.time ?? now, now);
-    // A release can keep its name while its code changes.
-    if (last?.["release"] === release && (!all.length || last["head"] === head)) return;
     // GitHub can send one again long after, when a newer one is there.
     if (sent.time && time < Number(last?.["time"] ?? 0)) return;
-    // One machine said only the name, and this one also knows the commits.
-    const same = last?.["release"] === release && last["head"] === release ? last["id"] : undefined;
+    // A release can keep its name while its code changes. When one machine only knew the name, what
+    // another one adds soon after belongs to the same deploy.
+    const isSame = last?.["release"] === release;
+    const lacks =
+      isSame && last?.["commits"] === null && [head, release].includes(String(last["head"]));
+    const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];
+    if (isSame && !same && (!all.length || last?.["head"] === head)) return;
     if (same) last = before;
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
@@ -1167,9 +1170,10 @@ export class Store {
     }));
   }
 
-  /** The errors that a deploy brought or brought back, at most 101. */
+  /** The errors that a deploy brought or brought back, at most 101, and the open ones first. */
   brought(deploy: number): Issue[] {
-    const sql = "SELECT * FROM issues WHERE deploy = ? ORDER BY count DESC LIMIT 101";
+    const sql =
+      "SELECT * FROM issues WHERE deploy = ? ORDER BY status = 'open' DESC, count DESC LIMIT 101";
     return this.rows(sql, deploy) as unknown as Issue[];
   }
 

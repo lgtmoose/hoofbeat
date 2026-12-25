@@ -74,7 +74,7 @@ async function start(t: TestContext, options = {}) {
 const commit = (id: string, message = `Change ${id}`) => ({ id, author: "Kim", message });
 
 test("a deploy lists the commits since the one before in the same place", async (t) => {
-  const { store, send } = await start(t);
+  const { store, send, time } = await start(t);
   assert.deepEqual(await send("/1.0", { commits: [commit("a")] }), [202, {}]);
   // The same one again, from another machine.
   await send("/1.0", { commits: [commit("a")] });
@@ -116,6 +116,15 @@ test("a deploy lists the commits since the one before in the same place", async 
   await send("/next?service=y&by=kim", { commits: [commit("c"), commit("b"), commit("a")] });
   const [filled, older] = store.deploys(10).filter(({ service }) => service === "y");
   assert.deepEqual([filled?.commits?.length, filled?.by, older?.release], [1, "kim", "same"]);
+  // Also when the name is the commit, but not when that was long ago.
+  await send("/d?service=y");
+  await send("/d?service=y", { commits: [commit("d"), commit("c")] });
+  assert.equal(store.deploys(1)[0]?.commits?.length, 1);
+  await send("/main?service=y");
+  time.now += 2 * HOUR;
+  await send("/main?service=y", { commits: [commit("e"), commit("d")] });
+  const again = store.deploys(10).filter(({ release }) => release === "main");
+  assert.equal(again.length, 2);
   // Of a branch that was merged, all commits are new, however old they are.
   const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
   const branch = [parents("old", "a"), parents("a")];
@@ -357,7 +366,14 @@ test("an error isn't blamed on a deploy that has nothing to do with it", async (
   }));
   await send("/5");
   await store.write(() => store.addEvents(project, many));
-  assert.match(await see("/releases"), /More than 100 new or returned/);
+  assert.match(await see("/releases"), /more than 100 new or returned/);
+  // The open ones aren't hidden by others that happened more often.
+  const [latest] = store.deploys(1);
+  const all = store.rows("SELECT id FROM issues WHERE deploy = ? LIMIT 101", latest?.id ?? 0);
+  await store.write(() => {
+    for (const { id } of all) store.resolve(Number(id), "fixed", "Sam", time.now);
+  });
+  assert.match(await see("/releases"), /,\s+49\s+still\s+open/);
 });
 
 test("old deploys are deleted apart from the last ones, and the busiest places don't push out the others", async (t) => {
