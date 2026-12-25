@@ -13,6 +13,7 @@ const MAX_MAP = 10_000_000;
 const MAX_BRACKETS = 100_000;
 /** In bytes, for the maps that were used last. */
 const MAX_CACHED = 100_000_000;
+const MAX_PLACES = 4_000_000;
 /**
  * In milliseconds: how long one error may take, and all new ones of a project in a minute. Anyone
  * can send errors. Beyond that they are grouped as they were sent.
@@ -66,10 +67,13 @@ function partsOf(map: Fields): Part[] {
   return sections.map(({ offset, map: part }) => {
     const { sources, sourceRoot, names, mappings } = part as Fields;
     if (!Array.isArray(sources) || typeof mappings !== "string") throw new Error("no mappings");
+    const { line, column } = offset as Fields;
+    if (![line, column].every((from) => Number.isInteger(from) && from >= 0 && from < 1e9))
+      throw new Error("no offset");
     const root = sourceRoot ? `${String(sourceRoot).replace(/\/$/, "")}/` : "";
     return {
-      line: Number(offset.line),
-      column: Number(offset.column),
+      line,
+      column,
       sources: sources.map((source) => clean(root + String(source ?? "unknown"))),
       names: Array.isArray(names) ? names.map((name) => String(name).slice(0, 200)) : [],
       mappings,
@@ -92,14 +96,22 @@ class Table {
   readonly #sources: string[] = [];
   readonly #names: string[] = [];
   readonly size: number;
+  /** A line that a person wrote has fewer places. */
+  readonly isMinified: boolean;
 
   constructor(parts: Part[]) {
     let most = 0;
+    const isPlace = (code: number) => code !== 44 && code !== 59;
     for (const { mappings } of parts) {
       most += 1;
       for (let index = 0; index < mappings.length; index++)
-        if (mappings[index] === "," || mappings[index] === ";") most += 1;
+        if (
+          isPlace(mappings.charCodeAt(index)) &&
+          !(index && isPlace(mappings.charCodeAt(index - 1)))
+        )
+          most += 1;
     }
+    if (most > MAX_PLACES) throw new BadInput("The source map is too large.", 413);
     const cells = new Int32Array(most * WIDTH);
     let end = 0;
     for (const { line: first, column, sources, names, mappings } of parts) {
@@ -108,10 +120,13 @@ class Table {
       let [line, field, value, shift] = [first, 0, 0, 0];
       // The part before can reach into this one, which counts from its start on.
       const isInside = () => {
-        const [row = -1, at = 0] = cells.subarray(Math.max(end - WIDTH, 0), end);
+        const [row = 0, at = 0] = cells.subarray(end - WIDTH, end);
         return row > first || (row === first && at >= column);
       };
-      while (isInside()) end -= WIDTH;
+      while (end > 0 && isInside()) end -= WIDTH;
+      // Nor does it say anything about what comes before this one's first place.
+      cells.set([first, column, -1, 0, 0, -1], end);
+      end += WIDTH;
       for (let index = 0; index <= mappings.length; index++) {
         const code = index < mappings.length ? mappings.charCodeAt(index) : 59;
         if (code === 44 || code === 59) {
@@ -142,8 +157,18 @@ class Table {
       for (const name of names) this.#names.push(name);
     }
     this.#cells = cells.subarray(0, end);
+    this.isMinified = end / WIDTH / ((cells[end - WIDTH] ?? 0) + 1) > 20;
     const texts = [...this.#sources, ...this.#names];
     this.size = cells.byteLength + texts.reduce((sum, text) => sum + text.length + 40, 0);
+  }
+
+  /**
+   * Node can have read the map itself: /app/src/cart.js is the source src/cart.js, rather than the
+   * script /cart.js.
+   */
+  isSource(path: string, script: string) {
+    const sources = this.#sources.map((source) => `/${source.replace(/^\.\//, "")}`);
+    return sources.some((source) => source.length > script.length && path.endsWith(source));
   }
 
   /** The last place at or before that one, in the same line. All count from 0. */
@@ -183,6 +208,7 @@ function pathOf(file: string): string | undefined {
 
 interface Found {
   id: number;
+  file: string;
   hash: string;
   used: number;
 }
@@ -191,7 +217,8 @@ export class SourceMaps {
   readonly #store: Store;
   /** What a project may keep, in bytes. The files that were not needed for longest go first. */
   maxKept = 500_000_000;
-  readonly #cache = new Map<string, Table>();
+  readonly #cache = new Map<string, Table | undefined>();
+  readonly #found = new Map<string, Found | undefined>();
   /** How long each project's errors took since then. */
   #busy = { since: 0, times: new Map<number, number>() };
 
@@ -239,6 +266,7 @@ export class SourceMaps {
       "SELECT sum(size) AS n FROM map_files WHERE project = ?",
       project,
     );
+    this.#found.clear();
     if (Number(kept?.["n"]) > this.maxKept) this.#makeRoom(project, release);
     if (other) this.dropUnused();
     return (
@@ -274,6 +302,7 @@ export class SourceMaps {
 
   /** The same map can belong to several releases. */
   dropUnused() {
+    this.#found.clear();
     this.#store.run("DELETE FROM maps WHERE hash NOT IN (SELECT hash FROM map_files)");
   }
 
@@ -281,33 +310,43 @@ export class SourceMaps {
   #find(project: number, release: string | undefined, file: string): Found | undefined {
     const path = pathOf(file);
     if (!path || !release) return undefined;
-    const [found] = this.#store.rows(
-      `SELECT rowid AS id, hash, used FROM map_files
+    const key = JSON.stringify([project, release, path]);
+    if (this.#found.has(key)) return this.#found.get(key);
+    const [row] = this.#store.rows(
+      `SELECT rowid AS id, file, hash, used FROM map_files
        WHERE project = ?1 AND release = ?2 AND substr(?3, -length(file)) = file
        ORDER BY length(file) DESC LIMIT 1`,
       project,
       release,
       path,
     );
-    return found as unknown as Found | undefined;
+    const found = row as unknown as Found | undefined;
+    if (this.#found.size >= 1000) this.#found.clear();
+    this.#found.set(key, found);
+    return found;
   }
 
   #load(hash: string): Table | undefined {
     let table = this.#cache.get(hash);
-    if (!table) {
+    if (!this.#cache.has(hash)) {
       const [row] = this.#store.rows("SELECT body FROM maps WHERE hash = ?", hash);
-      if (!row) return undefined;
-      table = new Table(JSON.parse(gunzipSync(row["body"] as Uint8Array).toString()) as Part[]);
+      try {
+        const text = gunzipSync(row?.["body"] as Uint8Array).toString();
+        table = new Table(JSON.parse(text) as Part[]);
+      } catch (error) {
+        // The error itself must still arrive.
+        console.error(`The source map ${hash} can't be read:`, error);
+      }
     }
     // The one that was used last is the last to go.
     this.#cache.delete(hash);
     this.#cache.set(hash, table);
     let total = 0;
-    for (const { size } of this.#cache.values()) total += size;
-    for (const [old, { size }] of this.#cache) {
+    for (const one of this.#cache.values()) total += one?.size ?? 0;
+    for (const [old, one] of this.#cache) {
       if (total <= MAX_CACHED || old === hash) break;
       this.#cache.delete(old);
-      total -= size;
+      total -= one?.size ?? 0;
     }
     return table;
   }
@@ -332,36 +371,41 @@ export class SourceMaps {
       if (!known) {
         const found = this.#find(project, event.release, file);
         const isInTime = performance.now() - started < MAX_TIME;
-        known = { found, table: found && isInTime ? this.#load(found.hash) : undefined };
+        const table = found && isInTime ? this.#load(found.hash) : undefined;
+        const isRead = found && table?.isSource(pathOf(file) ?? "", found.file);
+        known = { found, table: isRead ? undefined : table };
         files.set(file, known);
       }
       // Only a minifier writes such long lines.
       if (!known.found && column > 500 && pathOf(file)) missing ??= file;
       const there = known.table?.find(line - 1, column - 1);
-      return there && { ...there, line: there.line + 1, column: there.column + 1 };
+      const { isMinified = false } = known.table ?? {};
+      return there && { ...there, line: there.line + 1, column: there.column + 1, isMinified };
     };
     /** Innermost first. */
     const all = (places: (Place | undefined)[]) => {
       const found = places.map(original);
       return found.map((one, index) => {
         if (!one) return undefined;
-        // t.submit [as onClick]. A minifier's own names are short and change with each build.
-        const own =
-          places[index]?.name
-            .slice(0, 200)
-            .replace(/ \[as .*$/, "")
-            .replace(/^.*[. ]/, "") ?? "";
+        // t.submit [as onClick]. The class can have a new name in each build, and the method hasn't.
+        const [sent = "", property] = places[index]?.name.slice(0, 200).split(/ \[as |\]/) ?? [];
+        const own = sent.replace(/^.*[. ]/, "");
         if (/\w{4,}$/.test(own)) return { ...one, name: own };
         // The place before says what it called. For a function without a name, that is only what the
         // caller calls it, such as "callback".
-        return { ...one, name: (/^[\w$]+$/.test(own) && found[index + 1]?.name) || "" };
+        const called = /^[\w$]+$/.test(own) ? found[index + 1]?.name : "";
+        // A minifier's own names are short and change with each build too.
+        const kept = property ?? (one.isMinified && !sent.includes(".") ? "" : own);
+        return { ...one, name: called ?? kept };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);
     if (now !== undefined) {
       for (const { found } of files.values())
-        if (found && found.used < now - DAY)
+        if (found && found.used < now - DAY) {
           this.#store.run("UPDATE map_files SET used = ? WHERE rowid = ?", now, found.id);
+          found.used = now;
+        }
       times.set(project, busy + performance.now() - started);
     }
     return { event: data ? { ...event, data } : event, ...(missing && { missing }) };

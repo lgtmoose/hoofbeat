@@ -42,7 +42,7 @@ func runSourcemaps(args []string) int {
 		return misuse("The folder can't be read: " + short(err.Error()) + ".")
 	}
 	var files, scripts []string
-	maps := map[string]bool{}
+	exists, isMap := map[string]bool{}, map[string]bool{}
 	err = filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && entry.IsDir() && entry.Name() == "node_modules" {
 			return filepath.SkipDir
@@ -50,7 +50,7 @@ func runSourcemaps(args []string) int {
 		if err == nil && entry.Type().IsRegular() {
 			if strings.HasSuffix(compressed.ReplaceAllString(path, ""), ".map") {
 				files = append(files, path)
-				maps[path] = false
+				exists[path] = true
 			} else if strings.HasSuffix(path, "js") {
 				scripts = append(scripts, path)
 			}
@@ -69,8 +69,7 @@ func runSourcemaps(args []string) int {
 	}
 	client := newClientWith("HOOFBEAT_DEPLOY_DSN", "")
 	client.http.Timeout = 30 * time.Second
-	works := *release != ""
-	if !works {
+	if *release == "" {
 		client.warn("no source maps are sent, because the release isn't known. Name it with --release")
 	}
 	// A script says at its end where its map is, or has one with its own name. Next.js calls the two
@@ -78,32 +77,34 @@ func runSourcemaps(args []string) int {
 	var pairs [][2]string
 	for _, script := range scripts {
 		source := mapOf(script)
-		if _, ok := maps[source]; !ok {
+		isMap[source] = true
+		if !exists[source] {
 			source = script + ".map"
 		}
-		if _, ok := maps[source]; ok {
-			maps[source] = true
+		if exists[source] {
+			isMap[source] = true
 			pairs = append(pairs, [2]string{script, source})
 		}
 	}
 	for _, file := range files {
-		if script := strings.TrimSuffix(file, ".map"); !maps[file] && mapFile.MatchString(file) {
-			maps[file] = true
-			if strings.HasSuffix(script, "js") {
-				pairs = append(pairs, [2]string{script, file})
-			}
+		if script := strings.TrimSuffix(file, ".map"); !isMap[file] && mapFile.MatchString(file) && strings.HasSuffix(script, "js") {
+			pairs = append(pairs, [2]string{script, file})
 		}
 	}
-	sent := 0
+	sent, works := 0, *release != "" && client.origin != ""
 	for _, pair := range pairs {
 		body, err := packed(pair[1])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "hoofbeat: "+short(pair[1]+" is not a source map: "+err.Error()))
 		} else if works {
-			var taken bool
+			var problem string
 			name, _ := filepath.Rel(folder, pair[0])
-			taken, works = client.post("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body)
-			if taken {
+			problem, works = client.deliver("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body)
+			if problem != "" {
+				client.print(pair[1] + ": " + problem)
+			}
+			// A warning is no refusal.
+			if problem == "" || strings.HasPrefix(problem, "{") {
 				sent++
 			}
 		}
@@ -111,7 +112,7 @@ func runSourcemaps(args []string) int {
 	// Also when they couldn't be sent: whoever asks for this doesn't want them on the site.
 	if *remove {
 		for _, file := range files {
-			if !maps[compressed.ReplaceAllString(file, "")] {
+			if plain := compressed.ReplaceAllString(file, ""); !isMap[plain] && !mapFile.MatchString(plain) {
 				continue
 			}
 			if err := os.Remove(file); err != nil {

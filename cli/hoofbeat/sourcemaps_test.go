@@ -83,6 +83,7 @@ func TestSourcemaps(t *testing.T) {
 	write("web/maps/m.map", `{"mappings":""}`)
 	write("web/maps/m.map.gz", "")
 	write("web/city.map.gz", "")
+	write("web/js/only.js.map.br", "")
 	write("web/js/far.js.map", `{"mappings":""}`)
 	write("secret.map", `{"mappings":""}`)
 	_, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "web", "--delete")
@@ -91,7 +92,7 @@ func TestSourcemaps(t *testing.T) {
 		names += one.query.Get("file") + " "
 	}
 	equal(t, "files", names, "js/copy.js js/far.js js/main.js ")
-	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/far.js.map": false, "web/js/main.js": true, "secret.map": true} {
+	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/only.js.map.br": false, "web/js/far.js.map": false, "web/js/main.js": true, "secret.map": true} {
 		equal(t, name, exists(name), want)
 	}
 
@@ -127,6 +128,8 @@ func TestSourcemaps(t *testing.T) {
 	got, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "current")
 	equal(t, "sent", len(sent), 4)
 	contains(t, got.stdout, "sent 1 of 5 source maps in current")
+	contains(t, got.stderr, "a.js.map: the server refused the report (413)")
+	contains(t, got.stderr, "had another")
 	equal(t, "misuse", finish(t, hoofbeat(nil, "sourcemaps")).code, 2)
 	got, _ = send(nil, "nowhere")
 	equal(t, "no folder", got.code, 2)

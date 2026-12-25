@@ -124,7 +124,7 @@ test("shows where an error is in the code that was written, and keeps two builds
     "TypeError: No price",
     "    at amountOf (src/price.ts:12:26)",
     "    at priceOrder (src/price.ts:7:36)",
-    "    at src/cart.ts:7:17",
+    "    at checkout (src/cart.ts:7:17)",
   ]);
   const login = await fetch(`${origin}/login`, {
     method: "POST",
@@ -196,7 +196,7 @@ test("reads what Firefox, Safari and Sentry's SDKs send", async (t) => {
 
 test("names files as the project does, and knows libraries by their real path", async (t) => {
   const { store, upload, add, latest } = await start(t);
-  const at = (file: string) => traced(`TypeError: x\n    at e (${file}:1:1)`, "1");
+  const at = (file: string) => traced(`TypeError: x\n    at ${file}:1:1`, "1");
   const named = async (file: string, map: object) => {
     await upload("1", file, { version: 3, names: [], mappings: "AAAA", ...map });
     const event = await latest(await add(at(`file:///app/${file}`)));
@@ -234,7 +234,7 @@ test("names files as the project does, and knows libraries by their real path", 
   // Windows, and an address with escaped letters.
   for (const file of ["C:\\app\\a.js", "https://shop.example/x/a.js", "/app/%5Bslug%5D/d.js"]) {
     const event = await latest(await add(at(file)));
-    assert.match(String(event?.stack), /at (?:src\/a\.ts|pages\/d\.tsx):1:1/, file);
+    assert.match(String(event?.stack), /(?:src\/a\.ts|pages\/d\.tsx):1:1/, file);
   }
 });
 
@@ -249,6 +249,9 @@ test("takes source maps only with the deploy key, and keeps no code", async (t) 
     "{}",
     { ...ONE.map, mappings: 5 },
     { sections: [{}] },
+    ...[-2, 0.5, null].map((line) => ({
+      sections: [{ offset: { line, column: 0 }, map: ONE.map }],
+    })),
     { ...ONE.map, mappings: "!" },
     { ...ONE.map, mappings: "CAAA,DAAA" },
   ])
@@ -332,6 +335,35 @@ test("a flood of errors with ever new maps can't keep the server busy", async (t
   assert.match(JSON.stringify(store.maps.resolve(project, event).event), /a\.js\.ts:1:1/);
 });
 
+test("keeps the names of code that isn't minified, and what is readable already", async (t) => {
+  const { store, project, upload, add, latest } = await start(t);
+  // As tsc writes it, without names.
+  await upload("1", "cart.js", {
+    version: 3,
+    names: [],
+    sources: ["../src/cart.js"],
+    mappings: "AAAA;AACA",
+  });
+  const read = async (stack: string) => (await latest(await add(traced(stack, "1"))))?.stack;
+  assert.equal(
+    await read("x\n    at add (/app/dist/cart.js:2:9)"),
+    "x\n    at add (src/cart.js:2:1)",
+  );
+  // Node read the map itself.
+  const known = "x\n    at add (/app/src/cart.js:2:9)";
+  assert.equal(await read(known), known);
+  // A map that is broken in the database doesn't cost the error.
+  store.run("UPDATE maps SET body = ?", Buffer.from("broken"));
+  const event = {
+    time: 0,
+    kind: "error",
+    ...traced("at add (/app/dist/cart.js:2:9)", "1"),
+  } as Event;
+  const fresh = new (store.maps.constructor as new (one: Store) => Store["maps"])(store);
+  t.mock.method(console, "error", () => undefined);
+  assert.deepEqual(fresh.resolve(project, event).event, event);
+});
+
 test("leaves out what a minifier or a long message adds", async (t) => {
   const { store, upload, add, latest } = await start(t);
   await upload("1", "a.js", ONE.map);
@@ -378,10 +410,10 @@ test("ends a section of a map where the next one starts", async (t) => {
     offset: { line: 0, column },
     map: { version: 3, names: [], sources: [source], mappings },
   });
-  // The first has places at 0, 10 and 20, and the second starts at 15.
-  const sections = [part(0, "a.ts", "AAAA,UAAU,UAAU"), part(15, "b.ts", "AAAA,KAAK")];
+  // The first has places at 0, 10 and 20. The second starts at 15, and its first place is at 17.
+  const sections = [part(0, "a.ts", "AAAA,UAAU,UAAU"), part(15, "b.ts", "EAAA,KAAK")];
   assert.equal(await upload("1", "a.js", { version: 3, sections }), 200);
-  const stack = [1, 11, 15, 16, 21].map((column) => `    at (/a.js:1:${column})`).join("\n");
+  const stack = [1, 11, 15, 16, 18, 23].map((column) => `    at (/a.js:1:${column})`).join("\n");
   const event = await latest(await add(traced(stack.replaceAll("at (", "at x ("), "1")));
   assert.deepEqual(String(event?.stack).match(/[ab]\.ts:\d+:\d+/g), [
     "a.ts:1:1",

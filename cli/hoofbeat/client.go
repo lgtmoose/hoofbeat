@@ -64,14 +64,17 @@ func newClientWith(variable, env string) *client {
 	return c
 }
 
-// warn prints one line per process, without the key.
+// warn prints one line per process.
 func (c *client) warn(problem string) {
-	c.warned.Do(func() {
-		if c.key != "" {
-			problem = strings.ReplaceAll(problem, c.key, "<key>")
-		}
-		fmt.Fprintln(os.Stderr, "hoofbeat: "+short(problem))
-	})
+	c.warned.Do(func() { c.print(problem) })
+}
+
+// print leaves out the key.
+func (c *client) print(problem string) {
+	if c.key != "" {
+		problem = strings.ReplaceAll(problem, c.key, "<key>")
+	}
+	fmt.Fprintln(os.Stderr, "hoofbeat: "+short(problem))
 }
 
 // short makes text from elsewhere safe to print on one line.
@@ -95,11 +98,17 @@ func (c *client) send(job string, fields url.Values, output string) {
 	c.post("p", job, fields, "text/plain", output)
 }
 
-// post sends a body to /<kind>/<key>/<name>. It says whether the server took it, and whether it can
-// take another one.
-func (c *client) post(kind, name string, fields url.Values, contentType, body string) (taken, works bool) {
+// post sends a body to /<kind>/<key>/<name>.
+func (c *client) post(kind, name string, fields url.Values, contentType, body string) {
+	if problem, _ := c.deliver(kind, name, fields, contentType, body); problem != "" {
+		c.warn(problem)
+	}
+}
+
+// deliver says what went wrong, and whether the server can take another one.
+func (c *client) deliver(kind, name string, fields url.Values, contentType, body string) (problem string, works bool) {
 	if c.origin == "" {
-		return false, false
+		return "", false
 	}
 	fields.Set("env", c.env)
 	address := c.origin + "/" + kind + "/" + url.PathEscape(c.key) + "/" + url.PathEscape(name) + "?" + fields.Encode()
@@ -107,10 +116,7 @@ func (c *client) post(kind, name string, fields url.Values, contentType, body st
 	if again {
 		problem, again = c.try(address, contentType, body)
 	}
-	if problem != "" {
-		c.warn(problem)
-	}
-	return problem == "" || strings.HasPrefix(problem, "{"), !again && !strings.Contains(problem, "(401)")
+	return problem, !again && !strings.Contains(problem, "(401)")
 }
 
 func (c *client) try(address, contentType, text string) (problem string, again bool) {
