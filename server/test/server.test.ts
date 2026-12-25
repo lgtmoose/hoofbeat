@@ -381,6 +381,11 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     store.remove(store.job(2) as Job, now);
   });
   await store.write(() => new Alerts(store, []).group(now));
+  // The steps before didn't keep these.
+  await store.write(() => {
+    store.run("UPDATE issues SET came = NULL");
+    store.run("UPDATE changes SET broke = NULL");
+  });
   await store.close();
 
   const tables = ["projects", "jobs", "changes", "alerts", "issues", "warnings", "keys"];
@@ -404,7 +409,8 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     ALTER TABLE issues DROP COLUMN cause; DROP TABLE deploys;
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
-    ALTER TABLE issues DROP COLUMN came; DROP TABLE maps; DROP TABLE map_files;
+    ALTER TABLE issues DROP COLUMN came;
+    ALTER TABLE changes DROP COLUMN deploy; ALTER TABLE changes DROP COLUMN broke; DROP TABLE maps; DROP TABLE map_files;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [
@@ -438,7 +444,9 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
   assert.equal(last, 5);
   await store.write(() => store.run("DELETE FROM jobs WHERE id = 5"));
   await assert.rejects(
-    store.write(() => store.run("INSERT INTO changes VALUES (9, 99, 1, 'ok', 'ok', '', 0, NULL)")),
+    store.write(() =>
+      store.run("INSERT INTO changes VALUES (9, 99, 1, 'ok', 'ok', '', 0, NULL, NULL, NULL)"),
+    ),
     /FOREIGN KEY/,
   );
   await assert.rejects(

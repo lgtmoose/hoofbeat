@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts } from "../src/alerts.ts";
+import { Alerts, lines } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
@@ -372,39 +372,76 @@ test("a deploy shows the errors that it brought", async (t) => {
 test("an alert names what was deployed in the hour before", async (t) => {
   const { store, send, fail, time, project, alerts } = await start(t);
   const group = () => store.write(() => alerts.group(time.now));
-  const told = () => alerts.open().map(({ jobs }) => jobs.map(({ reason }) => reason));
-  const ping = (job: string, state: "fail" | "ok") =>
-    store.write(() =>
-      store.ping(project, { job, state, env: "production", message: "No disk" }, time.now),
-    );
+  /** What is said now about a job or an error. */
+  const told = (name: string) =>
+    alerts
+      .open()
+      .flatMap(({ jobs }) => jobs)
+      .find(({ job }) => job === name);
+  const ping = async (job: string, state: "run" | "fail" | "ok", config = {}) => {
+    const sent = { job, state, env: "Österreich", message: "No disk", config };
+    await store.write(() => store.ping(project, sent, time.now));
+    await group();
+  };
+  const tick = async (minutes: number) => {
+    // Without a longer gap, which would be an outage.
+    for (let index = 0; index < minutes * 2; index += 1) {
+      time.now += MINUTE / 2;
+      await store.write(() => store.tick(time.now));
+    }
+    await group();
+  };
   await ping("early", "fail");
-  await group();
-  assert.doesNotMatch(String(told()), /Deployed/);
-  time.now += 10 * MINUTE;
-  await send("/1.4?service=api&by=Kim");
-  time.now += 4 * MINUTE;
+  await ping("slow", "run", { limit: 1200 });
+  await ping("hourly", "ok", { schedule: "every 10 minutes", grace: 600 });
+  await ping("second", "ok", { failures: 2 });
+  await tick(9);
+  await send("/1.4?env=Österreich&service=api&by=Kim");
+  await tick(4);
   await ping("backup", "fail");
-  await fail("Broken", "1.4", "api");
-  // It says where it comes from, and that wasn't deployed.
-  await fail("Another", "7", "web");
-  await group();
-  time.now += 10_000;
-  await group();
-  const text = String(told());
-  assert.match(text, /No disk\. Deployed 4 minutes before: api 1\.4 by Kim\./);
-  assert.match(text, /New from api 1\.4\. Deployed 4 minutes before: api 1\.4 by Kim\./);
-  assert.match(text, /New from web 7(,|$)/);
+  await ping("second", "fail");
+  const right = "Deployed 4 minutes before: api 1.4 by Kim.";
+  assert.equal(told("backup")?.deployed, right);
+  assert.equal(told("early")?.deployed, undefined);
+  await tick(12);
+  await send("/1.5?env=Österreich");
+  // It is late now, and that isn't another break. Nor does the second bad run come from 1.5.
+  await ping("second", "fail");
+  assert.equal(told("second")?.deployed, right);
+  // One was due and the other had started before they were given up.
+  assert.equal(told("slow")?.deployed, undefined);
+  assert.equal(told("hourly")?.deployed, "Deployed 1 minute before: api 1.4 by Kim.");
   // What works again has no cause.
   await ping("backup", "ok");
-  await group();
-  const all = JSON.stringify(alerts.list(10));
-  assert.match(all, /Recovered after/);
-  assert.doesNotMatch(all, /Recovered after [^"]*Deployed/);
+  assert.doesNotMatch(JSON.stringify(alerts.list(9)), /Recovered after[^}]*"deployed"/);
   // Long after the deploy, it is hardly the cause.
   time.now += 2 * HOUR;
-  await ping("late", "fail");
+  await ping("last", "fail");
+  assert.equal(told("last")?.deployed, undefined);
+
+  await send("/2?service=web");
+  time.now += 30_000;
+  await fail("First", "2");
   await group();
-  assert.doesNotMatch(String(told()[0]), /Deployed/);
+  await fail("Waits", "2");
+  // It says where it comes from, and that is deployed only later.
+  await fail("New", "3");
+  time.now += 6 * MINUTE;
+  await group();
+  assert.equal(told("First")?.deployed, "Deployed 30 seconds before: web 2.");
+  assert.equal(told("Waits")?.deployed, "Deployed 30 seconds before: web 2.");
+  assert.equal(told("New")?.deployed, undefined);
+  await send("/3?service=web");
+  assert.equal(told("New")?.deployed, "Deployed 6 minutes later: web 3.");
+});
+
+test("a long reason leaves room for the deploy", () => {
+  const change = { job: "a", env: "production", status: "failing" as const, time: 0 };
+  const deployed = "Deployed 4 minutes before: api 1.4 by Kim.";
+  const text = lines([{ ...change, reason: "x".repeat(500), deployed }], 90);
+  assert.equal(text.length <= 90, true);
+  assert.match(text, /^a: x+… Deployed 4 minutes before: api 1\.4/);
+  assert.equal(lines([{ ...change, reason: "New", deployed }]), `a: New. ${deployed}`);
 });
 
 test("a rollback that fails before it is reported still gets its errors", async (t) => {

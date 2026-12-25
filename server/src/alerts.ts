@@ -5,14 +5,12 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
-import type { Store } from "./store.ts";
+import { EARLY_MS, type Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
 /** How long an error waits for its job to fail. The two are sent together. */
 const WAIT_MS = 5000;
-/** What breaks this soon after a deploy names it. */
-const DEPLOYED_MS = 3_600_000;
 /** The most errors of one alert that are listed. */
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
@@ -30,6 +28,8 @@ interface Change {
   env: string;
   status: Status;
   reason: string;
+  /** What was deployed around the time that it broke. */
+  deployed?: string;
   time: number;
   /** Set when this is an error, and `job` its title. */
   issue?: number;
@@ -37,8 +37,7 @@ interface Change {
   project?: string | null;
 }
 
-/** With the deploy that may be the cause, and when it broke. */
-type Row = Change & { deploy: number | null; broke: number };
+type Row = Change & { deploy: number | null; broke: number | null };
 
 export interface Message {
   /** The same on every try, so a receiver can drop a repeat. */
@@ -477,9 +476,7 @@ export class Alerts {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, time AS broke,
-         (SELECT id FROM deploys WHERE project = jobs.project AND env = lower(jobs.env)
-            AND time <= changes.time ORDER BY time DESC, id DESC LIMIT 1) AS deploy
+      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, deploy, broke
        FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
        ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
@@ -491,25 +488,21 @@ export class Alerts {
     return this.errors(alert);
   }
 
-  /** Says at the end of each reason what was deployed shortly before. */
   #withDeploys(rows: unknown[]): Change[] {
     return (rows as Row[]).map(({ deploy, broke, ...change }) => {
-      const [found] =
-        deploy && isBroken(change.status)
-          ? this.#store.rows(
-              `SELECT ? - time AS ago, trim(service || ' ' || release) AS name, by FROM deploys
-               WHERE id = ?`,
-              broke,
-              deploy,
-            )
-          : [];
-      const ago = Number(found?.["ago"] ?? -1);
-      if (ago < 0 || ago > DEPLOYED_MS) return change;
-      const unit = ago < 60_000 ? 1000 : 60_000;
-      const before = duration((Math.round(ago / unit) * unit) / 1000);
-      const what = [found?.["name"], found?.["by"]].filter(Boolean).join(" by ");
-      const reason = change.reason.replace(/(?<![.!?])$/, ".");
-      return { ...change, reason: `${reason} Deployed ${before} before: ${what}.` };
+      if (!deploy || !broke || !isBroken(change.status)) return change;
+      const [found] = this.#store.rows(
+        "SELECT time, trim(service || ' ' || release) AS name, by FROM deploys WHERE id = ?",
+        deploy,
+      );
+      const away = Math.abs(broke - Number(found?.["time"]));
+      if (!found || away > EARLY_MS) return change;
+      const unit = away < 60_000 ? 1000 : 60_000;
+      const time = duration((Math.round(away / unit) * unit) / 1000);
+      // A new version can run, and break, before its deploy is over.
+      const when = broke < Number(found["time"]) ? "later" : "before";
+      const what = [found["name"], found["by"]].filter(Boolean).join(" by ");
+      return { ...change, deployed: `Deployed ${time} ${when}: ${what}.` };
     });
   }
 
@@ -518,9 +511,7 @@ export class Alerts {
   errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Change[] {
     const errors = this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED}, deploy,
-         coalesce((SELECT time FROM changes WHERE id = cause),
-           (SELECT opened FROM alerts WHERE id = alert)) AS broke
+         last AS time, id AS issue, ${NAMED}, deploy, came AS broke
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
@@ -668,11 +659,18 @@ export function title(jobs: Change[]): string {
 export const cut = (text: string, most: number) =>
   (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
 
+/** Why it is broken. A long text leaves room for the deploy, because that is short and says more. */
+export function why({ reason, deployed }: Change, most = Infinity, start = ""): string {
+  if (!deployed) return cut(start + reason, most);
+  const end = cut(deployed, Math.floor(most / 2));
+  return `${cut(start + reason, most - end.length - 2).replace(/(?<![.!?…])$/, ".")} ${end}`;
+}
+
 /** One line for each change, or for the first ones, with no more than `most` characters each. */
 export function lines(changes: Change[], most = Infinity): string {
   const shown = changes
     .slice(0, MAX_LINES)
-    .map((change) => cut(`${label(change)}: ${change.reason}`, most));
+    .map((change) => why(change, most, `${label(change)}: `));
   if (changes.length > MAX_LINES) shown.push(`And ${changes.length - MAX_LINES} more.`);
   return shown.join("\n");
 }

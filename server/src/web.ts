@@ -3,7 +3,7 @@
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
-import { label, title, type Alert, type Alerts } from "./alerts.ts";
+import { label, title, type Alert, type Alerts, why } from "./alerts.ts";
 import { CHARTED, numberCharts, responseTime } from "./charts.ts";
 import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
@@ -400,7 +400,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               .map(
                 (job) =>
                   html`<p class="short">
-                    ${alert.jobs.length > 1 && html`<strong>${label(job)}</strong>: `}${job.reason}
+                    ${alert.jobs.length > 1 && html`<strong>${label(job)}</strong>: `}${why(job)}
                   </p>`,
               )}
             ${
@@ -645,7 +645,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                       : label(change)
                   }</span
                 >
-                <small>${ago(change.time)}</small><br />${change.reason}
+                <small>${ago(change.time)}</small><br />${why(change)}
               </li>`,
           )
         }

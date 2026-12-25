@@ -44,6 +44,8 @@ export interface JobState {
   /** When the next run should start. */
   due: number | null;
   bad: number;
+  /** When the first of the bad runs went wrong, which can be long before it was noticed. */
+  broke?: number;
   good: number;
   runs: OpenRun[];
   /** The latest runs that finished, newest first, for lists of jobs. */
@@ -198,7 +200,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, ...state }: JobState,
+  { until, planned, broke: _, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -223,8 +225,16 @@ export const wake = (config: JobConfig, state: JobState, now: number, atOnce = f
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 
-function bad(config: JobConfig, state: JobState, status: Status, reason: string, now: number) {
-  const next = { ...state, bad: state.bad + 1, good: 0 };
+function bad(
+  config: JobConfig,
+  state: JobState,
+  status: Status,
+  reason: string,
+  now: number,
+  at = now,
+) {
+  const broke = (state.bad && state.broke) || at;
+  const next = { ...state, bad: state.bad + 1, good: 0, broke };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
@@ -290,7 +300,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     if (same && id) return state;
     if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
-      state = bad(config, state, "failing", reason, now);
+      state = bad(config, state, "failing", reason, now, same.at);
     }
     state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
     state.runs = state.runs.slice(-MAX_OPEN_RUNS);
@@ -325,7 +335,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!run.unsure) state = bad(config, state, "failing", reason, now);
+    if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
   }
   if (state.due !== null && now > state.due + config.grace * 1000) {
     const heard =
@@ -334,7 +344,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         : "";
     const reason = `Expected a run ${clock(config, state.due)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
     const due = nextDue(config, state.due);
-    state = { ...bad(config, state, "late", reason.trim(), now), due };
+    state = { ...bad(config, state, "late", reason.trim(), now, state.due), due };
   }
   return state;
 }

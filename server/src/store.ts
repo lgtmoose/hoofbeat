@@ -186,7 +186,7 @@ const MAX_JOBS = 1000;
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
 /** How long a new version may run before its deploy is reported. */
-const EARLY_MS = 3_600_000;
+export const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -381,7 +381,8 @@ const MIGRATIONS = [
      PRIMARY KEY (project, release, file));
    CREATE INDEX map_files_hash ON map_files (hash);
    CREATE INDEX deploys_release ON deploys (project, release);`,
-  `CREATE INDEX deploys_time ON deploys (project, env, time);`,
+  `ALTER TABLE changes ADD COLUMN deploy INTEGER;
+   ALTER TABLE changes ADD COLUMN broke INTEGER;`,
 ];
 
 /**
@@ -659,7 +660,7 @@ export class Store {
       const only = isLive ? service : null;
       const waits =
         (isLive && isOwn) || isNone || !release ? null : cameIn(event.env, release, only);
-      return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
+      return [found?.id ?? null, waits, waits && (service ?? null), time];
     };
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
@@ -1519,13 +1520,19 @@ export class Store {
     );
     const { status: previous } = job.state;
     if (previous === state.status || (previous === "new" && !isBroken(state.status))) return;
+    const broke = isBroken(state.status) ? (state.broke ?? now) : null;
     this.run(
-      "INSERT INTO changes (job, time, previous, status, reason) VALUES (?, ?, ?, ?, ?)",
+      `INSERT INTO changes (job, time, previous, status, reason, broke, deploy)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT id FROM deploys WHERE project = ?7 AND env = ?8
+         AND time BETWEEN ?6 - ${EARLY_MS} AND ?6 ORDER BY time DESC, id DESC LIMIT 1))`,
       job.id,
       now,
       previous,
       state.status,
       state.reason,
+      broke,
+      job.project,
+      job.env.toLowerCase(),
     );
   }
 }
