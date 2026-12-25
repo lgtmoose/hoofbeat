@@ -113,7 +113,17 @@ export interface Issue {
   /** When somebody last changed the status, and who. */
   changed: number | null;
   changed_by: string | null;
+  /** 1 once it had an alert of its own, 2 when it was only in the alert of its job. */
+  told: number;
   alert: number | null;
+  /** While it waits for the alert of its job: a `JobRun`, as JSON. */
+  run: string | null;
+}
+/** The run that an error came from, and when that was noted. */
+export interface JobRun {
+  job: string;
+  run: string;
+  at: number;
 }
 export type IssueStatus = "open" | "fixed" | "ignored";
 
@@ -183,6 +193,14 @@ interface Stored {
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
   JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
+
+/** The run of a job that an error came from, as our SDKs name it. */
+function runOf({ data }: Event): string | null {
+  const sent = (data as { attributes?: Record<string, unknown> } | undefined)?.attributes;
+  const [job, run] = [sent?.["hoofbeat.job"], sent?.["hoofbeat.run"]];
+  if (typeof job !== "string" || typeof run !== "string") return null;
+  return JSON.stringify({ job, run, at: Date.now() } satisfies JobRun);
+}
 
 /** One step per release that changes the tables. Never edit a step that has been released. */
 const MIGRATIONS = [
@@ -301,6 +319,8 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, credential TEXT NOT NULL UNIQUE,
      person INTEGER NOT NULL REFERENCES people ON DELETE CASCADE, name TEXT NOT NULL,
      key TEXT NOT NULL, count INTEGER NOT NULL, created INTEGER NOT NULL, used INTEGER);`,
+  // Which run broke a job, and which run an error came from, so that the two share an alert.
+  "ALTER TABLE changes ADD COLUMN run TEXT; ALTER TABLE issues ADD COLUMN run TEXT;",
 ];
 
 function migrate(db: DatabaseSync) {
@@ -526,11 +546,12 @@ export class Store {
       found = find();
     }
     const where = [service, release].filter(Boolean).join(" ");
+    const run = runOf(event);
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, run)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -542,6 +563,7 @@ export class Store {
         time,
         JSON.stringify(release ? [release] : []),
         Date.now(),
+        run,
       );
       return Number(added.lastInsertRowid);
     }
@@ -558,12 +580,16 @@ export class Store {
       JSON.stringify(releases.slice(-MAX_RELEASES)),
       found.id,
     );
+    // That it came back is news, which the alert of its job doesn't say.
     if (found.status === "fixed" && back)
       this.run(
-        "UPDATE issues SET status = 'open', told = 0, reason = ? WHERE id = ?",
+        "UPDATE issues SET status = 'open', told = 0, reason = ?, run = NULL WHERE id = ?",
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         found.id,
       );
+    // It also happens outside of the job, so the alert of the job is not enough.
+    else if (found.status === "open" && found.told !== 1 && !run)
+      this.run("UPDATE issues SET told = 0, run = NULL WHERE id = ?", found.id);
     return found.id;
   }
 
@@ -782,8 +808,9 @@ export class Store {
     if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
     const job = found ?? this.#createJob(project, ping, config, before, now);
-    this.#save(job, config, state, now);
-    const run = ping.run ?? open?.id;
+    const id = ping.run ?? open?.id;
+    const run = id && this.#redact.text(id);
+    this.#save(job, config, state, now, run);
     this.addEvents(project, [
       {
         time: now,
@@ -794,7 +821,7 @@ export class Store {
         message: ping.message,
         data: {
           ...ping.metrics,
-          run: run && this.#redact.text(run),
+          run,
           seconds: ping.duration ?? null,
           broke: broken(config, before, ping),
         },
@@ -1148,7 +1175,7 @@ export class Store {
     return { id, project, name, env, config, state, created: now, ...none };
   }
 
-  #save(job: Job, config: JobConfig, state: JobState, now: number) {
+  #save(job: Job, config: JobConfig, state: JobState, now: number, run?: string) {
     this.run(
       "UPDATE jobs SET config = ?, state = ? WHERE id = ?",
       JSON.stringify(config),
@@ -1158,12 +1185,13 @@ export class Store {
     const { status: previous } = job.state;
     if (previous === state.status || (previous === "new" && !isBroken(state.status))) return;
     this.run(
-      "INSERT INTO changes (job, time, previous, status, reason) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO changes (job, time, previous, status, reason, run) VALUES (?, ?, ?, ?, ?, ?)",
       job.id,
       now,
       previous,
       state.status,
       state.reason,
+      run ?? null,
     );
   }
 }

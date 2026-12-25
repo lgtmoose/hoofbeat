@@ -621,6 +621,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   function alertPage(alert: Alert, user: User | undefined, key: string | null): Page {
     const jobs = alerts.changes(alert.id, true);
     const all = alerts.changes(alert.id);
+    const errors = alert.kind === "job" && user ? alerts.errors(alert.id) : [];
     const body = html`<p class="muted">
         ${tags(alert)} Opened
         ${ago(alert.opened)}${alert.closed && html`, over ${ago(alert.closed)}`}.
@@ -646,6 +647,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           )
         }
       </ul>
+      ${
+        errors.length > 0 &&
+        html`<h2>Errors</h2>
+          <ul>
+            ${errors.map(
+              (error) =>
+                html`<li>
+                  <a href="/errors/${error.issue}" class="${LOOK[error.status]}">${error.job}</a>
+                </li>`,
+            )}
+          </ul>`
+      }
       ${
         // Whoever has only the link sees nothing about the channels.
         user &&

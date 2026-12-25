@@ -5,10 +5,12 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
-import type { Store } from "./store.ts";
+import type { JobRun, Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
+/** How long an error waits for the end of the run that it came from. They are sent together. */
+const RUN_MS = 5000;
 /** The most errors of one alert that are listed. */
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
@@ -16,6 +18,10 @@ const TIMEOUT = 10_000;
 export const MAX_LINES = 10;
 /** The most that an LGTMoose routine webhook reads, in characters. */
 const MAX_WEBHOOK = 10_000;
+
+/** The project's name, when there is more than one. */
+const NAMED = `(SELECT name FROM projects
+  WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
 
 interface Change {
   job: string;
@@ -218,11 +224,42 @@ export class Alerts {
     }
   }
 
+  /** An error that made its job fail is told with it. Not when the job was failing before, because
+   * then nobody hears of the job again. */
+  #joinJobs(now: number) {
+    const store = this.#store;
+    const left = store.rows(
+      "SELECT id, project, env, run FROM issues WHERE told = 0 AND status = 'open' AND run IS NOT NULL",
+    ) as { id: number; project: number; env: string; run: string }[];
+    for (const { id, project, env, run: json } of left) {
+      const { job, run, at } = JSON.parse(json) as JobRun;
+      const [found] = store.rows(
+        `SELECT alert FROM changes JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
+         WHERE jobs.project = ? AND name = ? AND jobs.env = ? AND run = ? AND time > ?
+           AND status = 'failing' AND closed IS NULL`,
+        project,
+        job,
+        env,
+        run,
+        at - JOIN_MS,
+      );
+      if (found)
+        store.run(
+          "UPDATE issues SET told = 2, run = NULL, alert = ? WHERE id = ?",
+          found["alert"] as number,
+          id,
+        );
+      else if (Math.abs(now - at) >= RUN_MS)
+        store.run("UPDATE issues SET run = NULL WHERE id = ?", id);
+    }
+  }
+
   /** The first new error is told at once. More of them wait, to share one message. */
   #groupIssues(now: number) {
+    this.#joinJobs(now);
     const store = this.#store;
     const places = store.rows(
-      "SELECT DISTINCT project, env FROM issues WHERE told = 0 AND status = 'open'",
+      "SELECT DISTINCT project, env FROM issues WHERE told = 0 AND status = 'open' AND run IS NULL",
     ) as { project: number; env: string }[];
     for (const { project, env } of places) {
       const recent = store.rows(
@@ -242,7 +279,7 @@ export class Alerts {
       );
       store.run(
         `UPDATE issues SET told = 1, alert = ?
-         WHERE told = 0 AND status = 'open' AND project = ? AND env = ?`,
+         WHERE told = 0 AND status = 'open' AND run IS NULL AND project = ? AND env = ?`,
         alert,
         project,
         env,
@@ -420,26 +457,28 @@ export class Alerts {
   /** The changes of an alert from `first` to `last`, or only the latest one of each job. What is
    * still broken comes first in the latest ones, because most readers see only the start. */
   #changes(alert: number, first: number, last: number, latest = false): Change[] {
-    const named = `(SELECT name FROM projects
-      WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT jobs.name AS job, env, status, reason, time, ${named} FROM changes JOIN jobs ON jobs.id = job
+      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED} FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
        ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
       alert,
       first,
       last,
     );
-    const issues = () =>
-      this.#store.rows(
-        `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-           last AS time, id AS issue, ${named} FROM issues WHERE alert = ?
-         ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
-        alert,
-      );
-    return (changes.length ? changes : issues()) as unknown as Change[];
+    if (changes.length || this.get(alert)?.kind === "job") return changes as unknown as Change[];
+    return this.errors(alert);
+  }
+
+  /** The errors of an alert, also those that were told with their job, the open ones first. */
+  errors(alert: number): Change[] {
+    return this.#store.rows(
+      `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
+         last AS time, id AS issue, ${NAMED} FROM issues WHERE alert = ?
+       ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
+      alert,
+    ) as unknown as Change[];
   }
 
   /** Open alerts, newest first. With no limit, all of them. */

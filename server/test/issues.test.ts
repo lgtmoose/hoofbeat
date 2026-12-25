@@ -587,3 +587,116 @@ test("a hostile template doesn't take long", () => {
   for (const character of ["{", "%", "%0"]) describe(logged("x", character.repeat(300_000)));
   assert.ok(Date.now() - begin < 1000);
 });
+
+test("an error that breaks a job shares the alert of the job", async (t) => {
+  const { store, alerts, sent, tell } = await shared(t);
+  const boom = (run?: string, job = "nightly") => event("boom", run, job);
+
+  // They are sent together, so the error can be first.
+  await store.write(() => store.addEvents(1, [boom("1")]));
+  await tell();
+  assert.deepEqual(sent, [], "it waits for the run");
+  await fail(store, "nightly", "1");
+  await tell();
+  assert.deepEqual(sent, ["nightly is failing"]);
+  const [issue] = store.issues("open");
+  assert.equal(alerts.errors(1)[0]?.issue, issue?.id);
+  await tell(10_000);
+  assert.equal(sent.length, 1);
+
+  // Nobody hears of a job that is already broken, so another error of it has its own alert.
+  await fail(store, "nightly", "2");
+  await store.write(() => store.addEvents(1, [boom("2"), event("other", "2", "nightly")]));
+  await tell(10_000);
+  assert.deepEqual(sent.splice(1), ["New error: TypeError: other"]);
+
+  // A job that is late and then fails says so, with the error.
+  const late = {
+    job: "slow",
+    env: "production",
+    state: "ok" as const,
+    config: { schedule: "every 1 minute" },
+  };
+  await store.write(() => store.ping(1, late, Date.now() - HOUR));
+  await store.write(() => store.tick(Date.now()));
+  await tell(20_000);
+  assert.deepEqual(sent.splice(1), ["2 jobs need attention"]);
+  await store.write(() => store.addEvents(1, [event("slow", "3", "slow")]));
+  await fail(store, "slow", "3");
+  await tell(30_000);
+  assert.deepEqual(sent.splice(1), ["2 jobs need attention"]);
+
+  // The same one outside of the job is news.
+  await store.write(() => store.addEvents(1, [boom()]));
+  await tell(10 * MINUTE);
+  assert.deepEqual(sent.splice(1), ["New error: TypeError: boom"]);
+  await store.write(() => store.addEvents(1, [boom()]));
+  await tell(20 * MINUTE);
+  assert.equal(sent.length, 1, "but only once");
+});
+
+test("an error keeps its own alert when the job says nothing about it", async (t) => {
+  const { store, sent, tell } = await shared(t);
+  const cases: [string, () => Promise<unknown>][] = [
+    ["the run never ends", () => Promise.resolve()],
+    ["another run failed", () => fail(store, "a", "other")],
+    ["one failure is allowed", () => fail(store, "b", "1", { failures: 3 })],
+    ["another environment", () => fail(store, "c", "1", {}, "staging")],
+  ];
+  for (const [index, [name, end]] of cases.entries()) {
+    const job = "xabc"[index] ?? "";
+    await end();
+    await store.write(() => store.addEvents(1, [event(`case ${job}`, "1", job)]));
+    await tell(index * 10 * MINUTE + 10_000);
+    const own = sent.splice(0).filter((title) => title.startsWith("New error"));
+    assert.deepEqual(own, [`New error: TypeError: case ${job}`], name);
+  }
+
+  // It came back after a fix, which the alert of the job doesn't say.
+  await store.write(() => store.addEvents(1, [event("back", "1", "d")]));
+  await fail(store, "d", "1");
+  await tell(60 * MINUTE);
+  const [issue] = store.issues("open").filter(({ title }) => title.includes("back"));
+  assert.equal(issue?.told, 2);
+  await store.write(() => store.resolve(issue.id, "fixed", "Kim", Date.now() - 2 * HOUR));
+  sent.splice(0);
+  await store.write(() => store.addEvents(1, [event("back", "2", "d")]));
+  await tell(80 * MINUTE);
+  assert.deepEqual(sent, ["Came back: TypeError: back"]);
+});
+
+const event = (message: string, run?: string, job?: string): Event => ({
+  time: Date.now(),
+  kind: "error",
+  type: "TypeError",
+  message,
+  data: {
+    attributes: {
+      "exception.stacktrace": `TypeError: x\n    at ${message.replace(" ", "")} (/srv/cart.js:1:1)`,
+      ...(run && { "hoofbeat.job": job, "hoofbeat.run": run }),
+    },
+  },
+});
+
+const fail = (store: Store, job: string, run: string, config = {}, env = "production") =>
+  store.write(() => store.ping(1, { job, env, run, state: "fail", config }, Date.now()));
+
+/** A store, and the titles of what was sent. `tell` sends what is due so many milliseconds later. */
+async function shared(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  t.after(async () => {
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  await store.write(() => store.addProject("test"));
+  const sent: string[] = [];
+  const send = ({ title }: Message) => Promise.resolve(void sent.push(title));
+  const alerts = new Alerts(store, [{ name: "test", send }]);
+  const tell = async (later = 0) => {
+    const now = Date.now() + later;
+    await store.write(() => alerts.group(now));
+    await alerts.deliver(now);
+  };
+  return { store, alerts, sent, tell };
+}

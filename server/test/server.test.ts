@@ -400,6 +400,8 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
       SELECT id, project, name, env, config, state, created, public, site FROM jobs;
     DROP TABLE jobs;
     ALTER TABLE old_jobs RENAME TO jobs;
+    ALTER TABLE changes DROP COLUMN run;
+    ALTER TABLE issues DROP COLUMN run;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [
@@ -433,7 +435,9 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
   assert.equal(last, 5);
   await store.write(() => store.run("DELETE FROM jobs WHERE id = 5"));
   await assert.rejects(
-    store.write(() => store.run("INSERT INTO changes VALUES (9, 99, 1, 'ok', 'ok', '', 0, NULL)")),
+    store.write(() =>
+      store.run("INSERT INTO changes VALUES (9, 99, 1, 'ok', 'ok', '', 0, NULL, NULL)"),
+    ),
     /FOREIGN KEY/,
   );
   await assert.rejects(
