@@ -1187,11 +1187,13 @@ export class Store {
    */
   #causeOf(project: number, { env = "production", release, service, time }: Event) {
     const [found] = this.rows(
-      `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE project = ?1 AND env = ?2
-           AND other.service IN ('', ?4) AND other.id > deploys.id) AS replaced
-       FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
-         THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
-       ORDER BY service IN ('', ?4) DESC, id DESC LIMIT 1`,
+      // When it was replaced is looked up only for the one that is found: a flood of errors asks often.
+      `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
+           AND project = ?1 AND env = ?2 AND other.service IN ('', ?4) AND other.id > found.id
+         ) AS replaced
+       FROM (SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
+           THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
+         ORDER BY service IN ('', ?4) DESC, id DESC LIMIT 1) AS found`,
       project,
       env,
       release ?? null,

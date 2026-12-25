@@ -155,7 +155,7 @@ Not covered: alert channels and who is responsible for a job, which can't be set
 Say what you deployed, and the Releases page shows who brought what: the commits since the deploy before, and the errors that are new or came back with it. Coding agents see the same in `recent_changes`, and deploys are on the Events page, next to what happened around them.
 
 - **With GitHub's deployments,** nothing in CI changes. They exist when a workflow job has an `environment`, and when a host such as Vercel reports to GitHub. In the repository's settings, add a webhook to `https://hoofbeat.example.com/deploy/<key>` with the content type `application/json` and only the event "Deployment statuses". This has a link to compare the commits, but not a list of them. The name of the environment is written in small letters, so that Vercel's `Production` is the `production` of your errors. With several projects, Vercel calls it `Production – web`, which nothing else does, so use the command line for that. If you add `?service=web` or `?env=production`, that counts for all of them.
-- **With the command line,** as the last step of a deploy, after `actions/checkout` with `fetch-depth: 200`, and `fetch-tags: true` if you name tags:
+- **With the command line,** as the last step of a deploy, after `actions/checkout` with `fetch-depth: 200`, and `fetch-tags: true` if you name tags. A release that isn't a tag, with or without a `v` before it, is taken to be what is checked out:
 
   ```bash
   hoofbeat deploy --env production          # the commit that is checked out

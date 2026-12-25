@@ -72,7 +72,10 @@ func TestDeploy(t *testing.T) {
 	// A release that is a commit has its own history, and another name has that of what is checked out.
 	_, sent = deploy(nil, first)
 	equal(t, "commits", len(commits(sent[0])), 1)
-	_, sent = deploy([]string{"HOOFBEAT_RELEASE=2.0"})
+	got, sent = deploy([]string{"HOOFBEAT_RELEASE=2.0"})
+	if !strings.Contains(got.stderr, "git has no tag 2.0") || !strings.Contains(got.stderr, second) {
+		t.Errorf("no warning: %q", got.stderr)
+	}
 	equal(t, "path", sent[0].path, "/deploy/secretkey/2.0")
 	equal(t, "commits", len(commits(sent[0])), 2)
 
@@ -80,6 +83,9 @@ func TestDeploy(t *testing.T) {
 	_, sent = deploy(nil, first[:4])
 	equal(t, "commits", len(commits(sent[0])), 2)
 	git("tag", "1.0", first)
+	git("tag", "v1.1", first)
+	_, sent = deploy(nil, "1.1")
+	equal(t, "commits", len(commits(sent[0])), 1)
 	_, sent = deploy(nil, "1.0")
 	equal(t, "commits", len(commits(sent[0])), 1)
 
