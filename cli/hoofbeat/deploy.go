@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -10,9 +11,10 @@ import (
 )
 
 type commit struct {
-	ID      string `json:"id"`
-	Author  string `json:"author"`
-	Message string `json:"message"`
+	ID      string   `json:"id"`
+	Author  string   `json:"author"`
+	Message string   `json:"message"`
+	Parents []string `json:"parents"`
 }
 
 // runDeploy must never break a deploy: what goes wrong is only a warning.
@@ -42,7 +44,8 @@ func runDeploy(args []string) int {
 	} else if len(commits) > 0 {
 		release = commits[0].ID
 	} else {
-		return misuse("Say which release was deployed: hoofbeat deploy <release>.")
+		fmt.Fprintln(os.Stderr, "hoofbeat: nothing is sent, because git doesn't say which commit this is. Name what was deployed: hoofbeat deploy <release>")
+		return 0
 	}
 	fields := given(flags)
 	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
@@ -63,13 +66,13 @@ func runDeploy(args []string) int {
 // latestCommits returns those up to a commit, newest first. The server knows which are new to it.
 func latestCommits(until string) (commits []commit) {
 	// A branch or a tag can hold anything but a NUL and a line break, and a name can hold neither.
-	out, err := exec.Command("git", "log", "-n", "200", "--format=%H%x00%an%x00%s", "--end-of-options", until, "--").Output()
+	out, err := exec.Command("git", "log", "-n", "200", "--date-order", "--format=%H%x00%P%x00%an%x00%s", "--end-of-options", until, "--").Output()
 	if err != nil {
 		return nil
 	}
 	for line := range strings.Lines(string(out)) {
-		if parts := strings.SplitN(strings.TrimSuffix(line, "\n"), "\x00", 3); len(parts) == 3 {
-			commits = append(commits, commit{parts[0], parts[1], parts[2]})
+		if parts := strings.SplitN(strings.TrimSuffix(line, "\n"), "\x00", 4); len(parts) == 4 {
+			commits = append(commits, commit{ID: parts[0], Parents: strings.Fields(parts[1]), Author: parts[2], Message: parts[3]})
 		}
 	}
 	return commits

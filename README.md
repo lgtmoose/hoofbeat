@@ -154,7 +154,7 @@ Not covered: alert channels and who is responsible for a job, which can't be set
 
 Say what you deployed, and the Releases page shows who brought what: the commits since the deploy before, and the errors that are new or came back with it. Coding agents see the same in `recent_changes`, and deploys are on the Events page, next to what happened around them.
 
-- **With GitHub's deployments,** nothing in CI changes. They exist when a workflow job has an `environment`, and when a host such as Vercel reports to GitHub. In the repository's settings, add a webhook to `https://hoofbeat.example.com/deploy/<key>` with the content type `application/json` and only the event "Deployment statuses". This has a link to compare the commits, but not a list of them. If you add `?service=web` or `?env=production`, that counts for all of them.
+- **With GitHub's deployments,** nothing in CI changes. They exist when a workflow job has an `environment`, and when a host such as Vercel reports to GitHub. In the repository's settings, add a webhook to `https://hoofbeat.example.com/deploy/<key>` with the content type `application/json` and only the event "Deployment statuses". This has a link to compare the commits, but not a list of them. The name of the environment is written in small letters, so that Vercel's `Production` is the `production` of your errors. With several projects, Vercel calls it `Production – web`, which nothing else does, so use the command line for that. If you add `?service=web` or `?env=production`, that counts for all of them.
 - **With the command line,** as the last step of a deploy, after `actions/checkout` with `fetch-depth: 200`:
 
   ```bash
@@ -164,9 +164,9 @@ Say what you deployed, and the Releases page shows who brought what: the commits
 
   It sends the last 200 commits: their IDs, their authors' names and the first lines of their messages. The server keeps those that are new to that environment and service. Like `ping`, it never fails a deploy.
 
-- **With plain HTTP:** `curl -X POST "https://hoofbeat.example.com/deploy/<key>/1.4.2?env=production"`. The other fields are `service`, `by`, `url` and `repo`, and the body can be `{"commits": [{"id": "…", "author": "…", "message": "…"}]}`, newest first.
+- **With plain HTTP:** `curl -X POST "https://hoofbeat.example.com/deploy/<key>/1.4.2?env=production"`. The other fields are `service`, `by`, `url` and `repo`, and the body can be `{"commits": [{"id": "…", "author": "…", "message": "…"}]}`, newest first. Without `parents`, a list of IDs, each commit is taken to follow the next.
 
-Use one of these, or a deploy can be there twice. If your code also says its release, with `HOOFBEAT_RELEASE` in our SDKs, give both the same name: then an error belongs to the release that it was first seen in. Errors without a release belong to the deploy before them. The same release twice in a row is one deploy, so several machines can all send it. After a rollback, or with fewer than all new commits in the checkout, the commits aren't known.
+Use one of these, or a deploy can be there twice. If your code also says its release, with `HOOFBEAT_RELEASE` in our SDKs, give both the same name: then an error belongs to the release that it was first seen in. Errors without a release belong to the deploy before them, and if that names a service, only those of that service. Sentry's SDKs send the name of the machine as the service, so set a release there. An error that comes back moves to the deploy that brought it back. The same release twice in a row is one deploy, so several machines can all send it. After a rollback, or with fewer than all new commits in the checkout, the commits aren't known.
 
 Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps its last 1000 deploys, for as long as [other data](#old-data).
 

@@ -93,8 +93,8 @@ export interface DeployInput {
   url?: string | undefined;
   /** The page of the repository. */
   repo?: string | undefined;
-  /** The latest ones, newest first. Those of the deploy before are cut off. */
-  commits: Commit[];
+  /** The latest ones, newest first. Without parents, each one follows the next. */
+  commits: (Commit & { parents?: string[] })[];
 }
 export interface Deploy {
   id: number;
@@ -111,10 +111,9 @@ export interface Deploy {
   head: string;
   /** Since the deploy before, or null when that isn't known. */
   commits: Commit[] | null;
-  /** The head and the time of the one before, and the time of the one after. */
+  /** The head and the time of the one before. */
   base: string | null;
   since: number | null;
-  until: number | null;
 }
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
@@ -148,6 +147,9 @@ export interface Issue {
   count: number;
   /** Every release that it was seen in, as JSON. */
   releases: string;
+  /** When it was new or last came back, and in which release. */
+  moved: number;
+  moved_in: string | null;
   /** When somebody last changed the status, and who. */
   changed: number | null;
   changed_by: string | null;
@@ -361,7 +363,11 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
      env TEXT NOT NULL, service TEXT NOT NULL, release TEXT NOT NULL, time INTEGER NOT NULL,
      by TEXT, url TEXT, repo TEXT, head TEXT NOT NULL, commits TEXT);
-   CREATE INDEX deploys_place ON deploys (project, env, service, id);`,
+   CREATE INDEX deploys_place ON deploys (project, env, service, id);
+   ALTER TABLE issues ADD COLUMN moved INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE issues ADD COLUMN moved_in TEXT;
+   UPDATE issues SET moved = first, moved_in = json_extract(releases, '$[0]');
+   CREATE INDEX issues_moved ON issues (moved);`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -593,8 +599,8 @@ export class Store {
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, moved, moved_in)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -608,6 +614,8 @@ export class Store {
         Date.now(),
         job ?? null,
         job ? Date.now() : null,
+        time,
+        release ?? null,
       );
       return Number(added.lastInsertRowid);
     }
@@ -626,8 +634,11 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        "UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ? WHERE id = ?",
+        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, moved = ?, moved_in = ?
+         WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
+        time,
+        release ?? null,
         found.id,
       );
     // Nobody was told yet, so the message about the job can still name it.
@@ -1007,68 +1018,82 @@ export class Store {
   }
 
   /** Issues that are new since then, came back or were marked by somebody, latest first. */
-  movedIssues(since: number, limit: number, env?: string): (Issue & { moved: number })[] {
+  movedIssues(since: number, limit: number, env?: string): (Issue & { latest: number })[] {
     return this.rows(
       // One that comes back gets a new alert, or is in the one of a job that has just failed.
       `SELECT issues.*, max(issues.created, coalesce(changed, 0),
-           coalesce(changes.time, opened, 0)) AS moved
+           coalesce(changes.time, opened, 0)) AS latest
        FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
-       WHERE moved > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY moved DESC LIMIT ?3`,
+       WHERE latest > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY latest DESC LIMIT ?3`,
       since,
       env ?? null,
       limit,
-    ) as unknown as (Issue & { moved: number })[];
+    ) as unknown as (Issue & { latest: number })[];
   }
 
   /** Records a deploy. The same one again, such as from each of several machines, changes nothing. */
   deploy(project: number, sent: DeployInput, now: number) {
-    const { release, env, service, by = null, url = null, repo = null } = sent;
+    const { release, env, service = "", commits: all } = sent;
     const [last] = this.rows(
       `SELECT release, head FROM deploys WHERE project = ? AND env = ? AND service = ?
        ORDER BY id DESC LIMIT 1`,
       project,
       env,
-      service ?? "",
+      service,
     );
     if (last?.["release"] === release) return;
-    const end = sent.commits.findIndex(({ id }) => id === last?.["head"]);
-    const commits = sent.commits
-      .slice(0, Math.max(end, 0))
-      .map((commit) => ({ ...commit, message: this.#redact.text(commit.message) }));
+    // What the deploy before had: its head, and all that this was made from.
+    const had = new Set([last?.["head"]]);
+    for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
+      if (had.has(id)) for (const parent of parents) had.add(parent);
+    const isKnown = all.some(({ id }) => id === last?.["head"]);
+    const fresh = all.filter(({ id }) => !had.has(id));
+    const { by, url, repo, commits } = this.redact({
+      by: sent.by,
+      url: sent.url,
+      repo: sent.repo,
+      commits: isKnown ? fresh.map(({ id, author, message }) => ({ id, author, message })) : null,
+    });
     this.run(
       `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       project,
       env,
-      service ?? "",
+      service,
       release,
       now,
-      by,
-      url,
-      repo,
-      sent.commits[0]?.id ?? release,
-      end < 0 ? null : JSON.stringify(commits),
+      by ?? null,
+      url ?? null,
+      repo ?? null,
+      all[0]?.id ?? release,
+      commits && JSON.stringify(commits),
     );
+    // The last one of each place goes last: it says what the next one changes.
     this.run(
-      `DELETE FROM deploys WHERE project = ?1 AND id <= (
-         SELECT id FROM deploys WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)`,
+      `DELETE FROM deploys WHERE id IN (
+         SELECT id FROM (
+           SELECT id, id = max(id) OVER (PARTITION BY env, service) AS is_last
+           FROM deploys WHERE project = ?1)
+         ORDER BY is_last, id
+         LIMIT max(0, (SELECT count(*) FROM deploys WHERE project = ?1) - ?2))`,
       project,
       MAX_DEPLOYS,
     );
-    const message = `Deployed ${release}${by ? ` by ${by}` : ""}`;
-    this.addEvents(project, [
-      { time: now, kind: "deploy", env, service, release, message, data: { url, commits } },
-    ]);
+    // As its type, the release is kept as it was sent, and is found by a search.
+    const message = by ? `Deployed by ${by}` : "Deployed";
+    const event = { time: now, kind: "deploy" as const, env, service: sent.service, release };
+    this.addEvents(project, [{ ...event, type: release, message, data: { url, commits } }]);
   }
 
   /** The latest deploys, newest first. */
   deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
     return this.rows(
-      `SELECT * FROM (
-         SELECT *, lag(head) OVER place AS base, lag(time) OVER place AS since,
-           lead(time) OVER place AS until
-         FROM deploys WINDOW place AS (PARTITION BY project, env, service ORDER BY id))
-       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2) ORDER BY id DESC LIMIT ?3`,
+      `SELECT deploys.*, base, since FROM (
+         SELECT id, project, env, lag(head) OVER place AS base, lag(time) OVER place AS since
+         FROM deploys WINDOW place AS (PARTITION BY project, env, service ORDER BY id)) AS found
+       JOIN deploys USING (id)
+       WHERE (?1 IS NULL OR found.env = ?1) AND (?2 IS NULL OR found.project = ?2)
+       ORDER BY id DESC LIMIT ?3`,
       env ?? null,
       project ?? null,
       limit,
@@ -1078,22 +1103,37 @@ export class Store {
     }));
   }
 
-  /** The errors that a deploy brought, or brought back. Those without a release go by the time. */
-  brought({ project, env, service, release, time, since, until }: Deploy): Issue[] {
-    return this.rows(
-      `SELECT * FROM issues WHERE project = ?1 AND env = ?2 AND (?3 = '' OR service = ?3)
-         AND (first >= ?4 AND json_extract(releases, '$[0]') = ?5
-           OR releases = '[]' AND first >= ?6 AND (?7 IS NULL OR first < ?7)
-           OR instr(reason, 'Came back in ' || ?5 || ' after ') = 1)
-       ORDER BY count DESC LIMIT 100`,
-      project,
-      env,
-      service,
-      since ?? 0,
-      release,
-      time,
-      until,
-    ) as unknown as Issue[];
+  /**
+   * The errors that each of these deploys, newest first, brought or brought back. Such an error
+   * says its release, or it belongs to the deploy before it.
+   */
+  brought(deploys: Deploy[]): Map<number, Issue[]> {
+    const found = new Map<number, Issue[]>(deploys.map(({ id }) => [id, []]));
+    const from = Math.min(...deploys.map(({ since }) => since ?? 0));
+    const issues = deploys.length
+      ? this.rows("SELECT * FROM issues WHERE moved >= ? ORDER BY moved DESC LIMIT 1000", from)
+      : [];
+    for (const issue of issues as unknown as Issue[]) {
+      const { project, env, moved, moved_in: release } = issue;
+      const isOwn = ({ service }: Deploy) => service === (issue.service ?? "");
+      const fits = deploys.filter(
+        (one) =>
+          one.project === project &&
+          one.env === env &&
+          // A new version already runs before its deploy is over.
+          (release
+            ? one.release === release && moved >= (one.since ?? 0)
+            : moved >= one.time && (!one.service || isOwn(one))),
+      );
+      // Only the latest of each service, and no other one when the error's own is there. Sentry's
+      // SDKs say the name of the machine instead.
+      const latest = fits.filter(
+        (one, index) => fits.findIndex(({ service }) => service === one.service) === index,
+      );
+      const own = latest.filter(isOwn);
+      for (const { id } of own.length ? own : latest) found.get(id)?.push(issue);
+    }
+    return found;
   }
 
   /** Checks every job against the clock. */

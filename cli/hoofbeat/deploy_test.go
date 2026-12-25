@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -29,7 +30,10 @@ func TestDeploy(t *testing.T) {
 
 	// Without git, the release has to be said.
 	got, sent := deploy(nil)
-	equal(t, "code", got.code, 2)
+	equal(t, "code", got.code, 0)
+	if !strings.Contains(got.stderr, "nothing is sent") {
+		t.Errorf("no warning: %q", got.stderr)
+	}
 	equal(t, "sent", len(sent), 0)
 	_, sent = deploy(nil, "1.0/a b", "--env", "staging", "--service", "web")
 	equal(t, "path", sent[0].path, "/deploy/secretkey/1.0%2Fa%20b")
@@ -55,7 +59,7 @@ func TestDeploy(t *testing.T) {
 	equal(t, "query", sent[0].query.Encode(), "by=kim&env=production&repo=https%3A%2F%2Fgithub.com%2Fa%2Fshop&url=https%3A%2F%2Fgithub.com%2Fa%2Fshop%2Factions%2Fruns%2F7")
 	all := commits(sent[0])
 	equal(t, "commits", len(all), 2)
-	equal(t, "newest", all[0], commit{second, "Kim Doe", `Second "one"`})
+	equal(t, "newest", fmt.Sprint(all[0]), fmt.Sprint(commit{second, "Kim Doe", `Second "one"`, []string{first}}))
 	if strings.Contains(sent[0].body, "example.com") {
 		t.Error("an email address was sent")
 	}

@@ -196,7 +196,11 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     "GET /deploys": {
       summary:
         "Lists deploys, newest first, with their commits since the one before. Null when that isn't known",
-      fields: { env: setup.PLACE.name, project: setup.PLACE.project, limit: LIMIT },
+      fields: {
+        env: setup.PLACE.name,
+        project: setup.PLACE.project,
+        limit: { ...LIMIT, maximum: 100 },
+      },
       run: ({ input: { env, project, limit = 100 } }) => ({
         deploys: store.deploys(Number(limit), {
           env: env as string | undefined,

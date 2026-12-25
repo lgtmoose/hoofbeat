@@ -845,9 +845,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${link}
       </details>`;
     };
+    const brought = store.brought(found);
     const line = (deploy: Deploy) => {
       const { release, service, time, by, url } = deploy;
-      const errors = store.brought(deploy);
+      const errors = brought.get(deploy.id) ?? [];
       const open = errors.filter((issue) => issue.status === "open").length;
       return html`<li>
         <div class="row">

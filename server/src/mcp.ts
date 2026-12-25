@@ -355,6 +355,7 @@ export function mcp(
         const deploys = store
           .deploys(MAX_LISTED + 1, { env })
           .filter((deploy) => deploy.time > since);
+        const brought = store.brought(deploys);
         return {
           since: iso(since),
           deploys: deploys.slice(0, MAX_LISTED).map((deploy) => ({
@@ -365,7 +366,7 @@ export function mcp(
             release: deploy.release,
             by: deploy.by ?? undefined,
             commits: deploy.commits?.slice(0, MAX_LISTED),
-            issues: store.brought(deploy).map(({ id }) => id),
+            issues: brought.get(deploy.id)?.map(({ id }) => id),
           })),
           jobs: jobs.slice(0, MAX_LISTED).map((change) => ({
             time: iso(Number(change["time"])),
@@ -378,7 +379,7 @@ export function mcp(
           })),
           issues: issues
             .slice(0, MAX_LISTED)
-            .map(({ id, moved }) => ({ time: iso(moved), ...issueOf(id) })),
+            .map(({ id, latest }) => ({ time: iso(latest), ...issueOf(id) })),
           more: [deploys, jobs, issues].some((list) => list.length > MAX_LISTED),
         };
       },

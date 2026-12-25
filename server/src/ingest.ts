@@ -427,7 +427,8 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
     const { sha, environment, creator } = fields(sent["deployment"]);
     input = {
       release: sha,
-      env: environment,
+      // Hosts write Production, and SDKs production.
+      env: text(environment)?.toLowerCase(),
       by: fields(creator)["login"],
       url: log_url || target_url,
       repo: fields(sent["repository"])["html_url"],
@@ -444,10 +445,15 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
     by: text(input["by"]),
     url: address(input["url"]),
     repo: address(input["repo"])?.replace(/\/+$/, ""),
-    commits: commits.flatMap(({ id, author, message }) => {
+    commits: commits.flatMap(({ id, author, message, parents }) => {
       const known = text(id);
       return known
-        ? { id: known, author: text(author, 100) ?? "", message: text(message, 200) ?? "" }
+        ? {
+            id: known,
+            author: text(author, 50) ?? "",
+            message: text(message, 100) ?? "",
+            ...(Array.isArray(parents) && { parents: parents.slice(0, 20).map(String) }),
+          }
         : [];
     }),
   };

@@ -453,6 +453,8 @@ test("people, tokens and links stay when the version before this one is updated"
   old.exec(`DROP TABLE sessions; DROP TABLE passkeys; DELETE FROM meta WHERE name = 'sessions';
     ALTER TABLE issues DROP COLUMN job; ALTER TABLE issues DROP COLUMN since;
     ALTER TABLE issues DROP COLUMN cause; DROP TABLE deploys;
+    DROP INDEX issues_moved; ALTER TABLE issues DROP COLUMN moved;
+    ALTER TABLE issues DROP COLUMN moved_in;
     PRAGMA user_version = ${version - 3}`);
   const read = () =>
     ["people", "tokens", "links"].map((name) => old.prepare(`SELECT * FROM ${name}`).all());

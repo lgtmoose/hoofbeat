@@ -87,6 +87,20 @@ test("a deploy lists the commits since the one before in the same place", async 
     ],
   );
   assert.ok(!JSON.stringify(found).includes("hunter2secret"));
+  // Of a branch that was merged, all commits are new, however old they are.
+  const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
+  const branch = [parents("old", "a"), parents("a")];
+  await send("/merged", { commits: [parents("m", "a", "new"), parents("new", "old"), ...branch] });
+  await send("/2?service=x", { commits: [parents("a")] });
+  const main = [parents("side", "a"), parents("a"), parents("older", "root")];
+  await send("/3?service=x", { commits: [parents("m", "a", "older"), ...main, parents("root")] });
+  assert.deepEqual(
+    [0, 2].map((index) => store.deploys(3)[index]?.commits?.map(({ id }) => id)),
+    [
+      ["m", "side", "older", "root"],
+      ["m", "new", "old"],
+    ],
+  );
   assert.equal(store.deploys(10, { env: "staging" }).length, 1);
 });
 
@@ -98,6 +112,16 @@ test("what isn't a deploy is refused or left out", async (t) => {
   const other = await fetch(`${origin}/deploy/nokey/1`, { method: "POST" });
   assert.equal(other.status, 401);
   assert.equal(store.deploys(10).length, 0);
+  // Names and addresses are cleaned like all that is stored, and a release is kept as it is.
+  const author = "kim@example.com";
+  await send("/1.4.2.7?env=x&by=kim@example.com&url=https://10.1.2.3/a?token=abcd1234efgh5678");
+  await send("/2?env=x", { commits: [{ id: "a", author }, { id: "1.4.2.7" }] });
+  const cleaned = store.deploys(2);
+  assert.ok(!/kim@|abcd1234/.test(JSON.stringify(cleaned)), JSON.stringify(cleaned));
+  assert.match(cleaned[1]?.url ?? "", /^https:\/\/10\.1\.2\.3\/a/);
+  await store.flush();
+  const [event] = await store.query("SELECT type, message FROM events ORDER BY seq LIMIT 1");
+  assert.equal(event?.["type"], "1.4.2.7");
   // Only links that a page can safely show are kept.
   await send("/1?url=javascript:alert(1)&repo=data:text/html,x", { commits: [3, {}, { id: 4 }] });
   const [found] = store.deploys(1);
@@ -108,7 +132,7 @@ test("GitHub reports its deployments by itself", async (t) => {
   const { store, send } = await start(t);
   const body = (state: string) => ({
     deployment_status: { state, log_url: "", target_url: "https://ci.example/7" },
-    deployment: { sha: "abc", environment: "staging", creator: { login: "kim" } },
+    deployment: { sha: "abc", environment: "Staging", creator: { login: "kim" } },
     repository: { html_url: "https://github.com/a/shop/" },
   });
   const event = { "x-github-event": "deployment_status", "content-type": "application/json" };
@@ -144,14 +168,16 @@ test("a deploy shows the errors that it brought", async (t) => {
   await fail("back", "1.1");
   await fail("old", "1.1");
   await fail("no release");
-  const brought = () =>
-    store.deploys(10).map((deploy) =>
-      store
-        .brought(deploy)
+  const brought = () => {
+    const deploys = store.deploys(10);
+    const all = store.brought(deploys);
+    return deploys.map(({ id: deploy }) =>
+      (all.get(deploy) ?? [])
         .map(({ id }) => store.issue(id)?.title)
         .toSorted((a = "", b = "") => a.localeCompare(b)),
     );
-  const first = ["back", "old"];
+  };
+  const first = ["old"];
   assert.deepEqual(brought(), [["back", "early", "no release"], first]);
   time.now += MINUTE;
   await send("/1.2");
@@ -160,6 +186,9 @@ test("a deploy shows the errors that it brought", async (t) => {
   await send("/9?service=api");
   await fail("web again");
   assert.deepEqual(brought()[0], []);
+  // Unless it says the release: Sentry's SDKs send the name of the machine as the service.
+  await fail("machine", "9", "ip-10-0-3-7");
+  assert.deepEqual(brought()[0], ["machine"]);
 
   const page = await see("/releases");
   assert.match(page, /3 new or returned errors,\s+3\s+still\s+open/);
@@ -167,7 +196,7 @@ test("a deploy shows the errors that it brought", async (t) => {
   assert.match(page, /shop\/commit\/b">b<\/a>\s+&lt;b&gt;/);
   assert.match(await see("/releases?env=none"), /No deploys yet/);
   await store.flush();
-  assert.match(await see("/events?kind=deploy"), /Deployed 1\.1/);
+  assert.match(await see("/events?kind=deploy"), /1\.1: Deployed/);
 
   const response = await fetch(`${origin}/api/v1/deploys?limit=2`, {
     headers: { authorization: "Bearer admin" },
@@ -196,6 +225,37 @@ test("a deploy shows the errors that it brought", async (t) => {
   assert.match(said, /&lt;b>|<b>/);
 });
 
+test("a rollback isn't blamed for what came before it", async (t) => {
+  const { store, send, fail, time } = await start(t);
+  const titles = () => {
+    const deploys = store.deploys(10);
+    const all = store.brought(deploys);
+    return deploys.map(({ id }) =>
+      all
+        .get(id)
+        ?.map(({ title }) => title)
+        .toSorted(),
+    );
+  };
+  for (const release of ["1", "2", "1"]) {
+    await send(`/${release}`);
+    time.now += MINUTE;
+    if (release === "1" && store.deploys(9).length === 1) await fail("first", "1");
+    await fail("unnamed");
+    time.now += MINUTE;
+  }
+  assert.deepEqual(titles(), [[], [], ["first", "unnamed"]]);
+  // One that comes back belongs to the deploy that brought it back, also without a release.
+  await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
+  time.now += 2 * HOUR;
+  await fail("unnamed");
+  await fail("again", "1");
+  assert.deepEqual(
+    titles(),
+    [["again", "unnamed"], [], ["first"]].map((all) => all.toSorted()),
+  );
+});
+
 test("old deploys are deleted, apart from the last one of each place", async (t) => {
   const { store, send, time, project } = await start(t);
   await send("/1");
@@ -211,7 +271,10 @@ test("old deploys are deleted, apart from the last one of each place", async (t)
     for (let n = 0; n < 1005; n++)
       store.deploy(project, { release: `r${n}`, env: "production", commits: [] }, time.now);
   });
-  assert.equal(store.deploys(2000).length, 1000);
+  const kept = store.deploys(2000);
+  assert.equal(kept.length, 1000);
+  // However busy another place is.
+  assert.equal(kept.at(-1)?.env, "staging");
   await store.removeProject(project);
   assert.equal(store.deploys(10).length, 0);
 });
