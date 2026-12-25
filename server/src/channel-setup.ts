@@ -118,6 +118,8 @@ export function channelSetup(
     const others = alerts.channels.filter((one) => one.name !== name);
     alerts.channels = channel ? [...others, channel] : others;
   };
+  /** Why a stored channel can't be used, by name. */
+  const broken = new Map<string, string>();
   /** Uses a channel as it is stored. */
   function load({ name, kind, settings }: Row) {
     let channel: Channel;
@@ -126,6 +128,8 @@ export function channelSetup(
     } catch (error) {
       // Such as when the mail server isn't set any more. It must not keep Hoofbeat from starting.
       const why = (error as Error).message;
+      broken.set(name, why);
+      console.error(`The channel ${name} can't send alerts:`, why);
       channel = { name, send: () => Promise.reject(new Error(why)) };
     }
     replace(name, channel);
@@ -206,8 +210,13 @@ export function channelSetup(
       // A thread of the old settings means nothing to the new ones, but an incident has a key of ours.
       if (made && !(made.reserve && kind === old?.kind))
         store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
-      // What waited for a removed channel of this name is old by now.
-      if (!old) store.run("DELETE FROM deliveries WHERE channel = ? AND done IS NULL", name);
+      // It has nothing to do with a removed channel of this name, whose sent messages stay listed.
+      if (!old)
+        store.run(
+          `DELETE FROM deliveries WHERE channel = ? AND (done IS NULL OR error IS NOT NULL
+             OR alert IN (SELECT id FROM alerts WHERE closed IS NULL))`,
+          name,
+        );
       // What the old settings were refused for doesn't hold up the new ones.
       else if (made)
         store.run(
@@ -216,7 +225,10 @@ export function channelSetup(
           old.name,
         );
       const row = rows().find((one) => one.name === (old?.name ?? name)) as Row;
-      if (made) swap(made.name, made);
+      if (made) {
+        swap(made.name, made);
+        broken.delete(made.name);
+      }
       return { channel: view(row), created: !old };
     });
   }
@@ -297,11 +309,12 @@ export function channelSetup(
             </li>`,
         )}
         ${list().map((one) => {
-          const trouble = failing.find(({ channel }) => channel === one.name);
+          const trouble =
+            broken.get(one.name) ?? failing.find(({ channel }) => channel === one.name)?.error;
           return html`<li>
             <strong>${one.name}</strong><br />
             <small>${one.kind}${one.to && ` to ${one.to}`}. ${about(one)}</small>
-            ${trouble && html`<p class="bad">It refuses alerts: ${trouble.error}</p>`}
+            ${trouble && html`<p class="bad">It refuses alerts: ${trouble}</p>`}
             <form method="post" class="actions">
               <input type="hidden" name="id" value="${one.id}" />
               <button name="action" value="test" class="quiet">Send a test</button>
@@ -363,6 +376,8 @@ export function channelSetup(
         return redirect("/channels?done=deleted");
       }
       const given = fromText(CHANNEL, form);
+      // As text, it could be the name of another one.
+      if (given["project"]) given["project"] = Number(given["project"]);
       if (action === "change") given["name"] = rowOf(id).name;
       const filled = [...form].filter(([name, value]) => name.startsWith("set-") && value.trim());
       if (filled.length || action === "add")

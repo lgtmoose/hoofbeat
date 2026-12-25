@@ -496,6 +496,8 @@ export class Alerts {
       }
       await save(true, "UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now());
     } catch (error) {
+      // That was the fault of the old settings. The new ones are tried at once.
+      if (!this.channels.includes(channel)) return;
       const now = Date.now();
       const isOld = now - delivery.created > GIVE_UP_MS;
       // The end of an incident is tried until the alert is deleted, but only once an hour.

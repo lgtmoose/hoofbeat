@@ -10,6 +10,7 @@ import { channelSetup } from "../src/channel-setup.ts";
 import type { Send } from "../src/channels.ts";
 import { safeFetch } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
+import type { User } from "../src/people.ts";
 import { Store } from "../src/store.ts";
 
 const HOUR = 3_600_000;
@@ -208,6 +209,17 @@ test("what waits for a channel goes to its new address, and to none after it is 
     ["#a"],
     "it stops there",
   );
+  answers.slack = { ok: false, error: "old" };
+  during(async () => {
+    await api("PUT", "/channels", { name: "#a", settings: other });
+  });
+  assert.equal((await tell()).length, 1);
+  delete answers.slack;
+  const waiting = store.rows("SELECT attempts, error FROM deliveries WHERE done IS NULL");
+  assert.deepEqual(
+    waiting.map((row) => ({ ...row })),
+    [{ attempts: 0, error: null }],
+  );
   during(() => api("DELETE", "/channels/1"));
   assert.deepEqual(
     (await tell()).map(([to]) => to),
@@ -319,7 +331,11 @@ test("mail goes to one address, and stored channels are there after a restart", 
 
   // The mail server isn't set any more.
   const later = make();
-  channelSetup(store, later, {}, send);
+  t.mock.method(console, "error", () => undefined);
+  const user = { name: "Sam", role: "admin" } as User;
+  const again = channelSetup(store, later, {}, send);
+  const { body } = await again.answer(user, new URLSearchParams());
+  assert.match(body, /It refuses alerts: This also needs HOOFBEAT_SMTP_URL/);
   assert.deepEqual(await later.test(), {
     Kim: "Error: This also needs HOOFBEAT_SMTP_URL, HOOFBEAT_EMAIL_FROM.",
     "#a": "sent",
@@ -371,6 +387,12 @@ test("a removed channel gets nothing, and one that takes its name starts afresh"
   assert.deepEqual(await tell(), []);
   assert.equal(store.rows("SELECT * FROM deliveries").length, 0);
   assert.deepEqual(await ping("a", "ok"), [["#a", "a recovered"]]);
+
+  // Another one with this name wasn't told what the old one was.
+  await ping("a", "fail");
+  await api("DELETE", "/channels/2");
+  await slack("#a", { envs: ["staging"] });
+  assert.deepEqual(await ping("a", "ok"), []);
 });
 
 test("the page adds, tests, changes and removes channels, and says what nobody hears", async (t) => {
@@ -413,7 +435,7 @@ test("the page adds, tests, changes and removes channels, and says what nobody h
 
 test("a refused form keeps what was filled in, and changes no other form", async (t) => {
   const { store, page, api, slack } = await start(t);
-  await store.write(() => store.addProject("blog"));
+  await store.write(() => (store.addProject("blog"), store.addProject("2")));
   await slack("#a", { envs: ["staging"], project: "blog" });
   const wrong = {
     action: "add",
@@ -429,6 +451,9 @@ test("a refused form keeps what was filled in, and changes no other form", async
   assert.equal(text.match(/>\s*one\ntwo<\/textarea>/g)?.length, 1);
 
   // Its project is gone, which must not make it one for all projects.
+  await page("/channels", { action: "change", id: "1", project: "" });
+  await page("/channels", { action: "change", id: "1", project: "2" });
+  assert.equal((await api("GET", "/channels"))[1].channels[0].project, 2, "not the one called 2");
   await store.removeProject(2);
   assert.match((await page("/channels")).text, /<option value="2" selected>a deleted project</);
   await page("/channels", { action: "change", id: "1", envs: "qa", project: "2" });
