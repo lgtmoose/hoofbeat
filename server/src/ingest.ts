@@ -54,7 +54,7 @@ const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 export const text = (value: unknown, max = MAX_NAME): string | undefined => {
   if (typeof value !== "string" && typeof value !== "number") return undefined;
   // NUL and broken surrogate pairs are valid in JSON but not in every database.
-  return String(value).replaceAll("\0", "").toWellFormed().slice(0, max) || undefined;
+  return String(value).replaceAll("\0", "").slice(0, max).toWellFormed() || undefined;
 };
 const number = (value: unknown): number | undefined =>
   value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : undefined;

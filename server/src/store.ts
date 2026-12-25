@@ -147,9 +147,8 @@ export interface Issue {
   count: number;
   /** Every release that it was seen in, as JSON. */
   releases: string;
-  /** The deploy that brought it, or brought it back. While none is known, in which release. */
+  /** The deploy that brought it, or brought it back. */
   deploy: number | null;
-  came_in: string | null;
   /** When somebody last changed the status, and who. */
   changed: number | null;
   changed_by: string | null;
@@ -183,6 +182,8 @@ const MAX_JOBS = 1000;
 /** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
+/** How long a new version may run before its deploy is reported. */
+const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -367,6 +368,8 @@ const MIGRATIONS = [
    CREATE INDEX deploys_place ON deploys (project, env, service, id);
    ALTER TABLE issues ADD COLUMN deploy INTEGER;
    ALTER TABLE issues ADD COLUMN came_in TEXT;
+   ALTER TABLE issues ADD COLUMN came_from TEXT;
+   ALTER TABLE issues ADD COLUMN came INTEGER;
    CREATE INDEX issues_deploy ON issues (deploy);`,
 ];
 
@@ -597,15 +600,18 @@ export class Store {
     }
     // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy.
     const cause = () => {
-      const deploy = counts.isOwn ? null : this.#causeOf(project, env, event);
-      return [deploy, deploy ? null : (release ?? null)];
+      const found = counts.isOwn ? undefined : this.#causeOf(project, env, event);
+      // Until its own deploy is reported, the release says what to wait for.
+      const isSure = found?.service === "" || found?.service === service;
+      const waits = isSure || counts.isOwn ? null : (release ?? null);
+      return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -638,7 +644,8 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?
+        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?,
+           came_from = ?, came = ?
          WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         ...cause(),
@@ -1038,7 +1045,7 @@ export class Store {
   deploy(project: number, sent: DeployInput, now: number) {
     const { release, env, service = "", commits: all } = sent;
     const [last] = this.rows(
-      `SELECT release, head FROM deploys WHERE project = ? AND env = ? AND service = ?
+      `SELECT release, head, time FROM deploys WHERE project = ? AND env = ? AND service = ?
        ORDER BY id DESC LIMIT 1`,
       project,
       env,
@@ -1071,15 +1078,18 @@ export class Store {
       all[0]?.id ?? release,
       commits && JSON.stringify(commits),
     );
-    // A new version already runs, and can fail, before its deploy is over.
+    // A new version already runs, and can fail, before its deploy is over. A name that was used
+    // long ago says nothing.
     this.run(
       `UPDATE issues SET deploy = ?1, came_in = NULL
-       WHERE project = ?2 AND env = ?3 AND came_in = ?4 AND (?5 = '' OR service = ?5)`,
+       WHERE project = ?2 AND env = ?3 AND came_in = ?4 AND came >= ?6
+         AND iif(?5 = '', deploy IS NULL, came_from = ?5)`,
       Number(added.lastInsertRowid),
       project,
       env,
       release,
       service,
+      Math.max(Number(last?.["time"] ?? 0), now - EARLY_MS),
     );
     // Beyond the most, the places that were not deployed to for longest go, such as old previews.
     this.run(
@@ -1128,9 +1138,9 @@ export class Store {
    * the last before it. That of its own service goes first. Sentry's SDKs say the name of the machine
    * as the service, so any other one with the same release will do.
    */
-  #causeOf(project: number, env: string, { release, service, time }: Event): number | null {
+  #causeOf(project: number, env: string, { release, service, time }: Event) {
     const [found] = this.rows(
-      `SELECT id FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
+      `SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
          THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
        ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, id DESC LIMIT 1`,
       project,
@@ -1139,7 +1149,7 @@ export class Store {
       service ?? "",
       time,
     );
-    return (found?.["id"] as number | undefined) ?? null;
+    return found as { id: number; service: string } | undefined;
   }
 
   /** Checks every job against the clock. */
@@ -1209,7 +1219,12 @@ export class Store {
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);
-      this.run("DELETE FROM deploys WHERE time < ?", before);
+      // The last one of each place still runs, and says what the next one changes.
+      this.run(
+        `DELETE FROM deploys WHERE time < ? AND id NOT IN (
+           SELECT max(id) FROM deploys GROUP BY project, env, service)`,
+        before,
+      );
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

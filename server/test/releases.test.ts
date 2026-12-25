@@ -113,7 +113,7 @@ test("a deploy lists the commits since the one before in the same place", async 
 });
 
 test("what isn't a deploy is refused or left out", async (t) => {
-  const { store, send, origin } = await start(t);
+  const { store, send, origin, see } = await start(t);
   assert.equal((await send(""))[0], 400);
   assert.equal((await send("/%E0%A4%A"))[0], 400);
   assert.equal((await send("/1", "{"))[0], 400);
@@ -130,6 +130,12 @@ test("what isn't a deploy is refused or left out", async (t) => {
   await store.flush();
   const [event] = await store.query("SELECT type, message FROM events ORDER BY seq LIMIT 1");
   assert.equal(event?.["type"], "1.4.2.7");
+  // An emoji that is cut in half would break a link.
+  await send("/1?env=cut&repo=https://a.example", { commits: [{ id: "a" }] });
+  await send("/2?env=cut&repo=https://a.example", {
+    commits: [{ id: `${"x".repeat(199)}😀` }, { id: "a" }],
+  });
+  assert.match(await see("/releases?env=cut"), /1 commit</);
   // Only links that a page can safely show are kept.
   await send("/1?url=javascript:alert(1)&repo=data:text/html,x", { commits: [3, {}, { id: 4 }] });
   const [found] = store.deploys(1);
@@ -163,6 +169,9 @@ test("GitHub reports its deployments by itself", async (t) => {
   await send("/2", "env=staging&service=web", { "content-type": type });
   const [last] = store.deploys(1);
   assert.deepEqual([last?.env, last?.service], ["staging", "web"]);
+  await send("/3", ` {"env": "json"}`, { "content-type": type });
+  assert.equal(store.deploys(1)[0]?.env, "json");
+  assert.equal((await send("/4", "x", { "content-type": "multipart/form-data" }))[0], 415);
 });
 
 test("a deploy shows the errors that it brought", async (t) => {
@@ -273,15 +282,31 @@ test("an error isn't blamed on a deploy that has nothing to do with it", async (
   time.now += 2 * HOUR;
   await fail("shared", undefined, "api");
   assert.deepEqual(brought(), [["shared"], ["unnamed"], []]);
+  // Services that share a release, each of which can fail before its own deploy is reported.
+  await send("/abc?service=api");
+  await fail("early", "abc", "web");
+  assert.deepEqual(brought()[0], ["early"]);
+  await send("/abc?service=web");
+  assert.deepEqual(brought().slice(0, 2), [["early"], []]);
+  // A release that ran long before anybody said so didn't bring its errors now.
+  await fail("ancient", "0.9", "web");
+  time.now += 2 * HOUR;
+  await send("/0.9?service=web");
+  assert.deepEqual(brought()[0], []);
   // With more than the page can count, it says so.
   const letters = (n: number) =>
     String(n).replace(/\d/g, (digit) => "abcdefghij".charAt(Number(digit)));
-  const many = Array.from({ length: 150 }, (_, n) => ({ ...event, type: `E${letters(n)}` }));
+  const many = Array.from({ length: 150 }, (_, n) => ({
+    ...event,
+    time: time.now,
+    type: `E${letters(n)}`,
+  }));
+  await send("/5");
   await store.write(() => store.addEvents(project, many));
   assert.match(await see("/releases"), /More than 100 new or returned/);
 });
 
-test("old deploys are deleted, and the busiest places don't push out the others", async (t) => {
+test("old deploys are deleted apart from the last ones, and the busiest places don't push out the others", async (t) => {
   const { store, send, time, project } = await start(t);
   await send("/1");
   await send("/2");
@@ -290,7 +315,7 @@ test("old deploys are deleted, and the busiest places don't push out the others"
   await store.prune(90, time.now);
   assert.deepEqual(
     store.deploys(10).map(({ release, env }) => `${env} ${release}`),
-    [],
+    ["staging 1", "production 2"],
   );
   const deploy = (env: string, release: string) =>
     store.deploy(project, { release, env, commits: [] }, time.now);
