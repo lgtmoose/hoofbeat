@@ -409,6 +409,7 @@ test("leaves out what a minifier or a long message adds", async (t) => {
   await upload("1", "vendor.js", {
     ...ONE.map,
     sources: ONE.map.sources.map((_, index) => `../node_modules/lib/${index}.js`),
+    names: ONE.map.names.map(() => "listener"),
   });
   const vendor = caller.replace("a.js", "vendor.js");
   assert.match(
@@ -424,6 +425,22 @@ test("leaves out what a minifier or a long message adds", async (t) => {
   assert.match((await readable(`x\n    at HTMLButtonElement.n (${at})`))[1], /at src\/price/);
   const deep = Array(150).fill(`    at n (${at})`).join("\n");
   assert.doesNotMatch((await readable(`x\n${deep}`))[1], /a\.js/);
+  // So does the app's own helper.
+  const helper = "https://shop.example/helper.js";
+  await upload("1", "helper.js", {
+    version: 3,
+    names: ["callback"],
+    sources: ["retry.ts"],
+    mappings: `AAAAA${",CAAC".repeat(40)}`,
+  });
+  assert.match(
+    (await readable(`x\n    at n (${at})\n    at c (${helper}:1:1)`))[1],
+    /at src\/price\.ts:12/,
+  );
+  // Safari, in a function without a name, and outside of a function.
+  const bare = await readable(`https://shop.example${at}\nn@${at}`);
+  assert.equal(bare[0], "price.ts");
+  assert.match(bare[1], /^    at src\/price\.ts:12:26\n/);
   // Safari, outside of a function.
   assert.match((await readable(`n@${at}\nmodule code@${at}`))[1], /at src\/price\.ts:12:26$/);
 });

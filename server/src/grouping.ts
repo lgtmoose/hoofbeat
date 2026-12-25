@@ -36,6 +36,8 @@ const LINES = [
   /^\t(?<file>(?:[A-Za-z]:\/[^:]+|[^\s:/]+\/[^\s:]*)\.go):(?<line>\d+)(?: \+0x[\da-f]+)?$/,
   // Firefox and Safari: total@https://shop.example/cart.js:12:7
   /^(?<function>[^@\s]*)@(?<file>\S+?):(?<line>\d+):\d+$/,
+  // Safari, in a function without a name: https://shop.example/cart.js:12:7
+  /^(?<file>[\w-]+:\/\/\S+?):(?<line>\d+):\d+$/,
 ];
 const LIBRARY =
   /node_modules|^node:|^internal\/|(?:site|dist)-packages|\/lib\/python\d|\/gems\/|\/vendor\/|\/go\/(?:src|pkg)\/|^<|\[native/;

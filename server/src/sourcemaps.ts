@@ -19,6 +19,8 @@ const MAX_PLACES = 4_000_000;
 const MAX_SOURCES = 100_000;
 /** The places of a map that isn't in order, which takes long to sort. */
 const MAX_SORTED = 300_000;
+/** How many places before an error its function can start. */
+const MAX_BACK = 20_000;
 /**
  * In milliseconds: how long all new errors of a project may take in a minute. Anyone can send
  * errors. Beyond that, only the maps that are in memory are used.
@@ -33,10 +35,11 @@ const HOUR = 3_600_000;
 
 /**
  * Chrome and Node: at total (https://shop.example/cart.js:1:712). Firefox and Safari:
- * total@https://…, and module code@https://… outside of a function.
+ * total@https://…, and module code@https://… outside of a function. Safari
+ * writes only the address of a function without a name.
  */
 const PLACE =
-  /^(?:\s*at (?:async )?(?:(?<name>[^(:]{1,200}) \()?|(?:(?:global|module|eval) code|(?<other>[^@\s]{0,200}))@)(?<file>.+?):(?<line>\d+):(?<column>\d+)\)?$/;
+  /^(?:\s*at (?:async )?(?:(?<name>[^(:]{1,200}) \()?|(?:(?:global|module|eval) code|(?<other>[^@\s]{0,200}))@|(?=[\w-]+:\/\/))(?<file>.+?):(?<line>\d+):(?<column>\d+)\)?$/;
 
 interface Place {
   name: string;
@@ -207,7 +210,14 @@ class Table {
     const isMinified = this.#isDense || near.some((other) => cells[other] === line);
     // Only a name at exactly that place is the one of what is there.
     const called = from === column ? this.#names[name] : undefined;
-    return { file, line: row, column: col, name: called, isMinified };
+    /** A function is declared a little before what is in it. */
+    const isDeclared = (wanted: string) => {
+      const first = Math.max(0, start - MAX_BACK * WIDTH);
+      for (let other = start; other >= first && cells[other + 2] === source; other -= WIDTH)
+        if (this.#names[cells[other + 5] ?? -1] === wanted) return true;
+      return false;
+    };
+    return { file, line: row, column: col, name: called, isMinified, isDeclared };
   }
 }
 
@@ -233,6 +243,7 @@ interface Found {
 interface Original extends Omit<Place, "name"> {
   name: string | undefined;
   isMinified: boolean;
+  isDeclared: (name: string) => boolean;
 }
 
 interface Resolved {
@@ -347,11 +358,17 @@ export class SourceMaps {
     if (this.#found.has(key)) return this.#found.get(key);
     const [row] = this.#store.rows(
       `SELECT rowid AS id, hash, used FROM map_files
-       WHERE project = ?1 AND release = ?2 AND substr(?3, -length(file)) = file
+       WHERE project = ? AND release = ? AND file IN (SELECT value FROM json_each(?))
        ORDER BY length(file) DESC LIMIT 1`,
       project,
       release,
-      path,
+      // /static/js/cart.js, /js/cart.js and /cart.js
+      JSON.stringify(
+        path
+          .split("/")
+          .slice(-50)
+          .map((_, index, all) => `/${all.slice(index).join("/")}`),
+      ),
     );
     const found = row as unknown as Found | undefined;
     if (this.#found.size >= 1000) this.#found.clear();
@@ -450,11 +467,9 @@ export class SourceMaps {
         // A minifier's own names are short, and change with each build too.
         const isName = /^[\w$]+$/.test(own);
         if (isName && own.length > 3) return { ...one, name: own };
-        // The place before says what it called. For a function without a name, or in a library, that
-        // is only what the caller calls it, such as "callback".
-        const caller = found[index + 1];
-        const isKnown = isName && caller && !caller.file.includes("node_modules/");
-        return { ...one, name: (isKnown && caller.name) || property || "" };
+        // The place before says what it called. That can also be a variable, such as "callback".
+        const called = (isName && found[index + 1]?.name) || "";
+        return { ...one, name: one.isDeclared(called) ? called : (property ?? "") };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);
