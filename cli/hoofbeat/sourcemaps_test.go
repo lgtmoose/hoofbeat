@@ -75,6 +75,26 @@ func TestSourcemaps(t *testing.T) {
 	_, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "next")
 	equal(t, "file", sent[0].query.Get("file"), "static/0a.js")
 
+	// A map can be in another folder, have any name, and belong to two scripts.
+	write("web/js/main.js", "x\n//# sourceMappingURL=../maps/m.map")
+	write("web/js/copy.js", "x\n//# sourceMappingURL=../maps/m.map\n")
+	write("web/js/far.js", "x\n//# sourceMappingURL=https://cdn.example/x/far.js.map")
+	write("web/js/out.js", "x\n//# sourceMappingURL=../../secret.map")
+	write("web/maps/m.map", `{"mappings":""}`)
+	write("web/maps/m.map.gz", "")
+	write("web/city.map.gz", "")
+	write("web/js/far.js.map", `{"mappings":""}`)
+	write("secret.map", `{"mappings":""}`)
+	_, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "web", "--delete")
+	names := ""
+	for _, one := range sent {
+		names += one.query.Get("file") + " "
+	}
+	equal(t, "files", names, "js/copy.js js/far.js js/main.js ")
+	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/far.js.map": false, "web/js/main.js": true, "secret.map": true} {
+		equal(t, name, exists(name), want)
+	}
+
 	// One bad map doesn't stop the others, but a server with a problem does.
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
 		write("out/"+name+".js.map", `{"mappings":""}`)

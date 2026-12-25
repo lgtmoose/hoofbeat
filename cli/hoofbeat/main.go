@@ -50,7 +50,7 @@ Only deploy, which also takes --env:
 
 Only sourcemaps:
   --release   What your code gives as its release. Otherwise as for deploy
-  --delete    Delete all maps in the folder afterwards, so that they don't get onto the site
+  --delete    Delete all source maps in the folder afterwards, so that they don't get onto the site
 
 Discover changes nothing by itself. With --apply it wraps the lines of your own crontab, or only
 the jobs you name, and saves a copy. --undo takes back the last change, and then the one before.

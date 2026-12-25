@@ -31,7 +31,7 @@ const DAY = 86_400_000;
  * total@https://…, and module code@https://… outside of a function.
  */
 const PLACE =
-  /^(?:\s*at (?:async )?(?:(?<name>[^(]{1,200}) \()?|(?:(?:global|module|eval) code|(?<other>[^@\s]{0,200}))@)(?<file>\S+):(?<line>\d+):(?<column>\d+)\)?$/;
+  /^(?:\s*at (?:async )?(?:(?<name>[^(:]{1,200}) \()?|(?:(?:global|module|eval) code|(?<other>[^@\s]{0,200}))@)(?<file>.+?):(?<line>\d+):(?<column>\d+)\)?$/;
 
 interface Place {
   name: string;
@@ -235,7 +235,19 @@ export class SourceMaps {
       packed.length,
       now,
     );
-    // This release first, as it isn't deployed yet. A map that several releases share counts once.
+    const [kept] = this.#store.rows(
+      "SELECT sum(size) AS n FROM map_files WHERE project = ?",
+      project,
+    );
+    if (Number(kept?.["n"]) > this.maxKept) this.#makeRoom(project, release);
+    if (other) this.dropUnused();
+    return (
+      other && `Release ${release} had another source map of ${name}, which this one replaces.`
+    );
+  }
+
+  /** Keeps this release, which isn't deployed yet. A map that several releases share counts once. */
+  #makeRoom(project: number, release: string) {
     this.#store.run(
       `WITH ranked AS (
          SELECT rowid AS id, hash, size, row_number() OVER (
@@ -252,9 +264,6 @@ export class SourceMaps {
       this.maxKept,
     );
     this.dropUnused();
-    return (
-      other && `Release ${release} had another source map of ${name}, which this one replaces.`
-    );
   }
 
   /** Those of a release that still runs stay: its first error can come much later. */
@@ -342,8 +351,10 @@ export class SourceMaps {
             .slice(0, 200)
             .replace(/ \[as .*$/, "")
             .replace(/^.*[. ]/, "") ?? "";
-        // The place before says what it called.
-        return { ...one, name: /\w{4,}$/.test(own) ? own : (found[index + 1]?.name ?? "") };
+        if (/\w{4,}$/.test(own)) return { ...one, name: own };
+        // The place before says what it called. For a function without a name, that is only what the
+        // caller calls it, such as "callback".
+        return { ...one, name: (/^[\w$]+$/.test(own) && found[index + 1]?.name) || "" };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);

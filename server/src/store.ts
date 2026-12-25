@@ -379,7 +379,8 @@ const MIGRATIONS = [
      project INTEGER NOT NULL REFERENCES projects, release TEXT NOT NULL, file TEXT NOT NULL,
      hash TEXT NOT NULL, size INTEGER NOT NULL, used INTEGER NOT NULL,
      PRIMARY KEY (project, release, file));
-   CREATE INDEX map_files_hash ON map_files (hash);`,
+   CREATE INDEX map_files_hash ON map_files (hash);
+   CREATE INDEX deploys_release ON deploys (project, release);`,
 ];
 
 /**

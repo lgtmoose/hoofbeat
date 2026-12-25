@@ -351,6 +351,23 @@ test("leaves out what a minifier or a long message adds", async (t) => {
   // An installed library with a file of the same name.
   const library = String(at).replace("/app/", "/app/node_modules/pg/");
   assert.match((await readable(`Error: x\n    at n (${library})`))[1], /node_modules\/pg\/a\.js/);
+  // A function without a name isn't called what its caller calls it.
+  const caller = String(at).replace(/\d+$/, String(ONE.code.indexOf("e(r)}") + 1));
+  assert.match(
+    (await readable(`x\n    at n (${at})\n    at c (${caller})`))[1],
+    /at priceOrder \(src/,
+  );
+  assert.match(
+    (await readable(`x\n    at ${at}\n    at c (${caller})`))[1],
+    /at src\/price\.ts:12/,
+  );
+  // A folder with a space.
+  for (const folder of ["C:\\Program Files\\Shop\\a.js", "C:\\Program Files (x86)\\a.js"])
+    for (const line of [`n (${folder}:1:1)`, `${folder}:1:200`])
+      assert.match(
+        (await readable(`Error: x\n    at ${line}`))[1],
+        line.endsWith("200") ? /at src\/\w+\.ts:/ : /a\.js:1:1/,
+      );
   // Safari, outside of a function.
   assert.match((await readable(`n@${at}\nmodule code@${at}`))[1], /at src\/price\.ts:12:26$/);
 });

@@ -182,7 +182,7 @@ Minified code gives stack traces that nobody can read, with names that change in
    hoofbeat sourcemaps dist --release 1.4.2 --delete
    ```
 
-`--delete` deletes the maps from the folder, so that they don't get onto your site, even when they couldn't be sent. Like `deploy`, the command doesn't fail your build when the server can't be reached. Without `--release` it takes `HOOFBEAT_RELEASE`, or the commit that is checked out.
+`--delete` deletes the source maps from the folder, with compressed copies but without those in `node_modules`, so that they don't get onto your site, even when they couldn't be sent. Like `deploy`, the command doesn't fail your build when the server can't be reached. Without `--release` it takes `HOOFBEAT_RELEASE`, or the commit that is checked out.
 
 Your code stays with you: only names of files and functions and their places are sent. Maps are found by the release and the file's path, so the file's address must end with its path in the folder. Give two apps in one project release names of their own, such as `api-1.4.2`, or the maps of one replace those of the other where files have the same name. A script from another site whose address ends the same way as one of yours is taken for yours, which names with a hash in them avoid. If a map is missing, the page of the error says which. Send maps before the release goes out: an error that arrives earlier can still be read later, but it may be an issue of its own.
 

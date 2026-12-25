@@ -16,8 +16,9 @@ import (
 	"time"
 )
 
-// mapFile finds .js.map, .mjs.map, .cjs.map and .css.map.
+// mapFile finds .js.map, .mjs.map, .cjs.map and .css.map. Another .map file can be something else.
 var mapFile = regexp.MustCompile(`\.(?:[cm]?js|css)\.map$`)
+var compressed = regexp.MustCompile(`\.(?:gz|br|zst)$`)
 
 // mapComment is //# sourceMappingURL=main.js.map at the end of a script.
 var mapComment = regexp.MustCompile(`//# sourceMappingURL=([^\s?#]+\.map)\s*$`)
@@ -40,19 +41,18 @@ func runSourcemaps(args []string) int {
 	if err != nil {
 		return misuse("The folder can't be read: " + short(err.Error()) + ".")
 	}
-	var maps []string
-	// The scripts that name their map themselves. Next.js calls the two differently.
-	scripts := map[string]string{}
+	var files, scripts []string
+	maps := map[string]bool{}
 	err = filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && entry.IsDir() && entry.Name() == "node_modules" {
 			return filepath.SkipDir
 		}
-		if err == nil && entry.Type().IsRegular() && mapFile.MatchString(path) {
-			maps = append(maps, path)
-		}
-		if err == nil && entry.Type().IsRegular() && strings.HasSuffix(path, "js") {
-			if name := mapOf(path); name != "" {
-				scripts[filepath.Join(filepath.Dir(path), name)] = path
+		if err == nil && entry.Type().IsRegular() {
+			if strings.HasSuffix(compressed.ReplaceAllString(path, ""), ".map") {
+				files = append(files, path)
+				maps[path] = false
+			} else if strings.HasSuffix(path, "js") {
+				scripts = append(scripts, path)
 			}
 		}
 		return err
@@ -73,22 +73,35 @@ func runSourcemaps(args []string) int {
 	if !works {
 		client.warn("no source maps are sent, because the release isn't known. Name it with --release")
 	}
-	sent, all := 0, 0
-	for _, path := range maps {
-		file := strings.TrimSuffix(path, ".map")
-		if script := scripts[path]; script != "" {
-			file = script
+	// A script says at its end where its map is, or has one with its own name. Next.js calls the two
+	// differently, and several scripts can share one.
+	var pairs [][2]string
+	for _, script := range scripts {
+		source := mapOf(script)
+		if _, ok := maps[source]; !ok {
+			source = script + ".map"
 		}
-		if !strings.HasSuffix(file, "js") {
-			continue
+		if _, ok := maps[source]; ok {
+			maps[source] = true
+			pairs = append(pairs, [2]string{script, source})
 		}
-		all++
-		body, err := packed(path)
+	}
+	for _, file := range files {
+		if script := strings.TrimSuffix(file, ".map"); !maps[file] && mapFile.MatchString(file) {
+			maps[file] = true
+			if strings.HasSuffix(script, "js") {
+				pairs = append(pairs, [2]string{script, file})
+			}
+		}
+	}
+	sent := 0
+	for _, pair := range pairs {
+		body, err := packed(pair[1])
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "hoofbeat: "+short(path+" is not a source map: "+err.Error()))
+			fmt.Fprintln(os.Stderr, "hoofbeat: "+short(pair[1]+" is not a source map: "+err.Error()))
 		} else if works {
 			var taken bool
-			name, _ := filepath.Rel(folder, file)
+			name, _ := filepath.Rel(folder, pair[0])
 			taken, works = client.post("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body)
 			if taken {
 				sent++
@@ -97,14 +110,17 @@ func runSourcemaps(args []string) int {
 	}
 	// Also when they couldn't be sent: whoever asks for this doesn't want them on the site.
 	if *remove {
-		for _, path := range maps {
-			if err := os.Remove(path); err != nil {
+		for _, file := range files {
+			if !maps[compressed.ReplaceAllString(file, "")] {
+				continue
+			}
+			if err := os.Remove(file); err != nil {
 				fmt.Fprintln(os.Stderr, "hoofbeat: "+short(err.Error()))
 				code = 1
 			}
 		}
 	}
-	fmt.Printf("hoofbeat: sent %d of %d source maps in %s for release %s\n", sent, all, short(words[0]), short(*release))
+	fmt.Printf("hoofbeat: sent %d of %d source maps in %s for release %s\n", sent, len(pairs), short(words[0]), short(*release))
 	return code
 }
 
@@ -140,7 +156,7 @@ func withoutCode(parsed map[string]any) {
 	}
 }
 
-// mapOf reads the name of a script's map from its last line.
+// mapOf reads from a script's last line where its map is.
 func mapOf(script string) string {
 	file, err := os.Open(script)
 	if err != nil {
@@ -159,5 +175,8 @@ func mapOf(script string) string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Base(name)
+	if strings.Contains(name, "://") || strings.HasPrefix(name, "/") {
+		name = filepath.Base(name)
+	}
+	return filepath.Join(filepath.Dir(script), filepath.FromSlash(name))
 }
