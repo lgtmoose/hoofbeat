@@ -1230,7 +1230,7 @@ export class Store {
          ) AS replaced
        FROM (SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
            THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
-         ORDER BY service IN ('', ?4) DESC, id DESC LIMIT 1) AS found`,
+         ORDER BY service IN ('', ?4) DESC, time <= ?5 DESC, id DESC LIMIT 1) AS found`,
       project,
       env.toLowerCase(),
       release ?? null,

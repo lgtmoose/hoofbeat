@@ -341,7 +341,7 @@ test("a deploy shows the errors that it brought", async (t) => {
 });
 
 test("a rollback that fails before it is reported still gets its errors", async (t) => {
-  const { send, fail, time, brought, store } = await start(t);
+  const { send, fail, time, brought, store, project } = await start(t);
   await send("/1");
   time.now += DAY;
   await send("/2");
@@ -351,6 +351,12 @@ test("a rollback that fails before it is reported still gets its errors", async 
   time.now += MINUTE;
   await send("/1");
   assert.deepEqual(brought(), [["schema"], [], []]);
+  // A phone that was offline tells of something that happened before that.
+  const late = { time: time.now - 2 * DAY, kind: "error" as const, release: "1" };
+  await store.write(() =>
+    store.addEvents(project, [{ ...late, env: "production", message: "offline" }]),
+  );
+  assert.deepEqual(brought(), [["schema"], [], ["offline"]]);
   // What it can be compared with is known for longer than the one before.
   time.now += 89 * DAY;
   await store.prune(90, time.now);
