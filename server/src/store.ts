@@ -653,7 +653,8 @@ export class Store {
         // That there are too many is news, whichever job it was.
         job = undefined;
         isShared = true;
-      } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
+      } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env) && !counts.isOwn)
+        env = "other";
       found = find();
     }
     // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy. Nor

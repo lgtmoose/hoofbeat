@@ -327,19 +327,25 @@ export class Alerts {
     );
     // Who was told that it broke is also told how it ends, whatever was changed since.
     const hearing = this.channels.filter(({ name }) => !deaf.some((one) => one["name"] === name));
-    for (const { name } of only ?? hearing)
+    for (const { name } of only ?? hearing) {
+      // One that only hears of it now, such as when its own job joins, gets all of it.
+      const isFirst =
+        event === "updated" &&
+        !this.#store.rows("SELECT 1 FROM deliveries WHERE alert = ? AND channel = ?", alert, name)
+          .length;
       this.#store.run(
         `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         alert,
         name,
-        event,
-        first,
+        isFirst ? "opened" : event,
+        isFirst ? 0 : first,
         last,
         now,
         now,
         note,
       );
+    }
   }
 
   /** Jobs that break without any channel hearing about it, although channels are set up. Errors of

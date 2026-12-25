@@ -575,6 +575,10 @@ test("a flood of invented environments ends in one shared environment", async (t
   for (let index = 0; index < 60; index++) await step(["a"], 1, { env: `env-${index}` });
   assert.equal(alerts.open().length, 51);
   assert.equal(store.issues("open").find(({ env }) => env === "other")?.count, 10);
+  // What a check found goes to who hears about its environment.
+  const own = { time: Date.now(), kind: "error" as const, env: "live", message: "expires" };
+  await store.write(() => store.addEvents(1, [own], { isOwn: true }));
+  assert.equal(store.issues("open").find(({ env }) => env === "live")?.count, 1);
   const ping = (env: string) =>
     store.write(() => store.ping(1, { job: "a", env, state: "ok" }, Date.now()));
   for (let index = 0; index < 50; index++) await ping(`env-${index}`);

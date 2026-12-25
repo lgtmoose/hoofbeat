@@ -416,6 +416,26 @@ test("a thread that a full disk kept from being stored isn't used for new settin
   assert.deepEqual(await ping("a", "ok"), [["#b", "a recovered"]]);
 });
 
+test("a channel whose job joins an alert later hears that it opened", async (t) => {
+  const { store, slack, ping, tell, time } = await start(t);
+  await slack("#all");
+  await slack("#payouts", { jobs: ["payouts"] });
+  assert.equal((await ping("a", "fail")).length, 1);
+  time.now -= 5 * 60_000;
+  assert.equal((await ping("payouts", "fail")).length, 2);
+  assert.deepEqual(
+    store
+      .rows("SELECT channel, event, first FROM deliveries ORDER BY id")
+      .map((row) => ({ ...row })),
+    [
+      { channel: "#all", event: "opened", first: 1 },
+      { channel: "#all", event: "updated", first: 2 },
+      { channel: "#payouts", event: "opened", first: 0 },
+    ],
+  );
+  assert.deepEqual(await tell(), []);
+});
+
 test("a space around a name that was sent makes no difference", async (t) => {
   const { ping, page, slack } = await start(t);
   await slack("#a", { jobs: ["backup "], envs: ["Live "] });
