@@ -28,6 +28,8 @@ const PING_PATHS = [
 /** The release can also be in the body. */
 const DEPLOY_PATH = /^\/deploy\/(?<key>\w+)(?:\/(?<release>[^/]+))?\/?$/;
 
+const MAPS_PATH = /^\/sourcemaps\/(?<key>\w+)\/(?<release>[^/]+)\/?$/;
+
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/i.exec(request.headers.authorization ?? "")?.[1];
 
@@ -159,17 +161,36 @@ export function serve(
     });
   }
 
-  function deploy(request: IncomingMessage, url: URL, match: Record<string, string>) {
+  function deployer(match: Record<string, string>) {
     const owner = store.deployOwner(match["key"] ?? "", clock());
     if (!owner) throw new BadInput("This needs the deploy key from the Releases page.", 401);
+    return owner;
+  }
+
+  function releaseOf(match: Record<string, string>) {
+    try {
+      return decodeURIComponent(match["release"] ?? "");
+    } catch {
+      throw new BadInput("The release is not valid.");
+    }
+  }
+
+  function sourceMap(request: IncomingMessage, url: URL, match: Record<string, string>) {
+    const [owner, release] = [deployer(match), ingest.text(releaseOf(match))];
+    const file = ingest.text(url.searchParams.get("file"), 500);
+    if (!release || !file) throw new BadInput("This needs a release and ?file=.");
+    return withBody(request, async (body) => {
+      await store.write(() => store.maps.add(owner, release, file, body, clock()));
+      return {};
+    });
+  }
+
+  function deploy(request: IncomingMessage, url: URL, match: Record<string, string>) {
+    const owner = deployer(match);
     const event = request.headers["x-github-event"];
     return withBody(request, async (body) => {
       const given = Object.fromEntries(url.searchParams);
-      try {
-        if (match["release"]) given["release"] = decodeURIComponent(match["release"]);
-      } catch {
-        throw new BadInput("The release is not valid.");
-      }
+      if (match["release"]) given["release"] = releaseOf(match);
       const parsed = ingest.parseDeploy(
         ingest.deployBody(body, request.headers["content-type"] ?? ""),
         given,
@@ -261,6 +282,8 @@ export function serve(
       response.statusCode = 202;
       return deploy(request, url, deployed);
     }
+    const mapped = method === "POST" && MAPS_PATH.exec(pathname)?.groups;
+    if (mapped) return sourceMap(request, url, mapped);
     const match = PING_PATHS.map((path) => path.exec(pathname)?.groups).find(Boolean);
     if (match && ["GET", "HEAD", "POST"].includes(method ?? "")) {
       response.statusCode = 202;

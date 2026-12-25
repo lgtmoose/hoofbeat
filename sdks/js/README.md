@@ -167,7 +167,7 @@ const Boundary = errorBoundary(React);
 - **Errors while the page is left** still arrive.
 - **If your site has a content security policy,** add Hoofbeat's address to `connect-src`.
 
-Tested in Chromium only, with React 19. Firefox and Safari haven't been tried. Minified code shows as it is, because there are no source maps yet.
+Tested in Chromium only, with React 19. Firefox and Safari haven't been tried. To read errors in minified code, set `release` and [send its source maps](https://github.com/lgtmoose/hoofbeat#source-maps).
 
 ## The server
 

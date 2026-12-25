@@ -1,0 +1,90 @@
+package main
+
+import (
+	"compress/gzip"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSourcemaps(t *testing.T) {
+	s := newServer(t)
+	folder := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		path := filepath.Join(folder, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(folder, name))
+		return err == nil
+	}
+	send := func(settings []string, args ...string) (outcome, []ping) {
+		t.Helper()
+		before := len(s.all())
+		command := hoofbeat(append([]string{"HOOFBEAT_DEPLOY_DSN=" + s.dsn(), "HOOFBEAT_RELEASE=", "GITHUB_SHA="}, settings...), append([]string{"sourcemaps"}, args...)...)
+		command.Dir = folder
+		return finish(t, command), s.all()[before:]
+	}
+	write("dist/assets/a b.js.map", `{"version":3,"sources":["a.ts"],"sourcesContent":["my code"],"mappings":"AAAA"}`)
+	write("dist/b.mjs.map", `{"version":3,"sections":[{"offset":{},"map":{"sourcesContent":["my code"],"mappings":"AAAA"}}]}`)
+	write("dist/site.css.map", `{}`)
+	write("dist/office.map", "not a source map")
+	write("dist/node_modules/lib/c.js.map", `{}`)
+
+	got, sent := send(nil, "dist", "--release", "1.0/a")
+	equal(t, "code", got.code, 0)
+	equal(t, "stdout", got.stdout, "hoofbeat: sent 2 of the source maps in dist for release 1.0/a\n")
+	equal(t, "warnings", got.stderr, "")
+	equal(t, "sent", len(sent), 2)
+	equal(t, "path", sent[0].path, "/sourcemaps/secretkey/1.0%2Fa")
+	equal(t, "file", sent[0].query.Get("file"), "assets/a b.js")
+	for _, one := range sent {
+		reader, err := gzip.NewReader(strings.NewReader(one.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _ := io.ReadAll(reader)
+		contains(t, string(text), `"mappings":"AAAA"`)
+		if strings.Contains(string(text), "my code") {
+			t.Errorf("sent the code: %s", text)
+		}
+	}
+	equal(t, "still there", exists("dist/b.mjs.map"), true)
+
+	// Without a release nothing is sent, but the maps don't stay on the site.
+	got, sent = send(nil, "--delete", "dist")
+	equal(t, "code", got.code, 0)
+	equal(t, "sent", len(sent), 0)
+	contains(t, got.stderr, "the release isn't known")
+	for name, want := range map[string]bool{"dist/assets/a b.js.map": false, "dist/b.mjs.map": false, "dist/site.css.map": false, "dist/office.map": true, "dist/node_modules/lib/c.js.map": true} {
+		equal(t, name, exists(name), want)
+	}
+
+	// One bad map doesn't stop the others, but a server with a problem does.
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		write("out/"+name+".js.map", `{"mappings":""}`)
+	}
+	write("out/b.js.map", "broken")
+	got, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "out")
+	equal(t, "sent", len(sent), 4)
+	contains(t, got.stderr, "b.js.map is not a source map")
+	s.mutex.Lock()
+	s.answer = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) }
+	s.mutex.Unlock()
+	got, sent = send([]string{"GITHUB_SHA=abc"}, "out")
+	equal(t, "code", got.code, 0)
+	equal(t, "sent", len(sent), 2)
+	contains(t, got.stdout, "sent 0 of the source maps")
+	equal(t, "misuse", finish(t, hoofbeat(nil, "sourcemaps")).code, 2)
+	got, _ = send(nil, "nowhere")
+	equal(t, "no folder", got.code, 2)
+}

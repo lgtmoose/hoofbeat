@@ -797,6 +797,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             <a href="/events/${newest.seq}#around">Around this</a>
           </p>
           ${newest.stack && html`<pre>${newest.stack}</pre>`}
+          ${
+            newest.missing &&
+            html`<p class="muted">
+              This is minified, and
+              ${
+                newest.release
+                  ? `no source map of ${newest.missing} was sent for release ${newest.release}`
+                  : "the error doesn't say its release"
+              }.
+              <code>hoofbeat sourcemaps</code> sends the maps of a release.
+            </p>`
+          }
           <details>
             <summary>Everything that was sent</summary>
             ${sentWith(newest.data)}

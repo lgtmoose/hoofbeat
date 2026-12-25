@@ -10,6 +10,7 @@ import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
+import { SourceMaps } from "./sourcemaps.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
@@ -373,6 +374,12 @@ const MIGRATIONS = [
    ALTER TABLE issues ADD COLUMN came_from TEXT;
    ALTER TABLE issues ADD COLUMN came INTEGER;
    CREATE INDEX issues_deploy ON issues (deploy);`,
+  `CREATE TABLE maps (hash TEXT PRIMARY KEY, body BLOB NOT NULL);
+   CREATE TABLE map_files (
+     project INTEGER NOT NULL REFERENCES projects, release TEXT NOT NULL, file TEXT NOT NULL,
+     hash TEXT NOT NULL, size INTEGER NOT NULL, used INTEGER NOT NULL,
+     PRIMARY KEY (project, release, file));
+   CREATE INDEX map_files_hash ON map_files (hash);`,
 ];
 
 /**
@@ -401,6 +408,7 @@ export class Store {
   /** When the jobs were last checked. */
   ticked = Date.now();
   #salt = "";
+  readonly maps = new SourceMaps(this);
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -569,9 +577,10 @@ export class Store {
       this.run("DELETE FROM changes WHERE job IN (SELECT id FROM jobs WHERE project = ?)", id);
       this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, id);
       this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, id);
-      for (const table of ["alerts", "deploys", "issues", "jobs", "keys"])
+      for (const table of ["alerts", "deploys", "issues", "jobs", "keys", "map_files"])
         this.run(`DELETE FROM ${table} WHERE project = ?`, id);
       this.run("DELETE FROM projects WHERE id = ?", id);
+      this.maps.dropUnused();
     });
     await this.flush();
     await this.#dropOrphans();
@@ -588,7 +597,14 @@ export class Store {
     return events.map((sent) => {
       const event = this.#clean(sent);
       const issue =
-        event.kind === "error" ? this.#issue(project, event, jobOf(sent), counts) : undefined;
+        event.kind === "error"
+          ? this.#issue(
+              project,
+              this.maps.resolve(project, event, Date.now()).event,
+              jobOf(sent),
+              counts,
+            )
+          : undefined;
       this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
       return issue;
     });
@@ -731,17 +747,16 @@ export class Store {
   /** The latest errors of an issue, newest first. */
   async samples(issue: number, limit: number) {
     const rows = await this.query(
-      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, message, release, service, data
-       FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT $2`,
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, message, release, service, data,
+         project FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT $2`,
       [issue, limit],
     );
     return rows.map((row) => {
-      const data: unknown = JSON.parse(row["data"] as string);
-      return {
-        ...(row as unknown as Event & { seq: number }),
-        data,
-        stack: stackOf({ data } as Event),
-      };
+      const sent = { ...row, data: JSON.parse(row["data"] as string) as unknown };
+      const { project, ...event } = sent as unknown as Event & { seq: number; project: number };
+      // Its map can have come after it.
+      const { event: readable, missing } = this.maps.resolve(project, event);
+      return { ...event, stack: stackOf(readable), missing };
     });
   }
 
@@ -1342,6 +1357,13 @@ export class Store {
         before,
         now - 366 * 86_400_000,
       );
+      // A release that still runs can have its first error much later.
+      this.run(
+        `DELETE FROM map_files WHERE used < ? AND NOT EXISTS (SELECT 1 FROM deploys d
+           WHERE d.project = map_files.project AND d.release = map_files.release)`,
+        before,
+      );
+      this.maps.dropUnused();
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

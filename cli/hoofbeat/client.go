@@ -95,10 +95,10 @@ func (c *client) send(job string, fields url.Values, output string) {
 	c.post("p", job, fields, "text/plain", output)
 }
 
-// post sends a body to /<kind>/<key>/<name>.
-func (c *client) post(kind, name string, fields url.Values, contentType, body string) {
+// post sends a body to /<kind>/<key>/<name>, and says whether that worked.
+func (c *client) post(kind, name string, fields url.Values, contentType, body string) bool {
 	if c.origin == "" {
-		return
+		return false
 	}
 	fields.Set("env", c.env)
 	address := c.origin + "/" + kind + "/" + url.PathEscape(c.key) + "/" + url.PathEscape(name) + "?" + fields.Encode()
@@ -109,6 +109,7 @@ func (c *client) post(kind, name string, fields url.Values, contentType, body st
 	if problem != "" {
 		c.warn(problem)
 	}
+	return problem == ""
 }
 
 func (c *client) try(address, contentType, text string) (problem string, again bool) {
@@ -118,6 +119,9 @@ func (c *client) try(address, contentType, text string) (problem string, again b
 	}
 	request.Header.Set("Content-Type", contentType)
 	request.Header.Set("User-Agent", "hoofbeat-cli")
+	if contentType == "application/json" && strings.HasPrefix(text, "\x1f\x8b") {
+		request.Header.Set("Content-Encoding", "gzip")
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		// The outer error holds the address, and with it the key.

@@ -24,6 +24,7 @@ const help = `Hoofbeat tells you when a job didn't run, ran too long or failed.
   hoofbeat discover [--apply [job…] | --undo]   Find this machine's scheduled jobs
   hoofbeat sync [--check] [--file <path>]       Set up the jobs and checks of .hoofbeat.yaml
   hoofbeat deploy [release] [options]           Say what was deployed, with its commits
+  hoofbeat sourcemaps <folder> [options]        Send source maps, to read minified errors
   hoofbeat version
 
 Options of exec and ping:
@@ -47,6 +48,10 @@ Only deploy, which also takes --env:
   --url       Where to read about the deploy. In GitHub Actions, that is the run
   The release is HOOFBEAT_RELEASE when left out, or else the commit that is checked out.
 
+Only sourcemaps:
+  --release   What your code gives as its release. Otherwise as for deploy
+  --delete    Delete all maps in the folder afterwards, so that they don't get onto the site
+
 Discover changes nothing by itself. With --apply it wraps the lines of your own crontab, or only
 the jobs you name, and saves a copy. --undo takes back the last change, and then the one before.
 
@@ -54,7 +59,7 @@ Sync makes the server match the file, and pauses what was taken out of it. It al
 server's token in HOOFBEAT_TOKEN. --check changes nothing, and exits with 1 when something differs.
 Errors exit with 2. --pause-all is needed when nothing that the server has is in the file any more.
 
-Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page, and for deploy HOOFBEAT_DEPLOY_DSN
+Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page, and for deploy and sourcemaps HOOFBEAT_DEPLOY_DSN
 to the one from its Releases page, which is a secret. If it is missing or Hoofbeat is
 down, exec still runs the command and exits with its code, and ping and deploy exit with 0. All
 print a warning. Wrong usage exits with 2.
@@ -75,6 +80,8 @@ func run(args []string) int {
 		return runPing(args[1:])
 	case "deploy":
 		return runDeploy(args[1:])
+	case "sourcemaps":
+		return runSourcemaps(args[1:])
 	case "discover":
 		return runDiscover(args[1:])
 	case "sync":
