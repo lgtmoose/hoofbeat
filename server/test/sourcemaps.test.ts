@@ -253,7 +253,6 @@ test("takes source maps only with the deploy key, and keeps no code", async (t) 
       sections: [{ offset: { line, column: 0 }, map: ONE.map }],
     })),
     { ...ONE.map, mappings: "!" },
-    { ...ONE.map, mappings: "CAAA,DAAA" },
   ])
     assert.equal(await upload("1", "a.js", wrong), 400, JSON.stringify(wrong));
   assert.equal(await upload("1", "a.js", { ...ONE.map, mappings: "A,".repeat(6_000_000) }), 413);
@@ -408,6 +407,10 @@ test("leaves out what a minifier or a long message adds", async (t) => {
         (await readable(`Error: x\n    at ${line}`))[1],
         line.endsWith("200") ? /at src\/\w+\.ts:/ : /a\.js:1:1/,
       );
+  // A handler that is called on an element, and a function that calls itself without end.
+  assert.match((await readable(`x\n    at HTMLButtonElement.n (${at})`))[1], /at src\/price/);
+  const deep = Array(150).fill(`    at n (${at})`).join("\n");
+  assert.doesNotMatch((await readable(`x\n${deep}`))[1], /a\.js/);
   // Safari, outside of a function.
   assert.match((await readable(`n@${at}\nmodule code@${at}`))[1], /at src\/price\.ts:12:26$/);
 });
@@ -430,6 +433,33 @@ test("ends a section of a map where the next one starts", async (t) => {
     "b.ts:1:1",
     "b.ts:1:6",
   ]);
+});
+
+test("reads a map that isn't in order, and never loses an error to an odd frame", async (t) => {
+  const { upload, add, latest } = await start(t);
+  await upload("1", "a.js", { version: 3, names: [], sources: ["a.ts"], mappings: "UAAA,LACA" });
+  const event = await latest(await add(traced("at x (/a.js:1:6)\nat x (/a.js:1:11)", "1")));
+  assert.deepEqual(String(event?.stack).match(/a\.ts:\d+:\d+/g), ["a.ts:2:1", "a.ts:1:1"]);
+  const odd = { filename: "/a.js", lineno: { toString: 1 }, colno: 1, function: { toString: 1 } };
+  t.mock.method(console, "error", () => undefined);
+  assert.ok(
+    await add({
+      release: "1",
+      data: { exception: { values: [{ stacktrace: { frames: [odd] } }] } },
+    }),
+  );
+});
+
+test("finds the app's file below many others", async (t) => {
+  const { store, upload, add } = await start(t);
+  await upload("1", "server.js", ONE.map);
+  const at = /\((\S+)\)/.exec(failIn(ONE.code, "/app/server.js"))?.[1];
+  const libraries = Array.from(
+    { length: 20 },
+    (_, index) => `    at get (/app/node_modules/pg/${index}.js:1:1)`,
+  );
+  const issue = await add(traced(["x", ...libraries, `    at n (${at})`].join("\n"), "1"));
+  assert.equal(store.issue(issue)?.place, "price.ts");
 });
 
 test("reads the same places as Node does", async (t) => {

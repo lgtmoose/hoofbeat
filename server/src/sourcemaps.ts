@@ -1,7 +1,9 @@
 // Source maps turn a place in minified code back into the one that a person wrote. The code itself
 // is never kept: only the names of files and functions, and where they are.
 import { createHash } from "node:crypto";
+import { statfsSync } from "node:fs";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { MIN_FREE } from "./health.ts";
 import { BadInput } from "./ingest.ts";
 import type { Event, Store } from "./store.ts";
 
@@ -15,6 +17,8 @@ const MAX_BRACKETS = 100_000;
 const MAX_CACHED = 100_000_000;
 const MAX_PLACES = 4_000_000;
 const MAX_SOURCES = 100_000;
+/** The places of a map that isn't in order, which takes long to sort. */
+const MAX_SORTED = 300_000;
 /** How many files one error may need. The same ones each time, or it would change its group. */
 const MAX_FILES = 8;
 /**
@@ -96,11 +100,23 @@ for (let value = 0; value < 64; value++) DIGITS[BASE64.charCodeAt(value)] = valu
  * as long and as much memory.
  */
 const WIDTH = 6;
+
+function sort(cells: Int32Array) {
+  const old = cells.slice();
+  if (old.length > MAX_SORTED * WIDTH) throw new BadInput("The source map isn't in order.", 413);
+  const at = (index: number) => old[index] ?? 0;
+  Array.from({ length: old.length / WIDTH }, (_, index) => index * WIDTH)
+    .sort((one, two) => at(one) - at(two) || at(one + 1) - at(two + 1))
+    .forEach((from, index) => cells.set(old.subarray(from, from + WIDTH), index * WIDTH));
+}
+
 class Table {
   readonly #cells: Int32Array;
   readonly #sources: string[] = [];
   readonly #names: string[] = [];
   readonly size: number;
+  /** A person writes lines with few places. One long line can be a table, or a small script. */
+  readonly isMinified: boolean;
 
   constructor(parts: Part[]) {
     let most = 0;
@@ -116,7 +132,7 @@ class Table {
     }
     if (most > MAX_PLACES) throw new BadInput("The source map is too large.", 413);
     const cells = new Int32Array(most * WIDTH);
-    let end = 0;
+    let [end, longest, inLine] = [0, 0, 0];
     for (const { line: first, column, sources, names, mappings } of parts) {
       // Column, file, line, column and name. Each number is the difference to the one before.
       const now = [column, this.#sources.length, 0, 0, this.#names.length];
@@ -127,6 +143,8 @@ class Table {
         return row > first || (row === first && at >= column);
       };
       while (end > 0 && isInside()) end -= WIDTH;
+      const start = end;
+      let isSorted = true;
       // Nor does it say anything about what comes before this one's first place.
       cells.set([first, column, -1, 0, 0, -1], end);
       end += WIDTH;
@@ -136,14 +154,16 @@ class Table {
           if (field) {
             const [at = 0, file = 0, row = 0, col = 0, name = 0] = now;
             const isBefore = cells[end - WIDTH] === line && (cells[end - WIDTH + 1] ?? 0) > at;
-            if (shift || isBefore) throw new Error("not in order");
+            if (shift) throw new Error("not a number");
+            if (isBefore) isSorted = false;
+            longest = Math.max(longest, ++inLine);
             cells.set([line, at, field > 3 ? file : -1, row, col, field > 4 ? name : -1], end);
             end += WIDTH;
           }
           field = 0;
           if (code === 59) {
             line += 1;
-            now[0] = 0;
+            now[0] = inLine = 0;
           }
           continue;
         }
@@ -156,10 +176,13 @@ class Table {
         field += 1;
         value = shift = 0;
       }
+      if (!isSorted) sort(cells.subarray(start, end));
       for (const source of sources) this.#sources.push(source);
       for (const name of names) this.#names.push(name);
     }
     this.#cells = cells.subarray(0, end);
+    const lines = (cells[end - WIDTH] ?? 0) + 1;
+    this.isMinified = longest > 100 || end / WIDTH / lines > 15;
     const texts = [...this.#sources, ...this.#names];
     this.size = cells.byteLength + texts.reduce((sum, text) => sum + text.length + 40, 0);
   }
@@ -197,13 +220,9 @@ class Table {
     );
     const file = this.#sources[source];
     if (start < 0 || at !== line || file === undefined) return undefined;
-    // A line that a person wrote has few places.
-    const isMinified = [start - 15 * WIDTH, start + 15 * WIDTH].some(
-      (near) => cells[near] === line,
-    );
     // Only a name at exactly that place is the one of what is there.
     const called = from === column ? this.#names[name] : undefined;
-    return { file, line: row, column: col, name: called, isMinified };
+    return { file, line: row, column: col, name: called };
   }
 }
 
@@ -224,6 +243,16 @@ interface Found {
   file: string;
   hash: string;
   used: number;
+}
+
+interface Original extends Omit<Place, "name"> {
+  name: string | undefined;
+  isMinified: boolean;
+}
+
+interface Resolved {
+  event: Event;
+  missing?: string;
 }
 
 export class SourceMaps {
@@ -256,6 +285,10 @@ export class SourceMaps {
     }
     const hash = createHash("sha256").update(text).digest("hex");
     const packed = gzipSync(text);
+    // New errors need the space more.
+    const disk = statfsSync(this.#store.folder);
+    if (disk.bavail * disk.bsize < MIN_FREE + packed.length)
+      throw new BadInput("The disk is nearly full.", 507);
     const name = `/${file.replace(/^(?:\.{0,2}\/)+/, "")}`;
     const [other] = this.#store.rows(
       "SELECT 1 FROM map_files WHERE project = ? AND release = ? AND file = ? AND hash <> ?",
@@ -369,7 +402,17 @@ export class SourceMaps {
    * The event with readable places, and the first minified file that no map was found for. For new
    * ones, with the time, it also notes which maps are still needed.
    */
-  resolve(project: number, event: Event, now?: number): { event: Event; missing?: string } {
+  resolve(project: number, event: Event, now?: number): Resolved {
+    try {
+      return this.#resolve(project, event, now);
+    } catch (error) {
+      // The error itself must still arrive.
+      console.error("A stack trace can't be made readable:", error);
+      return { event };
+    }
+  }
+
+  #resolve(project: number, event: Event, now: number | undefined): Resolved {
     const started = performance.now();
     if (started - this.#busy.since > 60_000) {
       this.#busy = { since: started, times: new Map() };
@@ -380,23 +423,35 @@ export class SourceMaps {
     const busy = times.get(project) ?? 0;
     if (now !== undefined && busy > MAX_BUSY) return { event };
     const files = new Map<string, { found?: Found | undefined; table?: Table | undefined }>();
+    const known = new Map<string, Original | undefined>();
     let missing: string | undefined;
-    let frames = 0;
-    const original = (place: Place | undefined) => {
-      if (!place || ++frames > MAX_FRAMES) return undefined;
-      const { file, line, column } = place;
-      let known = files.get(file);
-      if (!known) {
+    let loaded = 0;
+    const read = ({ file, line, column }: Place): Original | undefined => {
+      let script = files.get(file);
+      if (!script) {
         const found = this.#find(project, event.release, file);
-        const table = found && files.size < MAX_FILES ? this.#load(found.hash) : undefined;
-        const isRead = found && table?.isSource(pathOf(file) ?? "", found.file);
-        known = { found, table: isRead ? undefined : table };
-        files.set(file, known);
+        script = {
+          found,
+          table: found && ++loaded <= MAX_FILES ? this.#load(found.hash) : undefined,
+        };
+        files.set(file, script);
       }
+      const { found, table } = script;
       // Only a minifier writes such long lines.
-      if (!known.found && column > 500 && pathOf(file)) missing ??= file;
-      const there = known.table?.find(line - 1, column - 1);
-      return there && { ...there, line: there.line + 1, column: there.column + 1 };
+      const isLong = column > 500;
+      if (!found && isLong && pathOf(file)) missing ??= file;
+      if (!found || !table || (!isLong && table.isSource(pathOf(file) ?? "", found.file)))
+        return undefined;
+      const there = table.find(line - 1, column - 1);
+      const { isMinified } = table;
+      return there && { ...there, line: there.line + 1, column: there.column + 1, isMinified };
+    };
+    /** A function that calls itself without end is at the same place each time. */
+    const original = (place: Place | undefined) => {
+      if (!place) return undefined;
+      const key = `${place.file}:${place.line}:${place.column}`;
+      if (!known.has(key) && known.size < MAX_FRAMES) known.set(key, read(place));
+      return known.get(key);
     };
     /** Innermost first. */
     const all = (places: (Place | undefined)[]) => {
@@ -411,8 +466,7 @@ export class SourceMaps {
         // caller calls it, such as "callback".
         const called = /^[\w$]+$/.test(own) ? found[index + 1]?.name : "";
         // A minifier's own names are short and change with each build too.
-        const kept = property ?? (one.isMinified && !sent.includes(".") ? "" : own);
-        return { ...one, name: called ?? kept };
+        return { ...one, name: called ?? property ?? (one.isMinified ? "" : own) };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);
@@ -472,7 +526,12 @@ function withPlaces(data: Fields | undefined, resolve: Resolve): Fields | undefi
       const { function: name, abs_path, filename, lineno, colno } = frame ?? {};
       const file = [abs_path, filename].find((one) => typeof one === "string" && pathOf(one));
       return file && Number(lineno) && Number(colno)
-        ? { name: String(name ?? ""), file, line: Number(lineno), column: Number(colno) }
+        ? {
+            name: typeof name === "string" ? name : "",
+            file,
+            line: Number(lineno),
+            column: Number(colno),
+          }
         : undefined;
     }),
   );

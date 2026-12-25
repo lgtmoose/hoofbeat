@@ -83,6 +83,7 @@ func runSourcemaps(args []string) int {
 	// A script says at its end where its map is, or has one with its own name. Next.js calls the two
 	// differently, and several scripts can share one.
 	var pairs [][2]string
+	paired := map[string]bool{}
 	for _, script := range scripts {
 		source := mapOf(script)
 		isMap[source] = true
@@ -92,10 +93,11 @@ func runSourcemaps(args []string) int {
 		if exists[source] {
 			isMap[source] = true
 			pairs = append(pairs, [2]string{script, source})
+			paired[script] = true
 		}
 	}
 	for _, file := range files {
-		if script := strings.TrimSuffix(file, ".map"); !isMap[file] && mapFile.MatchString(file) && strings.HasSuffix(script, "js") {
+		if script := strings.TrimSuffix(file, ".map"); !isMap[file] && !paired[script] && mapFile.MatchString(file) && strings.HasSuffix(script, "js") {
 			pairs = append(pairs, [2]string{script, file})
 		}
 	}
