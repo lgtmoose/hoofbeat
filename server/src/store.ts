@@ -1085,13 +1085,14 @@ export class Store {
       // What runs there now: a deploy of everything replaces one of a service, and the other way around.
       `SELECT id, service, release, head, time, commits, base FROM deploys
        WHERE project = ?1 AND env = ?2 AND (?3 = '' OR service IN ('', ?3))
-       ORDER BY id DESC LIMIT 1`,
+       ORDER BY time DESC, id DESC LIMIT 1`,
       project,
       env,
       service,
     );
     const head = all[0]?.id ?? release;
-    const time = Math.min(sent.time ?? now, now);
+    // After a clock that was ahead, what is reported now is still the latest.
+    const time = sent.time ? Math.min(sent.time, now) : Math.max(now, Number(last?.["time"] ?? 0));
     // GitHub can send one again long after, when a newer one is there.
     const [newer] = this.rows(
       `SELECT 1 FROM deploys WHERE project = ? AND env = ? AND service IN ('', ?)
@@ -1211,7 +1212,7 @@ export class Store {
   deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
     return this.rows(
       `SELECT * FROM deploys WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
-       ORDER BY id DESC LIMIT ?3`,
+       ORDER BY time DESC, id DESC LIMIT ?3`,
       env?.toLowerCase() ?? null,
       project ?? null,
       limit,
@@ -1238,11 +1239,11 @@ export class Store {
       // When it was replaced is looked up only for the one that is found: a flood of errors asks often.
       `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
            AND project = ?1 AND env = ?2 AND other.service IN ('', ?4, found.service)
-             AND other.id > found.id
+             AND (other.time, other.id) > (found.time, found.id)
          ) AS replaced
-       FROM (SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
+       FROM (SELECT id, service, time FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
            THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
-         ORDER BY service IN ('', ?4) DESC, time <= ?5 DESC, id DESC LIMIT 1) AS found`,
+         ORDER BY service IN ('', ?4) DESC, time <= ?5 DESC, time DESC, id DESC LIMIT 1) AS found`,
       project,
       env.toLowerCase(),
       release ?? null,

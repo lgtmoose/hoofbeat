@@ -219,7 +219,7 @@ test("a field that must not be kept isn't, and the deploy still counts", async (
 });
 
 test("GitHub reports its deployments by itself", async (t) => {
-  const { store, send, project } = await start(t);
+  const { store, send, project, time } = await start(t);
   const body = (state: string) => ({
     deployment_status: { state, log_url: "", target_url: "https://ci.example/7" },
     deployment: { sha: "abc", environment: "Staging", creator: { login: "kim" } },
@@ -243,18 +243,18 @@ test("GitHub reports its deployments by itself", async (t) => {
   assert.equal(store.deploys(1)[0]?.env, "live");
   // Its environments can have capital letters, and so can those of errors.
   await store.write(() => {
-    const early = { time: Date.now(), kind: "error" as const, env: "QA", release: "abc" };
+    const early = { time: time.now, kind: "error" as const, env: "QA", release: "abc" };
     store.addEvents(project, [{ ...early, message: "early" }]);
     const deployment = { ...body("success").deployment, environment: "QA" };
     const parsed = parseDeploy({ ...body("success"), deployment }, {}, "deployment_status");
     assert.ok(parsed);
-    store.deploy(project, parsed, Date.now());
+    store.deploy(project, parsed, time.now);
     store.addEvents(project, [{ ...early, message: "late" }]);
   });
   const [qa] = store.deploys(1, { env: "QA" });
   assert.equal(store.brought(qa?.id ?? 0).length, 2);
   await store.flush();
-  const events = await store.search({ env: "QA", from: 0, to: Date.now() + HOUR }, 9);
+  const events = await store.search({ env: "QA", from: 0, to: time.now + HOUR }, 9);
   assert.deepEqual(events.map(({ kind }) => kind).sort(), ["deploy", "error", "error"]);
   // One that is sent again when a newer one is there changes nothing.
   const at = (created_at: string) => ({
@@ -272,10 +272,17 @@ test("GitHub reports its deployments by itself", async (t) => {
   await send("?env=both", at("2020-01-01T00:00:00Z"), event);
   assert.deepEqual(
     store.deploys(9, { env: "both" }).map(({ release }) => release),
-    ["web2", "abc", "web"],
+    ["web2", "web", "abc"],
   );
+  // What was said late doesn't run now, where something else came after it.
+  await store.write(() =>
+    store.addEvents(project, [
+      { time: time.now + 1000, kind: "error", env: "both", service: "web", message: "mine" },
+    ]),
+  );
+  assert.equal(store.brought(store.deploys(1, { env: "both" })[0]?.id ?? 0).length, 1);
   await send("?env=other", at("2020-01-01T00:00:00Z"), event);
-  assert.equal(store.deploys(1)[0]?.time, Date.parse("2020-01-01T00:00:00Z"));
+  assert.equal(store.deploys(1, { env: "other" })[0]?.time, Date.parse("2020-01-01T00:00:00Z"));
   // Any other form has the fields themselves.
   await send("/2", "env=staging&service=web", { "content-type": type });
   const [last] = store.deploys(1);

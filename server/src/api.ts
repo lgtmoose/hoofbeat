@@ -67,16 +67,18 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       fields: { ...setup.PLACE, env: setup.PLACE.name },
       run: ({ input: { name, env, project } }) => {
         const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
-        const found = store
-          .jobs()
-          .filter(
-            (job) =>
-              (kind === "job" || job.site) &&
-              (owner === undefined || job.project === owner) &&
-              (name === undefined || job.name === name) &&
-              (env === undefined ||
-                (typeof env === "string" && job.env.toLowerCase() === env.toLowerCase())),
-          );
+        const found = store.jobs().filter(
+          (job) =>
+            (kind === "job" || job.site) &&
+            (owner === undefined || job.project === owner) &&
+            (name === undefined || job.name === name) &&
+            (env === undefined ||
+              job.env === env ||
+              // With a name, it is one job, and that has exactly this environment.
+              (name === undefined &&
+                typeof env === "string" &&
+                job.env.toLowerCase() === env.toLowerCase())),
+        );
         return { [path]: found };
       },
     },
