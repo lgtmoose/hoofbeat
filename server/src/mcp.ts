@@ -231,11 +231,12 @@ export function mcp(
         return {
           ...issueOf(Number(id)),
           releases: JSON.parse(issue?.releases ?? "[]") as string[],
-          latest: latest.map(({ time, message, release, stack }) => ({
+          latest: latest.map(({ time, message, release, stack, missing }) => ({
             time: iso(time),
             release,
             message: cut(message),
             stack: cut(stack),
+            missing_source_map: missing,
           })),
         };
       },

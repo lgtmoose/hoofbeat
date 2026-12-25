@@ -404,7 +404,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     ALTER TABLE issues DROP COLUMN cause; DROP TABLE deploys;
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
-    ALTER TABLE issues DROP COLUMN came;
+    ALTER TABLE issues DROP COLUMN came; DROP TABLE maps; DROP TABLE map_files;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [

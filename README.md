@@ -170,6 +170,24 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
 
 Use one of these, or a deploy can be there twice. If your code also says its release, with `HOOFBEAT_RELEASE` in our SDKs, give both the same name: then an error belongs to the release that it was first seen in. Errors without a release belong to the deploy before them, and if that names a service, only those of that service. Sentry's SDKs send the name of the machine as the service, so set a release there. Even then, an error that arrives before a deploy with a service is reported isn't listed with it. From other senders, errors of the new release count when they arrive in the hour before, but not when you go back to a release that was replaced less than an hour ago: machines that still ran it look the same. Nor do they if the release keeps its name while its code changes, so give each deploy a name of its own. An error that comes back moves to the deploy that brought it back. The same release twice in a row is one deploy, unless its latest commit is another one, so several machines can all send it. After a rollback, with fewer than all new commits in the checkout, or when you deploy everything after a single service, the commits aren't known.
 
+### Source maps
+
+Minified code gives stack traces that nobody can read, with names that change in every build. Send its source maps, and errors show the files, lines and mostly the functions that you wrote. The same error in the next build is then the same issue.
+
+1. **Make the maps, but don't link to them.** In Vite, that is `build.sourcemap: "hidden"`, in esbuild `--sourcemap=external`, in webpack `devtool: "hidden-source-map"`, and in Next.js `productionBrowserSourceMaps: true`.
+2. **Give your code a release,** such as `init({ release })` in the browser. Without it, nobody knows which map belongs to an error.
+3. **Send them after the build,** with the same release and `HOOFBEAT_DEPLOY_DSN` from the Releases page. The folder is the one that your site or your app serves:
+
+   ```bash
+   hoofbeat sourcemaps dist --release 1.4.2 --delete
+   ```
+
+`--delete` deletes the source maps from the folder, with compressed copies but without those in `node_modules`, so that they don't get onto your site, even when they couldn't be sent. Like `deploy`, the command doesn't fail your build when the server can't be reached. Without `--release` it takes `HOOFBEAT_RELEASE`, or the commit that is checked out.
+
+Your code stays with you: only names of files and functions and their places are sent. Maps are found by the release and the file's path, so the file's address must end with its path in the folder. Give two apps in one project release names of their own, such as `api-1.4.2`, or the maps of one replace those of the other where files have the same name. Another script whose address ends the same way as one of yours is taken for yours, such as `/app/config/index.js` when you sent `index.js`. Names with a hash in them avoid that. Send no maps of a server that reads them itself, with Node's `--enable-source-maps`: its errors are readable already. If a map is missing, the page of the error says which. Send maps before the release goes out: an error that arrives earlier can still be read later, but it may be an issue of its own.
+
+Maps are deleted when they weren't needed for as long as [other data](#old-data), unless their release still runs, and beyond 500 MB in a project, those of releases that run last. Whether one runs is known from its [deploys](#releases). One map can have 10 MB without the code in it. Not covered: maps that are inside the script itself, finding maps by a debug ID, React's component stacks, and native apps.
+
 Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps the last 300 deploys of each environment and service, 2000 in all, for as long as [other data](#old-data), and the last one of each for a year. Beyond that, the oldest deploys are forgotten first, and the last one of each environment and service only at the end.
 
 ## What it accepts
@@ -290,7 +308,7 @@ The Errors page searches titles, places and services.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
-Minified code can't be grouped well yet, because its names change with every build.
+Minified code can only be grouped well with its [source maps](#source-maps), because its names change with every build.
 
 ## Events
 
