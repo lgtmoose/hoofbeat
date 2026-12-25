@@ -90,6 +90,11 @@ func TestDeploy(t *testing.T) {
 	equal(t, "commits", len(commits(sent[0])), 2)
 	git("tag", "1.0", first)
 	git("tag", "v1.1", first)
+	got, sent = deploy(nil, "1.1~0")
+	equal(t, "commits", len(commits(sent[0])), 2)
+	if !strings.Contains(got.stderr, "git has no tag or commit 1.1~0") {
+		t.Errorf("no warning: %q", got.stderr)
+	}
 	// A build can have a name that looks like a commit's.
 	got, sent = deploy(nil, "20261225a")
 	equal(t, "commits", len(commits(sent[0])), 2)

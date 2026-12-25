@@ -178,6 +178,9 @@ test("what isn't a deploy is refused or left out", async (t) => {
   assert.equal((await send(""))[0], 400);
   assert.equal((await send("/%E0%A4%A"))[0], 400);
   assert.equal((await send("/1", "{"))[0], 400);
+  // Their own key is a secret, also in what a job prints.
+  const secret = store.deployKey(store.projects()[0]?.keys[0]?.key ?? "");
+  assert.ok(!store.redact(`+ curl ${origin}/deploy/${secret}/1`).includes(secret));
   // The key that browsers show isn't enough.
   const shown = store.projects()[0]?.keys[0]?.key;
   const other = await fetch(`${origin}/deploy/${shown}/1`, { method: "POST" });

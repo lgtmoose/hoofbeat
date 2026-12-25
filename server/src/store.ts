@@ -545,11 +545,13 @@ export class Store {
    * everybody, who could then say that anything was deployed. This one goes away with that key.
    */
   deployKey(key: string) {
-    return createHmac("sha256", this.#salt).update(`deploy ${key}`).digest("hex").slice(0, 32);
+    const hash = createHmac("sha256", this.#salt).update(`deploy ${key}`).digest("hex");
+    // By its start, it is recognised as a secret where it is in the output of a job.
+    return `hoof_deploy_${hash.slice(0, 32)}`;
   }
 
   deployOwner(given: string, now: number): number | undefined {
-    if (!/^[0-9a-f]{32}$/.test(given)) return undefined;
+    if (!/^hoof_deploy_[0-9a-f]{32}$/.test(given)) return undefined;
     const found = this.rows("SELECT key FROM keys").find(({ key }) =>
       timingSafeEqual(Buffer.from(this.deployKey(String(key))), Buffer.from(given)),
     );

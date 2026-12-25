@@ -43,9 +43,12 @@ func runDeploy(args []string) int {
 	if release != "" {
 		// What is checked out can be something else than a release that is a tag or a commit. A build
 		// number can also be the start of a commit's ID.
-		own, _ := latestCommits("refs/tags/" + release)
-		if own == nil {
-			own, _ = latestCommits("refs/tags/v" + release)
+		var own []commit
+		for _, tag := range []string{"refs/tags/v" + release, "refs/tags/" + release} {
+			// As a revision, 1.4.2~1 would be the commit before 1.4.2.
+			if exec.Command("git", "show-ref", "--verify", "--quiet", tag).Run() == nil {
+				own, _ = latestCommits(tag)
+			}
 		}
 		if own == nil && commitID.MatchString(release) && strings.ContainsAny(release, "abcdef") {
 			// A branch can have such a name too.
