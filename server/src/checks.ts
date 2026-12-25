@@ -162,12 +162,13 @@ export const safeFetch =
       autoSelectFamilyAttemptTimeout: 2000,
       lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
     } as RequestOptions);
-    request.end(body);
-    const [response] = (await once(request, "response").catch((error: unknown) => {
+    // Also for what goes wrong after the answer began, which would otherwise stop Hoofbeat.
+    request.on("error", () => undefined).end(body);
+    // Not every end of a request is an error, such as an answer that wants another protocol.
+    const [response] = (await once(request, "response", { signal }).catch((error: unknown) => {
       signal.throwIfAborted();
       throw new Error("It can't be reached", { cause: error });
     })) as [IncomingMessage];
-    request.on("error", () => undefined);
     // Its status is known, so an answer that breaks off is no reason to send it again.
     const text = await readPage(response).catch(() => "");
     const { statusCode: status = 500, headers: got } = response;

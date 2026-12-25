@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createRawServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -557,6 +557,22 @@ test("nothing is sent to a private address, unless a setting allows it", async (
   assert.equal((await ask(`${origin}/busy`, true)).headers.get("retry-after"), "7");
   await assert.rejects(ask(`${origin}/slow`, true, [], 100), { name: "TimeoutError" });
   await assert.rejects(ask("http://127.0.0.1:1", true), /can't be reached/);
+
+  // A broken or strange answer neither stops Hoofbeat nor holds it up.
+  const say = async (text: string) => {
+    const raw = createRawServer((socket) => {
+      socket.on("error", () => undefined).once("data", () => socket.end(text));
+    }).listen(0, "127.0.0.1");
+    await new Promise((resolve) => raw.once("listening", resolve));
+    t.after(() => raw.close());
+    return ask(`http://127.0.0.1:${(raw.address() as AddressInfo).port}`, true, [], 300);
+  };
+  const start200 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+  assert.equal((await say(`${start200}nonsense\r\n`)).status, 200);
+  assert.equal((await say("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nabcdef")).status, 200);
+  const other =
+    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+  await assert.rejects(say(other), { name: "TimeoutError" });
 
   // Readers see why an alert was refused, but not where it goes.
   const lost = safeFetch(false, (host) => Promise.reject(new Error(`${host} was not found`)));
