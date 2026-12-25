@@ -32,8 +32,13 @@ func runSourcemaps(args []string) int {
 	if len(words) != 1 {
 		return misuse("Use: hoofbeat sourcemaps <folder>.")
 	}
+	// It can be a link, which isn't followed otherwise.
+	folder, err := filepath.EvalSymlinks(words[0])
+	if err != nil {
+		return misuse("The folder can't be read: " + short(err.Error()) + ".")
+	}
 	var maps []string
-	err := filepath.WalkDir(words[0], func(path string, entry fs.DirEntry, err error) error {
+	err = filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && entry.IsDir() && entry.Name() == "node_modules" {
 			return filepath.SkipDir
 		}
@@ -54,24 +59,26 @@ func runSourcemaps(args []string) int {
 	}
 	client := newClientWith("HOOFBEAT_DEPLOY_DSN", "")
 	client.http.Timeout = 30 * time.Second
-	sent, failed := 0, 0
-	if *release == "" {
-		failed = 3
+	works := *release != ""
+	if !works {
 		client.warn("no source maps are sent, because the release isn't known. Name it with --release")
 	}
+	sent, all := 0, 0
 	for _, path := range maps {
 		file := strings.TrimSuffix(path, ".map")
-		// One map can be too large. When several fail, the server has a problem.
-		if failed < 3 && strings.HasSuffix(file, "js") {
-			name, _ := filepath.Rel(words[0], file)
-			body, err := packed(path)
-			if err != nil {
-				failed++
-				client.warn(path + " is not a source map: " + err.Error())
-			} else if client.post("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body) {
-				sent, failed = sent+1, 0
-			} else {
-				failed++
+		if !strings.HasSuffix(file, "js") {
+			continue
+		}
+		all++
+		body, err := packed(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "hoofbeat: "+short(path+" is not a source map: "+err.Error()))
+		} else if works {
+			var taken bool
+			name, _ := filepath.Rel(folder, file)
+			taken, works = client.post("sourcemaps", *release, url.Values{"file": {filepath.ToSlash(name)}}, "application/json", body)
+			if taken {
+				sent++
 			}
 		}
 	}
@@ -84,7 +91,7 @@ func runSourcemaps(args []string) int {
 			}
 		}
 	}
-	fmt.Printf("hoofbeat: sent %d of the source maps in %s for release %s\n", sent, short(words[0]), short(*release))
+	fmt.Printf("hoofbeat: sent %d of %d source maps in %s for release %s\n", sent, all, short(words[0]), short(*release))
 	return code
 }
 

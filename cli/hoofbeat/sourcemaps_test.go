@@ -42,7 +42,7 @@ func TestSourcemaps(t *testing.T) {
 
 	got, sent := send(nil, "dist", "--release", "1.0/a")
 	equal(t, "code", got.code, 0)
-	equal(t, "stdout", got.stdout, "hoofbeat: sent 2 of the source maps in dist for release 1.0/a\n")
+	equal(t, "stdout", got.stdout, "hoofbeat: sent 2 of 2 source maps in dist for release 1.0/a\n")
 	equal(t, "warnings", got.stderr, "")
 	equal(t, "sent", len(sent), 2)
 	equal(t, "path", sent[0].path, "/sourcemaps/secretkey/1.0%2Fa")
@@ -82,8 +82,25 @@ func TestSourcemaps(t *testing.T) {
 	s.mutex.Unlock()
 	got, sent = send([]string{"GITHUB_SHA=abc"}, "out")
 	equal(t, "code", got.code, 0)
-	equal(t, "sent", len(sent), 2)
-	contains(t, got.stdout, "sent 0 of the source maps")
+	equal(t, "sent", len(sent), 1)
+	contains(t, got.stdout, "sent 0 of 5 source maps")
+
+	// A map that the server refuses doesn't stop the others, and a warning is no refusal.
+	s.mutex.Lock()
+	s.answer = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("file") == "e.js" {
+			_, _ = w.Write([]byte(`{"warnings":["had another"]}`))
+			return
+		}
+		w.WriteHeader(413)
+	}
+	s.mutex.Unlock()
+	if err := os.Symlink(filepath.Join(folder, "out"), filepath.Join(folder, "current")); err != nil {
+		t.Fatal(err)
+	}
+	got, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "current")
+	equal(t, "sent", len(sent), 4)
+	contains(t, got.stdout, "sent 1 of 5 source maps in current")
 	equal(t, "misuse", finish(t, hoofbeat(nil, "sourcemaps")).code, 2)
 	got, _ = send(nil, "nowhere")
 	equal(t, "no folder", got.code, 2)

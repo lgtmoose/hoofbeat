@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { SourceMap } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -212,6 +213,7 @@ test("names files as the project does, and knows libraries by their real path", 
       },
       "e.ts:1:1",
     ],
+    ["internal/g.js", { sources: ["./internal/g.js"] }, "./internal/g.js:1:1"],
     ["f.js", { sources: ["../node_modules/lib/f.js"] }, "node_modules/lib/f.js:1:1"],
   ];
   for (const [file, map, expected] of cases) assert.equal(await named(file, map), expected);
@@ -228,9 +230,19 @@ test("takes source maps only with the deploy key, and keeps no code", async (t) 
   const { store, dsnKey, upload, count } = await start(t);
   assert.equal(await upload("1", "a.js", ONE.map, dsnKey), 401);
   assert.equal(await upload("1", "", ONE.map), 400);
-  for (const wrong of ["no", "null", "[]", "{}", { ...ONE.map, mappings: 5 }, { sections: [{}] }])
+  for (const wrong of [
+    "no",
+    "null",
+    "[]",
+    "{}",
+    { ...ONE.map, mappings: 5 },
+    { sections: [{}] },
+    { ...ONE.map, mappings: "!" },
+    { ...ONE.map, mappings: "CAAA,DAAA" },
+  ])
     assert.equal(await upload("1", "a.js", wrong), 400, JSON.stringify(wrong));
-  assert.equal(await upload("1", "a.js", { ...ONE.map, mappings: "A".repeat(6_000_000) }), 413);
+  assert.equal(await upload("1", "a.js", { ...ONE.map, mappings: "A,".repeat(6_000_000) }), 413);
+  assert.equal(await upload("1", "a.js", `[${"{},".repeat(200_000)}1]`), 413);
   assert.equal(count("map_files"), 0);
   await upload("1", "a.js", ONE.map);
   await upload("2", "a.js", ONE.map);
@@ -280,4 +292,44 @@ test("a flood of errors with ever new maps can't keep the server busy", async (t
   // Somebody who looks still sees the place.
   const event = { time: 0, kind: "error", ...traced("at x (/a.js:1:1)", "1") } as Event;
   assert.match(JSON.stringify(store.maps.resolve(project, event).event), /a\.js\.ts:1:1/);
+});
+
+test("leaves out what a minifier or a long message adds", async (t) => {
+  const { store, upload, add, latest } = await start(t);
+  await upload("1", "a.js", ONE.map);
+  const [, at] = /amountOf|\((\S+)\)/.exec(failIn(ONE.code, "/app/a.js")) ?? [];
+  const readable = async (stack: string) => {
+    const issue = await add(traced(stack, "1"));
+    return [store.issue(issue)?.place, (await latest(issue))?.stack] as [string, string];
+  };
+  // The class has a new name in each build, and the method doesn't.
+  for (const name of ["t.handleSubmit", "r2.handleSubmit [as onClick]", "async t.handleSubmit"])
+    assert.equal(
+      (await readable(`Error: x\n    at ${name} (${at})`))[0],
+      "handleSubmit in price.ts",
+    );
+  const long = `Error: ${'"a": 1,\n'.repeat(300)}`;
+  assert.match((await readable(`${long}\n    at n (${at})`))[1], /src\/price\.ts:12:26/);
+  // Safari, outside of a function.
+  assert.match((await readable(`n@${at}\nmodule code@${at}`))[1], /at src\/price\.ts:12:26$/);
+});
+
+test("reads the same places as Node does", async (t) => {
+  const { store, project, upload } = await start(t);
+  for (const { map, code } of [ONE, TWO]) {
+    await upload("1", "a.js", map);
+    const node = new SourceMap({ ...map, file: "", sourceRoot: "" });
+    for (let column = 1; column <= code.length; column += 1) {
+      const event = { time: 0, kind: "error", ...traced(`at x (/a.js:1:${column})`, "1") } as Event;
+      const entry = node.findEntry(0, column - 1);
+      const expected =
+        "originalSource" in entry && entry.originalSource
+          ? `    at ${entry.originalSource.replace("../", "")}:${entry.originalLine + 1}:${entry.originalColumn + 1}`
+          : `at x (/a.js:1:${column})`;
+      const data = store.maps.resolve(project, event).event.data as {
+        attributes: Record<string, string>;
+      };
+      assert.equal(data.attributes["exception.stacktrace"], expected);
+    }
+  }
 });

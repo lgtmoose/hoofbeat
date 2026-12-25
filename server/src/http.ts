@@ -180,8 +180,8 @@ export function serve(
     const file = ingest.text(url.searchParams.get("file"), 500);
     if (!release || !file) throw new BadInput("This needs a release and ?file=.");
     return withBody(request, async (body) => {
-      await store.write(() => store.maps.add(owner, release, file, body, clock()));
-      return {};
+      const warning = await store.write(() => store.maps.add(owner, release, file, body, clock()));
+      return warning ? { warnings: [warning] } : {};
     });
   }
 

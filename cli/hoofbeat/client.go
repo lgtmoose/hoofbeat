@@ -95,21 +95,22 @@ func (c *client) send(job string, fields url.Values, output string) {
 	c.post("p", job, fields, "text/plain", output)
 }
 
-// post sends a body to /<kind>/<key>/<name>, and says whether that worked.
-func (c *client) post(kind, name string, fields url.Values, contentType, body string) bool {
+// post sends a body to /<kind>/<key>/<name>. It says whether the server took it, and whether it can
+// take another one.
+func (c *client) post(kind, name string, fields url.Values, contentType, body string) (taken, works bool) {
 	if c.origin == "" {
-		return false
+		return false, false
 	}
 	fields.Set("env", c.env)
 	address := c.origin + "/" + kind + "/" + url.PathEscape(c.key) + "/" + url.PathEscape(name) + "?" + fields.Encode()
 	problem, again := c.try(address, contentType, body)
 	if again {
-		problem, _ = c.try(address, contentType, body)
+		problem, again = c.try(address, contentType, body)
 	}
 	if problem != "" {
 		c.warn(problem)
 	}
-	return problem == ""
+	return problem == "" || strings.HasPrefix(problem, "{"), !again && !strings.Contains(problem, "(401)")
 }
 
 func (c *client) try(address, contentType, text string) (problem string, again bool) {

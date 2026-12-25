@@ -751,11 +751,12 @@ export class Store {
          project FROM events WHERE issue = $1 ORDER BY seq DESC LIMIT $2`,
       [issue, limit],
     );
-    return rows.map((row) => {
+    return rows.map((row, index) => {
       const sent = { ...row, data: JSON.parse(row["data"] as string) as unknown };
       const { project, ...event } = sent as unknown as Event & { seq: number; project: number };
-      // Its map can have come after it.
-      const { event: readable, missing } = this.maps.resolve(project, event);
+      // Its map can have come after it. Nobody reads more than a few.
+      const { event: readable, missing } =
+        index < 3 ? this.maps.resolve(project, event) : { event, missing: undefined };
       return { ...event, stack: stackOf(readable), missing };
     });
   }
@@ -1357,13 +1358,7 @@ export class Store {
         before,
         now - 366 * 86_400_000,
       );
-      // A release that still runs can have its first error much later.
-      this.run(
-        `DELETE FROM map_files WHERE used < ? AND NOT EXISTS (SELECT 1 FROM deploys d
-           WHERE d.project = map_files.project AND d.release = map_files.release)`,
-        before,
-      );
-      this.maps.dropUnused();
+      this.maps.prune(before);
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);
