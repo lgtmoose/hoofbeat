@@ -178,6 +178,7 @@ export class Alerts {
       const event = isNew ? "opened" : "updated";
       this.#queue(alert, over ? "recovered" : event, first, last, now);
     }
+    this.#joinJobs(changes[0]?.id ?? Infinity, now);
     this.#groupIssues(now);
     const waiting = store.rows(
       "SELECT * FROM alerts WHERE closed IS NULL AND remind <= ?",
@@ -224,9 +225,9 @@ export class Alerts {
     }
   }
 
-  /** An error that made its job fail is told with it. Not when the job was failing before, because
-   * then nobody hears of the job again. */
-  #joinJobs(now: number) {
+  /** An error that made its job fail is told in the same message, which names it. Only with the
+   * changes from `first` on, whose message is not sent yet. */
+  #joinJobs(first: number, now: number) {
     const store = this.#store;
     const left = store.rows(
       "SELECT id, project, env, run FROM issues WHERE told = 0 AND status = 'open' AND run IS NOT NULL",
@@ -234,19 +235,21 @@ export class Alerts {
     for (const { id, project, env, run: json } of left) {
       const { job, run, at } = JSON.parse(json) as JobRun;
       const [found] = store.rows(
-        `SELECT alert FROM changes JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
-         WHERE jobs.project = ? AND name = ? AND jobs.env = ? AND run = ? AND time > ?
+        `SELECT changes.id, alert FROM changes
+           JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
+         WHERE changes.id >= ? AND jobs.project = ? AND name = ? AND jobs.env = ? AND run = ?
            AND status = 'failing' AND closed IS NULL`,
+        first,
         project,
         job,
         env,
         run,
-        at - JOIN_MS,
-      );
+      ) as { id: number; alert: number }[];
       if (found)
         store.run(
-          "UPDATE issues SET told = 2, alert = ? WHERE id = ?",
-          found["alert"] as number,
+          "UPDATE issues SET told = 1, run = NULL, alert = ?, cause = ? WHERE id = ?",
+          found.alert,
+          found.id,
           id,
         );
       else if (Math.abs(now - at) >= RUN_MS)
@@ -256,7 +259,6 @@ export class Alerts {
 
   /** The first new error is told at once. More of them wait, to share one message. */
   #groupIssues(now: number) {
-    this.#joinJobs(now);
     const store = this.#store;
     const places = store.rows(
       "SELECT DISTINCT project, env FROM issues WHERE told = 0 AND status = 'open' AND run IS NULL",
@@ -278,7 +280,7 @@ export class Alerts {
         ).lastInsertRowid,
       );
       store.run(
-        `UPDATE issues SET told = 1, alert = ?
+        `UPDATE issues SET told = 1, alert = ?, cause = NULL
          WHERE told = 0 AND status = 'open' AND run IS NULL AND project = ? AND env = ?`,
         alert,
         project,
@@ -375,7 +377,8 @@ export class Alerts {
     const jobs = this.#changes(alert, 0, last, true);
     // An incident is still closed when nothing is left of what it was about.
     const isOver = event === "recovered" && channel.reserve;
-    const { opened = 0, closed, acked } = this.get(alert) ?? {};
+    const { opened = 0, closed, acked, kind } = this.get(alert) ?? {};
+    const causes = (from: number) => (kind === "job" ? this.errors(alert, from, last) : []);
     const before = this.#unsaved.get(id);
     const stored = store.rows(
       "SELECT ref FROM threads WHERE alert = ? AND channel = ?",
@@ -391,8 +394,9 @@ export class Alerts {
       url: this.#options.link(alert),
       changes: note
         ? jobs.filter((job) => isBroken(job.status))
-        : [...this.#changes(alert, first, last), ...this.#joined(alert, first, last)],
-      jobs,
+        : [...this.#changes(alert, first, last), ...causes(first)],
+      // Once the jobs work again, an error that is still open must not make it look broken.
+      jobs: jobs.some((job) => isBroken(job.status)) ? [...jobs, ...causes(0)] : jobs,
       urgent:
         !closed &&
         !acked &&
@@ -422,8 +426,21 @@ export class Alerts {
     // by now. What may be open is closed or acknowledged later. It must not look as if it was sent.
     const isLate =
       channel.reserve && !before?.sent && (closed || (acked && event !== "acknowledged"));
-    if (!isOver && (!jobs.length || isLate))
+    if (!isOver && (!jobs.length || isLate)) {
+      // Nobody hears of its errors that way, so they get an alert of their own.
+      if (!acked)
+        await store.write(() =>
+          store.run(
+            `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open' AND cause BETWEEN ?2 AND ?3
+               AND NOT EXISTS (SELECT 1 FROM deliveries
+                 WHERE alert = ?1 AND done IS NOT NULL AND error IS NULL)`,
+            alert,
+            first,
+            last,
+          ),
+        );
       return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
+    }
     try {
       if (!before?.sent) {
         if (channel.reserve) {
@@ -471,28 +488,17 @@ export class Alerts {
     return this.errors(alert);
   }
 
-  /** The errors that made its jobs fail from `first` to `last`. */
-  #joined(alert: number, first: number, last: number): Change[] {
-    const ids = this.#store
-      .rows(
-        `SELECT issues.id FROM issues JOIN changes ON changes.alert = issues.alert
-           AND changes.run = json_extract(issues.run, '$.run')
-         WHERE issues.alert = ? AND told = 2 AND changes.id BETWEEN ? AND ?`,
-        alert,
-        first,
-        last,
-      )
-      .map(({ id }) => id);
-    return ids.length ? this.errors(alert).filter(({ issue }) => ids.includes(issue)) : [];
-  }
-
-  /** The errors of an alert, also those that were told with their job, the open ones first. */
-  errors(alert: number): Change[] {
+  /** The errors of an alert, the open ones first. Those of a job's alert made a job fail, in one of
+   * the changes from `first` to `last`. */
+  errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Change[] {
     return this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED} FROM issues WHERE alert = ?
+         last AS time, id AS issue, ${NAMED} FROM issues
+       WHERE alert = ? AND (cause IS NULL OR cause BETWEEN ? AND ?)
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
       alert,
+      first,
+      last,
     ) as unknown as Change[];
   }
 

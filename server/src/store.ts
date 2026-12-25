@@ -113,11 +113,11 @@ export interface Issue {
   /** When somebody last changed the status, and who. */
   changed: number | null;
   changed_by: string | null;
-  /** 1 once it had an alert of its own, 2 when it was only in the alert of its job. */
-  told: number;
   alert: number | null;
-  /** The run that it waits for or was told with: a `JobRun`, as JSON. */
+  /** While it waits for the end of the run that it came from: a `JobRun`, as JSON. */
   run: string | null;
+  /** The change of a job that it was told with. Without one, its alert is its own. */
+  cause: number | null;
 }
 /** The run that an error came from, and when that was noted. */
 export interface JobRun {
@@ -312,7 +312,9 @@ const MIGRATIONS = [
      person INTEGER NOT NULL REFERENCES people ON DELETE CASCADE, name TEXT NOT NULL,
      key TEXT NOT NULL, count INTEGER NOT NULL, created INTEGER NOT NULL, used INTEGER);`,
   // Which run broke a job, and which run an error came from, so that the two share an alert.
-  "ALTER TABLE changes ADD COLUMN run TEXT; ALTER TABLE issues ADD COLUMN run TEXT;",
+  `ALTER TABLE changes ADD COLUMN run TEXT;
+   ALTER TABLE issues ADD COLUMN run TEXT;
+   ALTER TABLE issues ADD COLUMN cause INTEGER;`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -589,9 +591,11 @@ export class Store {
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         found.id,
       );
-    // It also happens elsewhere, so the alert of that job is not enough.
-    else if (found.told !== 1 && found.run && from?.job !== (JSON.parse(found.run) as JobRun).job)
-      this.run("UPDATE issues SET told = 0, run = ? WHERE id = ?", run, found.id);
+    // Perhaps only this later run makes the job fail. It doesn't wait longer for that.
+    else if (from && found.run) {
+      const { at } = JSON.parse(found.run) as JobRun;
+      this.run("UPDATE issues SET run = ? WHERE id = ?", JSON.stringify({ ...from, at }), found.id);
+    }
     return found.id;
   }
 
@@ -915,13 +919,6 @@ export class Store {
   /** Forgets a job. Its past runs stay in the event database. */
   remove(job: Job, now: number) {
     this.closeWarnings(job.id, now);
-    // A message that waits won't be sent without the job, so its errors get one of their own.
-    this.run(
-      `UPDATE issues SET told = 0, run = NULL WHERE told = 2 AND alert IN (
-         SELECT alert FROM deliveries WHERE done IS NULL)
-         AND alert IN (SELECT alert FROM changes WHERE job = ?)`,
-      job.id,
-    );
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
     this.#closeAlerts(now);

@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { Alerts, lines, type Message } from "../src/alerts.ts";
 import { describe } from "../src/grouping.ts";
 import { parseEnvelope } from "../src/ingest.ts";
-import { Store, type Event } from "../src/store.ts";
+import { Store, type Event, type Job } from "../src/store.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -588,82 +588,67 @@ test("a hostile template doesn't take long", () => {
   assert.ok(Date.now() - begin < 1000);
 });
 
-test("an error that breaks a job shares the alert of the job", async (t) => {
+test("a new error that makes a job fail is in the message about the job", async (t) => {
   const { store, alerts, sent, last, tell } = await shared(t);
-  const boom = (run?: string, job = "nightly") => event("boom", run, job);
-
-  // They are sent together, so the error can be first.
-  await store.write(() => store.addEvents(1, [boom("1")]));
+  const report = (...events: Event[]) => store.write(() => store.addEvents(1, events));
+  // They are sent together, so the error can be first. The name is kept as the job has it.
+  const job = `password=hunter2 for kim@shop.example ${"x".repeat(200)}`;
+  await report(event("boom", "1", job));
   await tell();
   assert.deepEqual(sent, [], "it waits for the run");
-  await fail(store, "nightly", "1");
+  await fail(store, job.slice(0, 200), "1");
   await tell();
-  assert.deepEqual(sent, ["nightly is failing"]);
-  assert.match(last(), /^nightly: .*\nTypeError: boom: New at boom in cart\.js$/s);
-  const [issue] = store.issues("open");
-  assert.equal(alerts.errors(1)[0]?.issue, issue?.id);
-  await tell(10_000);
+  assert.equal(sent.length, 1);
+  assert.match(last(), /^password.*\nTypeError: boom: New at boom in cart\.js$/s);
+  assert.equal(alerts.errors(1)[0]?.issue, store.issues("open")[0]?.id);
+  // It was told, wherever it happens next.
+  await report(event("boom"), event("boom", "1", "other"));
+  await tell(10 * MINUTE);
   assert.equal(sent.length, 1);
 
-  // Nobody hears of a job that is already broken, so another error of it has its own alert.
-  await fail(store, "nightly", "2");
-  await store.write(() => store.addEvents(1, [boom("2"), event("other", "2", "nightly")]));
-  await tell(10_000);
-  assert.deepEqual(sent.splice(1), ["New error: TypeError: other"]);
-
-  // A job that is late and then fails says so, with the error.
-  const late = {
-    job: "slow",
-    env: "production",
-    state: "ok" as const,
-    config: { schedule: "every 1 minute" },
-  };
-  await store.write(() => store.ping(1, late, Date.now() - HOUR));
-  await store.write(() => store.tick(Date.now()));
-  await tell(20_000);
+  // Only the second run makes the job fail.
+  const twice = { failures: 2 };
+  await fail(store, "a", "1", twice);
+  await report(event("again", "1", "a"));
+  await tell();
+  await report(event("again", "2", "a"));
+  await fail(store, "a", "2", twice);
+  await tell();
   assert.deepEqual(sent.splice(1), ["2 jobs need attention"]);
-  await store.write(() => store.addEvents(1, [event("slow", "3", "slow")]));
-  await fail(store, "slow", "3");
-  await tell(30_000);
-  assert.deepEqual(sent.splice(1), ["2 jobs need attention"]);
-
-  // The same one outside of the job is news.
-  await store.write(() => store.addEvents(1, [boom()]));
+  assert.match(last(), /^a: .*\nTypeError: again: /s);
+  assert.doesNotMatch(last(), /boom/, "that was told before");
   await tell(10 * MINUTE);
-  assert.deepEqual(sent.splice(1), ["New error: TypeError: boom"]);
-  await store.write(() => store.addEvents(1, [boom()]));
-  await tell(20 * MINUTE);
-  assert.equal(sent.length, 1, "but only once");
+  assert.equal(sent.length, 1);
 });
 
-test("an error keeps its own alert when the job says nothing about it", async (t) => {
+test("an error has its own alert when no message about a job names it", async (t) => {
   const { store, sent, tell } = await shared(t);
   const cases: [string, () => Promise<unknown>][] = [
     ["the run never ends", () => Promise.resolve()],
     ["another run failed", () => fail(store, "a", "other")],
     ["one failure is allowed", () => fail(store, "b", "1", { failures: 3 })],
     ["another environment", () => fail(store, "c", "1", {}, "staging")],
+    ["the message was sent before", () => fail(store, "d", "1").then(() => tell())],
   ];
   for (const [index, [name, end]] of cases.entries()) {
-    const job = "xabc"[index] ?? "";
+    const job = "xabcd"[index] ?? "";
     await end();
     await store.write(() => store.addEvents(1, [event(`case ${job}`, "1", job)]));
     await tell(index * 10 * MINUTE + 10_000);
     const own = sent.splice(0).filter((title) => title.startsWith("New error"));
     assert.deepEqual(own, [`New error: TypeError: case ${job}`], name);
   }
+});
 
-  // It came back after a fix, which the alert of the job doesn't say.
-  await store.write(() => store.addEvents(1, [event("back", "1", "d")]));
-  await fail(store, "d", "1");
-  await tell(60 * MINUTE);
-  const [issue] = store.issues("open").filter(({ title }) => title.includes("back"));
-  assert.equal(issue?.told, 2);
-  await store.write(() => store.resolve(issue.id, "fixed", "Kim", Date.now() - 2 * HOUR));
-  sent.splice(0);
-  await store.write(() => store.addEvents(1, [event("back", "2", "d")]));
-  await tell(80 * MINUTE);
-  assert.deepEqual(sent, ["Came back: TypeError: back"]);
+test("an error isn't lost when the message about its job is dropped", async (t) => {
+  const { store, sent, tell } = await shared(t);
+  await store.write(() => store.addEvents(1, [event("gone", "1", "c")]));
+  await fail(store, "c", "1");
+  await tell(0, false);
+  await store.write(() => store.remove(store.find(1, "c", "production") as Job, Date.now()));
+  await tell(MINUTE);
+  await tell(2 * MINUTE);
+  assert.deepEqual(sent, ["New error: TypeError: gone"]);
 });
 
 const event = (message: string, run?: string, job?: string): Event => ({
@@ -698,41 +683,10 @@ async function shared(t: TestContext) {
     return Promise.resolve(void sent.push(title));
   };
   const alerts = new Alerts(store, [{ name: "test", send }]);
-  const tell = async (later = 0) => {
+  const tell = async (later = 0, isUp = true) => {
     const now = Date.now() + later;
     await store.write(() => alerts.group(now));
-    await alerts.deliver(now);
+    if (isUp) await alerts.deliver(now);
   };
   return { store, alerts, sent, last: () => text, tell };
 }
-
-test("an error that was told with one job is told again when it is elsewhere", async (t) => {
-  const { store, sent, tell } = await shared(t);
-  // The job's name is kept as it is, and only 200 characters of it.
-  const job = `password=hunter2 for kim@shop.example ${"x".repeat(200)}`;
-  await store.write(() => store.addEvents(1, [event("down", "1", job)]));
-  await fail(store, job.slice(0, 200), "1");
-  await tell(10_000);
-  assert.equal(sent.splice(0).length, 1);
-  assert.equal(store.issues("open")[0]?.told, 2);
-
-  // This one says nothing after a single failure.
-  await store.write(() => store.addEvents(1, [event("down", "1", "b")]));
-  await fail(store, "b", "1", { failures: 3 });
-  await tell(10 * MINUTE);
-  assert.deepEqual(sent.splice(0), ["New error: TypeError: down"]);
-
-  // The job is deleted before its message was sent.
-  await store.write(() => store.addEvents(1, [event("gone", "1", "c")]));
-  await fail(store, "c", "1");
-  await store.write(() =>
-    new Alerts(store, [{ name: "test", send: () => Promise.reject(new Error()) }]).group(
-      Date.now(),
-    ),
-  );
-  const found = store.find(1, "c", "production");
-  await store.write(() => found && store.remove(found, Date.now()));
-  await tell(30 * MINUTE);
-  // The alert's other job is still told, too.
-  assert.equal(sent.at(-1), "New error: TypeError: gone");
-});
