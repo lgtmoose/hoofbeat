@@ -581,7 +581,7 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        "UPDATE issues SET status = 'open', told = 0, reason = ? WHERE id = ?",
+        "UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ? WHERE id = ?",
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         found.id,
       );
@@ -919,8 +919,8 @@ export class Store {
     // What no message has named yet gets an alert of its own.
     this.run(
       `UPDATE issues SET cause = NULL, told = EXISTS (
-         SELECT 1 FROM deliveries WHERE alert = issues.alert AND cause BETWEEN first AND last
-           AND done IS NOT NULL AND error IS NULL)
+         SELECT 1 FROM deliveries WHERE alert = issues.alert AND event IN ('opened', 'updated')
+           AND cause BETWEEN first AND last AND done IS NOT NULL AND error IS NULL)
        WHERE cause IN (SELECT id FROM changes WHERE job = ?)`,
       job.id,
     );

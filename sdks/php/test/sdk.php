@@ -91,7 +91,7 @@ $tests['beat reports a failure, and throws the same error'] = static function ()
     check($error !== null && $error === $caught, 'the same error');
     $all = $requests();
     same(['run', 'fail'], $states($all), 'the states');
-    same('no disk', $all[1][1]['message'], 'the message');
+    same('no disk', $all[2][1]['message'], 'the message');
     $sent = $errors($all)[0];
     same(['LogicException', 'no disk', 'job', $all[0][1]['run']], [$sent['exception.type'], $sent['exception.message'],
         $sent['hoofbeat.job'], $sent['hoofbeat.run']], 'the error');
@@ -223,7 +223,7 @@ $tests['an environment goes with all of a run'] = static function () use ($reque
     }
     Hoofbeat::beat('job', static fn () => 1, ['env' => 'staging']);
     $all = $requests();
-    same(['staging', 'staging', null, 'staging', 'staging'], array_map(static fn ($one) => $one[1]['env'] ?? null, $all), 'signals');
+    same(['staging', null, 'staging', 'staging', 'staging'], array_map(static fn ($one) => $one[1]['env'] ?? null, $all), 'signals');
     same('staging', $errors($all)[0]['deployment.environment.name'], 'the error');
 };
 

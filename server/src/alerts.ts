@@ -228,14 +228,15 @@ export class Alerts {
   }
 
   /** An error that made its job fail is told in the same message, which names it. Only with the
-   * changes from `first` on, whose message is not sent yet. A job that was late already
-   * calls nobody again. */
+   * changes from `first` on, whose message is not sent yet. An alert that was
+   * answered, or a job that was late already, calls nobody again. */
   #joinJobs(first: number, now: number) {
     this.#store.run(
       `UPDATE issues SET told = 1, job = NULL, since = NULL, alert = found.alert, cause = found.id
        FROM (SELECT changes.id, alert, name, jobs.project, jobs.env FROM changes
          JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
-         WHERE changes.id >= ? AND status = 'failing' AND previous <> 'late' AND closed IS NULL) AS found
+         WHERE changes.id >= ? AND status = 'failing' AND previous <> 'late' AND closed IS NULL
+           AND acked IS NULL) AS found
        WHERE told = 0 AND status = 'open' AND job = name
          AND issues.project = found.project AND issues.env = found.env`,
       first,

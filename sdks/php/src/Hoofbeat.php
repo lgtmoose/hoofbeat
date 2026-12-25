@@ -105,11 +105,12 @@ final class Hoofbeat
             // A child that the job forked doesn't speak for the job.
             if ($job !== null && $process === self::process()) {
                 $end = $error ? ['state' => 'fail', 'message' => $error->getMessage()] : ['state' => 'ok', 'numbers' => $numbers];
-                self::signal($job, $end + ['run' => $run, 'env' => $env]);
+                // The error first, so the message about the job can name it.
                 if ($error) {
                     self::report($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run], $env);
                     self::sendIfDue();
                 }
+                self::signal($job, $end + ['run' => $run, 'env' => $env]);
             }
             unset(self::$running[$run]);
         });
