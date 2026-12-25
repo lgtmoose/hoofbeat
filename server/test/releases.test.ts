@@ -18,7 +18,7 @@ async function start(t: TestContext, options = {}) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder, options);
   const project = await store.write(() => store.addProject("shop"));
-  const key = store.projects()[0]?.keys[0]?.key;
+  const key = store.deployKey(store.projects()[0]?.keys[0]?.key ?? "");
   const time = { now: Date.now() };
   const alerts = new Alerts(store, []);
   const url = new URL("https://hoof.example");
@@ -164,7 +164,9 @@ test("what isn't a deploy is refused or left out", async (t) => {
   assert.equal((await send(""))[0], 400);
   assert.equal((await send("/%E0%A4%A"))[0], 400);
   assert.equal((await send("/1", "{"))[0], 400);
-  const other = await fetch(`${origin}/deploy/nokey/1`, { method: "POST" });
+  // The key that browsers show isn't enough.
+  const shown = store.projects()[0]?.keys[0]?.key;
+  const other = await fetch(`${origin}/deploy/${shown}/1`, { method: "POST" });
   assert.equal(other.status, 401);
   assert.equal(store.deploys(10).length, 0);
   // Names and addresses are cleaned like all that is stored, and a release is kept as it is.
@@ -293,7 +295,7 @@ test("a deploy shows the errors that it brought", async (t) => {
   const blog = store.projects()[1];
   const empty = await see(`/releases?project=${blog?.id}`);
   assert.match(empty, /No deploys yet/);
-  assert.ok(empty.includes(`/deploy/${blog?.keys[0]?.key}/`));
+  assert.ok(empty.includes(`/deploy/${store.deployKey(blog?.keys[0]?.key ?? "")}<`));
   await store.flush();
   assert.match(await see("/events?kind=deploy"), /1\.1: Deployed/);
 
@@ -478,20 +480,12 @@ test("old deploys are deleted apart from the last ones, and the busiest places d
   assert.deepEqual([count("production"), count("staging")], [300, 1]);
   await store.write(() => {
     for (let n = 0; n < 1800; n++) {
-      if (n % 150 === 0) time.now += DAY;
       deploy(`preview-${n}`, "1");
     }
   });
-  // Each keeps its last one, whatever anybody else sends.
+  // Each keeps its last one, however many others there are.
   assert.deepEqual([count("production"), count("staging")], [199, 1]);
   assert.equal(store.deploys(9999).length, 2000);
-  time.now += DAY;
-  await send("/new");
-  await store.write(() => {
-    for (let n = 0; n < 200; n++) deploy(`made-up-${n}`, "1");
-  });
-  assert.equal((await send("/1?env=one-more"))[0], 400);
-  assert.equal((await send("/newer"))[0], 202);
   await store.removeProject(project);
   assert.equal(store.deploys(10).length, 0);
 });

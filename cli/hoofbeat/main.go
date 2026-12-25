@@ -54,7 +54,8 @@ Sync makes the server match the file, and pauses what was taken out of it. It al
 server's token in HOOFBEAT_TOKEN. --check changes nothing, and exits with 1 when something differs.
 Errors exit with 2. --pause-all is needed when nothing that the server has is in the file any more.
 
-Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page. If it is missing or Hoofbeat is
+Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page, and for deploy HOOFBEAT_DEPLOY_DSN
+to the one from its Releases page, which is a secret. If it is missing or Hoofbeat is
 down, exec still runs the command and exits with its code, and ping and deploy exit with 0. All
 print a warning. Wrong usage exits with 2.
 `

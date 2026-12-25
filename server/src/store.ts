@@ -1,6 +1,6 @@
 // Storage for one organisation, in one folder: SQLite holds state, DuckDB holds events.
 // An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
@@ -184,8 +184,6 @@ const MAX_JOBS = 1000;
 /** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
-/** Anyone with the public key can invent more, which would push out the real ones. */
-const MAX_NEW_PLACES = 200; // each day
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -398,8 +396,7 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
-  /** How many places each project got today. */
-  #places = { day: 0, counts: new Map<number, number>() };
+  #salt = "";
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -434,6 +431,7 @@ export class Store {
     this.#reader = reader;
     const salt = this.meta("salt") ?? randomBytes(16).toString("hex");
     this.meta("salt", salt);
+    this.#salt = salt;
     this.#redact = redactor(salt, options);
     this.#redactSettings = redactor(salt, { ...options, keepIps: true });
   }
@@ -540,6 +538,22 @@ export class Store {
         (error: unknown) => console.error("Can't record the use of a key:", error),
       );
     return found && Number(found["project"]);
+  }
+
+  /**
+   * The secret that a project reports deploys with. A browser shows the project's own key to
+   * everybody, who could then say that anything was deployed. This one goes away with that key.
+   */
+  deployKey(key: string) {
+    return createHmac("sha256", this.#salt).update(`deploy ${key}`).digest("hex").slice(0, 32);
+  }
+
+  deployOwner(given: string, now: number): number | undefined {
+    if (!/^[0-9a-f]{32}$/.test(given)) return undefined;
+    const found = this.rows("SELECT key FROM keys").find(({ key }) =>
+      timingSafeEqual(Buffer.from(this.deployKey(String(key))), Buffer.from(given)),
+    );
+    return found && this.owner(String(found["key"]), now);
   }
 
   /** Deletes a project and everything that it ever sent. */
@@ -684,7 +698,7 @@ export class Store {
     limit = 200,
   ): Issue[] {
     return this.rows(
-      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR env = ?2)
+      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR lower(env) = lower(?2))
          AND (?3 IS NULL OR project = ?3)
          AND instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
        ORDER BY last DESC LIMIT ?4`,
@@ -698,7 +712,7 @@ export class Store {
 
   countIssues({ env, project }: Filter): number {
     const sql = `SELECT count(*) AS n FROM issues WHERE status = 'open'
-      AND (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)`;
+      AND (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)`;
     return Number(this.rows(sql, env ?? null, project ?? null)[0]?.["n"]);
   }
 
@@ -1035,7 +1049,7 @@ export class Store {
     return this.rows(
       `SELECT changes.id, jobs.name AS job, project, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job
-       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+       WHERE (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)
        ORDER BY changes.id DESC LIMIT ?3`,
       env ?? null,
       project ?? null,
@@ -1050,7 +1064,7 @@ export class Store {
       `SELECT issues.*, max(issues.created, coalesce(changed, 0),
            coalesce(changes.time, opened, 0)) AS latest
        FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
-       WHERE latest > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY latest DESC LIMIT ?3`,
+       WHERE latest > ?1 AND (?2 IS NULL OR lower(issues.env) = lower(?2)) ORDER BY latest DESC LIMIT ?3`,
       since,
       env ?? null,
       limit,
@@ -1084,7 +1098,6 @@ export class Store {
     const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];
     if (isSame && !same && (!all.length || last?.["head"] === head)) return;
     if (same) last = before;
-    if (!last && !same) this.#addPlace(project, now);
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
     for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
@@ -1159,14 +1172,13 @@ export class Store {
       service,
       time - EARLY_MS,
     );
-    // Beyond the most, each place keeps its newest, and those not deployed to for longest go first.
+    // Beyond the most, the oldest go first, and the last one of each place only after them.
     this.run(
       `DELETE FROM deploys WHERE project = ?1 AND id NOT IN (
          SELECT id FROM (
-           SELECT id, row_number() OVER (PARTITION BY env, service ORDER BY id DESC) AS n,
-             max(id) OVER (PARTITION BY env, service) AS latest
+           SELECT id, row_number() OVER (PARTITION BY env, service ORDER BY id DESC) AS n
            FROM deploys WHERE project = ?1)
-         WHERE n <= ?2 ORDER BY n, latest DESC LIMIT ?3)`,
+         WHERE n <= ?2 ORDER BY n > 1, id DESC LIMIT ?3)`,
       project,
       MAX_IN_PLACE,
       MAX_DEPLOYS,
@@ -1176,17 +1188,6 @@ export class Store {
     const event = { time, kind: "deploy" as const, env: sent.env, service: sent.service, release };
     this.addEvents(project, [{ ...event, type: release, message, data: { url, commits } }]);
     return problem;
-  }
-
-  #addPlace(project: number, now: number) {
-    const day = Math.floor(now / 86_400_000);
-    if (this.#places.day !== day) this.#places = { day, counts: new Map() };
-    const count = (this.#places.counts.get(project) ?? 0) + 1;
-    if (count > MAX_NEW_PLACES)
-      throw new StoreError(
-        `This project already got ${MAX_NEW_PLACES} new environments and services today.`,
-      );
-    this.#places.counts.set(project, count);
   }
 
   /** The latest deploys, newest first. */
@@ -1301,11 +1302,13 @@ export class Store {
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);
-      // The last one of each place still runs, and says what the next one changes.
+      // The last one of each place can still run, and says what the next one changes. After a year,
+      // it is more likely from a preview that is gone.
       this.run(
-        `DELETE FROM deploys WHERE time < ? AND id NOT IN (
-           SELECT max(id) FROM deploys GROUP BY project, env, service)`,
+        `DELETE FROM deploys WHERE time < ?1 AND (time < ?2 OR id NOT IN (
+           SELECT max(id) FROM deploys GROUP BY project, env, service))`,
         before,
+        now - 366 * 86_400_000,
       );
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);

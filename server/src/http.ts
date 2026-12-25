@@ -160,7 +160,8 @@ export function serve(
   }
 
   function deploy(request: IncomingMessage, url: URL, match: Record<string, string>) {
-    const owner = project(match["key"]);
+    const owner = store.deployOwner(match["key"] ?? "", clock());
+    if (!owner) throw new BadInput("This needs the deploy key from the Releases page.", 401);
     const event = request.headers["x-github-event"];
     return withBody(request, async (body) => {
       const given = Object.fromEntries(url.searchParams);

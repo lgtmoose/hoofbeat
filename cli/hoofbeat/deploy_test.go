@@ -23,7 +23,7 @@ func TestDeploy(t *testing.T) {
 	deploy := func(settings []string, args ...string) (outcome, []ping) {
 		t.Helper()
 		before := len(s.all())
-		command := hoofbeat(append([]string{"HOOFBEAT_DSN=" + s.dsn(), "HOOFBEAT_RELEASE=", "GITHUB_SHA=", "GITHUB_REPOSITORY="}, settings...), append([]string{"deploy"}, args...)...)
+		command := hoofbeat(append([]string{"HOOFBEAT_DSN=", "HOOFBEAT_DEPLOY_DSN=" + s.dsn(), "HOOFBEAT_RELEASE=", "GITHUB_SHA=", "GITHUB_REPOSITORY="}, settings...), append([]string{"deploy"}, args...)...)
 		command.Dir = folder
 		return finish(t, command), s.all()[before:]
 	}
@@ -43,6 +43,12 @@ func TestDeploy(t *testing.T) {
 	equal(t, "body", sent[0].body, `{"commits":null}`)
 	if !strings.Contains(got.stderr, "not a git repository") {
 		t.Errorf("no reason: %q", got.stderr)
+	}
+
+	got, sent = deploy([]string{"HOOFBEAT_DSN=" + s.dsn(), "HOOFBEAT_DEPLOY_DSN="}, "1")
+	equal(t, "sent", len(sent), 0)
+	if !strings.Contains(got.stderr, "HOOFBEAT_DEPLOY_DSN is not set") {
+		t.Errorf("no warning: %q", got.stderr)
 	}
 
 	git("init", "-q")

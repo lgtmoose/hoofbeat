@@ -320,7 +320,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   async function home(user: User, params: URLSearchParams): Promise<Page> {
     const filter = filterOf(params);
     const fits = (item: { env: string; project: number }) =>
-      (!filter.env || item.env === filter.env) &&
+      (!filter.env || item.env.toLowerCase() === filter.env.toLowerCase()) &&
       (!filter.project || item.project === filter.project);
     const all = store.jobs();
     const names = [...new Set(all.map((job) => job.env))].sort();
@@ -884,22 +884,30 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     };
     const all = store.projects();
     const project = filter.project ? all.find(({ id }) => id === filter.project) : all[0];
-    const key = project?.keys[0]?.key ?? "<key>";
+    // Only those who may change something get to see the secret.
+    const own = may(user, "member") && project?.keys.at(-1)?.key;
+    const key = own ? store.deployKey(own) : "<deploy key>";
+    const { protocol, host } = base;
     const body = html`${filters(
         "/releases",
         params,
         names.map(({ env }) => String(env)),
       )}
-      ${
-        !found.length &&
-        html`<p>No deploys yet. Send one at the end of each deploy, or let GitHub do it:</p>
-          <pre>curl -X POST "${base.origin}/deploy/${key}/1.4.2?env=production"</pre>
-          <p>With <code>hoofbeat deploy</code>, this page also lists the commits.</p>`
-      }
+      ${!found.length && html`<p>No deploys yet.</p>`}
       <ul>
         ${found.slice(0, MAX_DEPLOYS).map(line)}
       </ul>
-      ${found.length > MAX_DEPLOYS && html`<p>These are the newest ${MAX_DEPLOYS}.</p>`}`;
+      ${found.length > MAX_DEPLOYS && html`<p>These are the newest ${MAX_DEPLOYS}.</p>`}
+      <details ${!found.length && "open"}>
+        <summary>How to report deploys${project && ` of ${project.name}`}</summary>
+        <p>
+          At the end of each deploy, run <code>hoofbeat deploy</code> with this address, which is a
+          secret:
+        </p>
+        <pre>HOOFBEAT_DEPLOY_DSN=${protocol}//${key}@${host}/${project?.id}</pre>
+        <p>Or give GitHub this address for a webhook with "Deployment statuses":</p>
+        <pre>${base.origin}/deploy/${key}</pre>
+      </details>`;
     return page({ heading: "Releases", body, user, at: "/releases", refresh: 60 });
   }
 

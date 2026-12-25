@@ -78,7 +78,8 @@ func runDeploy(args []string) int {
 		}
 	}
 	body, _ := json.Marshal(map[string]any{"commits": commits}) // It holds only text.
-	newClient(fields.Get("env")).post("deploy", release, fields, "application/json", string(body))
+	// Its key is a secret, unlike that of HOOFBEAT_DSN, which browsers show.
+	newClientWith("HOOFBEAT_DEPLOY_DSN", fields.Get("env")).post("deploy", release, fields, "application/json", string(body))
 	return 0
 }
 

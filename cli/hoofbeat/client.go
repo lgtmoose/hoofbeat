@@ -38,6 +38,11 @@ func parseDSN(dsn string) (origin, key string, err error) {
 }
 
 func newClient(env string) *client {
+	return newClientWith("HOOFBEAT_DSN", env)
+}
+
+// newClientWith takes the server's address from the variable with that name.
+func newClientWith(variable, env string) *client {
 	if env == "" {
 		env = strings.TrimSpace(os.Getenv("HOOFBEAT_ENV"))
 	}
@@ -53,8 +58,8 @@ func newClient(env string) *client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	var err error
-	if c.origin, c.key, err = parseDSN(os.Getenv("HOOFBEAT_DSN")); err != nil {
-		c.warn(err.Error())
+	if c.origin, c.key, err = parseDSN(os.Getenv(variable)); err != nil {
+		c.warn(strings.Replace(err.Error(), "HOOFBEAT_DSN", variable, 1))
 	}
 	return c
 }
