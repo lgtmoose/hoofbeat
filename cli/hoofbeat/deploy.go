@@ -47,15 +47,22 @@ func runDeploy(args []string) int {
 		if own == nil {
 			own, _ = latestCommits("refs/tags/v" + release)
 		}
+		if own == nil && commitID.MatchString(release) && strings.ContainsAny(release, "abcdef") {
+			// A branch can have such a name too.
+			if own, _ = latestCommits(release); own != nil && !strings.HasPrefix(own[0].ID, release) {
+				own = nil
+			}
+		}
 		if own != nil {
 			commits = own
-		} else if commitID.MatchString(release) && strings.ContainsAny(release, "abcdef") {
-			// Without them, the server only knows that this commit was deployed. That isn't what is checked out.
-			if commits, _ = latestCommits(release); commits != nil && !strings.HasPrefix(commits[0].ID, release) {
-				commits = nil
+		} else if len(release) >= 40 && commitID.MatchString(release) {
+			// The server still knows then that this commit was deployed. It isn't what is checked out.
+			commits = nil
+			if problem == nil {
+				problem = errors.New("this commit isn't in the checkout")
 			}
 		} else if commits != nil {
-			fmt.Fprintf(os.Stderr, "hoofbeat: git has no tag %s, so this is taken to be the commit that is checked out: %s\n", short(release), commits[0].ID)
+			fmt.Fprintf(os.Stderr, "hoofbeat: git has no tag or commit %s, so this is taken to be the commit that is checked out: %s\n", short(release), commits[0].ID)
 		}
 	} else if len(commits) > 0 {
 		release = commits[0].ID
