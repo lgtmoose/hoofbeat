@@ -422,6 +422,11 @@ test("the services and environments of a project don't get in each other's way",
   for (const path of ["/8", "/9?service=web", "/8", "/8", "/9?service=web", "/9?service=web"])
     await send(path);
   assert.equal(store.deploys(99).length, before + 4);
+  // Sentry's SDKs say the machine, so nothing else is known of what is listed already.
+  await send("/12?service=web");
+  await fail("machine", "12", "ip-10-0-3-7");
+  await send("/12");
+  assert.deepEqual(brought().slice(0, 2), [[], ["machine"]]);
   // After one service alone, nobody knows what the others ran.
   await send("/10", { commits: [{ id: "x" }] });
   await send("/11?service=web", { commits: [{ id: "y" }, { id: "x" }] });

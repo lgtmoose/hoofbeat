@@ -375,8 +375,12 @@ const MIGRATIONS = [
    CREATE INDEX issues_deploy ON issues (deploy);`,
 ];
 
-/** What an error waits for: a deploy of this release to its own environment. */
-const cameIn = (env = "production", release = "") => JSON.stringify([env.toLowerCase(), release]);
+/**
+ * What an error waits for: a deploy of this release to its own environment. With a service, only one
+ * of exactly that, because the error is listed with a deploy of the same release already.
+ */
+const cameIn = (env = "production", release = "", service: string | null = null) =>
+  JSON.stringify([env.toLowerCase(), release, service]);
 
 function migrate(db: DatabaseSync) {
   const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
@@ -633,8 +637,10 @@ export class Store {
       // Until its own deploy is reported, the release says what to wait for.
       // A release that something else replaced long ago can also be on its way back.
       const isOwn = !service || found?.service === "" || found?.service === service;
-      const isSure = found && isOwn && (!found.replaced || time - found.replaced < EARLY_MS);
-      const waits = isSure || isNone || !release ? null : cameIn(event.env, release);
+      const isLive = found && (!found.replaced || time - found.replaced < EARLY_MS);
+      const only = isLive ? service : null;
+      const waits =
+        (isLive && isOwn) || isNone || !release ? null : cameIn(event.env, release, only);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
     const where = [service, release].filter(Boolean).join(" ");
@@ -1081,6 +1087,7 @@ export class Store {
     const { release, service = "", commits: all } = sent;
     // Hosts write Production, and SDKs production.
     const env = sent.env.toLowerCase();
+    this.#correctDeploys(now);
     let [last] = this.rows(
       // What runs there now: a deploy of everything replaces one of a service, and the other way around.
       `SELECT id, service, release, head, time, commits, base FROM deploys
@@ -1181,13 +1188,14 @@ export class Store {
     // long ago says nothing.
     this.run(
       `UPDATE issues SET deploy = ?1, came_in = NULL
-       WHERE project = ?2 AND came_in = ?3 AND came >= ?5
-         AND (?4 = '' OR came_from IS NULL OR came_from = ?4)`,
+       WHERE project = ?2 AND came >= ?5 AND (came_in = ?6
+         OR came_in = ?3 AND (?4 = '' OR came_from IS NULL OR came_from = ?4))`,
       Number(added.lastInsertRowid),
       project,
       cameIn(env, release),
       service,
       time - EARLY_MS,
+      cameIn(env, release, service),
     );
     // Beyond the most, the oldest go first, and the last one of each place only after them.
     this.run(
@@ -1205,6 +1213,11 @@ export class Store {
     const event = { time, kind: "deploy" as const, env: sent.env, service: sent.service, release };
     this.addEvents(project, [{ ...event, type: release, message, data: { url, commits } }]);
     return problem;
+  }
+
+  /** After a clock that was ahead, the next deploys would be older than one that is over. */
+  #correctDeploys(now: number) {
+    this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
   }
 
   /** The latest deploys, newest first. */
@@ -1260,8 +1273,7 @@ export class Store {
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
     const isBack = now < alive;
-    // Or the next deploys would be older than one that is over.
-    if (isBack) this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
+    if (isBack) this.#correctDeploys(now);
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
