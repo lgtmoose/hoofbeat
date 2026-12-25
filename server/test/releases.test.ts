@@ -212,11 +212,15 @@ test("a field that must not be kept isn't, and the deploy still counts", async (
   const { store, send, time } = await start(t, { remove: ["commits", "url"] });
   await send("/1", { commits: [commit("a")] });
   // The clock was ahead, and is right again.
+  await store.write(() => store.tick(time.now));
   time.now -= HOUR;
+  await store.write(() => store.tick(time.now));
   await send("/2?url=https://ci.example", { commits: [commit("b"), commit("a")] });
   const [last] = store.deploys(10);
   assert.deepEqual([last?.release, last?.commits, last?.url], ["2", null, null]);
-  // GitHub's own time is right all along.
+  assert.equal(last?.time, time.now);
+  time.now += 2 * MINUTE;
+  // GitHub says when it was over, which is a little earlier.
   const status = { state: "success", created_at: new Date(time.now - MINUTE).toISOString() };
   const body = { deployment_status: status, deployment: { sha: "3", environment: "production" } };
   assert.deepEqual((await send("", body, { "x-github-event": "deployment_status" }))[1], {});
@@ -376,12 +380,18 @@ test("a rollback that fails before it is reported still gets its errors", async 
   time.now += MINUTE;
   await send("/1");
   assert.deepEqual(brought(), [["schema"], [], []]);
+  // What the new machines say can come in just after the deploy, with a time before it.
+  const batch = { time: time.now - 1000, kind: "error" as const, release: "1" };
+  await store.write(() =>
+    store.addEvents(project, [{ ...batch, env: "production", message: "batched" }]),
+  );
+  assert.deepEqual(brought()[0], ["batched", "schema"]);
   // A phone that was offline tells of something that happened before that.
   const late = { time: time.now - 2 * DAY, kind: "error" as const, release: "1" };
   await store.write(() =>
     store.addEvents(project, [{ ...late, env: "production", message: "offline" }]),
   );
-  assert.deepEqual(brought(), [["schema"], [], ["offline"]]);
+  assert.deepEqual(brought(), [["batched", "schema"], [], ["offline"]]);
   // What it can be compared with is known for longer than the one before.
   time.now += 89 * DAY;
   await store.prune(90, time.now);

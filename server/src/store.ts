@@ -1091,19 +1091,16 @@ export class Store {
       service,
     );
     const head = all[0]?.id ?? release;
-    const when = Math.min(sent.time ?? now, now);
-    // After a clock that was ahead, what is reported now is still the latest.
-    const time = Number(last?.["time"]) > now ? Number(last?.["time"]) : when;
+    const time = Math.min(sent.time ?? now, now);
     // GitHub can send one again long after, when a newer one is there.
     const [newer] = this.rows(
       `SELECT 1 FROM deploys WHERE project = ? AND env = ? AND service IN ('', ?)
-         AND time <= ? AND (time > ? OR (time = ? AND release = ?)) LIMIT 1`,
+         AND (time > ? OR (time = ? AND release = ?)) LIMIT 1`,
       project,
       env,
       service,
-      now,
-      when,
-      when,
+      time,
+      time,
       release,
     );
     if (sent.time && newer) return "This isn't newer than the last deploy, so it isn't recorded.";
@@ -1190,7 +1187,7 @@ export class Store {
       project,
       cameIn(env, release),
       service,
-      when - EARLY_MS,
+      time - EARLY_MS,
     );
     // Beyond the most, the oldest go first, and the last one of each place only after them.
     this.run(
@@ -1245,12 +1242,13 @@ export class Store {
          ) AS replaced
        FROM (SELECT id, service, time FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
            THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
-         ORDER BY service IN ('', ?4) DESC, time <= ?5 DESC, time DESC, id DESC LIMIT 1) AS found`,
+         ORDER BY service IN ('', ?4) DESC, time <= ?5 + ?6 DESC, time DESC, id DESC LIMIT 1) AS found`,
       project,
       env.toLowerCase(),
       release ?? null,
       service ?? "",
       time,
+      EARLY_MS,
     );
     return found as { id: number; service: string; replaced: number | null } | undefined;
   }
@@ -1262,6 +1260,8 @@ export class Store {
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
     const isBack = now < alive;
+    // Or the next deploys would be older than one that is over.
+    if (isBack) this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
