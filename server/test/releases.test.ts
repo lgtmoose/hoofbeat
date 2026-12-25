@@ -72,7 +72,7 @@ async function start(t: TestContext, options = {}) {
         .map(({ title }) => title)
         .toSorted(),
     );
-  return { store, time, send, fail, see, origin, project, brought };
+  return { store, time, send, fail, see, origin, project, brought, alerts };
 }
 
 const commit = (id: string, message = `Change ${id}`) => ({ id, author: "Kim", message });
@@ -367,6 +367,44 @@ test("a deploy shows the errors that it brought", async (t) => {
   const said = await answer.text();
   assert.match(said, /1\.1/);
   assert.match(said, /&lt;b>|<b>/);
+});
+
+test("an alert names what was deployed in the hour before", async (t) => {
+  const { store, send, fail, time, project, alerts } = await start(t);
+  const group = () => store.write(() => alerts.group(time.now));
+  const told = () => alerts.open().map(({ jobs }) => jobs.map(({ reason }) => reason));
+  const ping = (job: string, state: "fail" | "ok") =>
+    store.write(() =>
+      store.ping(project, { job, state, env: "production", message: "No disk" }, time.now),
+    );
+  await ping("early", "fail");
+  await group();
+  assert.doesNotMatch(String(told()), /Deployed/);
+  time.now += 10 * MINUTE;
+  await send("/1.4?service=api&by=Kim");
+  time.now += 4 * MINUTE;
+  await ping("backup", "fail");
+  await fail("Broken", "1.4", "api");
+  // It says where it comes from, and that wasn't deployed.
+  await fail("Another", "7", "web");
+  await group();
+  time.now += 10_000;
+  await group();
+  const text = String(told());
+  assert.match(text, /No disk\. Deployed 4 minutes before: api 1\.4 by Kim\./);
+  assert.match(text, /New from api 1\.4\. Deployed 4 minutes before: api 1\.4 by Kim\./);
+  assert.match(text, /New from web 7(,|$)/);
+  // What works again has no cause.
+  await ping("backup", "ok");
+  await group();
+  const all = JSON.stringify(alerts.list(10));
+  assert.match(all, /Recovered after/);
+  assert.doesNotMatch(all, /Recovered after [^"]*Deployed/);
+  // Long after the deploy, it is hardly the cause.
+  time.now += 2 * HOUR;
+  await ping("late", "fail");
+  await group();
+  assert.doesNotMatch(String(told()[0]), /Deployed/);
 });
 
 test("a rollback that fails before it is reported still gets its errors", async (t) => {

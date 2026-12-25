@@ -11,6 +11,8 @@ import type { Store } from "./store.ts";
 const JOIN_MS = 5 * 60_000;
 /** How long an error waits for its job to fail. The two are sent together. */
 const WAIT_MS = 5000;
+/** What breaks this soon after a deploy names it. */
+const DEPLOYED_MS = 3_600_000;
 /** The most errors of one alert that are listed. */
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
@@ -34,6 +36,9 @@ interface Change {
   /** Set when there is more than one project. */
   project?: string | null;
 }
+
+/** With the deploy that may be the cause, and when it broke. */
+type Row = Change & { deploy: number | null; broke: number };
 
 export interface Message {
   /** The same on every try, so a receiver can drop a repeat. */
@@ -472,29 +477,58 @@ export class Alerts {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED} FROM changes JOIN jobs ON jobs.id = job
+      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, time AS broke,
+         (SELECT id FROM deploys WHERE project = jobs.project AND env = lower(jobs.env)
+            AND time <= changes.time ORDER BY time DESC, id DESC LIMIT 1) AS deploy
+       FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
        ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
       alert,
       first,
       last,
     );
-    if (changes.length || this.get(alert)?.kind === "job") return changes as unknown as Change[];
+    if (changes.length || this.get(alert)?.kind === "job") return this.#withDeploys(changes);
     return this.errors(alert);
+  }
+
+  /** Says at the end of each reason what was deployed shortly before. */
+  #withDeploys(rows: unknown[]): Change[] {
+    return (rows as Row[]).map(({ deploy, broke, ...change }) => {
+      const [found] =
+        deploy && isBroken(change.status)
+          ? this.#store.rows(
+              `SELECT ? - time AS ago, trim(service || ' ' || release) AS name, by FROM deploys
+               WHERE id = ?`,
+              broke,
+              deploy,
+            )
+          : [];
+      const ago = Number(found?.["ago"] ?? -1);
+      if (ago < 0 || ago > DEPLOYED_MS) return change;
+      const unit = ago < 60_000 ? 1000 : 60_000;
+      const before = duration((Math.round(ago / unit) * unit) / 1000);
+      const what = [found?.["name"], found?.["by"]].filter(Boolean).join(" by ");
+      const reason = change.reason.replace(/(?<![.!?])$/, ".");
+      return { ...change, reason: `${reason} Deployed ${before} before: ${what}.` };
+    });
   }
 
   /** The errors of an alert, the open ones first. Those of a job's alert made a job fail, in one of
    * the changes from `first` to `last`. */
   errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Change[] {
-    return this.#store.rows(
+    const errors = this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED} FROM issues
+         last AS time, id AS issue, ${NAMED}, deploy,
+         coalesce((SELECT time FROM changes WHERE id = cause),
+           (SELECT opened FROM alerts WHERE id = alert)) AS broke
+       FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
       alert,
       first,
       last,
-    ) as unknown as Change[];
+    );
+    return this.#withDeploys(errors);
   }
 
   /** Open alerts, newest first. With no limit, all of them. */

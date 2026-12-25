@@ -381,6 +381,7 @@ const MIGRATIONS = [
      PRIMARY KEY (project, release, file));
    CREATE INDEX map_files_hash ON map_files (hash);
    CREATE INDEX deploys_release ON deploys (project, release);`,
+  `CREATE INDEX deploys_time ON deploys (project, env, time);`,
 ];
 
 /**
