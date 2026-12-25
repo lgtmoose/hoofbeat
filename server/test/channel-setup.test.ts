@@ -170,6 +170,64 @@ test("a change keeps what is left out, and new settings start a new thread", asy
   assert.equal(alerts.channels.length, 1);
 });
 
+test("who heard about a problem also hears how it ends, and then the smaller choice counts", async (t) => {
+  const { api, slack, ping } = await start(t);
+  await slack("#a");
+  await ping("a", "fail");
+  await api("PUT", "/channels", { name: "#a", envs: ["staging"] });
+  assert.deepEqual(await ping("a", "ok"), [["#a", "a recovered"]]);
+  assert.deepEqual(await ping("a", "fail"), []);
+});
+
+test("what waits for a channel goes to its new address, and to none after it is removed", async (t) => {
+  const { store, answers, alerts, api, slack, sent, tell, time } = await start(t);
+  await store.write(() => store.addProject("blog"));
+  await slack("#a");
+  const fail = (project: number) =>
+    store.ping(project, { job: "a", env: "production", state: "fail" }, time.now);
+  await store.write(() => (fail(1), fail(2)));
+  await store.write(() => alerts.group(time.now));
+  const during = (work: () => Promise<unknown>) => {
+    answers.before = async () => {
+      delete answers.before;
+      await work();
+    };
+  };
+  const other = { token: SECRET, channel: "#b" };
+  during(() => api("PUT", "/channels", { name: "#a", settings: other }));
+  await alerts.deliver(time.now);
+  assert.deepEqual(
+    sent.splice(0).map(([to]) => to),
+    ["#a"],
+    "it stops there",
+  );
+  during(() => api("DELETE", "/channels/1"));
+  assert.deepEqual(
+    (await tell()).map(([to]) => to),
+    ["#b"],
+  );
+  assert.deepEqual(await tell(), []);
+});
+
+test("an incident is still closed when the settings of its channel are given again", async (t) => {
+  const { store, api, ping } = await start(t);
+  const give = () =>
+    api("PUT", "/channels", {
+      name: "pager",
+      kind: "pagerduty",
+      settings: { key: "a".repeat(32) },
+    });
+  await give();
+  await ping("a", "fail");
+  const threads = () => store.rows("SELECT ref FROM threads");
+  const before = threads();
+  assert.equal(before.length, 1);
+  await give();
+  assert.deepEqual(threads(), before);
+  await ping("a", "ok");
+  assert.deepEqual(threads(), []);
+});
+
 test("a message on its way doesn't tie the old thread to new settings", async (t) => {
   const { store, answers, slack, ping } = await start(t);
   await slack("#a");
@@ -224,7 +282,12 @@ test("what can't work is refused with words that help", async (t) => {
   await refused({ kind: "discord", settings: { to: "x" } }, /"to" is no setting of discord: url/);
   await refused({ kind: "telegram", settings: { chat: "1" } }, /^This also needs token\.$/);
   await refused({ kind: "email", settings: { to: "a@b.example" } }, /needs HOOFBEAT_SMTP_URL/);
-  await refused({ kind: "webhook", settings: { url: "ftp://a", secret: "s" } }, /url must start/);
+  await refused(
+    { kind: "webhook", settings: { url: "ftp://a", secret: "s" } },
+    /url must be an address/,
+  );
+  const spaced = { url: "https://hooks.exa mple/x", secret: "s" };
+  await refused({ kind: "webhook", settings: spaced }, /url must be an address/);
   await refused({ envs: [] }, /envs must be a list of texts/);
   await refused({ envs: "staging" }, /envs must be a list of texts/);
   await refused(
@@ -310,6 +373,33 @@ test("the page adds, tests, changes and removes channels, and says what nobody h
   assert.deepEqual((await api("GET", "/channels"))[1].channels, []);
 });
 
+test("a refused form keeps what was filled in, and changes no other form", async (t) => {
+  const { store, page, api, slack } = await start(t);
+  await store.write(() => store.addProject("blog"));
+  await slack("#a", { envs: ["staging"], project: "blog" });
+  const wrong = {
+    action: "add",
+    kind: "slack",
+    name: "x",
+    envs: "",
+    jobs: "one\ntwo",
+    project: "2",
+  };
+  const { text } = await page("/channels", wrong);
+  assert.equal(text.match(/<option value="2" selected/g)?.length, 2);
+  assert.match(text, /name="envs"[^>]*>\s*staging<\/textarea>/);
+  assert.equal(text.match(/>\s*one\ntwo<\/textarea>/g)?.length, 1);
+
+  // Its project is gone, which must not make it one for all projects.
+  await store.removeProject(2);
+  assert.match((await page("/channels")).text, /<option value="2" selected>a deleted project</);
+  await page("/channels", { action: "change", id: "1", envs: "qa", project: "2" });
+  const [, { channels }] = await api("GET", "/channels");
+  assert.deepEqual([channels[0].envs, channels[0].project], [["qa"], 2]);
+  await page("/channels", { action: "change", id: "1", project: "" });
+  assert.equal((await api("GET", "/channels"))[1].channels[0].project, null);
+});
+
 test("nothing is sent to a private address, unless a setting allows it", async (t) => {
   let asked = 0;
   const origin = await listen(t, (request, response) => {
@@ -317,7 +407,10 @@ test("nothing is sent to a private address, unless a setting allows it", async (
     if (request.url === "/slow") return;
     if (request.url === "/away") response.writeHead(302, { location: "/" }).end();
     else if (request.url === "/busy") response.writeHead(429, { "retry-after": "7" }).end("{}");
-    else request.pipe(response);
+    else {
+      assert.match(request.headers["user-agent"] ?? "", /^Hoofbeat/);
+      request.pipe(response);
+    }
   });
   const ask = (address: string, isAllowed: boolean, names: string[] = [], ms = 5000) =>
     safeFetch(isAllowed, () => Promise.resolve(names))(address, {

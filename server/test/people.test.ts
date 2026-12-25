@@ -508,7 +508,7 @@ test("the settings of alert mails also send links, with or without somebody to a
     channelsFrom({ ...env, ...slack }).map(({ name }) => name),
     ["slack"],
   );
-  assert.throws(() => channelsFrom(env), /HOOFBEAT_EMAIL_TO/);
+  assert.deepEqual(channelsFrom(env), [], "for signing in and for the Channels page");
   assert.throws(() => channelsFrom({ HOOFBEAT_SMTP_URL: "smtp://x" }), /HOOFBEAT_EMAIL_FROM/);
   assert.throws(() => waysFrom({ HOOFBEAT_GITHUB_ID: "x" }), /HOOFBEAT_GITHUB_SECRET/);
   assert.deepEqual(waysFrom({}), { mail: undefined, github: undefined });

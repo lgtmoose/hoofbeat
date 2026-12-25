@@ -314,9 +314,11 @@ export class Alerts {
       `SELECT name FROM channels, alerts AS place WHERE place.id = ? AND NOT (${HEARS}
          AND (jobs IS NULL OR EXISTS (
            SELECT 1 FROM changes JOIN jobs AS one ON one.id = job
-           WHERE alert = place.id AND one.name IN (SELECT value FROM json_each(channels.jobs)))))`,
+           WHERE alert = place.id AND one.name IN (SELECT value FROM json_each(channels.jobs)))))
+         AND name NOT IN (SELECT channel FROM deliveries WHERE alert = place.id)`,
       alert,
     );
+    // Who was told that it broke is also told how it ends, whatever was changed since.
     const hearing = this.channels.filter(({ name }) => !deaf.some((one) => one["name"] === name));
     for (const { name } of only ?? hearing)
       this.#store.run(
@@ -391,7 +393,8 @@ export class Alerts {
             channel.name,
           );
           for (const delivery of due as unknown as Delivery[]) {
-            if ((this.#paused.get(channel) ?? 0) > now) break;
+            // It may have been changed or removed since the last one.
+            if (!this.channels.includes(channel) || (this.#paused.get(channel) ?? 0) > now) break;
             if ((this.#unsaved.get(delivery.id)?.next ?? 0) <= now)
               await this.#send(channel, delivery);
           }
@@ -439,8 +442,10 @@ export class Alerts {
           (event === "updated" && this.#broke(alert, first, last))),
     };
     const remember = () => {
-      // It was removed or changed meanwhile, and the thread belongs to the old one.
-      if (!this.channels.includes(channel)) return;
+      // It was removed or changed meanwhile, and the thread belongs to the old one. Incidents have
+      // keys of our own, which stay the same.
+      const current = this.channels.find(({ name }) => name === channel.name);
+      if (current !== channel && !(current?.reserve && channel.reserve)) return;
       if (thread === "")
         store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
       else if (thread && thread !== stored)
@@ -900,7 +905,7 @@ export function channelsFrom(
   const forSlack = all("HOOFBEAT_SLACK_TOKEN", "HOOFBEAT_SLACK_CHANNEL");
   if (forSlack)
     channels.push(slack(forSlack[0] as string, forSlack[1] as string, undefined, fetch));
-  // Without anyone to alert, mail only signs people in. See people.ts.
+  // Without anyone to alert, mail is for signing in and for channels that are added on the page.
   const to = env["HOOFBEAT_EMAIL_TO"] ? ["HOOFBEAT_EMAIL_TO"] : [];
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", ...to);
   if (forEmail && to.length) {
@@ -923,7 +928,5 @@ export function channelsFrom(
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string, fetch));
   channels.push(...servicesFrom(env, via, fetch));
-  if (forEmail && !channels.length)
-    throw new Error("Alerts are half set up. Also set HOOFBEAT_EMAIL_TO, or another channel.");
   return channels;
 }

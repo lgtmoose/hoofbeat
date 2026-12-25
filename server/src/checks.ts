@@ -137,6 +137,8 @@ export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "re
   throw new Failed(isMissing ? `The name ${host} was not found` : `Looking up ${host} failed`);
 }
 
+const AGENT = "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)";
+
 /** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
 export const safeFetch =
   (allowPrivate: boolean, lookup: Lookup = lookUp): Send =>
@@ -152,7 +154,7 @@ export const safeFetch =
     }
     const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
       method,
-      headers: { ...headers, "content-length": Buffer.byteLength(body) },
+      headers: { "user-agent": AGENT, ...headers, "content-length": Buffer.byteLength(body) },
       signal,
       agent: false,
       autoSelectFamily: true,
@@ -418,7 +420,7 @@ export async function attempt(
     hasSent = true;
     const all: Record<string, string | number> = {
       host: url.host,
-      "user-agent": "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)",
+      "user-agent": AGENT,
       accept: "*/*",
       "accept-encoding": "gzip",
     };

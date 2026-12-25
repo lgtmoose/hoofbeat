@@ -93,8 +93,9 @@ export function channelSetup(
       throw new BadInput(`"${other.slice(0, 50)}" is no setting of ${kind}: ${known.join(", ")}.`);
     if (!Object.values(settings).some((value) => value.trim()))
       throw new BadInput(`This needs its settings: ${known.join(", ")}.`);
-    if (kind === "webhook" && settings["url"] && !/^https?:\/\/./i.test(settings["url"]))
-      throw new BadInput("url must start with https:// or http://.");
+    const { url } = settings;
+    if (kind === "webhook" && url && !(/^\s*https?:\/\//i.test(url) && URL.canParse(url)))
+      throw new BadInput("url must be an address with https:// or http://.");
     const given: Record<string, string | undefined> = Object.fromEntries(
       Object.entries(settings).map(([one, value]) => [nameOf(kind, one), value.trim()]),
     );
@@ -116,6 +117,22 @@ export function channelSetup(
     const others = alerts.channels.filter((one) => one.name !== name);
     alerts.channels = channel ? [...others, channel] : others;
   };
+  /** Replaces a channel together with what `work` stores, so no message comes in between. */
+  async function change<T>(work: (swap: typeof replace) => T): Promise<T> {
+    let undo: (() => void) | undefined;
+    try {
+      return await store.write(() =>
+        work((name, channel) => {
+          const old = alerts.channels.find((one) => one.name === name);
+          undo = () => replace(name, old);
+          replace(name, channel);
+        }),
+      );
+    } catch (error) {
+      undo?.();
+      throw error;
+    }
+  }
   for (const { name, kind, settings } of rows()) {
     let channel: Channel;
     try {
@@ -148,8 +165,7 @@ export function channelSetup(
   /** Adds a channel, or changes the one with this name. `given` went through `check()`. */
   async function save(given: Fields, isNew = false) {
     const name = given["name"] as string;
-    let made: Channel | undefined;
-    const saved = await store.write(() => {
+    return change((swap) => {
       const old = rows().find((row) => row.name.toLowerCase() === name.toLowerCase());
       if (old && isNew) throw new BadInput("There is a channel with this name already.");
       if (/^email /i.test(name) || [...fixed, ...Object.keys(KINDS)].includes(name.toLowerCase()))
@@ -158,14 +174,15 @@ export function channelSetup(
       if (!kind) throw new BadInput("This needs a kind.");
       const isOther = given["settings"] !== undefined || kind !== old?.kind;
       const settings = (given["settings"] ?? {}) as Settings;
-      if (isOther) made = make(old?.name ?? name, kind, settings);
+      const made = isOther ? make(old?.name ?? name, kind, settings) : undefined;
       const pick = (field: "envs" | "jobs") => {
         const all = given[field];
         if (all === undefined) return old?.[field] ?? null;
         return all === null ? null : JSON.stringify(all);
       };
       const place = given["project"];
-      const project = place == null ? place : projectOf(store, place).id;
+      const isSame = place === undefined || (old && old.project === Number(place || NaN));
+      const project = isSame ? (old?.project ?? null) : place && projectOf(store, place).id;
       store.run(
         `INSERT INTO channels (name, kind, settings, envs, jobs, project) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, settings = excluded.settings,
@@ -175,23 +192,25 @@ export function channelSetup(
         isOther ? JSON.stringify(settings) : (old?.settings ?? ""),
         pick("envs"),
         pick("jobs"),
-        project === undefined ? (old?.project ?? null) : project,
+        project as number | null,
       );
-      // A thread of the old settings means nothing to the new ones.
-      if (isOther) store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
+      // A thread of the old settings means nothing to the new ones, but an incident has a key of ours.
+      if (made && !(made.reserve && kind === old?.kind))
+        store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
       // What waited for a removed channel of this name is old by now.
       if (!old) store.run("DELETE FROM deliveries WHERE channel = ? AND done IS NULL", name);
       const row = rows().find((one) => one.name === (old?.name ?? name)) as Row;
+      if (made) swap(made.name, made);
       return { channel: view(row), created: !old };
     });
-    if (made) replace(made.name, made);
-    return saved;
   }
 
   async function remove(id: number) {
     const { name } = rowOf(id);
-    await store.write(() => store.run("DELETE FROM channels WHERE id = ?", id));
-    replace(name);
+    await change((swap) => {
+      store.run("DELETE FROM channels WHERE id = ?", id);
+      swap(name);
+    });
   }
 
   const test = async (id: number) => alerts.test(rowOf(id).name);
@@ -200,11 +219,10 @@ export function channelSetup(
     const projects = store.projects();
     const failing = alerts.failing();
     const chosen = Object.hasOwn(KINDS, kind ?? "") ? KINDS[kind ?? ""] : undefined;
-    const lines = (name: string, words: string, all: string[] | null) =>
+    const lines = (name: string, words: string, all: string) =>
       html`<label class="all"
         >${words}
-        <textarea name="${name}" rows="2" spellcheck="false">
-${sent?.get(name) ?? all?.join("\n")}</textarea>
+        <textarea name="${name}" rows="2" spellcheck="false">${all}</textarea>
       </label>`;
     const settings = (all: Settings, isNeeded: boolean) =>
       Object.entries(all).map(
@@ -218,23 +236,22 @@ ${sent?.get(name) ?? all?.join("\n")}</textarea>
               ${isNeeded && !words.endsWith("left out") && html`required`}
           /></label>`,
       );
-    const hears = ({
-      envs,
-      jobs,
-      project,
-    }: Pick<ReturnType<typeof view>, "envs" | "jobs" | "project">) =>
-      html`${lines("envs", "Only these environments, one on each line", envs)}
+    const hears = (envs: string, jobs: string, project: string) => {
+      const isGone = project && !projects.some(({ id }) => String(id) === project);
+      const all = [...projects, ...(isGone ? [{ id: project, name: "a deleted project" }] : [])];
+      return html`${lines("envs", "Only these environments, one on each line", envs)}
       ${lines("jobs", "Only alerts about these jobs, one name on each line", jobs)}
       ${
-        projects.length > 1 &&
+        all.length > 1 &&
         html`<label class="all"
           >Project
           <select name="project">
             <option value="">All</option>
-            ${projects.map(({ id, name }) => html`<option value="${id}" ${id === project && html`selected`}>${name}</option>`)}
+            ${all.map(({ id, name }) => html`<option value="${id}" ${String(id) === project && html`selected`}>${name}</option>`)}
           </select></label
         >`
       }`;
+    };
     const about = ({ envs, jobs, project }: ReturnType<typeof view>): Html => {
       const owner = projects.find(({ id }) => id === project)?.name ?? "a deleted project";
       const parts = [
@@ -277,9 +294,10 @@ ${sent?.get(name) ?? all?.join("\n")}</textarea>
               <summary>Change or remove it</summary>
               <form method="post" class="fields">
                 <input type="hidden" name="id" value="${one.id}" />
-                ${hears(one)}
+                ${hears(one.envs?.join("\n") ?? "", one.jobs?.join("\n") ?? "", String(one.project ?? ""))}
                 <p class="all">
                   To replace the settings, fill in all of them. The old ones are not shown.
+                  ${one.kind === "pagerduty" && "Resolve open incidents by hand before you remove this or give another key."}
                 </p>
                 ${settings(KINDS[one.kind] ?? {}, false)}
                 <div class="all actions">
@@ -303,7 +321,8 @@ ${sent?.get(name) ?? all?.join("\n")}</textarea>
           <label class="all"
             >Name <input name="name" required maxlength="60" value="${sent?.get("name")}"
           /></label>
-          ${settings(chosen, true)} ${hears({ envs: null, jobs: null, project: null })}
+          ${settings(chosen, true)}
+          ${hears(sent?.get("envs") ?? "", sent?.get("jobs") ?? "", sent?.get("project") ?? "")}
           <button name="action" value="add">Add</button>
         </form>`
       }
