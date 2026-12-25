@@ -180,7 +180,14 @@ export const safeFetch =
     const text = await readPage(response).catch(() => "");
     const { statusCode: status = 500, headers: got } = response;
     const wait = got["retry-after"];
-    return new Response(text || null, { status, headers: wait ? { "retry-after": wait } : {} });
+    // Response refuses these, which must not make a message that arrived look refused.
+    if (status < 200 || status > 599)
+      throw new Error(`It answered ${status}`, { cause: { code: `status ${status}` } });
+    const isEmpty = !text || [204, 205, 304].includes(status);
+    return new Response(isEmpty ? null : text, {
+      status,
+      headers: wait ? { "retry-after": wait } : {},
+    });
   };
 
 const WORDS = new Map([

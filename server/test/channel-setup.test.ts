@@ -580,6 +580,8 @@ test("nothing is sent to a private address, unless a setting allows it", async (
   const start200 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
   assert.equal((await say(`${start200}nonsense\r\n`)).status, 200);
   assert.equal((await say("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nabcdef")).status, 200);
+  assert.equal((await say("HTTP/1.1 205 Reset\r\nContent-Length: 2\r\n\r\nok")).status, 205);
+  await assert.rejects(say("HTTP/1.1 999 No\r\nContent-Length: 0\r\n\r\n"), /answered 999/);
   const other =
     "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
   await assert.rejects(say(other), { name: "TimeoutError" });
