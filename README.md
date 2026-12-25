@@ -188,7 +188,9 @@ Your code stays with you: only names of files and functions and their places are
 
 Maps are deleted when they weren't needed for as long as [other data](#old-data), unless their release still runs, and beyond 500 MB in a project, those of releases that run last. Whether one runs is known from its [deploys](#releases). One map can have 10 MB without the code in it. Not covered: maps that are inside the script itself, finding maps by a debug ID, React's component stacks, and native apps.
 
-Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps the last 300 deploys of each environment and service, 2000 in all, for as long as [other data](#old-data), and the last one of each for a year. Beyond that, the oldest deploys are forgotten first, and the last one of each environment and service only at the end.
+An alert names the deploy that may be the cause. An error says which one it came with, once that is reported and unless another release has replaced it long ago. Without a release it does so only within an hour of the deploy. A job says what was deployed in the hour before its first bad run started, and after that until the alert, such as "Deployed at 25 Dec, 10:00: api 1.4.2 by Kim". Of many, it names the three that are closest to that start. For a job that only reports its end, that end is what counts. Those are deploys to its environment, of any service, because a job doesn't say its service. It isn't proof: it is where to look first. A deploy that is reported only after the alert isn't in the message.
+
+Not covered yet: a warning when a release does worse than the one before, and crash-free sessions. A project keeps the last 300 deploys of each environment and service, 2000 in all, for as long as [other data](#old-data), and the last one of each for a year. Beyond that, the oldest deploys are forgotten first, and the last one of each environment and service only at the end.
 
 ## What it accepts
 
@@ -293,7 +295,7 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 - **ntfy and Pushover** are urgent when something breaks that wasn't broken before and in reminders, and normal for the rest, or when the problem was over or answered before the message could be sent. Urgent goes past Pushover's quiet hours.
 - **PagerDuty and Teams** only say that they took a message, not that it was shown.
 - **Long errors are cut** in these channels: a message has at most 1,000 characters, and each job has the same share of them. The link leads to the rest. Text from jobs can't mention anyone or hide a link behind other words, but an app may still make an address that is written out in an error clickable.
-- **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are.
+- **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are. `deploys` lists what was [deployed](#releases) when the jobs in it broke.
 
 ## Errors
 

@@ -4,10 +4,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts } from "../src/alerts.ts";
+import { Alerts, lines } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
+import { DEFAULTS, clock, newJob, onPing, onTick } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -72,7 +73,7 @@ async function start(t: TestContext, options = {}) {
         .map(({ title }) => title)
         .toSorted(),
     );
-  return { store, time, send, fail, see, origin, project, brought };
+  return { store, time, send, fail, see, origin, project, brought, alerts };
 }
 
 const commit = (id: string, message = `Change ${id}`) => ({ id, author: "Kim", message });
@@ -367,6 +368,186 @@ test("a deploy shows the errors that it brought", async (t) => {
   const said = await answer.text();
   assert.match(said, /1\.1/);
   assert.match(said, /&lt;b>|<b>/);
+});
+
+test("an alert names what was deployed in the hour before", async (t) => {
+  const { store, send, fail, time, project, alerts } = await start(t);
+  const group = () => store.write(() => alerts.group(time.now));
+  /** What is said now about a job or an error. */
+  const told = (name: string) =>
+    alerts
+      .open()
+      .flatMap(({ jobs }) => jobs)
+      .find(({ job }) => job === name)
+      ?.deployed?.map(({ text }) => text)
+      .join(" ");
+  const ping = async (job: string, state: "run" | "fail" | "ok", config = {}) => {
+    const sent = { job, state, env: "Österreich", message: "No disk", config };
+    await store.write(() => store.ping(project, sent, time.now));
+    await group();
+  };
+  const tick = async (minutes: number) => {
+    // Without a longer gap, which would be an outage.
+    for (let index = 0; index < minutes * 2; index += 1) {
+      time.now += MINUTE / 2;
+      await store.write(() => store.tick(time.now));
+    }
+    await group();
+  };
+  /** The times are those of the job's time zone. */
+  const at = (when: number) => clock(DEFAULTS, when);
+  await ping("early", "fail");
+  await ping("slow", "run", { limit: 1200 });
+  await ping("hourly", "ok", { schedule: "every 10 minutes", grace: 600 });
+  await ping("second", "ok", { failures: 2 });
+  await ping("long", "run");
+  await tick(9);
+  const first = `Deployed ${at(time.now)}: api 1.4 by Kim.`;
+  await send("/1.4?env=Österreich&service=api&by=Kim");
+  await tick(4);
+  await ping("backup", "fail");
+  await ping("second", "fail");
+  await ping("long", "fail");
+  assert.equal(told("long"), first);
+  assert.equal(told("backup"), first);
+  assert.equal(told("early"), undefined);
+  await tick(12);
+  await send("/1.5?env=Österreich");
+  // What counts is the first bad run.
+  await ping("second", "fail");
+  assert.equal(told("second"), `${first} Deployed ${at(time.now)}: 1.5.`);
+  // One was due and the other had started before they were given up.
+  assert.equal(told("slow"), first);
+  assert.equal(told("hourly"), first);
+  // What is deployed after it was noticed may be the fix.
+  await ping("mends", "run", { schedule: "every 10 minutes", grace: 0 });
+  await ping("mends", "fail");
+  const known = told("mends");
+  time.now += 1000;
+  await send("/fix?env=Österreich");
+  await tick(15);
+  assert.match(
+    alerts
+      .open()
+      .flatMap(({ jobs }) => jobs)
+      .find(({ job }) => job === "mends")?.reason ?? "",
+    /^Expected/,
+  );
+  assert.equal(told("mends"), known);
+  // Of many, the closest are named.
+  for (const release of ["a", "b", "c"])
+    await send(`/${release}?env=Österreich&service=${release}`);
+  time.now += 1000;
+  await ping("many", "fail");
+  assert.match(told("many") ?? "", /: c c\. Deployed at .*: b b\. Deployed at .*: a a\.$/);
+  // What works again has no cause.
+  await ping("backup", "ok");
+  assert.doesNotMatch(JSON.stringify(alerts.list(9)), /Recovered after[^}]*"deployed"/);
+  // Long after the deploy, it is hardly the cause.
+  time.now += 2 * HOUR;
+  await ping("last", "fail");
+  assert.equal(told("last"), undefined);
+
+  await send("/1?service=api");
+  const d2 = `Deployed ${at(time.now)}: 2.`;
+  await send("/2?service=web");
+  // The clock of a device can be wrong.
+  time.now -= 10 * MINUTE;
+  await fail("First", "2");
+  time.now += 20 * MINUTE;
+  await group();
+  assert.equal(told("First"), d2);
+  // Its own deploy is reported only later.
+  await fail("New", "3");
+  time.now += 6 * MINUTE;
+  await group();
+  assert.equal(told("New"), undefined);
+  const d3 = `Deployed ${at(time.now)}: 3.`;
+  await send("/3?service=web");
+  assert.equal(told("New"), d3);
+  // Another service has a release with the same name.
+  await fail("Same name", "3", "api");
+  // Sentry's SDKs send the name of the machine.
+  await fail("Machine", "3", "ip-10-0-3-7");
+  // Without a release, it belongs to the deploy before it. Only a recent one can be the cause.
+  await fail("Soon");
+  time.now += 2 * HOUR;
+  await fail("Much later");
+  await group();
+  assert.equal(told("Same name"), undefined);
+  assert.equal(told("Machine"), d3);
+  assert.equal(told("Soon"), d3);
+  assert.equal(told("Much later"), undefined);
+  // Later errors that say the release don't change that.
+  await fail("Much later", "3");
+  assert.equal(told("Much later"), undefined);
+  // What counts is when it came back, not when it was first seen.
+  const fix = (title: string) => {
+    const { id = 0 } = store.issues("open").find((issue) => issue.title === title) ?? {};
+    return store.write(() => store.resolve(id, "fixed", "Sam", time.now));
+  };
+  await fix("Soon");
+  await fix("Much later");
+  time.now += DAY;
+  await fail("Soon");
+  const d4 = `Deployed ${at(time.now)}: 4.`;
+  await send("/4?service=web");
+  time.now += MINUTE;
+  await fail("Much later");
+  await group();
+  assert.equal(told("Soon"), undefined);
+  assert.equal(told("Much later"), d4);
+});
+
+test("a run that hangs broke its job when it started, though a later one was missed first", () => {
+  const config = { ...DEFAULTS, schedule: "every 1 hour", limit: 7200 };
+  let state = onPing(config, newJob(config, 0), { state: "run", run: "a" }, HOUR);
+  for (let now = HOUR; now <= 3 * HOUR + MINUTE; now += MINUTE / 2) {
+    state = onTick(config, state, now);
+    if (now === 2 * HOUR + 10 * MINUTE) assert.equal(state.broke, 2 * HOUR);
+  }
+  assert.equal(state.broke, HOUR);
+});
+
+test("a job that was broken before an upgrade isn't blamed on a deploy of today", () => {
+  const old = { ...newJob(DEFAULTS, 0), status: "failing" as const, since: HOUR, bad: 3 };
+  const state = onPing(DEFAULTS, old, { state: "fail" }, DAY);
+  assert.equal(state.broke, HOUR);
+  // One that still worked breaks only now.
+  const well = { ...old, status: "ok" as const, bad: 1 };
+  assert.equal(onPing({ ...DEFAULTS, failures: 2 }, well, { state: "fail" }, DAY).broke, DAY);
+});
+
+test("a message says once what was deployed, and every job's reason fits", () => {
+  const deployed = [{ id: 1, text: "Deployed at 25 Dec, 10:00 UTC: api 1.4 by Kim." }];
+  const change = { env: "production", status: "failing" as const, time: 0, deployed };
+  const jobs = Array.from({ length: 12 }, (_, index) => ({
+    ...change,
+    job: `nightly-database-backup-${index}`,
+    reason: `No disk. ${"x".repeat(500)}`,
+  }));
+  const text = lines(jobs, 1000);
+  assert.equal(text.length <= 1000, true);
+  assert.equal(text.match(/: No disk\. x+…/g)?.length, 10);
+  assert.match(text, /\nAnd 2 more\.\nDeployed at 25 Dec, 10:00 UTC: api 1\.4 by Kim\.$/);
+  // An error names the same deploy in other words, and what fits isn't cut.
+  const long = { id: 2, text: `Deployed at 25 Dec, 10:05 UTC: ${"a".repeat(300)}.` };
+  const [job] = jobs;
+  assert.ok(job);
+  const error = {
+    ...job,
+    deployed: [{ id: 1, text: "Deployed at 25 Dec, 10:00 UTC: 1.4." }, long],
+  };
+  assert.equal(
+    lines(
+      [
+        { ...job, reason: "Full." },
+        { ...error, reason: "Bad" },
+      ],
+      1000,
+    ),
+    `${job.job}: Full.\n${job.job}: Bad\n${deployed[0]?.text} ${long.text}`,
+  );
 });
 
 test("a rollback that fails before it is reported still gets its errors", async (t) => {

@@ -381,6 +381,10 @@ const MIGRATIONS = [
      PRIMARY KEY (project, release, file));
    CREATE INDEX map_files_hash ON map_files (hash);
    CREATE INDEX deploys_release ON deploys (project, release);`,
+  `ALTER TABLE changes ADD COLUMN broke INTEGER;
+   ALTER TABLE changes ADD COLUMN noticed INTEGER;
+   ALTER TABLE issues ADD COLUMN sure INTEGER;
+   CREATE INDEX deploys_time ON deploys (project, env, time);`,
 ];
 
 /**
@@ -658,14 +662,19 @@ export class Store {
       const only = isLive ? service : null;
       const waits =
         (isLive && isOwn) || isNone || !release ? null : cameIn(event.env, release, only);
-      return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
+      // Without a release, only a deploy shortly before is likely to be the cause. With one, another
+      // service's deploy isn't, unless nothing is deployed as this service, such as a machine's name.
+      const isSure = release
+        ? isLive && (isOwn || !this.#isDeployed(project, service))
+        : found && time - found.time < EARLY_MS;
+      return [found?.id ?? null, waits, waits && (service ?? null), waits && time, isSure ? 1 : 0];
     };
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came, sure)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -699,7 +708,7 @@ export class Store {
     if (found.status === "fixed" && back)
       this.run(
         `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?,
-           came_from = ?, came = ?
+           came_from = ?, came = ?, sure = ?
          WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         ...cause(),
@@ -1204,7 +1213,7 @@ export class Store {
     // A new version already runs, and can fail, before its deploy is over. A name that was used
     // long ago says nothing.
     this.run(
-      `UPDATE issues SET deploy = ?1, came_in = NULL
+      `UPDATE issues SET deploy = ?1, came_in = NULL, sure = 1
        WHERE project = ?2 AND came >= ?5 AND (came_in = ?6
          OR came_in = ?3 AND (?4 = '' OR came_from IS NULL OR came_from = ?4))`,
       Number(added.lastInsertRowid),
@@ -1258,6 +1267,10 @@ export class Store {
     return this.rows(sql, deploy) as unknown as Issue[];
   }
 
+  #isDeployed = (project: number, service: string) =>
+    this.rows("SELECT 1 FROM deploys WHERE project = ? AND service = ? LIMIT 1", project, service)
+      .length > 0;
+
   /**
    * The deploy that an error comes from, as it arrives: the last one of its release, or without one
    * the last before it. One of its own service or of all of them goes first. Sentry's SDKs say the
@@ -1266,7 +1279,7 @@ export class Store {
   #causeOf(project: number, { env = "production", release, service, time }: Event) {
     const [found] = this.rows(
       // When it was replaced is looked up only for the one that is found: a flood of errors asks often.
-      `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
+      `SELECT id, service, time, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
            AND project = ?1 AND env = ?2 AND other.service IN ('', ?4, found.service)
              AND (other.time, other.id) > (found.time, found.id)
          ) AS replaced
@@ -1280,7 +1293,8 @@ export class Store {
       time,
       EARLY_MS,
     );
-    return found as { id: number; service: string; replaced: number | null } | undefined;
+    return found as
+      { id: number; service: string; time: number; replaced: number | null } | undefined;
   }
 
   /** Checks every job against the clock. */
@@ -1519,12 +1533,17 @@ export class Store {
     const { status: previous } = job.state;
     if (previous === state.status || (previous === "new" && !isBroken(state.status))) return;
     this.run(
-      "INSERT INTO changes (job, time, previous, status, reason) VALUES (?, ?, ?, ?, ?)",
+      // One that was failing and is late now broke before, and was noticed then.
+      `INSERT INTO changes (job, time, previous, status, reason, broke, noticed)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(iif(?7,
+         (SELECT coalesce(noticed, time) FROM changes WHERE job = ?1 ORDER BY id DESC LIMIT 1), NULL), ?2))`,
       job.id,
       now,
       previous,
       state.status,
       state.reason,
+      isBroken(state.status) ? (state.broke ?? now) : null,
+      isBroken(previous) ? 1 : 0,
     );
   }
 }

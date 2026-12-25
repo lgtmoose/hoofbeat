@@ -44,6 +44,8 @@ export interface JobState {
   /** When the next run should start. */
   due: number | null;
   bad: number;
+  /** When the first of the bad runs went wrong, which can be long before it was noticed. */
+  broke?: number;
   good: number;
   runs: OpenRun[];
   /** The latest runs that finished, newest first, for lists of jobs. */
@@ -198,7 +200,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, ...state }: JobState,
+  { until, planned, broke: _, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -223,8 +225,18 @@ export const wake = (config: JobConfig, state: JobState, now: number, atOnce = f
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 
-function bad(config: JobConfig, state: JobState, status: Status, reason: string, now: number) {
-  const next = { ...state, bad: state.bad + 1, good: 0 };
+function bad(
+  config: JobConfig,
+  state: JobState,
+  status: Status,
+  reason: string,
+  now: number,
+  at = now,
+) {
+  // A run that hangs can be noticed after a later one that didn't start.
+  const known = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
+  const broke = Math.min(known, at);
+  const next = { ...state, bad: state.bad + 1, good: 0, broke };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
@@ -290,7 +302,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     if (same && id) return state;
     if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
-      state = bad(config, state, "failing", reason, now);
+      state = bad(config, state, "failing", reason, now, same.at);
     }
     state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
     state.runs = state.runs.slice(-MAX_OPEN_RUNS);
@@ -308,13 +320,14 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
       state.sent = parseRules(config.rules)
         .map(({ name }) => name)
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
-    if (broke) return bad(config, state, "failing", `The run finished, but ${broke}.`, now);
+    if (broke)
+      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
     return good(config, state, now);
   }
-  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
-  return bad(config, state, "failing", `The run reported a failure${detail}`, now);
+  return bad(config, state, "failing", `The run reported a failure${detail}`, now, open?.at);
 }
 
 /** Called every second: finds runs that took too long and runs that never started. */
@@ -325,7 +338,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!run.unsure) state = bad(config, state, "failing", reason, now);
+    if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
   }
   if (state.due !== null && now > state.due + config.grace * 1000) {
     const heard =
@@ -334,7 +347,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         : "";
     const reason = `Expected a run ${clock(config, state.due)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
     const due = nextDue(config, state.due);
-    state = { ...bad(config, state, "late", reason.trim(), now), due };
+    state = { ...bad(config, state, "late", reason.trim(), now, state.due), due };
   }
   return state;
 }
@@ -360,14 +373,22 @@ export function duration(seconds: number): string {
   return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }
 
-function clock(config: JobConfig, at: number): string {
-  const format = new Intl.DateTimeFormat("en-GB", {
-    timeZone: config.timezone,
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
+/** Making one takes long. There are only so many time zones. */
+const formats = new Map<string, Intl.DateTimeFormat>();
+
+export function clock({ timezone }: Pick<JobConfig, "timezone">, at: number): string {
+  let format = formats.get(timezone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZoneName: "short",
+    });
+    if (formats.size > 100) formats.clear();
+    formats.set(timezone, format);
+  }
   return `at ${format.format(at)}`;
 }

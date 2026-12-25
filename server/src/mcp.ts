@@ -160,10 +160,11 @@ export function mcp(
     about: alert.jobs
       .toSorted((a, b) => Number(isBroken(b.status)) - Number(isBroken(a.status)))
       .slice(0, MAX_ABOUT)
-      .map(({ job, status, reason, issue }) => ({
+      .map(({ job, status, reason, deployed, issue }) => ({
         name: job,
         status,
         reason,
+        ...(deployed && { deployed: deployed.map(({ text }) => text) }),
         ...(issue && { issue }),
       })),
     ...(alert.kind === "job" && {
