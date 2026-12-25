@@ -8,7 +8,7 @@ import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import type { Secrets, Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
-import { MAX_MESSAGE } from "./ingest.ts";
+import { MAX_MESSAGE, text } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
@@ -114,6 +114,12 @@ export interface Issue {
   changed: number | null;
   changed_by: string | null;
   alert: number | null;
+  told: number;
+  /** The job that it came from, while it waits for that to fail, and since when it waits. */
+  job: string | null;
+  since: number | null;
+  /** The change of a job that it was told with. Without one, its alert is its own. */
+  cause: number | null;
 }
 export type IssueStatus = "open" | "fixed" | "ignored";
 
@@ -183,6 +189,12 @@ interface Stored {
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
   JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
+
+/** The job whose run threw an error, as our SDKs name it. */
+function jobOf({ data }: Event): string | undefined {
+  const sent = (data as { attributes?: Record<string, unknown> } | undefined)?.attributes;
+  return sent?.["hoofbeat.run"] ? text(sent["hoofbeat.job"]) : undefined;
+}
 
 /** One step per release that changes the tables. Never edit a step that has been released. */
 const MIGRATIONS = [
@@ -301,6 +313,10 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, credential TEXT NOT NULL UNIQUE,
      person INTEGER NOT NULL REFERENCES people ON DELETE CASCADE, name TEXT NOT NULL,
      key TEXT NOT NULL, count INTEGER NOT NULL, created INTEGER NOT NULL, used INTEGER);`,
+  // An error waits for its job to fail, and is told with that.
+  `ALTER TABLE issues ADD COLUMN job TEXT;
+   ALTER TABLE issues ADD COLUMN since INTEGER;
+   ALTER TABLE issues ADD COLUMN cause INTEGER;`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -488,14 +504,15 @@ export class Store {
   addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
     return events.map((sent) => {
       const event = this.#clean(sent);
-      const issue = event.kind === "error" ? this.#issue(project, event, counts) : undefined;
+      const issue =
+        event.kind === "error" ? this.#issue(project, event, jobOf(sent), counts) : undefined;
       this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
       return issue;
     });
   }
 
   /** Counts an error under its issue, and opens the issue if it is new or came back. */
-  #issue(project: number, event: Event, counts: Counts): number {
+  #issue(project: number, event: Event, job: string | undefined, counts: Counts): number {
     const { time, service, release } = event;
     let { env = "production" } = event;
     let { hash, title, place } = describe(event);
@@ -522,6 +539,8 @@ export class Store {
         const day = new Date().toISOString().slice(0, 10);
         [hash, title, place] = [`other ${day}`, `More than ${MAX_ISSUES} new errors in a day`, ""];
         env = "production";
+        // That there are too many is news, whichever job it was.
+        job = undefined;
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
     }
@@ -529,8 +548,8 @@ export class Store {
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -542,6 +561,8 @@ export class Store {
         time,
         JSON.stringify(release ? [release] : []),
         Date.now(),
+        job ?? null,
+        job ? Date.now() : null,
       );
       return Number(added.lastInsertRowid);
     }
@@ -560,8 +581,17 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        "UPDATE issues SET status = 'open', told = 0, reason = ? WHERE id = ?",
+        "UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ? WHERE id = ?",
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
+        found.id,
+      );
+    // Nobody was told yet, so the message about the job can still name it.
+    if (job)
+      this.run(
+        `UPDATE issues SET job = ?, since = coalesce(since, ?)
+         WHERE id = ? AND told = 0 AND status = 'open'`,
+        job,
+        Date.now(),
         found.id,
       );
     return found.id;
@@ -886,6 +916,18 @@ export class Store {
   /** Forgets a job. Its past runs stay in the event database. */
   remove(job: Job, now: number) {
     this.closeWarnings(job.id, now);
+    // An error whose message still waits gets an alert of its own. Without any message, because the
+    // environment is quiet, max() is NULL.
+    const caused = "cause IN (SELECT id FROM changes WHERE job = ?)";
+    this.run(
+      `UPDATE issues SET told = 0 WHERE status = 'open' AND ${caused}
+         AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
+         AND (SELECT max(done IS NOT NULL AND error IS NULL) FROM deliveries
+           WHERE alert = issues.alert AND event IN ('opened', 'updated')
+             AND cause BETWEEN first AND last) = 0`,
+      job.id,
+    );
+    this.run(`UPDATE issues SET cause = NULL WHERE ${caused}`, job.id);
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
     this.#closeAlerts(now);
@@ -922,9 +964,10 @@ export class Store {
   /** Issues that are new since then, came back or were marked by somebody, latest first. */
   movedIssues(since: number, limit: number, env?: string): (Issue & { moved: number })[] {
     return this.rows(
-      // One that comes back gets a new alert.
-      `SELECT issues.*, max(issues.created, coalesce(changed, 0), coalesce(opened, 0)) AS moved
-       FROM issues LEFT JOIN alerts ON alerts.id = alert
+      // One that comes back gets a new alert, or is in the one of a job that has just failed.
+      `SELECT issues.*, max(issues.created, coalesce(changed, 0),
+           coalesce(changes.time, opened, 0)) AS moved
+       FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
        WHERE moved > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY moved DESC LIMIT ?3`,
       since,
       env ?? null,
@@ -995,7 +1038,7 @@ export class Store {
       this.run(`DELETE FROM deliveries WHERE alert IN ${old}`, before);
       this.run(`DELETE FROM threads WHERE alert IN ${old}`, before);
       this.run(`UPDATE changes SET alert = NULL WHERE alert IN ${old}`, before);
-      this.run(`UPDATE issues SET alert = NULL WHERE alert IN ${old}`, before);
+      this.run(`UPDATE issues SET alert = NULL, cause = NULL WHERE alert IN ${old}`, before);
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);

@@ -38,7 +38,7 @@ Send JSON with `Authorization: Bearer <key>`.
 
 An empty `schedule` takes away the one that the server has, so the job can't be late any more. Without the field, the server keeps what it has.
 
-`beat` starts the job without waiting for the `run` request, but sends the end only after that request is done. Otherwise the two could arrive in the wrong order.
+`beat` starts the job without waiting for the `run` request, but sends the end only after that request is done. Otherwise the two could arrive in the wrong order. The error of a run is sent before its end, or together with it, so that the message about the job can name the error.
 
 A job that its library puts back in the queue, because it isn't done yet, sends no end. When it is picked up again it sends `run` with the same ID, so the server sees one run. That ID comes from the library, with the number of the try.
 

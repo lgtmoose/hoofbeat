@@ -400,6 +400,8 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
       SELECT id, project, name, env, config, state, created, public, site FROM jobs;
     DROP TABLE jobs;
     ALTER TABLE old_jobs RENAME TO jobs;
+    ALTER TABLE issues DROP COLUMN job; ALTER TABLE issues DROP COLUMN since;
+    ALTER TABLE issues DROP COLUMN cause;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [

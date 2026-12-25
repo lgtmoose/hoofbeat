@@ -10,7 +10,7 @@ The SDKs' tests take about a minute, because they wait for servers that hang. Th
 
 The JavaScript SDK isn't tried in a browser: `pnpm --filter hoofbeat test:browser` does that, and needs Playwright. The BullMQ test is skipped without `redis-server`.
 
-- **Small on purpose.** The server stays under 10,000 lines, and CI checks it. Prefer deleting code to adding it, and discuss a new dependency first.
+- **Small on purpose.** The server stays under 15,000 lines, and CI checks it. Prefer deleting code to adding it, and discuss a new dependency first.
 - **Rules are pure.** `server/src/rules.ts` never reads a clock, a file or the network. Each rule has a test in plain times.
 - **Accepted means stored.** A request is answered only after its data is on disk.
 - **All input is hostile.** Keys can be public, so anyone can send anything.

@@ -260,6 +260,7 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 Errors with the same type, thrown at the same place in your own code, are one issue. Line numbers, IDs and build hashes don't matter, and a `fingerprint` from a Sentry SDK is respected.
 
 - **You hear about an error once,** when it is new. More new errors within 5 minutes share the next message.
+- **A new error that makes a job fail is in the message about the job,** and gets none of its own. Our SDKs say which job it came from. You get two messages if more than five jobs change at once, or in the rare case that the error arrives too late or two jobs throw it in the same second. PagerDuty isn't told of the error if the job works again before PagerDuty can be reached, but another channel was.
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
 - **Ignore it,** and it is still counted, but you never hear about it.
 

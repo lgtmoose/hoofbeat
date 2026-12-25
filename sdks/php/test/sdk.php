@@ -91,7 +91,7 @@ $tests['beat reports a failure, and throws the same error'] = static function ()
     check($error !== null && $error === $caught, 'the same error');
     $all = $requests();
     same(['run', 'fail'], $states($all), 'the states');
-    same('no disk', $all[1][1]['message'], 'the message');
+    same('no disk', $all[2][1]['message'], 'the message');
     $sent = $errors($all)[0];
     same(['LogicException', 'no disk', 'job', $all[0][1]['run']], [$sent['exception.type'], $sent['exception.message'],
         $sent['hoofbeat.job'], $sent['hoofbeat.run']], 'the error');
@@ -113,6 +113,20 @@ foreach ($bad as $answer => $tries) {
         same($tries - 1, substr_count($warning, 'Hoofbeat:'), $warning);
     };
 }
+
+$tests['a server that is silent still gets the failure of a job, after one try to send its error'] = static function () use ($folder, $requests, $states, $program): void {
+    file_put_contents("$folder/answer", 'silence');
+    $program('Hoofbeat::init(); Hoofbeat::beat("job", fn () => throw new DomainException("x"));');
+    $all = array_map(static fn (array $one): string => $one[1]['state'] ?? 'error', $requests());
+    same(['run', 'run', 'error', 'fail', 'fail', 'error', 'error'], $all, 'the requests');
+};
+
+$tests['a program that ends in a job is not disturbed by a server that is gone'] = static function () use ($program): void {
+    [, $output, $warning] = $program('set_error_handler(fn ($c, $text) => throw new ErrorException($text));
+        Hoofbeat::init(dsn: "http://key@127.0.0.1:1/1");
+        Hoofbeat::beat("job", function () { register_shutdown_function(fn () => print("end")); throw new DomainException("mine"); });');
+    check(str_contains($output . $warning, 'mine') && !str_contains($output . $warning, 'ErrorException'), "$output $warning");
+};
 
 $tests['an answer without an end is not read to the end'] = static function () use ($folder, $dsn): void {
     file_put_contents("$folder/answer", 'no end');
@@ -198,7 +212,7 @@ $tests['a job that ends the program has not finished'] = static function () use 
     $program('ini_set("memory_limit", "8M"); Hoofbeat::beat("job", function () { $all = []; while (true) { $all[] = new stdClass(); } });');
     $all = $requests();
     same(['run', 'fail'], $states($all), 'the states');
-    check(str_contains($all[1][1]['message'], 'memory size'), $all[1][1]['message']);
+    check(str_contains($all[2][1]['message'], 'memory size'), $all[2][1]['message']);
 
     // The warning takes the place of the fatal error, so the message must be right for both.
     $program('register_shutdown_function(fn () => @file_get_contents("/none"));
@@ -223,7 +237,7 @@ $tests['an environment goes with all of a run'] = static function () use ($reque
     }
     Hoofbeat::beat('job', static fn () => 1, ['env' => 'staging']);
     $all = $requests();
-    same(['staging', 'staging', null, 'staging', 'staging'], array_map(static fn ($one) => $one[1]['env'] ?? null, $all), 'signals');
+    same(['staging', null, 'staging', 'staging', 'staging'], array_map(static fn ($one) => $one[1]['env'] ?? null, $all), 'signals');
     same('staging', $errors($all)[0]['deployment.environment.name'], 'the error');
 };
 

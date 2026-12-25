@@ -164,6 +164,12 @@ export function mcp(
         reason,
         ...(issue && { issue }),
       })),
+    ...(alert.kind === "job" && {
+      issues: alerts
+        .errors(alert.id)
+        .slice(0, MAX_ABOUT)
+        .map(({ issue }) => issue),
+    }),
     link: link("alerts", alert.id),
   });
   const alertOf = (id: number) => {
