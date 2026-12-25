@@ -712,6 +712,33 @@ test("an error isn't lost when the message about its job is dropped", async (t) 
   assert.ok(!sent.includes("New error: TypeError: seen"));
 });
 
+test("an error isn't lost when one channel drops its message and another gives up", async (t) => {
+  const { store } = await shared(t);
+  const sent: string[] = [];
+  let isUp = false;
+  const refuse = () => Promise.reject(new Error("no"));
+  const send = ({ title }: Message) => (isUp ? Promise.resolve(void sent.push(title)) : refuse());
+  const alerts = new Alerts(store, [
+    { name: "chat", send: refuse },
+    { name: "calls", send, reserve: () => "x" },
+  ]);
+  const tell = async (later: number) => {
+    await store.write(() => alerts.group(Date.now() + later));
+    await alerts.deliver(Date.now() + later);
+  };
+  await store.write(() => store.addEvents(1, [event("lost", "1", "a")]));
+  await fail(store, "a", "1");
+  await tell(0);
+  await store.write(() => store.ping(1, { job: "a", env: "production", state: "ok" }, Date.now()));
+  isUp = true;
+  await tell(HOUR);
+  assert.equal(store.issues("open")[0]?.told, 1, "the chat may still get it");
+  await store.write(() => store.run("UPDATE deliveries SET created = 1"));
+  await tell(2 * HOUR);
+  await tell(3 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: lost"), sent.join());
+});
+
 const event = (message: string, run?: string, job?: string): Event => ({
   time: Date.now(),
   kind: "error",

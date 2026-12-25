@@ -402,13 +402,14 @@ export class Alerts {
       else if (thread && thread !== stored)
         store.run("INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", alert, channel.name, thread);
     };
+    let isLost = false;
     const save = async (sent: boolean, sql?: string, ...values: (string | number | null)[]) => {
       try {
         await store.write(() => {
           if (sql) store.run(sql, ...values, id);
-          // Errors that no message names now, because this one was dropped, get their own alert.
+          // Errors that no message names now, because this one was dropped or given up, get their own.
           // Not when somebody has answered, because the page lists them.
-          if (!acked && sql?.startsWith("DELETE"))
+          if (isLost && !acked)
             store.run(
               `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
                  AND cause BETWEEN ?2 AND ?3 AND NOT EXISTS (
@@ -430,8 +431,8 @@ export class Alerts {
     // by now. What may be open is closed or acknowledged later. It must not look as if it was sent.
     const isLate =
       channel.reserve && !before?.sent && (closed || (acked && event !== "acknowledged"));
-    if (!isOver && (!jobs.length || isLate))
-      return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
+    isLost = !isOver && (!jobs.length || !!isLate);
+    if (isLost) return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
     try {
       if (!before?.sent) {
         if (channel.reserve) {
@@ -447,6 +448,7 @@ export class Alerts {
       const isOld = now - delivery.created > GIVE_UP_MS;
       // The end of an incident is tried until the alert is deleted, but only once an hour.
       const giveUp = isOld && !isOver;
+      isLost = giveUp;
       const wait = Math.min(10_000 * 2 ** delivery.attempts, isOld ? 3_600_000 : 600_000);
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);

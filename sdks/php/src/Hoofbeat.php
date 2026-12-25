@@ -105,12 +105,14 @@ final class Hoofbeat
             // A child that the job forked doesn't speak for the job.
             if ($job !== null && $process === self::process()) {
                 $end = $error ? ['state' => 'fail', 'message' => $error->getMessage()] : ['state' => 'ok', 'numbers' => $numbers];
-                // The error first, so the message about the job can name it.
+                // The error first, so the message about the job can name it. Only one try, because the
+                // end of the run matters more.
                 if ($error) {
                     self::report($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run], $env);
-                    self::flush();
+                    self::sendErrors(1);
                 }
                 self::signal($job, $end + ['run' => $run, 'env' => $env]);
+                self::sendIfDue();
             }
             unset(self::$running[$run]);
         });
@@ -155,12 +157,18 @@ final class Hoofbeat
     /** Sends the errors that wait. Only useful under PHP-FPM, in a script that runs for long. */
     public static function flush(): void
     {
-        self::quietly(static function (): void {
-            if ($errors = self::$waiting) {
-                self::$waiting = [];
-                self::post('/v1/logs', ['resourceLogs' => $errors]);
+        self::quietly(static fn () => self::sendErrors());
+    }
+
+    /** What a single try can't send still waits. */
+    private static function sendErrors(int $tries = 2): void
+    {
+        if ($errors = self::$waiting) {
+            self::$waiting = [];
+            if (!self::post('/v1/logs', ['resourceLogs' => $errors], $tries) && $tries === 1) {
+                self::$waiting = [...$errors, ...self::$waiting];
             }
-        });
+        }
     }
 
     /** Under PHP-FPM a visitor waits. Elsewhere, what waits could be lost when the program is stopped. */
@@ -268,10 +276,11 @@ final class Hoofbeat
             }
         }
         $send = static function () use ($problem, $jobs): void {
-            self::flush();
+            self::sendErrors(1);
             foreach ($jobs as $run => [$job, , $env]) {
                 self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem, 'env' => $env]);
             }
+            self::flush();
             self::$isOver = true;
         };
         // Registered now, it runs after the shutdown functions of others, which may still print.
@@ -382,16 +391,17 @@ final class Hoofbeat
         return $text;
     }
 
-    private static function post(string $path, array $body): void
+    /** Did the server answer? What it refused isn't sent again. */
+    private static function post(string $path, array $body, int $tries = 2): bool
     {
         if (!self::$target) {
-            return;
+            return true;
         }
         $json = json_encode($body, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR
             | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         $attempt = function_exists('curl_exec') ? self::withCurl(...) : self::withStream(...);
         $problem = '';
-        for ($try = 0; $try < 2; $try++) {
+        for ($try = 0; $try < $tries; $try++) {
             [$status, $answer] = $attempt($path, (string) $json);
             $problem = $status ? trim("the server answered $status $answer") : $answer;
             if ($status && $status < 500) {
@@ -402,6 +412,7 @@ final class Hoofbeat
         if ($status < 200 || $status > 299 || str_contains($answer, '"warnings"')) {
             self::warn($problem);
         }
+        return $status && $status < 500;
     }
 
     /** The status and the answer, or 0 and what went wrong. */

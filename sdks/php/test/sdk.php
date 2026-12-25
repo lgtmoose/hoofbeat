@@ -114,6 +114,13 @@ foreach ($bad as $answer => $tries) {
     };
 }
 
+$tests['a server that is silent still gets the failure of a job, after one try to send its error'] = static function () use ($folder, $requests, $states, $program): void {
+    file_put_contents("$folder/answer", 'silence');
+    $program('Hoofbeat::init(); Hoofbeat::beat("job", fn () => throw new DomainException("x"));');
+    $all = array_map(static fn (array $one): string => $one[1]['state'] ?? 'error', $requests());
+    same(['run', 'run', 'error', 'fail', 'fail', 'error', 'error'], $all, 'the requests');
+};
+
 $tests['an answer without an end is not read to the end'] = static function () use ($folder, $dsn): void {
     file_put_contents("$folder/answer", 'no end');
     $begin = microtime(true);
