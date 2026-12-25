@@ -264,7 +264,9 @@ export class Alerts {
       first,
     );
     this.#store.run(
-      "UPDATE issues SET job = NULL, since = NULL WHERE told = 0 AND abs(? - since) >= ?",
+      `UPDATE issues SET job = NULL, since = NULL, owner = (SELECT id FROM jobs
+         WHERE name = job AND jobs.project = issues.project AND jobs.env = issues.env)
+       WHERE told = 0 AND abs(? - since) >= ?`,
       now,
       WAIT_MS,
     );

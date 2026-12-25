@@ -119,7 +119,10 @@ export function channelSetup(
   /** Why a stored channel can't be used, by name. */
   const broken = new Map<string, string>();
   // A copy of the data, such as to practise a restore, must not alert anybody.
-  const isOff = env["HOOFBEAT_PAGE_CHANNELS"] === "false";
+  const choice = env["HOOFBEAT_PAGE_CHANNELS"]?.trim().toLowerCase() || "true";
+  if (!["true", "false"].includes(choice))
+    throw new Error("HOOFBEAT_PAGE_CHANNELS must be true or false.");
+  const isOff = choice === "false";
   const replace = (name: string, channel?: Channel) => {
     const others = alerts.channels.filter((one) => one.name !== name);
     if (channel && isOff) broken.set(name, "HOOFBEAT_PAGE_CHANNELS=false turns it off");
@@ -361,7 +364,7 @@ export function channelSetup(
         </form>`
       }
       <p class="muted">
-        A channel for some jobs hears nothing about errors that made no job fail.
+        A channel for some jobs also hears about errors that those jobs send, but about no others.
       </p>`;
     return page({ heading: "Channels", body, user, at: "/channels", status: problem ? 400 : 200 });
   }
