@@ -1080,8 +1080,11 @@ export class Store {
     // Hosts write Production, and SDKs production.
     const env = sent.env.toLowerCase();
     let [last] = this.rows(
-      `SELECT id, release, head, time, commits, base FROM deploys WHERE project = ? AND env = ? AND service = ?
-       ORDER BY id DESC LIMIT 1`,
+      // A deploy of everything replaces one of a service, and the other way around.
+      `SELECT id, release, head, time, commits, base, EXISTS (SELECT 1 FROM deploys AS other
+           WHERE project = ?1 AND env = ?2 AND other.id > deploys.id
+             AND other.release <> deploys.release AND (?3 = '' OR other.service = '')) AS replaced
+       FROM deploys WHERE project = ?1 AND env = ?2 AND service = ?3 ORDER BY id DESC LIMIT 1`,
       project,
       env,
       service,
@@ -1092,7 +1095,7 @@ export class Store {
     if (sent.time && time < Number(last?.["time"] ?? 0)) return;
     // A release can keep its name while its code changes. When one machine only knew the name, what
     // another one adds soon after belongs to the same deploy.
-    const isSame = last?.["release"] === release;
+    const isSame = last?.["release"] === release && !last["replaced"];
     const lacks =
       isSame && last?.["commits"] === null && [head, release].includes(String(last["head"]));
     const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];

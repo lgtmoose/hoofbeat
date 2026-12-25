@@ -373,6 +373,11 @@ test("the services and environments of a project don't get in each other's way",
   await fail("nameless", "abc", null);
   await send("/abc?service=web");
   assert.deepEqual(brought().slice(0, 2), [[], ["nameless"]]);
+  // Also in turns, and each machine can still say the same.
+  const before = store.deploys(99).length;
+  for (const path of ["/8", "/9?service=web", "/8", "/8", "/9?service=web", "/9?service=web"])
+    await send(path);
+  assert.equal(store.deploys(99).length, before + 4);
   // Beyond 50 environments, errors share one, but still say where they came from.
   const event = { time: time.now, kind: "error" as const, message: "x" };
   await store.write(() => {
