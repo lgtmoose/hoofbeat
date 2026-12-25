@@ -78,6 +78,9 @@ func TestDeploy(t *testing.T) {
 	_, sent = deploy(nil, "1.0")
 	equal(t, "commits", len(commits(sent[0])), 1)
 
+	_, sent = deploy(nil, strings.Repeat("ab", 20))
+	equal(t, "commits", len(commits(sent[0])), 0)
+
 	s.Close()
 	got, _ = deploy(nil)
 	equal(t, "code", got.code, 0)

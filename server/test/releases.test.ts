@@ -53,7 +53,15 @@ async function start(t: TestContext) {
     const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
     return (await fetch(origin + path, { headers: { cookie } })).text();
   };
-  return { store, time, send, fail, see, origin, project };
+  /** What each deploy brought, the newest deploy first. */
+  const brought = () =>
+    store.deploys(10).map(({ id }) =>
+      store
+        .brought(id)
+        .map(({ title }) => title)
+        .toSorted(),
+    );
+  return { store, time, send, fail, see, origin, project, brought };
 }
 
 const commit = (id: string, message = `Change ${id}`) => ({ id, author: "Kim", message });
@@ -151,10 +159,14 @@ test("GitHub reports its deployments by itself", async (t) => {
   const type = "application/x-www-form-urlencoded";
   await send("?env=live", form, { ...event, "content-type": type });
   assert.equal(store.deploys(1)[0]?.env, "live");
+  // Any other form has the fields themselves.
+  await send("/2", "env=staging&service=web", { "content-type": type });
+  const [last] = store.deploys(1);
+  assert.deepEqual([last?.env, last?.service], ["staging", "web"]);
 });
 
 test("a deploy shows the errors that it brought", async (t) => {
-  const { store, send, fail, time, see, origin } = await start(t);
+  const { store, send, fail, time, see, origin, brought } = await start(t);
   await send("/1.0", { commits: [commit("a")] });
   time.now += MINUTE;
   await fail("old", "1.0");
@@ -168,15 +180,6 @@ test("a deploy shows the errors that it brought", async (t) => {
   await fail("back", "1.1");
   await fail("old", "1.1");
   await fail("no release");
-  const brought = () => {
-    const deploys = store.deploys(10);
-    const all = store.brought(deploys);
-    return deploys.map(({ id: deploy }) =>
-      (all.get(deploy) ?? [])
-        .map(({ id }) => store.issue(id)?.title)
-        .toSorted((a = "", b = "") => a.localeCompare(b)),
-    );
-  };
   const first = ["old"];
   assert.deepEqual(brought(), [["back", "early", "no release"], first]);
   time.now += MINUTE;
@@ -191,7 +194,7 @@ test("a deploy shows the errors that it brought", async (t) => {
   assert.deepEqual(brought()[0], ["machine"]);
 
   const page = await see("/releases");
-  assert.match(page, /3 new or returned errors,\s+3\s+still\s+open/);
+  assert.match(page, /3 new or returned\s+errors,\s+3\s+still\s+open/);
   assert.match(page, /shop\/compare\/a\.\.\.b"/);
   assert.match(page, /shop\/commit\/b">b<\/a>\s+&lt;b&gt;/);
   assert.match(await see("/releases?env=none"), /No deploys yet/);
@@ -226,78 +229,56 @@ test("a deploy shows the errors that it brought", async (t) => {
 });
 
 test("a rollback isn't blamed for what came before it", async (t) => {
-  const { store, send, fail, time } = await start(t);
-  const titles = () => {
-    const deploys = store.deploys(10);
-    const all = store.brought(deploys);
-    return deploys.map(({ id }) =>
-      all
-        .get(id)
-        ?.map(({ title }) => title)
-        .toSorted(),
-    );
-  };
+  const { store, send, fail, time, brought } = await start(t);
   for (const release of ["1", "2", "1"]) {
     await send(`/${release}`);
     time.now += MINUTE;
     if (release === "1" && store.deploys(9).length === 1) await fail("first", "1");
     await fail("unnamed");
+    // Old machines still run for a while.
+    if (release === "2") await fail("late", "1");
     time.now += MINUTE;
   }
-  assert.deepEqual(titles(), [[], [], ["first", "unnamed"]]);
+  assert.deepEqual(brought(), [[], [], ["first", "late", "unnamed"]]);
   // One that comes back belongs to the deploy that brought it back, also without a release.
   await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
   time.now += 2 * HOUR;
   await fail("unnamed");
   await fail("again", "1");
   assert.deepEqual(
-    titles(),
-    [["again", "unnamed"], [], ["first"]].map((all) => all.toSorted()),
+    brought(),
+    [["again", "unnamed"], [], ["first", "late"]].map((all) => all.toSorted()),
   );
 });
 
 test("an error isn't blamed on a deploy that has nothing to do with it", async (t) => {
-  const { store, send, fail, time, see, project } = await start(t);
-  const counts = () => {
-    const deploys = store.deploys(10);
-    const all = store.brought(deploys);
-    return deploys.map(({ id }) => all.get(id)?.length);
-  };
+  const { store, send, fail, time, see, project, brought } = await start(t);
   await send("/1?service=web");
   time.now += MINUTE;
   // The newest one before the error counts, also when it was for all services.
   await send("/2");
   time.now += MINUTE;
   await fail("unnamed");
-  assert.deepEqual(counts(), [1, 0]);
+  assert.deepEqual(brought(), [["unnamed"], []]);
   // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy.
   const event = { time: time.now, kind: "error" as const, env: "production" };
   await store.write(() =>
     store.addEvents(project, [{ ...event, message: "expires" }], { isOwn: true }),
   );
-  assert.deepEqual(counts(), [1, 0]);
-  // However many there are elsewhere. With too many here, only what is known is said.
-  const flood = (env: string) =>
-    store.write(() =>
-      store.addEvents(
-        project,
-        Array.from({ length: 1000 }, (_, n) => ({
-          ...event,
-          env,
-          time: time.now,
-          type: `Flood${String(n).replace(/\d/g, (digit) => "abcdefghij".charAt(Number(digit)))}`,
-        })),
-      ),
-    );
-  await flood("staging");
-  assert.deepEqual(counts(), [1, 0]);
-  time.now += MINUTE;
-  await flood("production");
-  time.now += MINUTE;
-  await send("/3");
-  await send("/4");
-  assert.deepEqual(counts(), [0, undefined, undefined, undefined]);
-  assert.match(await see("/releases"), /Too many errors since then/);
+  assert.deepEqual(brought(), [["unnamed"], []]);
+  // Nor from one of a service that it isn't in, also when it was in that before.
+  await send("/3?service=api");
+  await fail("shared", undefined, "web");
+  await store.write(() => store.resolve(3, "fixed", "Sam", time.now));
+  time.now += 2 * HOUR;
+  await fail("shared", undefined, "api");
+  assert.deepEqual(brought(), [["shared"], ["unnamed"], []]);
+  // With more than the page can count, it says so.
+  const letters = (n: number) =>
+    String(n).replace(/\d/g, (digit) => "abcdefghij".charAt(Number(digit)));
+  const many = Array.from({ length: 150 }, (_, n) => ({ ...event, type: `E${letters(n)}` }));
+  await store.write(() => store.addEvents(project, many));
+  assert.match(await see("/releases"), /More than 100 new or returned/);
 });
 
 test("old deploys are deleted, and the busiest places don't push out the others", async (t) => {

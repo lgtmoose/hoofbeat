@@ -147,9 +147,9 @@ export interface Issue {
   count: number;
   /** Every release that it was seen in, as JSON. */
   releases: string;
-  /** When it was new or last came back, and in which release. 0 for what Hoofbeat itself found. */
-  moved: number;
-  moved_in: string | null;
+  /** The deploy that brought it, or brought it back. While none is known, in which release. */
+  deploy: number | null;
+  came_in: string | null;
   /** When somebody last changed the status, and who. */
   changed: number | null;
   changed_by: string | null;
@@ -183,8 +183,6 @@ const MAX_JOBS = 1000;
 /** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
-/** The most errors of one environment that are looked at to say which deploy brought them. */
-const MAX_MOVED = 1000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -367,27 +365,10 @@ const MIGRATIONS = [
      env TEXT NOT NULL, service TEXT NOT NULL, release TEXT NOT NULL, time INTEGER NOT NULL,
      by TEXT, url TEXT, repo TEXT, head TEXT NOT NULL, commits TEXT);
    CREATE INDEX deploys_place ON deploys (project, env, service, id);
-   ALTER TABLE issues ADD COLUMN moved INTEGER NOT NULL DEFAULT 0;
-   ALTER TABLE issues ADD COLUMN moved_in TEXT;
-   UPDATE issues SET moved = first, moved_in = json_extract(releases, '$[0]');
-   CREATE INDEX issues_moved ON issues (project, env, moved);`,
+   ALTER TABLE issues ADD COLUMN deploy INTEGER;
+   ALTER TABLE issues ADD COLUMN came_in TEXT;
+   CREATE INDEX issues_deploy ON issues (deploy);`,
 ];
-
-/** The deploys, of those in its environment, that brought an error. */
-function causesOf({ moved, moved_in: release, service }: Issue, deploys: Deploy[]): Deploy[] {
-  if (!release)
-    return deploys
-      .filter((one) => moved >= one.time && (!one.service || one.service === service))
-      .slice(0, 1);
-  // A new version already runs before its deploy is over.
-  const fits = deploys.filter((one) => one.release === release && moved >= (one.since ?? 0));
-  // Sentry's SDKs say the name of the machine as the service, so then each service may have it.
-  const latest = fits.filter(
-    (one, index) => fits.findIndex((other) => other.service === one.service) === index,
-  );
-  const own = latest.filter((one) => one.service === (service ?? ""));
-  return own.length ? own : latest;
-}
 
 function migrate(db: DatabaseSync) {
   const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
@@ -614,11 +595,16 @@ export class Store {
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
     }
+    // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy.
+    const cause = () => {
+      const deploy = counts.isOwn ? null : this.#causeOf(project, env, event);
+      return [deploy, deploy ? null : (release ?? null)];
+    };
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, moved, moved_in)
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
@@ -633,8 +619,7 @@ export class Store {
         Date.now(),
         job ?? null,
         job ? Date.now() : null,
-        counts.isOwn ? 0 : time,
-        release ?? null,
+        ...cause(),
       );
       return Number(added.lastInsertRowid);
     }
@@ -653,11 +638,10 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, moved = ?, moved_in = ?
+        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?
          WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
-        counts.isOwn ? 0 : time,
-        release ?? null,
+        ...cause(),
         found.id,
       );
     // Nobody was told yet, so the message about the job can still name it.
@@ -1073,7 +1057,7 @@ export class Store {
       repo: sent.repo,
       commits: isKnown ? fresh.map(({ id, author, message }) => ({ id, author, message })) : null,
     });
-    this.run(
+    const added = this.run(
       `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       project,
@@ -1086,6 +1070,16 @@ export class Store {
       repo ?? null,
       all[0]?.id ?? release,
       commits && JSON.stringify(commits),
+    );
+    // A new version already runs, and can fail, before its deploy is over.
+    this.run(
+      `UPDATE issues SET deploy = ?1, came_in = NULL
+       WHERE project = ?2 AND env = ?3 AND came_in = ?4 AND (?5 = '' OR service = ?5)`,
+      Number(added.lastInsertRowid),
+      project,
+      env,
+      release,
+      service,
     );
     // Beyond the most, the places that were not deployed to for longest go, such as old previews.
     this.run(
@@ -1123,32 +1117,29 @@ export class Store {
     }));
   }
 
+  /** The errors that a deploy brought or brought back, at most 101. */
+  brought(deploy: number): Issue[] {
+    const sql = "SELECT * FROM issues WHERE deploy = ? ORDER BY count DESC LIMIT 101";
+    return this.rows(sql, deploy) as unknown as Issue[];
+  }
+
   /**
-   * The errors that each of these deploys, newest first, brought or brought back. Such an error
-   * says its release, or it belongs to the deploy before it. A deploy is left out when there were
-   * too many errors since then to know.
+   * The deploy that an error comes from, as it arrives: the last one of its release, or without one
+   * the last before it. That of its own service goes first. Sentry's SDKs say the name of the machine
+   * as the service, so any other one with the same release will do.
    */
-  brought(deploys: Deploy[]): Map<number, Issue[]> {
-    const found = new Map<number, Issue[]>(deploys.map(({ id }) => [id, []]));
-    for (const place of new Set(
-      deploys.map(({ project, env }) => JSON.stringify([project, env])),
-    )) {
-      const [project, env] = JSON.parse(place) as [number, string];
-      const here = deploys.filter((one) => one.project === project && one.env === env);
-      const issues = this.rows(
-        `SELECT * FROM issues WHERE project = ? AND env = ? AND moved >= ?
-         ORDER BY moved DESC LIMIT ?`,
-        project,
-        env,
-        Math.max(1, Math.min(...here.map(({ since }) => since ?? 0))),
-        MAX_MOVED,
-      ) as unknown as Issue[];
-      for (const issue of issues)
-        for (const { id } of causesOf(issue, here)) found.get(id)?.push(issue);
-      const oldest = issues[MAX_MOVED - 1]?.moved ?? 0;
-      for (const { id, since } of here) if ((since ?? 0) < oldest) found.delete(id);
-    }
-    return found;
+  #causeOf(project: number, env: string, { release, service, time }: Event): number | null {
+    const [found] = this.rows(
+      `SELECT id FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
+         THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
+       ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, id DESC LIMIT 1`,
+      project,
+      env,
+      release ?? null,
+      service ?? "",
+      time,
+    );
+    return (found?.["id"] as number | undefined) ?? null;
   }
 
   /** Checks every job against the clock. */

@@ -165,7 +165,8 @@ export function serve(
     return withBody(request, async (body) => {
       const isForm = request.headers["content-type"]?.includes("form") && body[0] !== 123;
       // GitHub's webhooks are a form with one field, unless JSON is chosen.
-      const sent = isForm ? (new URLSearchParams(body.toString()).get("payload") ?? "") : body;
+      const form = new URLSearchParams(isForm ? body.toString() : "");
+      const sent = isForm ? (form.get("payload") ?? "") : body;
       const given = Object.fromEntries(url.searchParams);
       try {
         if (match["release"]) given["release"] = decodeURIComponent(match["release"]);
@@ -173,7 +174,7 @@ export function serve(
         throw new BadInput("The release is not valid.");
       }
       const parsed = ingest.parseDeploy(
-        sent.length ? ingest.parseJson(Buffer.from(sent)) : {},
+        sent.length ? ingest.parseJson(Buffer.from(sent)) : Object.fromEntries(form),
         given,
         event && String(event),
       );

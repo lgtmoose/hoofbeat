@@ -45,8 +45,9 @@ func runDeploy(args []string) int {
 		if own := latestCommits("refs/tags/" + release); own != nil {
 			commits = own
 		} else if commitID.MatchString(release) && strings.ContainsAny(release, "abcdef") {
-			if own := latestCommits(release); own != nil && strings.HasPrefix(own[0].ID, release) {
-				commits = own
+			// Without them, the server only knows that this commit was deployed. That isn't what is checked out.
+			if commits = latestCommits(release); commits != nil && !strings.HasPrefix(commits[0].ID, release) {
+				commits = nil
 			}
 		}
 	} else if len(commits) > 0 {

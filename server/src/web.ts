@@ -845,11 +845,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${link}
       </details>`;
     };
-    const brought = store.brought(found);
     const line = (deploy: Deploy) => {
       const { release, service, time, by, url } = deploy;
-      const errors = brought.get(deploy.id);
-      const open = errors?.filter((issue) => issue.status === "open").length;
+      const errors = store.brought(deploy.id);
+      const open = errors.filter((issue) => issue.status === "open").length;
       return html`<li>
         <div class="row">
           <strong class="short">${short(release)}</strong>
@@ -862,13 +861,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           >`
         }
         ${commits(deploy)}
-        ${!errors && html`<p class="muted">Too many errors since then to say which it brought.</p>`}
         ${
-          errors &&
           errors.length > 0 &&
-          html`<p class="${open ? "bad" : "muted"}">
-              ${errors.length} new or returned ${errors.length === 1 ? "error" : "errors"}, ${open}
-              still open
+          html`<p class="${open > 0 ? "bad" : "muted"}">
+              ${errors.length > 100 ? "More than 100" : errors.length} new or returned
+              ${errors.length === 1 ? "error" : "errors"}, ${open} still open
             </p>
             <ul>
               ${errors
