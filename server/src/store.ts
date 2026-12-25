@@ -610,7 +610,7 @@ export class Store {
       // Until its own deploy is reported, the release says what to wait for.
       // A release that something else replaced long ago can also be on its way back.
       const isOwn = found?.service === "" || found?.service === service;
-      const isSure = found && isOwn && (found.isLast || time - found.time < EARLY_MS);
+      const isSure = found && isOwn && (!found.replaced || time - found.replaced < EARLY_MS);
       const waits = isSure || isNone ? null : (release ?? null);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
@@ -1077,17 +1077,17 @@ export class Store {
       if (had.has(id)) for (const parent of parents) had.add(parent);
     const isKnown = all.some(({ id }) => id === last?.["head"]);
     const fresh = all.filter(({ id }) => !had.has(id));
-    const cleaned = this.redact({
+    // The team's own servers are no secret, but an address in a message can be a person's.
+    const links = this.redact({ url: sent.url, repo: sent.repo });
+    const cleaned = this.#redact.clean({
       by: sent.by,
-      url: sent.url,
-      repo: sent.repo,
       // They are cut only afterwards: half a secret can't be recognised.
       commits: isKnown ? fresh.map(({ id, author, message }) => ({ id, author, message })) : null,
     });
     const cut = (words: string, most: number) => words.slice(0, most).toWellFormed();
     // A setting can take out whole fields, which leaves only words in their place.
     const link = (given?: string) => (given && URL.canParse(given) ? given : null);
-    const [by, url, repo] = [cleaned.by ?? null, link(cleaned.url), link(cleaned.repo)];
+    const [by, url, repo] = [cleaned.by ?? null, link(links.url), link(links.repo)];
     const commits = Array.isArray(cleaned.commits)
       ? cleaned.commits.map(({ id, author, message }) => ({
           id,
@@ -1185,8 +1185,8 @@ export class Store {
    */
   #causeOf(project: number, env: string, { release, service, time }: Event) {
     const [found] = this.rows(
-      `SELECT id, service, time, id = (SELECT max(id) FROM deploys AS other WHERE project = ?1
-           AND env = ?2 AND other.service = deploys.service) AS isLast
+      `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE project = ?1 AND env = ?2
+           AND other.service = deploys.service AND other.id > deploys.id) AS replaced
        FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
          THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
        ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, ?3 IS NOT NULL AND service = '' DESC,
@@ -1197,7 +1197,7 @@ export class Store {
       service ?? "",
       time,
     );
-    return found as { id: number; service: string; time: number; isLast: number } | undefined;
+    return found as { id: number; service: string; replaced: number | null } | undefined;
   }
 
   /** Checks every job against the clock. */

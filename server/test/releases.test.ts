@@ -80,6 +80,7 @@ test("a deploy lists the commits since the one before in the same place", async 
   await send("/1.0", { commits: [commit("a")] });
   await send("/1.0?env=staging&service=api");
   const password = `${"x".repeat(60)} https://deploy:hunter2secret@code.example.com/shop`;
+  const person = "Block 203.0.113.77";
   await send("/1.1", { commits: [commit("c"), commit("b", password), commit("a")] });
   // An older one is deployed again, so what it changes isn't among its commits.
   await send("/1.0", { commits: [commit("a")] });
@@ -102,6 +103,9 @@ test("a deploy lists the commits since the one before in the same place", async 
     ],
   );
   assert.ok(!JSON.stringify(found).includes("hunter2secret"));
+  await send("/ip?service=ip", { commits: [commit("a")] });
+  await send("/ip2?service=ip", { commits: [commit("b", person), commit("a")] });
+  assert.equal(store.deploys(1)[0]?.commits?.[0]?.message, "Block 203.0.113.0");
   // The code can change while the name stays.
   await send("/same?service=y", { commits: [commit("a")] });
   await send("/same?service=y", { commits: [commit("b"), commit("a")] });
@@ -316,7 +320,8 @@ test("a rollback isn't blamed for what came before it", async (t) => {
   const { store, send, fail, time, brought } = await start(t);
   for (const release of ["1", "2", "1"]) {
     await send(`/${release}`);
-    time.now += MINUTE;
+    // The first one ran for long.
+    time.now += store.deploys(9).length === 1 ? DAY : MINUTE;
     if (release === "1" && store.deploys(9).length === 1) await fail("first", "1");
     await fail("unnamed");
     // Old machines still run for a while.
