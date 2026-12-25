@@ -682,7 +682,7 @@ test("many jobs that fail together leave their errors to a message of their own"
 });
 
 test("an error isn't lost when the message about its job is dropped", async (t) => {
-  const { store, sent, last, tell } = await shared(t);
+  const { store, alerts, sent, last, tell } = await shared(t);
   await store.write(() => store.addEvents(1, [event("gone", "1", "c")]));
   await fail(store, "c", "1");
   await tell(0, false);
@@ -700,6 +700,16 @@ test("an error isn't lost when the message about its job is dropped", async (t) 
   await tell(10 * MINUTE);
   assert.deepEqual(sent.splice(1), ["d is failing", "e is failing"]);
   assert.doesNotMatch(last(), /sent/);
+
+  // Somebody has answered, and saw the error on the alert's page.
+  await store.write(() => store.addEvents(1, [event("seen", "1", "f")]));
+  await fail(store, "f", "1");
+  await tell(20 * MINUTE, false);
+  const alert = store.issues("open").find(({ title }) => title.includes("seen"))?.alert ?? 0;
+  await store.write(() => alerts.acknowledge(alert, "Kim", undefined, Date.now()));
+  await store.write(() => store.remove(store.find(1, "f", "production") as Job, Date.now()));
+  await tell(30 * MINUTE);
+  assert.ok(!sent.includes("New error: TypeError: seen"));
 });
 
 const event = (message: string, run?: string, job?: string): Event => ({

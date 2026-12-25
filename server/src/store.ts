@@ -916,14 +916,18 @@ export class Store {
   /** Forgets a job. Its past runs stay in the event database. */
   remove(job: Job, now: number) {
     this.closeWarnings(job.id, now);
-    // What no message has named yet gets an alert of its own.
+    // An error whose message still waits gets an alert of its own. Without any message, because the
+    // environment is quiet, max() is NULL.
+    const caused = "cause IN (SELECT id FROM changes WHERE job = ?)";
     this.run(
-      `UPDATE issues SET cause = NULL, told = EXISTS (
-         SELECT 1 FROM deliveries WHERE alert = issues.alert AND event IN ('opened', 'updated')
-           AND cause BETWEEN first AND last AND done IS NOT NULL AND error IS NULL)
-       WHERE cause IN (SELECT id FROM changes WHERE job = ?)`,
+      `UPDATE issues SET told = 0 WHERE status = 'open' AND ${caused}
+         AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
+         AND (SELECT max(done IS NOT NULL AND error IS NULL) FROM deliveries
+           WHERE alert = issues.alert AND event IN ('opened', 'updated')
+             AND cause BETWEEN first AND last) = 0`,
       job.id,
     );
+    this.run(`UPDATE issues SET cause = NULL WHERE ${caused}`, job.id);
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
     this.#closeAlerts(now);
