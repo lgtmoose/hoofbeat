@@ -57,7 +57,7 @@ export const CHANNEL: Shape = {
     items: { type: "string" },
     maxLength: 200,
     description:
-      "Only alerts about these jobs and checks, by name. Null is all, and every error too",
+      "Only alerts about these jobs and checks, by name. Null is all, and also errors that get an alert of their own",
   },
   project: {
     type: ["string", "integer", "null"],
@@ -364,7 +364,8 @@ export function channelSetup(
         </form>`
       }
       <p class="muted">
-        A channel for some jobs also hears about errors that those jobs send, but about no others.
+        A channel for some jobs hears about an error only in the alert of such a job. An error that
+        gets an alert of its own goes to the channels for all jobs.
       </p>`;
     return page({ heading: "Channels", body, user, at: "/channels", status: problem ? 400 : 200 });
   }

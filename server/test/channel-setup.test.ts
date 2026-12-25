@@ -124,19 +124,12 @@ test("a channel hears only about its environments, its project and its jobs", as
   // Errors that made no job fail aren't about a job.
   const error = { time: time.now, kind: "error" as const, type: "A", message: "x" };
   assert.deepEqual(to(await tell(() => store.addEvents(1, [error]))), ["#all"]);
-  // But one that a job sent is, also when the job doesn't fail.
-  await store.write(() => {
-    const data = { job: "payouts" };
-    store.addEvents(1, [{ ...error, time: time.now, message: "z", data }]);
-    store.run("UPDATE issues SET job = 'payouts', since = ? WHERE told = 0", time.now - 9000);
-  });
-  assert.deepEqual(to(await tell()), ["#all", "#payouts"]);
-  // So is one that a check raised itself, such as about its certificate.
+  // But one that a check raised itself is, such as about its certificate.
   await tell(() => {
     store.addEvents(1, [{ ...error, time: time.now, message: "y" }]);
     store.run("UPDATE issues SET told = 1, owner = (SELECT id FROM jobs WHERE name = 'payouts')");
   });
-  await store.write(() => store.run("UPDATE issues SET told = 0 WHERE id = 3"));
+  await store.write(() => store.run("UPDATE issues SET told = 0 WHERE id = 2"));
   assert.deepEqual(to(await tell()), ["#all", "#payouts"]);
   assert.deepEqual(await ping("payouts", "fail", "laptop"), [], "a quiet environment stays quiet");
 });
