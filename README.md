@@ -188,7 +188,7 @@ Your code stays with you: only names of files and functions and their places are
 
 Maps are deleted when they weren't needed for as long as [other data](#old-data), unless their release still runs, and beyond 500 MB in a project, those of releases that run last. Whether one runs is known from its [deploys](#releases). One map can have 10 MB without the code in it. Not covered: maps that are inside the script itself, finding maps by a debug ID, React's component stacks, and native apps.
 
-An alert names what was deployed in the hour before, such as "Deployed 4 minutes before: api 1.4.2 by Kim". For an error that is the deploy that it came with, also when that is reported a little later than the error. For a job it is the last deploy to its environment before the first bad run, of any service, because a job doesn't say its service. It isn't proof: it is where to look first. A deploy that stops a run that had already started isn't named.
+An alert names the deploy that may be the cause. An error says which one it came with. A job says what was deployed in the hour before its first bad run started, such as "Deployed 4 minutes before: api 1.4.2 by Kim". That is the last deploy to its environment, of any service, because a job doesn't say its service. It isn't proof: it is where to look first. A deploy in the middle of a run isn't named.
 
 Not covered yet: a warning when a release does worse than the one before, and crash-free sessions. A project keeps the last 300 deploys of each environment and service, 2000 in all, for as long as [other data](#old-data), and the last one of each for a year. Beyond that, the oldest deploys are forgotten first, and the last one of each environment and service only at the end.
 

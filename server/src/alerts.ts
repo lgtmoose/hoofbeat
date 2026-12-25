@@ -5,12 +5,14 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
-import { EARLY_MS, type Store } from "./store.ts";
+import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
 /** How long an error waits for its job to fail. The two are sent together. */
 const WAIT_MS = 5000;
+/** What breaks this soon after a deploy names it. */
+const DEPLOYED_MS = 3_600_000;
 /** The most errors of one alert that are listed. */
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
@@ -28,7 +30,7 @@ interface Change {
   env: string;
   status: Status;
   reason: string;
-  /** What was deployed around the time that it broke. */
+  /** Which deploy may be the cause. */
   deployed?: string;
   time: number;
   /** Set when this is an error, and `job` its title. */
@@ -37,7 +39,8 @@ interface Change {
   project?: string | null;
 }
 
-type Row = Change & { deploy: number | null; broke: number | null };
+/** An error knows its deploy, and a job when it broke. */
+type Row = Change & { projectId: number; deploy?: number | null; broke?: number | null };
 
 export interface Message {
   /** The same on every try, so a receiver can drop a repeat. */
@@ -476,7 +479,7 @@ export class Alerts {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, deploy, broke
+      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, project AS projectId, broke
        FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
        ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
@@ -489,20 +492,24 @@ export class Alerts {
   }
 
   #withDeploys(rows: unknown[]): Change[] {
-    return (rows as Row[]).map(({ deploy, broke, ...change }) => {
-      if (!deploy || !broke || !isBroken(change.status)) return change;
+    return (rows as Row[]).map(({ projectId, deploy = null, broke = null, ...change }) => {
+      if (!isBroken(change.status) || !(deploy ?? broke)) return change;
       const [found] = this.#store.rows(
-        "SELECT time, trim(service || ' ' || release) AS name, by FROM deploys WHERE id = ?",
+        `SELECT time, trim(service || ' ' || release) || coalesce(' by ' || by, '') AS name
+         FROM deploys WHERE id = ?1 OR ?1 IS NULL AND project = ?2 AND env = ?3
+           AND time BETWEEN ?4 - ${DEPLOYED_MS} AND ?4
+         ORDER BY time DESC, id DESC LIMIT 1`,
         deploy,
+        projectId,
+        change.env.toLowerCase(),
+        broke,
       );
-      const away = Math.abs(broke - Number(found?.["time"]));
-      if (!found || away > EARLY_MS) return change;
-      const unit = away < 60_000 ? 1000 : 60_000;
-      const time = duration((Math.round(away / unit) * unit) / 1000);
-      // A new version can run, and break, before its deploy is over.
-      const when = broke < Number(found["time"]) ? "later" : "before";
-      const what = [found["name"], found["by"]].filter(Boolean).join(" by ");
-      return { ...change, deployed: `Deployed ${time} ${when}: ${what}.` };
+      if (!found) return change;
+      const { name, time } = found as { name: string; time: number };
+      if (!broke) return { ...change, deployed: `Came with the deploy of ${name}.` };
+      const unit = broke - time < 60_000 ? 1000 : 60_000;
+      const ago = duration((Math.round((broke - time) / unit) * unit) / 1000);
+      return { ...change, deployed: `Deployed ${ago} before: ${name}.` };
     });
   }
 
@@ -511,7 +518,7 @@ export class Alerts {
   errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Change[] {
     const errors = this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED}, deploy, came AS broke
+         last AS time, id AS issue, ${NAMED}, project AS projectId, deploy
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,

@@ -8,6 +8,7 @@ import { Alerts, lines } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
+import { DEFAULTS, newJob, onPing } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -395,11 +396,14 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await ping("slow", "run", { limit: 1200 });
   await ping("hourly", "ok", { schedule: "every 10 minutes", grace: 600 });
   await ping("second", "ok", { failures: 2 });
+  await ping("long", "run");
   await tick(9);
   await send("/1.4?env=Österreich&service=api&by=Kim");
   await tick(4);
   await ping("backup", "fail");
   await ping("second", "fail");
+  await ping("long", "fail");
+  assert.equal(told("long")?.deployed, undefined);
   const right = "Deployed 4 minutes before: api 1.4 by Kim.";
   assert.equal(told("backup")?.deployed, right);
   assert.equal(told("early")?.deployed, undefined);
@@ -420,19 +424,25 @@ test("an alert names what was deployed in the hour before", async (t) => {
   assert.equal(told("last")?.deployed, undefined);
 
   await send("/2?service=web");
-  time.now += 30_000;
+  // The clock of a device can be wrong.
+  time.now -= 10 * MINUTE;
   await fail("First", "2");
+  time.now += 20 * MINUTE;
   await group();
-  await fail("Waits", "2");
-  // It says where it comes from, and that is deployed only later.
+  assert.equal(told("First")?.deployed, "Came with the deploy of web 2.");
+  // Its own deploy is reported only later.
   await fail("New", "3");
   time.now += 6 * MINUTE;
   await group();
-  assert.equal(told("First")?.deployed, "Deployed 30 seconds before: web 2.");
-  assert.equal(told("Waits")?.deployed, "Deployed 30 seconds before: web 2.");
   assert.equal(told("New")?.deployed, undefined);
   await send("/3?service=web");
-  assert.equal(told("New")?.deployed, "Deployed 6 minutes later: web 3.");
+  assert.equal(told("New")?.deployed, "Came with the deploy of web 3.");
+});
+
+test("a job that was broken before an upgrade isn't blamed on a deploy of today", () => {
+  const old = { ...newJob(DEFAULTS, 0), status: "failing" as const, since: HOUR, bad: 3 };
+  const state = onPing(DEFAULTS, old, { state: "fail" }, DAY);
+  assert.equal(state.broke, HOUR);
 });
 
 test("a long reason leaves room for the deploy", () => {
