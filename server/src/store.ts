@@ -616,7 +616,7 @@ export class Store {
       const found = isNone ? undefined : this.#causeOf(project, event);
       // Until its own deploy is reported, the release says what to wait for.
       // A release that something else replaced long ago can also be on its way back.
-      const isOwn = found?.service === "" || found?.service === service;
+      const isOwn = !service || found?.service === "" || found?.service === service;
       const isSure = found && isOwn && (!found.replaced || time - found.replaced < EARLY_MS);
       const waits = isSure || isNone || !release ? null : cameIn(event.env, release);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
@@ -757,7 +757,8 @@ export class Store {
     add(before, (value) => `seq < ${value}::BIGINT`);
     add(project, (value) => `project = ${value}::BIGINT`);
     add(kind, (value) => `kind = ${value}`);
-    add(env, (value) => `env = ${value}`);
+    // Whatever their case, as a host and an SDK can write the same name in two ways.
+    add(env, (value) => `lower(env) = lower(${value})`);
     add(service, (value) => `service = ${value}`);
     add(level, (value) => `starts_with(lower(level), lower(${value}))`);
     add(text, (value) =>
@@ -775,7 +776,7 @@ export class Store {
     const found = await this.#read(
       `SELECT ${LISTED} FROM events
        WHERE time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT) AND project = $3
-         AND env IS NOT DISTINCT FROM $4 AND ($5 IS NULL OR service = $5 OR kind IN ('ping', 'deploy'))
+         AND lower(env) IS NOT DISTINCT FROM lower($4) AND ($5 IS NULL OR service = $5 OR kind IN ('ping', 'deploy'))
        ORDER BY abs(epoch_ms(events.time) - $6::BIGINT), abs(events.seq - $7::BIGINT) LIMIT 41`,
       [time - span, time + span, project, env ?? null, service ?? null, time, seq],
     );
@@ -1088,12 +1089,16 @@ export class Store {
     const had = new Set([last?.["head"]]);
     for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
       if (had.has(id)) for (const parent of parents) had.add(parent);
-    const isKnown = all.some(({ id }) => id === last?.["head"]);
+    const fresh = all.filter(({ id }) => !had.has(id));
+    // A branch that was merged can begin before the oldest that was sent.
+    const listed = new Set(all.map(({ id }) => id));
+    const isKnown =
+      listed.has(String(last?.["head"])) &&
+      fresh.every(({ parents = [] }) => parents.every((id) => had.has(id) || listed.has(id)));
     const problem =
       last && all.length && !isKnown
-        ? `The commits don't go back to the last deploy (${String(last["head"])}), so what is new isn't known.`
+        ? `The commits don't all go back to the last deploy (${String(last["head"])}), so what is new isn't known.`
         : undefined;
-    const fresh = all.filter(({ id }) => !had.has(id));
     // The team's own servers are no secret, but an address in a message can be a person's.
     const links = this.redact({ url: sent.url, repo: sent.repo });
     const cleaned = this.#redact.clean({
@@ -1112,13 +1117,13 @@ export class Store {
           message: cut(message, 100),
         }))
       : null;
-    const listed = commits && JSON.stringify(commits);
+    const stored = commits && JSON.stringify(commits);
     if (same) {
       this.run(
         `UPDATE deploys SET head = ?, commits = ?, by = coalesce(by, ?), url = coalesce(url, ?),
            repo = coalesce(repo, ?) WHERE id = ?`,
         head,
-        listed,
+        stored,
         by,
         url,
         repo,
@@ -1138,7 +1143,7 @@ export class Store {
       url,
       repo,
       head,
-      listed,
+      stored,
       last?.["head"] ?? null,
       last?.["time"] ?? null,
     );
@@ -1214,7 +1219,8 @@ export class Store {
     const [found] = this.rows(
       // When it was replaced is looked up only for the one that is found: a flood of errors asks often.
       `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
-           AND project = ?1 AND env = ?2 AND other.service IN ('', ?4) AND other.id > found.id
+           AND project = ?1 AND env = ?2 AND other.service IN ('', ?4, found.service)
+             AND other.id > found.id
          ) AS replaced
        FROM (SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
            THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END

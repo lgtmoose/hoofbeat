@@ -79,6 +79,7 @@ const commit = (id: string, message = `Change ${id}`) => ({ id, author: "Kim", m
 
 test("a deploy lists the commits since the one before in the same place", async (t) => {
   const { store, send, time } = await start(t);
+  const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
   assert.deepEqual(await send("/1.0", { commits: [commit("a")] }), [202, {}]);
   // The same one again, from another machine.
   await send("/1.0", { commits: [commit("a")] });
@@ -110,10 +111,15 @@ test("a deploy lists the commits since the one before in the same place", async 
   await send("/ip?service=ip", { commits: [commit("a")] });
   await send("/ip2?service=ip", { commits: [commit("b", person), commit("a")] });
   assert.equal(store.deploys(1)[0]?.commits?.[0]?.message, "Block 203.0.113.0");
+  // Nor does one without all of the branch that was merged.
+  await send("/1?service=old", { commits: [parents("a")] });
+  const cut = [parents("m", "a", "side"), parents("a", "root")];
+  assert.ok((await send("/2?service=old", { commits: cut }))[1].warnings);
+  assert.equal(store.deploys(1)[0]?.commits, null);
   // A list of only the new ones doesn't say where it begins.
   await send("/1?service=short", { commits: [commit("a")] });
   const [, short] = await send("/2?service=short", { commits: [commit("c"), commit("b")] });
-  assert.match(String(short.warnings), /go back to the last deploy \(a\)/);
+  assert.match(String(short.warnings), /all go back to the last deploy \(a\)/);
   // The code can change while the name stays.
   await send("/same?service=y", { commits: [commit("a")] });
   await send("/same?service=y", { commits: [commit("b"), commit("a")] });
@@ -138,7 +144,6 @@ test("a deploy lists the commits since the one before in the same place", async 
   const again = store.deploys(10).filter(({ release }) => release === "main");
   assert.equal(again.length, 2);
   // Of a branch that was merged, all commits are new, however old they are.
-  const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
   const branch = [parents("old", "a"), parents("a")];
   await send("/merged", { commits: [parents("m", "a", "new"), parents("new", "old"), ...branch] });
   await send("/2?service=x", { commits: [parents("a")] });
@@ -229,6 +234,9 @@ test("GitHub reports its deployments by itself", async (t) => {
   });
   const [qa] = store.deploys(1, { env: "QA" });
   assert.equal(store.brought(qa?.id ?? 0).length, 2);
+  await store.flush();
+  const events = await store.search({ env: "QA", from: 0, to: Date.now() + HOUR }, 9);
+  assert.deepEqual(events.map(({ kind }) => kind).sort(), ["deploy", "error", "error"]);
   // One that is sent again when a newer one is there changes nothing.
   const at = (created_at: string) => ({
     ...body("success"),
@@ -347,6 +355,11 @@ test("the services and environments of a project don't get in each other's way",
   await send("/1");
   await fail("after", "1", "web");
   assert.deepEqual(brought(), [["after"], [], ["early"]]);
+  // One that is listed with a deploy already stays there when another service gets the same release.
+  await send("/abc?service=api");
+  await fail("nameless", "abc", null);
+  await send("/abc?service=web");
+  assert.deepEqual(brought().slice(0, 2), [[], ["nameless"]]);
   // Beyond 50 environments, errors share one, but still say where they came from.
   const event = { time: time.now, kind: "error" as const, message: "x" };
   await store.write(() => {

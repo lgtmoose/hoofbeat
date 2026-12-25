@@ -103,7 +103,7 @@ func TestDeploy(t *testing.T) {
 	_, sent = deploy(nil)
 	all = commits(sent[0])
 	equal(t, "commits", len(all), 2)
-	equal(t, "oldest", len(all[1].Parents), 0)
+	equal(t, "oldest", strings.Join(all[1].Parents, " "), "unknown")
 
 	s.Close()
 	got, _ = deploy(nil)

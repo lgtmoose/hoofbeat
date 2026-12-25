@@ -103,6 +103,7 @@ func latestCommits(until string) (commits []commit, problem error) {
 		if parts := strings.SplitN(strings.TrimSuffix(line, "\n"), "\x00", 4); len(parts) == 4 {
 			commits = append(commits, commit{ID: parts[0], Parents: strings.Fields(parts[1]), Author: parts[2], Message: parts[3]})
 			if strings.Contains(edge, parts[0]) {
+				commits[len(commits)-1].Parents = []string{"unknown"}
 				break
 			}
 		}
