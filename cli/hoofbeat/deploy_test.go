@@ -23,7 +23,7 @@ func TestDeploy(t *testing.T) {
 	deploy := func(settings []string, args ...string) (outcome, []ping) {
 		t.Helper()
 		before := len(s.all())
-		command := hoofbeat(append([]string{"HOOFBEAT_DSN=" + s.dsn(), "HOOFBEAT_RELEASE=", "GITHUB_REPOSITORY="}, settings...), append([]string{"deploy"}, args...)...)
+		command := hoofbeat(append([]string{"HOOFBEAT_DSN=" + s.dsn(), "HOOFBEAT_RELEASE=", "GITHUB_SHA=", "GITHUB_REPOSITORY="}, settings...), append([]string{"deploy"}, args...)...)
 		command.Dir = folder
 		return finish(t, command), s.all()[before:]
 	}
@@ -35,10 +35,15 @@ func TestDeploy(t *testing.T) {
 		t.Errorf("no warning: %q", got.stderr)
 	}
 	equal(t, "sent", len(sent), 0)
-	_, sent = deploy(nil, "1.0/a b", "--env", "staging", "--service", "web")
+	_, sent = deploy([]string{"GITHUB_SHA=abc"})
+	equal(t, "path", sent[0].path, "/deploy/secretkey/abc")
+	got, sent = deploy(nil, "1.0/a b", "--env", "staging", "--service", "web")
 	equal(t, "path", sent[0].path, "/deploy/secretkey/1.0%2Fa%20b")
 	equal(t, "query", sent[0].query.Encode(), "env=staging&service=web")
 	equal(t, "body", sent[0].body, `{"commits":null}`)
+	if !strings.Contains(got.stderr, "not a git repository") {
+		t.Errorf("no reason: %q", got.stderr)
+	}
 
 	git("init", "-q")
 	git("commit", "-q", "--allow-empty", "-m", "First")

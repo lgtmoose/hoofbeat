@@ -366,7 +366,7 @@ const MIGRATIONS = [
   `CREATE TABLE deploys (
      id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
      env TEXT NOT NULL, service TEXT NOT NULL, release TEXT NOT NULL, time INTEGER NOT NULL,
-     by TEXT, url TEXT, repo TEXT, head TEXT NOT NULL, commits TEXT);
+     by TEXT, url TEXT, repo TEXT, head TEXT NOT NULL, commits TEXT, base TEXT, since INTEGER);
    CREATE INDEX deploys_place ON deploys (project, env, service, id);
    ALTER TABLE issues ADD COLUMN deploy INTEGER;
    ALTER TABLE issues ADD COLUMN came_in TEXT;
@@ -608,7 +608,9 @@ export class Store {
       const isNone = counts.isOwn || isShared;
       const found = isNone ? undefined : this.#causeOf(project, env, event);
       // Until its own deploy is reported, the release says what to wait for.
-      const isSure = found && (found.service === "" || found.service === service);
+      // A release that something else replaced long ago can also be on its way back.
+      const isOwn = found?.service === "" || found?.service === service;
+      const isSure = found && isOwn && (found.isLast || time - found.time < EARLY_MS);
       const waits = isSure || isNone ? null : (release ?? null);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
@@ -1108,8 +1110,8 @@ export class Store {
       return;
     }
     const added = this.run(
-      `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits, base, since)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       project,
       env,
       service,
@@ -1120,6 +1122,8 @@ export class Store {
       repo,
       head,
       listed,
+      last?.["head"] ?? null,
+      last?.["time"] ?? null,
     );
     // A new version already runs, and can fail, before its deploy is over. A name that was used
     // long ago says nothing.
@@ -1155,11 +1159,7 @@ export class Store {
   /** The latest deploys, newest first. */
   deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
     return this.rows(
-      `SELECT deploys.*, base, since FROM (
-         SELECT id, project, env, lag(head) OVER place AS base, lag(time) OVER place AS since
-         FROM deploys WINDOW place AS (PARTITION BY project, env, service ORDER BY id)) AS found
-       JOIN deploys USING (id)
-       WHERE (?1 IS NULL OR found.env = ?1) AND (?2 IS NULL OR found.project = ?2)
+      `SELECT * FROM deploys WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
        ORDER BY id DESC LIMIT ?3`,
       env ?? null,
       project ?? null,
@@ -1185,7 +1185,9 @@ export class Store {
    */
   #causeOf(project: number, env: string, { release, service, time }: Event) {
     const [found] = this.rows(
-      `SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
+      `SELECT id, service, time, id = (SELECT max(id) FROM deploys AS other WHERE project = ?1
+           AND env = ?2 AND other.service = deploys.service) AS isLast
+       FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
          THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
        ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, ?3 IS NOT NULL AND service = '' DESC,
          id DESC LIMIT 1`,
@@ -1195,7 +1197,7 @@ export class Store {
       service ?? "",
       time,
     );
-    return found as { id: number; service: string } | undefined;
+    return found as { id: number; service: string; time: number; isLast: number } | undefined;
   }
 
   /** Checks every job against the clock. */

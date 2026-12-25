@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -34,7 +35,7 @@ func runDeploy(args []string) int {
 	if len(words) > 1 {
 		return misuse("Use: hoofbeat deploy [release].")
 	}
-	commits := latestCommits("HEAD")
+	commits, problem := latestCommits("HEAD")
 	release := strings.TrimSpace(strings.Join(words, ""))
 	if release == "" {
 		release = strings.TrimSpace(os.Getenv("HOOFBEAT_RELEASE"))
@@ -42,19 +43,22 @@ func runDeploy(args []string) int {
 	if release != "" {
 		// What is checked out can be something else than a release that is a tag or a commit. A build
 		// number can also be the start of a commit's ID.
-		if own := latestCommits("refs/tags/" + release); own != nil {
+		if own, _ := latestCommits("refs/tags/" + release); own != nil {
 			commits = own
 		} else if commitID.MatchString(release) && strings.ContainsAny(release, "abcdef") {
 			// Without them, the server only knows that this commit was deployed. That isn't what is checked out.
-			if commits = latestCommits(release); commits != nil && !strings.HasPrefix(commits[0].ID, release) {
+			if commits, _ = latestCommits(release); commits != nil && !strings.HasPrefix(commits[0].ID, release) {
 				commits = nil
 			}
 		}
 	} else if len(commits) > 0 {
 		release = commits[0].ID
-	} else {
+	} else if release = os.Getenv("GITHUB_SHA"); release == "" {
 		fmt.Fprintln(os.Stderr, "hoofbeat: nothing is sent, because git doesn't say which commit this is. Name what was deployed: hoofbeat deploy <release>")
 		return 0
+	}
+	if problem != nil {
+		fmt.Fprintln(os.Stderr, "hoofbeat: the commits aren't known: "+short(problem.Error()))
 	}
 	fields := given(flags)
 	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
@@ -73,16 +77,20 @@ func runDeploy(args []string) int {
 }
 
 // latestCommits returns those up to a commit, newest first. The server knows which are new to it.
-func latestCommits(until string) (commits []commit) {
+func latestCommits(until string) (commits []commit, problem error) {
 	// A branch or a tag can hold anything but a NUL and a line break, and a name can hold neither.
 	out, err := exec.Command("git", "log", "-n", "200", "--date-order", "--format=%H%x00%P%x00%an%x00%s", "--end-of-options", until, "--").Output()
 	if err != nil {
-		return nil
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			err = errors.New(string(exit.Stderr))
+		}
+		return nil, err
 	}
 	for line := range strings.Lines(string(out)) {
 		if parts := strings.SplitN(strings.TrimSuffix(line, "\n"), "\x00", 4); len(parts) == 4 {
 			commits = append(commits, commit{ID: parts[0], Parents: strings.Fields(parts[1]), Author: parts[2], Message: parts[3]})
 		}
 	}
-	return commits
+	return commits, nil
 }

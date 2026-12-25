@@ -292,6 +292,26 @@ test("a deploy shows the errors that it brought", async (t) => {
   assert.match(said, /&lt;b>|<b>/);
 });
 
+test("a rollback that fails before it is reported still gets its errors", async (t) => {
+  const { send, fail, time, brought, store } = await start(t);
+  await send("/1");
+  time.now += DAY;
+  await send("/2");
+  time.now += DAY;
+  await fail("schema", "1");
+  assert.deepEqual(brought(), [[], ["schema"]]);
+  time.now += MINUTE;
+  await send("/1");
+  assert.deepEqual(brought(), [["schema"], [], []]);
+  // What it can be compared with is known for longer than the one before.
+  time.now += 89 * DAY;
+  await store.prune(90, time.now);
+  assert.deepEqual(
+    store.deploys(9).map(({ release, base }) => [release, base]),
+    [["1", "2"]],
+  );
+});
+
 test("a rollback isn't blamed for what came before it", async (t) => {
   const { store, send, fail, time, brought } = await start(t);
   for (const release of ["1", "2", "1"]) {
