@@ -427,15 +427,27 @@ test("an error that only waited for a removed channel is told to the next one", 
   delete answers.slack;
   await api("DELETE", "/channels/1");
   assert.deepEqual(await tell(), []);
-  await slack("#b");
+  // These don't hear it, so it goes on waiting.
+  await slack("#jobs", { jobs: ["payouts"] });
+  await slack("#b", { envs: ["staging"] });
+  assert.deepEqual(await tell(), []);
+  await api("PUT", "/channels", { name: "#b", envs: null });
   assert.deepEqual(await tell(), [["#b", "New error: waits"]]);
 
   answers.slack = { ok: false, error: "token_revoked" };
   await fail("also waits");
   delete answers.slack;
   await slack("#c");
-  await api("DELETE", "/channels/2");
+  await api("DELETE", "/channels/3");
   assert.deepEqual(await tell(), [["#c", "New error: also waits"]]);
+
+  // One that takes its name also gets it.
+  answers.slack = { ok: false, error: "token_revoked" };
+  await fail("waits too");
+  delete answers.slack;
+  await api("DELETE", "/channels/4");
+  await slack("#c");
+  assert.deepEqual(await tell(), [["#c", "New error: waits too"]]);
   assert.deepEqual(await tell(), []);
 });
 

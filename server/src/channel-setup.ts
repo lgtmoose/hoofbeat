@@ -218,15 +218,14 @@ export function channelSetup(
       // A thread of the old settings means nothing to the new ones, but an incident has a key of ours.
       if (made && !(made.reserve && kind === old?.kind))
         store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
+      alerts.retell(old?.name ?? name);
       // It has nothing to do with a removed channel of this name, whose sent messages stay listed.
-      if (!old) {
-        alerts.retell();
+      if (!old)
         store.run(
           `DELETE FROM deliveries WHERE channel = ? AND (done IS NULL
              OR alert IN (SELECT id FROM alerts WHERE closed IS NULL))`,
           name,
         );
-      }
       // What the old settings were refused for doesn't hold up the new ones.
       if (old && made)
         store.run(
@@ -248,8 +247,7 @@ export function channelSetup(
     await change((swap) => {
       store.run("DELETE FROM channels WHERE id = ?", id);
       swap(name);
-      // Without another channel, they wait for the next one.
-      if (alerts.channels.length) alerts.retell();
+      alerts.retell();
     });
   }
 
