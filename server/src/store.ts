@@ -916,6 +916,14 @@ export class Store {
   /** Forgets a job. Its past runs stay in the event database. */
   remove(job: Job, now: number) {
     this.closeWarnings(job.id, now);
+    // What no message has named yet gets an alert of its own.
+    this.run(
+      `UPDATE issues SET cause = NULL, told = EXISTS (
+         SELECT 1 FROM deliveries WHERE alert = issues.alert AND cause BETWEEN first AND last
+           AND done IS NOT NULL AND error IS NULL)
+       WHERE cause IN (SELECT id FROM changes WHERE job = ?)`,
+      job.id,
+    );
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
     this.#closeAlerts(now);
@@ -1026,7 +1034,7 @@ export class Store {
       this.run(`DELETE FROM deliveries WHERE alert IN ${old}`, before);
       this.run(`DELETE FROM threads WHERE alert IN ${old}`, before);
       this.run(`UPDATE changes SET alert = NULL WHERE alert IN ${old}`, before);
-      this.run(`UPDATE issues SET alert = NULL WHERE alert IN ${old}`, before);
+      this.run(`UPDATE issues SET alert = NULL, cause = NULL WHERE alert IN ${old}`, before);
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);

@@ -682,7 +682,7 @@ test("many jobs that fail together leave their errors to a message of their own"
 });
 
 test("an error isn't lost when the message about its job is dropped", async (t) => {
-  const { store, sent, tell } = await shared(t);
+  const { store, sent, last, tell } = await shared(t);
   await store.write(() => store.addEvents(1, [event("gone", "1", "c")]));
   await fail(store, "c", "1");
   await tell(0, false);
@@ -690,6 +690,16 @@ test("an error isn't lost when the message about its job is dropped", async (t) 
   await tell(MINUTE);
   await tell(2 * MINUTE);
   assert.deepEqual(sent, ["New error: TypeError: gone"]);
+
+  // One that was sent isn't told again, nor with the next change, which may get the same number.
+  await store.write(() => store.addEvents(1, [event("sent", "1", "d")]));
+  await fail(store, "d", "1");
+  await tell(3 * MINUTE);
+  await store.write(() => store.remove(store.find(1, "d", "production") as Job, Date.now()));
+  await fail(store, "e", "1");
+  await tell(10 * MINUTE);
+  assert.deepEqual(sent.splice(1), ["d is failing", "e is failing"]);
+  assert.doesNotMatch(last(), /sent/);
 });
 
 const event = (message: string, run?: string, job?: string): Event => ({

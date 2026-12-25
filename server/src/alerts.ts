@@ -228,14 +228,14 @@ export class Alerts {
   }
 
   /** An error that made its job fail is told in the same message, which names it. Only with the
-   * changes from `first` on, whose message is not sent yet. Whoever answered an alert did so without
-   * knowing of the error, and may not be called again about the job. */
+   * changes from `first` on, whose message is not sent yet. A job that was late already
+   * calls nobody again. */
   #joinJobs(first: number, now: number) {
     this.#store.run(
       `UPDATE issues SET told = 1, job = NULL, since = NULL, alert = found.alert, cause = found.id
        FROM (SELECT changes.id, alert, name, jobs.project, jobs.env FROM changes
          JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
-         WHERE changes.id >= ? AND status = 'failing' AND closed IS NULL AND acked IS NULL) AS found
+         WHERE changes.id >= ? AND status = 'failing' AND previous <> 'late' AND closed IS NULL) AS found
        WHERE told = 0 AND status = 'open' AND job = name
          AND issues.project = found.project AND issues.env = found.env`,
       first,
@@ -406,7 +406,7 @@ export class Alerts {
         await store.write(() => {
           if (sql) store.run(sql, ...values, id);
           // Errors that no message names now, because this one was dropped, get their own alert.
-          // Not when somebody has answered, who saw them.
+          // Not when somebody has answered, because the page lists them.
           if (!acked && sql?.startsWith("DELETE"))
             store.run(
               `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
@@ -484,7 +484,7 @@ export class Alerts {
     return this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
          last AS time, id AS issue, ${NAMED} FROM issues
-       WHERE alert = ? AND (cause IS NULL OR cause BETWEEN ? AND ?)
+       WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
       alert,
       first,
