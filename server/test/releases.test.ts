@@ -378,7 +378,8 @@ test("an alert names what was deployed in the hour before", async (t) => {
     alerts
       .open()
       .flatMap(({ jobs }) => jobs)
-      .find(({ job }) => job === name);
+      .find(({ job }) => job === name)
+      ?.deployed?.join(" ");
   const ping = async (job: string, state: "run" | "fail" | "ok", config = {}, duration = 0) => {
     const sent = { job, state, env: "Österreich", message: "No disk", config, duration };
     await store.write(() => store.ping(project, sent, time.now));
@@ -406,55 +407,69 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await ping("backup", "fail");
   await ping("second", "fail");
   await ping("long", "fail");
-  assert.equal(told("long")?.deployed, first);
-  assert.equal(told("backup")?.deployed, first);
-  assert.equal(told("early")?.deployed, undefined);
+  assert.equal(told("long"), first);
+  assert.equal(told("backup"), first);
+  assert.equal(told("early"), undefined);
   // It says only at its end how long it took.
   await ping("ended", "fail", {}, 600);
-  assert.equal(told("ended")?.deployed, first);
+  assert.equal(told("ended"), first);
   // A number that can't be right breaks nothing.
   await ping("endless", "fail", {}, 1e13);
-  assert.equal(told("endless")?.deployed, first);
+  assert.equal(told("endless"), first);
   await tick(12);
   await send("/1.5?env=Österreich");
   // What counts is the first bad run.
   await ping("second", "fail");
-  assert.equal(told("second")?.deployed, `${first} Deployed ${at(time.now)}: 1.5.`);
+  assert.equal(told("second"), `${first} Deployed ${at(time.now)}: 1.5.`);
   // One was due and the other had started before they were given up.
-  assert.equal(told("slow")?.deployed, first);
-  assert.equal(told("hourly")?.deployed, first);
+  assert.equal(told("slow"), first);
+  assert.equal(told("hourly"), first);
+  // What is deployed after it was noticed may be the fix.
+  await ping("mends", "run", { schedule: "every 10 minutes", grace: 0 });
+  await ping("mends", "fail");
+  const known = told("mends");
+  time.now += 1000;
+  await send("/fix?env=Österreich");
+  await tick(15);
+  assert.match(
+    alerts
+      .open()
+      .flatMap(({ jobs }) => jobs)
+      .find(({ job }) => job === "mends")?.reason ?? "",
+    /^Expected/,
+  );
+  assert.equal(told("mends"), known);
   // Of many, the closest are named.
   for (const release of ["a", "b", "c"])
     await send(`/${release}?env=Österreich&service=${release}`);
   time.now += 1000;
   await ping("many", "fail");
-  assert.match(
-    told("many")?.deployed ?? "",
-    /^Deployed at .*: b b\. Deployed at .*: c c\. And 3 more\.$/,
-  );
+  assert.match(told("many") ?? "", /: b b\. Deployed at .*: c c\. And \d more deploys\.$/);
   // What works again has no cause.
   await ping("backup", "ok");
   assert.doesNotMatch(JSON.stringify(alerts.list(9)), /Recovered after[^}]*"deployed"/);
   // Long after the deploy, it is hardly the cause.
   time.now += 2 * HOUR;
   await ping("last", "fail");
-  assert.equal(told("last")?.deployed, undefined);
+  assert.equal(told("last"), undefined);
 
   await send("/1?service=api");
+  const d2 = `Deployed ${at(time.now)}: 2.`;
   await send("/2?service=web");
   // The clock of a device can be wrong.
   time.now -= 10 * MINUTE;
   await fail("First", "2");
   time.now += 20 * MINUTE;
   await group();
-  assert.equal(told("First")?.deployed, "Came with the deploy of 2.");
+  assert.equal(told("First"), d2);
   // Its own deploy is reported only later.
   await fail("New", "3");
   time.now += 6 * MINUTE;
   await group();
-  assert.equal(told("New")?.deployed, undefined);
+  assert.equal(told("New"), undefined);
+  const d3 = `Deployed ${at(time.now)}: 3.`;
   await send("/3?service=web");
-  assert.equal(told("New")?.deployed, "Came with the deploy of 3.");
+  assert.equal(told("New"), d3);
   // Another service has a release with the same name.
   await fail("Same name", "3", "api");
   // Sentry's SDKs send the name of the machine.
@@ -464,13 +479,13 @@ test("an alert names what was deployed in the hour before", async (t) => {
   time.now += 2 * HOUR;
   await fail("Much later");
   await group();
-  assert.equal(told("Same name")?.deployed, undefined);
-  assert.equal(told("Machine")?.deployed, "Came with the deploy of 3.");
-  assert.equal(told("Soon")?.deployed, "Came with the deploy of 3.");
-  assert.equal(told("Much later")?.deployed, undefined);
+  assert.equal(told("Same name"), undefined);
+  assert.equal(told("Machine"), d3);
+  assert.equal(told("Soon"), d3);
+  assert.equal(told("Much later"), undefined);
   // Later errors that say the release don't change that.
   await fail("Much later", "3");
-  assert.equal(told("Much later")?.deployed, undefined);
+  assert.equal(told("Much later"), undefined);
   // What counts is when it came back, not when it was first seen.
   const fix = (title: string) => {
     const { id = 0 } = store.issues("open").find((issue) => issue.title === title) ?? {};
@@ -480,12 +495,13 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await fix("Much later");
   time.now += DAY;
   await fail("Soon");
+  const d4 = `Deployed ${at(time.now)}: 4.`;
   await send("/4?service=web");
   time.now += MINUTE;
   await fail("Much later");
   await group();
-  assert.equal(told("Soon")?.deployed, undefined);
-  assert.equal(told("Much later")?.deployed, "Came with the deploy of 4.");
+  assert.equal(told("Soon"), undefined);
+  assert.equal(told("Much later"), d4);
 });
 
 test("a run that hangs broke its job when it started, though a later one was missed first", () => {
@@ -507,15 +523,18 @@ test("a job that was broken before an upgrade isn't blamed on a deploy of today"
   assert.equal(onPing({ ...DEFAULTS, failures: 2 }, well, { state: "fail" }, DAY).broke, DAY);
 });
 
-test("a long reason leaves room for the deploy", () => {
-  const change = { job: "a", env: "production", status: "failing" as const, time: 0 };
-  const deployed = "Deployed 4 minutes before: api 1.4 by Kim.";
-  const text = lines([{ ...change, reason: "x".repeat(500), deployed }], 90);
-  assert.equal(text.length <= 90, true);
-  assert.match(text, /^a: x+… Deployed 4 minutes before: api 1\.4/);
-  const long = `Deployed 4 minutes before: ${"a".repeat(40)} by Kim.`;
-  assert.equal(lines([{ ...change, reason: "New", deployed: long }], 90), `a: New. ${long}`);
-  assert.equal(lines([{ ...change, reason: "New", deployed }]), `a: New. ${deployed}`);
+test("a message says once what was deployed, and every job's reason fits", () => {
+  const deployed = ["Deployed at 25 Dec, 10:00 UTC: api 1.4 by Kim."];
+  const change = { env: "production", status: "failing" as const, time: 0, deployed };
+  const jobs = Array.from({ length: 12 }, (_, index) => ({
+    ...change,
+    job: `nightly-database-backup-${index}`,
+    reason: `No disk. ${"x".repeat(500)}`,
+  }));
+  const text = lines(jobs, 1000);
+  assert.equal(text.length <= 1000, true);
+  assert.equal(text.match(/: No disk\. x+…/g)?.length, 10);
+  assert.match(text, /\nAnd 2 more\.\nDeployed at 25 Dec, 10:00 UTC: api 1\.4 by Kim\.$/);
 });
 
 test("a rollback that fails before it is reported still gets its errors", async (t) => {

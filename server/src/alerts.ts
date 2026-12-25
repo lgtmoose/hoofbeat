@@ -4,7 +4,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
-import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
+import { clock, DEFAULTS, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
@@ -30,8 +30,8 @@ interface Change {
   env: string;
   status: Status;
   reason: string;
-  /** Which deploy may be the cause. */
-  deployed?: string;
+  /** Which deploys may be the cause. */
+  deployed?: string[];
   time: number;
   /** Set when this is an error, and `job` its title. */
   issue?: number;
@@ -44,6 +44,7 @@ interface Row extends Change {
   projectId: number;
   deploy?: number | null;
   broke?: number | null;
+  noticed?: number;
   config?: string;
 }
 
@@ -484,7 +485,7 @@ export class Alerts {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, project AS projectId, broke, config
+      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, project AS projectId, broke, noticed, config
        FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
        ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
@@ -499,33 +500,32 @@ export class Alerts {
   /** Says which deploys were close, and leaves it to people which one it was. */
   #withDeploys(rows: unknown[]): Change[] {
     const by = "coalesce(' by ' || by, '') AS name FROM deploys";
-    return (rows as Row[]).map(({ projectId, deploy, broke, config, ...change }) => {
-      if (!isBroken(change.status)) return change;
-      if (deploy) {
-        // Several services can share a release, and an error doesn't always say its own.
-        const [found] = this.#store.rows(`SELECT release || ${by} WHERE id = ?`, deploy);
-        return found
-          ? { ...change, deployed: `Came with the deploy of ${String(found["name"])}.` }
-          : change;
-      }
-      if (!broke || !config) return change;
-      const near = this.#store.rows(
-        `SELECT time, trim(service || ' ' || release) || ${by}
-         WHERE project = ? AND env = ? AND time BETWEEN ? AND ? ORDER BY time, id`,
-        projectId,
-        change.env.toLowerCase(),
-        broke - DEPLOYED_MS,
-        change.time,
+    return (rows as Row[]).map((row) => {
+      const { projectId, deploy, broke, noticed, config = "{}", ...change } = row;
+      if (!isBroken(change.status) || !(deploy ?? broke)) return change;
+      const near = (
+        deploy
+          ? // Several services can share a release, and an error doesn't always say its own.
+            this.#store.rows(`SELECT time, release || ${by} WHERE id = ?`, deploy)
+          : this.#store.rows(
+              `SELECT time, trim(service || ' ' || release) || ${by}
+               WHERE project = ? AND env = ? AND time BETWEEN ? AND ? ORDER BY time, id`,
+              projectId,
+              change.env.toLowerCase(),
+              Number(broke) - DEPLOYED_MS,
+              noticed ?? broke ?? 0,
+            )
       ) as { time: number; name: string }[];
+      if (!near.length) return change;
       // The two before it and the one after it, which can stop a run, are the likeliest.
-      const after = near.findIndex(({ time }) => time > broke);
+      const after = near.findIndex(({ time }) => time > Number(broke));
       const end = after < 0 ? near.length : after;
       const shown = near.slice(Math.max(0, end - 2), end + 1);
-      const said = shown.map(
-        ({ time, name }) => `Deployed ${clock(JSON.parse(config) as JobConfig, time)}: ${name}.`,
-      );
-      if (near.length > shown.length) said.push(`And ${near.length - shown.length} more.`);
-      return said.length ? { ...change, deployed: said.join(" ") } : change;
+      const zone = { ...DEFAULTS, ...(JSON.parse(config) as JobConfig) };
+      const deployed = shown.map(({ time, name }) => `Deployed ${clock(zone, time)}: ${name}.`);
+      const more = near.length - shown.length;
+      if (more) deployed.push(`And ${more} more deploy${more === 1 ? "" : "s"}.`);
+      return { ...change, deployed };
     });
   }
 
@@ -683,20 +683,21 @@ export function title(jobs: Change[]): string {
 export const cut = (text: string, most: number) =>
   (text.length > most ? `${text.slice(0, most - 1)}…` : text).toWellFormed();
 
-/** Why it is broken. A long text leaves room for the deploy, because that is short and says more. */
-export function why({ reason, deployed }: Change, most = Infinity, start = ""): string {
-  if (!deployed) return cut(start + reason, most);
-  const text = start + reason;
-  const end = cut(deployed, Math.max(Math.floor(most / 2), most - text.length - 2));
-  return `${cut(text, most - end.length - 2).replace(/(?<![.!?…])$/, ".")} ${end}`;
-}
+/** Why it is broken, and what was deployed around then. */
+export const why = ({ reason, deployed = [] }: Change) =>
+  [deployed.length ? reason.replace(/(?<![.!?])$/, ".") : reason, ...deployed].join(" ");
 
-/** One line for each change, or for the first ones, with no more than `most` characters each. */
+/** One line for each change, or for the first ones, with no more than `most` characters in all.
+ * What was deployed is said once, because one deploy can break them all. */
 export function lines(changes: Change[], most = Infinity): string {
-  const shown = changes
-    .slice(0, MAX_LINES)
-    .map((change) => why(change, most, `${label(change)}: `));
+  const first = changes.slice(0, MAX_LINES);
+  const all = [...new Set(first.flatMap(({ deployed = [] }) => deployed))].join(" ");
+  const deployed = cut(all, Math.floor(most / 4));
+  const room = most - (deployed ? deployed.length + 1 : 0);
+  const each = Math.floor(room / Math.min(changes.length, MAX_LINES + 1)) - 1;
+  const shown = first.map((change) => cut(`${label(change)}: ${change.reason}`, each));
   if (changes.length > MAX_LINES) shown.push(`And ${changes.length - MAX_LINES} more.`);
+  if (deployed) shown.push(deployed);
   return shown.join("\n");
 }
 

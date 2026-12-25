@@ -1,7 +1,7 @@
 // The services that take an alert as one JSON request: where to send it, what to say, and what
 // their answer means. Written from each service's public documentation. Slack, email and the signed
 // webhook are in alerts.ts.
-import { cut, lines, MAX_LINES, type Channel, type Message } from "./alerts.ts";
+import { cut, lines, type Channel, type Message } from "./alerts.ts";
 import { isBroken } from "./rules.ts";
 
 const TIMEOUT = 10_000;
@@ -291,7 +291,7 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
   // Each job has its share, so one long error can't hide the others.
   const say = (changes: Message["jobs"]) =>
     cut(
-      lines(changes, Math.floor(MAX_TEXT / Math.min(changes.length, MAX_LINES + 1)) - 1)
+      lines(changes, MAX_TEXT)
         .replace(/(?!\n)\p{Cc}/gu, " ")
         .trim(),
       MAX_TEXT,

@@ -382,6 +382,7 @@ const MIGRATIONS = [
    CREATE INDEX map_files_hash ON map_files (hash);
    CREATE INDEX deploys_release ON deploys (project, release);`,
   `ALTER TABLE changes ADD COLUMN broke INTEGER;
+   ALTER TABLE changes ADD COLUMN noticed INTEGER;
    ALTER TABLE issues ADD COLUMN sure INTEGER;
    CREATE INDEX deploys_time ON deploys (project, env, time);`,
 ];
@@ -1532,13 +1533,17 @@ export class Store {
     const { status: previous } = job.state;
     if (previous === state.status || (previous === "new" && !isBroken(state.status))) return;
     this.run(
-      "INSERT INTO changes (job, time, previous, status, reason, broke) VALUES (?, ?, ?, ?, ?, ?)",
+      // One that was failing and is late now broke before, and was noticed then.
+      `INSERT INTO changes (job, time, previous, status, reason, broke, noticed)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(iif(?7,
+         (SELECT noticed FROM changes WHERE job = ?1 ORDER BY id DESC LIMIT 1), NULL), ?2))`,
       job.id,
       now,
       previous,
       state.status,
       state.reason,
       isBroken(state.status) ? (state.broke ?? now) : null,
+      isBroken(previous) ? 1 : 0,
     );
   }
 }
