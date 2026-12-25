@@ -451,7 +451,8 @@ test("people, tokens and links stay when the version before this one is updated"
   const old = new DatabaseSync(join(folder, "state.db"));
   const version = Number(old.prepare("PRAGMA user_version").get()?.["user_version"]);
   old.exec(`DROP TABLE sessions; DROP TABLE passkeys; DELETE FROM meta WHERE name = 'sessions';
-    ALTER TABLE changes DROP COLUMN run; ALTER TABLE issues DROP COLUMN run; ALTER TABLE issues DROP COLUMN cause;
+    ALTER TABLE issues DROP COLUMN job; ALTER TABLE issues DROP COLUMN since;
+    ALTER TABLE issues DROP COLUMN cause;
     PRAGMA user_version = ${version - 2}`);
   const read = () =>
     ["people", "tokens", "links"].map((name) => old.prepare(`SELECT * FROM ${name}`).all());

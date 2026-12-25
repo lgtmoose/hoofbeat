@@ -625,7 +625,7 @@ test("an error has its own alert when no message about a job names it", async (t
   const { store, sent, tell } = await shared(t);
   const cases: [string, () => Promise<unknown>][] = [
     ["the run never ends", () => Promise.resolve()],
-    ["another run failed", () => fail(store, "a", "other")],
+    ["another job failed", () => fail(store, "other", "1")],
     ["one failure is allowed", () => fail(store, "b", "1", { failures: 3 })],
     ["another environment", () => fail(store, "c", "1", {}, "staging")],
     ["the message was sent before", () => fail(store, "d", "1").then(() => tell())],
@@ -638,6 +638,17 @@ test("an error has its own alert when no message about a job names it", async (t
     const own = sent.splice(0).filter((title) => title.startsWith("New error"));
     assert.deepEqual(own, [`New error: TypeError: case ${job}`], name);
   }
+});
+
+test("many jobs that fail together leave their errors to a message of their own", async (t) => {
+  const { store, sent, tell } = await shared(t);
+  for (const job of ["a", "b", "c", "d", "e", "f"]) {
+    await store.write(() => store.addEvents(1, [event(`bug ${job}`, "1", job)]));
+    await fail(store, job, "1");
+  }
+  await tell();
+  await tell(10_000);
+  assert.deepEqual(sent, ["6 jobs need attention", "6 new errors"]);
 });
 
 test("an error isn't lost when the message about its job is dropped", async (t) => {

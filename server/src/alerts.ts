@@ -5,12 +5,12 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
 import { duration, isBroken, type Status } from "./rules.ts";
-import type { JobRun, Store } from "./store.ts";
+import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
-/** How long an error waits for the end of the run that it came from. They are sent together. */
-const RUN_MS = 5000;
+/** How long an error waits for its job to fail. The two are sent together. */
+const WAIT_MS = 5000;
 /** The most errors of one alert that are listed. */
 const MAX_SHOWN = 1000;
 const GIVE_UP_MS = 86_400_000;
@@ -178,7 +178,9 @@ export class Alerts {
       const event = isNew ? "opened" : "updated";
       this.#queue(alert, over ? "recovered" : event, first, last, now);
     }
-    this.#joinJobs(changes[0]?.id ?? Infinity, now);
+    // Of too many, a message wouldn't show the errors. They get one of their own.
+    const fits = changes.length <= MAX_LINES / 2;
+    this.#joinJobs((fits && changes[0]?.id) || Number.MAX_SAFE_INTEGER, now);
     this.#groupIssues(now);
     const waiting = store.rows(
       "SELECT * FROM alerts WHERE closed IS NULL AND remind <= ?",
@@ -228,40 +230,27 @@ export class Alerts {
   /** An error that made its job fail is told in the same message, which names it. Only with the
    * changes from `first` on, whose message is not sent yet. */
   #joinJobs(first: number, now: number) {
-    const store = this.#store;
-    const left = store.rows(
-      "SELECT id, project, env, run FROM issues WHERE told = 0 AND status = 'open' AND run IS NOT NULL",
-    ) as { id: number; project: number; env: string; run: string }[];
-    for (const { id, project, env, run: json } of left) {
-      const { job, run, at } = JSON.parse(json) as JobRun;
-      const [found] = store.rows(
-        `SELECT changes.id, alert FROM changes
-           JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
-         WHERE changes.id >= ? AND jobs.project = ? AND name = ? AND jobs.env = ? AND run = ?
-           AND status = 'failing' AND closed IS NULL`,
-        first,
-        project,
-        job,
-        env,
-        run,
-      ) as { id: number; alert: number }[];
-      if (found)
-        store.run(
-          "UPDATE issues SET told = 1, run = NULL, alert = ?, cause = ? WHERE id = ?",
-          found.alert,
-          found.id,
-          id,
-        );
-      else if (Math.abs(now - at) >= RUN_MS)
-        store.run("UPDATE issues SET run = NULL WHERE id = ?", id);
-    }
+    this.#store.run(
+      `UPDATE issues SET told = 1, job = NULL, since = NULL, alert = found.alert, cause = found.id
+       FROM (SELECT changes.id, alert, name, jobs.project, jobs.env FROM changes
+         JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
+         WHERE changes.id >= ? AND status = 'failing' AND closed IS NULL) AS found
+       WHERE told = 0 AND status = 'open' AND job = name
+         AND issues.project = found.project AND issues.env = found.env`,
+      first,
+    );
+    this.#store.run(
+      "UPDATE issues SET job = NULL, since = NULL WHERE told = 0 AND abs(? - since) >= ?",
+      now,
+      WAIT_MS,
+    );
   }
 
   /** The first new error is told at once. More of them wait, to share one message. */
   #groupIssues(now: number) {
     const store = this.#store;
     const places = store.rows(
-      "SELECT DISTINCT project, env FROM issues WHERE told = 0 AND status = 'open' AND run IS NULL",
+      "SELECT DISTINCT project, env FROM issues WHERE told = 0 AND status = 'open' AND job IS NULL",
     ) as { project: number; env: string }[];
     for (const { project, env } of places) {
       const recent = store.rows(
@@ -281,7 +270,7 @@ export class Alerts {
       );
       store.run(
         `UPDATE issues SET told = 1, alert = ?, cause = NULL
-         WHERE told = 0 AND status = 'open' AND run IS NULL AND project = ? AND env = ?`,
+         WHERE told = 0 AND status = 'open' AND job IS NULL AND project = ? AND env = ?`,
         alert,
         project,
         env,
@@ -378,6 +367,7 @@ export class Alerts {
     // An incident is still closed when nothing is left of what it was about.
     const isOver = event === "recovered" && channel.reserve;
     const { opened = 0, closed, acked, kind } = this.get(alert) ?? {};
+    const broken = jobs.filter((job) => isBroken(job.status));
     const causes = (from: number) => (kind === "job" ? this.errors(alert, from, last) : []);
     const before = this.#unsaved.get(id);
     const stored = store.rows(
@@ -392,11 +382,11 @@ export class Alerts {
       alert,
       title: note ? `${note}: ${title(jobs)}` : title(jobs),
       url: this.#options.link(alert),
-      changes: note
-        ? jobs.filter((job) => isBroken(job.status))
-        : [...this.#changes(alert, first, last), ...causes(first)],
+      changes: note ? broken : [...this.#changes(alert, first, last), ...causes(first)],
       // Once the jobs work again, an error that is still open must not make it look broken.
-      jobs: jobs.some((job) => isBroken(job.status)) ? [...jobs, ...causes(0)] : jobs,
+      jobs: broken.length
+        ? [...broken, ...causes(0), ...jobs.filter((job) => !isBroken(job.status))]
+        : jobs,
       urgent:
         !closed &&
         !acked &&
@@ -414,6 +404,17 @@ export class Alerts {
       try {
         await store.write(() => {
           if (sql) store.run(sql, ...values, id);
+          // Errors that no message names now, because this one was dropped, get their own alert.
+          if (sql?.startsWith("DELETE"))
+            store.run(
+              `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
+                 AND cause BETWEEN ?2 AND ?3 AND NOT EXISTS (
+                   SELECT 1 FROM deliveries WHERE alert = ?1 AND event IN ('opened', 'updated')
+                     AND cause BETWEEN first AND last AND (done IS NULL OR error IS NULL))`,
+              alert,
+              first,
+              last,
+            );
           remember();
         });
         this.#unsaved.delete(id);
@@ -426,21 +427,8 @@ export class Alerts {
     // by now. What may be open is closed or acknowledged later. It must not look as if it was sent.
     const isLate =
       channel.reserve && !before?.sent && (closed || (acked && event !== "acknowledged"));
-    if (!isOver && (!jobs.length || isLate)) {
-      // Nobody hears of its errors that way, so they get an alert of their own.
-      if (!acked)
-        await store.write(() =>
-          store.run(
-            `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open' AND cause BETWEEN ?2 AND ?3
-               AND NOT EXISTS (SELECT 1 FROM deliveries
-                 WHERE alert = ?1 AND done IS NOT NULL AND error IS NULL)`,
-            alert,
-            first,
-            last,
-          ),
-        );
+    if (!isOver && (!jobs.length || isLate))
       return save(before?.sent ?? false, "DELETE FROM deliveries WHERE id = ?");
-    }
     try {
       if (!before?.sent) {
         if (channel.reserve) {
