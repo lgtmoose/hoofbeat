@@ -13,9 +13,9 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-async function start(t: TestContext) {
+async function start(t: TestContext, options = {}) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
-  const store = await Store.open(folder);
+  const store = await Store.open(folder, options);
   const project = await store.write(() => store.addProject("shop"));
   const key = store.projects()[0]?.keys[0]?.key;
   const time = { now: Date.now() };
@@ -111,6 +111,11 @@ test("a deploy lists the commits since the one before in the same place", async 
     same.map(({ commits }) => commits?.length),
     [1, undefined],
   );
+  // One machine knows only the name, and another one the commits.
+  await send("/next?service=y");
+  await send("/next?service=y&by=kim", { commits: [commit("c"), commit("b"), commit("a")] });
+  const [filled, older] = store.deploys(10).filter(({ service }) => service === "y");
+  assert.deepEqual([filled?.commits?.length, filled?.by, older?.release], [1, "kim", "same"]);
   // Of a branch that was merged, all commits are new, however old they are.
   const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
   const branch = [parents("old", "a"), parents("a")];
@@ -158,6 +163,16 @@ test("what isn't a deploy is refused or left out", async (t) => {
   assert.deepEqual([found?.url, found?.repo, found?.head], [null, null, "4"]);
 });
 
+test("a field that must not be kept isn't, and the deploy still counts", async (t) => {
+  const { store, send, time } = await start(t, { remove: ["commits", "url"] });
+  await send("/1", { commits: [commit("a")] });
+  // The clock was ahead, and is right again.
+  time.now -= HOUR;
+  await send("/2?url=https://ci.example", { commits: [commit("b"), commit("a")] });
+  const [last] = store.deploys(10);
+  assert.deepEqual([last?.release, last?.commits, last?.url], ["2", null, null]);
+});
+
 test("GitHub reports its deployments by itself", async (t) => {
   const { store, send } = await start(t);
   const body = (state: string) => ({
@@ -197,6 +212,7 @@ test("GitHub reports its deployments by itself", async (t) => {
   assert.deepEqual([last?.env, last?.service], ["staging", "web"]);
   await send("/3", ` {"env": "json"}`, { "content-type": type });
   assert.equal(store.deploys(1)[0]?.env, "json");
+  assert.equal((await send("/4", "a&".repeat(200), { "content-type": type }))[0], 413);
   assert.equal((await send("/4", "x", { "content-type": "multipart/form-data" }))[0], 415);
 });
 

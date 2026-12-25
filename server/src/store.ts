@@ -1050,9 +1050,9 @@ export class Store {
   /** Records a deploy. The same one again, such as from each of several machines, changes nothing. */
   deploy(project: number, sent: DeployInput, now: number) {
     const { release, env, service = "", commits: all } = sent;
-    const [last] = this.rows(
-      `SELECT release, head, time FROM deploys WHERE project = ? AND env = ? AND service = ?
-       ORDER BY id DESC LIMIT 1`,
+    let [last, before] = this.rows(
+      `SELECT id, release, head, time FROM deploys WHERE project = ? AND env = ? AND service = ?
+       ORDER BY id DESC LIMIT 2`,
       project,
       env,
       service,
@@ -1062,19 +1062,17 @@ export class Store {
     // A release can keep its name while its code changes.
     if (last?.["release"] === release && (!all.length || last["head"] === head)) return;
     // GitHub can send one again long after, when a newer one is there.
-    if (time < Number(last?.["time"] ?? 0)) return;
+    if (sent.time && time < Number(last?.["time"] ?? 0)) return;
+    // One machine said only the name, and this one also knows the commits.
+    const same = last?.["release"] === release && last["head"] === release ? last["id"] : undefined;
+    if (same) last = before;
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
     for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
       if (had.has(id)) for (const parent of parents) had.add(parent);
     const isKnown = all.some(({ id }) => id === last?.["head"]);
     const fresh = all.filter(({ id }) => !had.has(id));
-    const {
-      by,
-      url,
-      repo,
-      commits: cleaned,
-    } = this.redact({
+    const cleaned = this.redact({
       by: sent.by,
       url: sent.url,
       repo: sent.repo,
@@ -1082,11 +1080,30 @@ export class Store {
       commits: isKnown ? fresh.map(({ id, author, message }) => ({ id, author, message })) : null,
     });
     const cut = (words: string, most: number) => words.slice(0, most).toWellFormed();
-    const commits = cleaned?.map(({ id, author, message }) => ({
-      id,
-      author: cut(author, 50),
-      message: cut(message, 100),
-    }));
+    // A setting can take out whole fields, which leaves only words in their place.
+    const link = (given?: string) => (given && URL.canParse(given) ? given : null);
+    const [by, url, repo] = [cleaned.by ?? null, link(cleaned.url), link(cleaned.repo)];
+    const commits = Array.isArray(cleaned.commits)
+      ? cleaned.commits.map(({ id, author, message }) => ({
+          id,
+          author: cut(author, 50),
+          message: cut(message, 100),
+        }))
+      : null;
+    const listed = commits && JSON.stringify(commits);
+    if (same) {
+      this.run(
+        `UPDATE deploys SET head = ?, commits = ?, by = coalesce(by, ?), url = coalesce(url, ?),
+           repo = coalesce(repo, ?) WHERE id = ?`,
+        head,
+        listed,
+        by,
+        url,
+        repo,
+        Number(same),
+      );
+      return;
+    }
     const added = this.run(
       `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1095,11 +1112,11 @@ export class Store {
       service,
       release,
       time,
-      by ?? null,
-      url ?? null,
-      repo ?? null,
+      by,
+      url,
+      repo,
       head,
-      commits ? JSON.stringify(commits) : null,
+      listed,
     );
     // A new version already runs, and can fail, before its deploy is over. A name that was used
     // long ago says nothing.

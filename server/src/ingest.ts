@@ -415,6 +415,20 @@ const address = (value: unknown) => {
   return given && /^https?:$/.test(URL.parse(given)?.protocol ?? "") ? given : undefined;
 };
 
+/** What a deploy's body says. GitHub's webhooks are a form with one field, unless JSON is chosen. */
+export function deployBody(body: Buffer, type: string): Fields {
+  if (type.includes("multipart")) throw new BadInput("Send JSON or a simple form.", 415);
+  if (!body.length) return {};
+  // curl -d calls everything a form.
+  if (!type.includes("form") || /^\s*\{/.test(body.subarray(0, 100).toString()))
+    return parseJson(body);
+  // A form that is parsed takes many times the memory.
+  if (body.length > MAX_PING_BODY || body.filter((byte) => byte === 38).length > 100)
+    throw new BadInput("There is too much in the form.", 413);
+  const { payload, ...sent } = Object.fromEntries(new URLSearchParams(body.toString()));
+  return payload ? parseJson(Buffer.from(payload)) : sent;
+}
+
 /**
  * What was deployed. The fields in the address count more than those of the body, which can be a
  * webhook from GitHub about a deployment. Nothing is returned for one that isn't a success.

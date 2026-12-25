@@ -163,13 +163,6 @@ export function serve(
     const owner = project(match["key"]);
     const event = request.headers["x-github-event"];
     return withBody(request, async (body) => {
-      const type = request.headers["content-type"] ?? "";
-      if (type.includes("multipart")) throw new BadInput("Send JSON or a simple form.", 415);
-      // curl -d calls everything a form.
-      const isForm = type.includes("form") && !/^\s*\{/.test(body.subarray(0, 100).toString());
-      // GitHub's webhooks are a form with one field, unless JSON is chosen.
-      const form = new URLSearchParams(isForm ? body.toString() : "");
-      const sent = isForm ? (form.get("payload") ?? "") : body;
       const given = Object.fromEntries(url.searchParams);
       try {
         if (match["release"]) given["release"] = decodeURIComponent(match["release"]);
@@ -177,7 +170,7 @@ export function serve(
         throw new BadInput("The release is not valid.");
       }
       const parsed = ingest.parseDeploy(
-        sent.length ? ingest.parseJson(Buffer.from(sent)) : Object.fromEntries(form),
+        ingest.deployBody(body, request.headers["content-type"] ?? ""),
         given,
         event && String(event),
       );
