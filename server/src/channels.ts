@@ -323,23 +323,32 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
   };
 }
 
-/** Sends one request. An error has the reason that the service gave, without `secrets`. */
-async function call({ url, body, headers }: Request, secrets: string[], fetch: Send) {
-  let response: Response;
+/** Sends JSON. An error says what went wrong without the address, which may be secret. */
+export async function ask(
+  fetch: Send,
+  url: string,
+  body: string,
+  headers: Record<string, string> = {},
+): Promise<Response> {
   try {
-    response = await fetch(url, {
+    return await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json; charset=utf-8", ...headers },
-      body: JSON.stringify(body),
+      body,
+      // A signed request must not be passed on to wherever the receiver points.
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT),
     });
   } catch (error) {
-    // Not the error itself: some of them hold the address.
     const { name, cause } = error as { name?: string; cause?: { code?: string } };
     if (name === "TimeoutError") throw new Refused(`it didn't answer in ${TIMEOUT / 1000} seconds`);
     throw new Refused(`it can't be reached (${cause?.code ?? "no connection"})`);
   }
+}
+
+/** Sends one request. An error has the reason that the service gave, without `secrets`. */
+async function call({ url, body, headers }: Request, secrets: string[], fetch: Send) {
+  const response = await ask(fetch, url, JSON.stringify(body), headers);
   // Once it said yes, an answer that can't be read is no reason to send the message again.
   const answer = ((await response.json().catch(() => undefined)) ?? {}) as Answer;
   if (response.ok && answer.ok !== false && answer.status !== 0) return answer;

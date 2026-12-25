@@ -3,7 +3,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
-import { Refused, servicesFrom, type Send } from "./channels.ts";
+import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
@@ -339,7 +339,8 @@ export class Alerts {
       );
   }
 
-  /** Jobs that break without any channel hearing about it, although channels are set up. */
+  /** Jobs that break without any channel hearing about it, although channels are set up. Errors of
+   * an environment are one of them. */
   unheard(): { name: string; env: string }[] {
     const stored = this.#store.rows("SELECT name FROM channels").map((row) => row["name"]);
     if (this.channels.some(({ name }) => !stored.includes(name)) || !stored.length) return [];
@@ -347,6 +348,8 @@ export class Alerts {
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
          SELECT 1 FROM channels WHERE ${HEARS}
            AND (jobs IS NULL OR place.name IN (SELECT value FROM json_each(channels.jobs))))
+       UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
+         SELECT 1 FROM channels WHERE ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,
     ) as { name: string; env: string }[];
     return found.filter(({ env }) => !this.isQuiet(env));
@@ -773,14 +776,7 @@ async function post(
   body: string,
   headers: Record<string, string>,
 ): Promise<Response> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json; charset=utf-8", ...headers },
-    body,
-    // A signed request must not be passed on to wherever the receiver points.
-    redirect: "manual",
-    signal: AbortSignal.timeout(TIMEOUT),
-  });
+  const response = await ask(fetch, url, body, headers);
   if (!response.ok) throw new Error(`it answered ${response.status}`);
   return response;
 }

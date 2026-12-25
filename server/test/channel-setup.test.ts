@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts, type Channel } from "../src/alerts.ts";
+import { Alerts, webhook, type Channel } from "../src/alerts.ts";
 import { channelSetup } from "../src/channel-setup.ts";
 import type { Send } from "../src/channels.ts";
 import { safeFetch } from "../src/checks.ts";
@@ -437,7 +437,7 @@ test("a removed channel gets nothing, and one that takes its name starts afresh"
 });
 
 test("the page adds, tests, changes and removes channels, and says what nobody hears", async (t) => {
-  const { page, ping, api, answers, sent } = await start(t);
+  const { store, page, ping, tell, time, api, answers, sent } = await start(t);
   await ping("payouts", "fail", "staging");
   await ping("mine", "fail", "laptop");
   assert.match((await page("/channels")).text, /nobody is told/);
@@ -456,6 +456,15 @@ test("the page adds, tests, changes and removes channels, and says what nobody h
 
   const { text } = await page("/channels");
   assert.match(text, /No channel hears about:\s+payouts \(staging\)\./);
+  await tell(() => {
+    const error = { time: time.now, kind: "error" as const, message: "x" };
+    store.addEvents(1, [
+      { ...error, env: "preview" },
+      { ...error, env: "qa" },
+    ]);
+  });
+  const { text: more } = await page("/channels");
+  assert.match(more, /hears about:\s+errors \(preview\), payouts \(staging\)\./);
   assert.match(text, /slack to #ops\. Hears everything in production, qa\./);
   assert.equal((await page("/channels", { action: "test", id: "1" })).to, "/channels?done=sent");
   assert.equal(sent.at(-1)?.[0], "#ops");
@@ -466,7 +475,11 @@ test("the page adds, tests, changes and removes channels, and says what nobody h
   await page("/channels", { action: "change", id: "1", envs: "", jobs: "payouts\npay, all" });
   const [, { channels }] = await api("GET", "/channels");
   assert.deepEqual([channels[0].envs, channels[0].jobs], [null, ["payouts", "pay, all"]]);
-  assert.doesNotMatch((await page("/channels")).text, /No channel hears/);
+  // It is only for jobs now.
+  assert.match(
+    (await page("/channels")).text,
+    /hears about:\s+errors \(preview\), errors \(qa\)\./,
+  );
   assert.equal(
     (await page("/channels", { action: "delete", id: "1" })).to,
     "/channels?done=deleted",
@@ -544,4 +557,20 @@ test("nothing is sent to a private address, unless a setting allows it", async (
   assert.equal((await ask(`${origin}/busy`, true)).headers.get("retry-after"), "7");
   await assert.rejects(ask(`${origin}/slow`, true, [], 100), { name: "TimeoutError" });
   await assert.rejects(ask("http://127.0.0.1:1", true), /can't be reached/);
+
+  // Readers see why an alert was refused, but not where it goes.
+  const lost = safeFetch(false, (host) => Promise.reject(new Error(`${host} was not found`)));
+  const hook = webhook("https://secret.example/x", "s", lost);
+  const message = {
+    id: "1",
+    event: "test" as const,
+    alert: 0,
+    title: "",
+    url: "",
+    changes: [],
+    jobs: [],
+  };
+  await assert.rejects(hook.send(message, undefined, 0), {
+    message: "it can't be reached (no connection)",
+  });
 });
