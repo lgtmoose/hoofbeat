@@ -47,7 +47,15 @@ func runSourcemaps(args []string) int {
 		if err == nil && entry.IsDir() && entry.Name() == "node_modules" {
 			return filepath.SkipDir
 		}
-		if err == nil && entry.Type().IsRegular() {
+		isFile := err == nil && entry.Type().IsRegular()
+		if err == nil && entry.Type()&fs.ModeSymlink != 0 {
+			info, problem := os.Stat(path)
+			isFile = problem == nil && info.Mode().IsRegular()
+			if problem == nil && info.IsDir() {
+				fmt.Fprintln(os.Stderr, "hoofbeat: "+short(path+" is left out, because it is a link to a folder"))
+			}
+		}
+		if isFile {
 			if strings.HasSuffix(compressed.ReplaceAllString(path, ""), ".map") {
 				files = append(files, path)
 				exists[path] = true

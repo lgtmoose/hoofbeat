@@ -257,6 +257,8 @@ test("takes source maps only with the deploy key, and keeps no code", async (t) 
   ])
     assert.equal(await upload("1", "a.js", wrong), 400, JSON.stringify(wrong));
   assert.equal(await upload("1", "a.js", { ...ONE.map, mappings: "A,".repeat(6_000_000) }), 413);
+  const heavy = { version: 3, sourceRoot: "a".repeat(1_000_000), names: [], mappings: "AAAA" };
+  assert.equal(await upload("1", "a.js", { ...heavy, sources: Array(200_000).fill(0) }), 413);
   assert.equal(await upload("1", "a.js", `[${"{},".repeat(200_000)}1]`), 413);
   assert.equal(count("map_files"), 0);
   await upload("1", "a.js", ONE.map);
@@ -338,12 +340,13 @@ test("a flood of errors with ever new maps can't keep the server busy", async (t
 test("keeps the names of code that isn't minified, and what is readable already", async (t) => {
   const { store, project, upload, add, latest } = await start(t);
   // As tsc writes it, without names.
-  await upload("1", "cart.js", {
+  const plain = {
     version: 3,
     names: [],
     sources: ["../src/cart.js"],
     mappings: "AAAA;AACA",
-  });
+  };
+  await upload("1", "cart.js", plain);
   const read = async (stack: string) => (await latest(await add(traced(stack, "1"))))?.stack;
   assert.equal(
     await read("x\n    at add (/app/dist/cart.js:2:9)"),
@@ -362,6 +365,11 @@ test("keeps the names of code that isn't minified, and what is readable already"
   const fresh = new (store.maps.constructor as new (one: Store) => Store["maps"])(store);
   t.mock.method(console, "error", () => undefined);
   assert.deepEqual(fresh.resolve(project, event).event, event);
+  // Until it is sent again.
+  await store.write(() =>
+    fresh.add(project, "1", "cart.js", Buffer.from(JSON.stringify(plain)), Date.now()),
+  );
+  assert.match(JSON.stringify(fresh.resolve(project, event).event), /src\/cart\.js:2:1/);
 });
 
 test("leaves out what a minifier or a long message adds", async (t) => {

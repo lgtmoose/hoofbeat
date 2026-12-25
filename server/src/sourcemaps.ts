@@ -14,18 +14,20 @@ const MAX_BRACKETS = 100_000;
 /** In bytes, for the maps that were used last. */
 const MAX_CACHED = 100_000_000;
 const MAX_PLACES = 4_000_000;
+const MAX_SOURCES = 100_000;
+/** How many files one error may need. The same ones each time, or it would change its group. */
+const MAX_FILES = 8;
 /**
- * In milliseconds: how long one error may take, and all new ones of a project in a minute. Anyone
- * can send errors. Beyond that they are grouped as they were sent.
+ * In milliseconds: how long all new errors of a project may take in a minute. Anyone can send
+ * errors. Beyond that they are grouped as they were sent.
  */
-const MAX_TIME = 500;
 const MAX_BUSY = 3000;
 const MAX_FRAMES = 100;
 /** The releases that run now, as far as deploys are reported. */
 const RUNS = `EXISTS (SELECT 1 FROM deploys d WHERE d.project = map_files.project
   AND d.release = map_files.release
   AND d.id IN (SELECT max(id) FROM deploys GROUP BY project, env, service))`;
-const DAY = 86_400_000;
+const HOUR = 3_600_000;
 
 /**
  * Chrome and Node: at total (https://shop.example/cart.js:1:712). Firefox and Safari:
@@ -64,17 +66,20 @@ interface Part {
 /** Only what is needed to look a place up. Leaves out the code that a map can hold. */
 function partsOf(map: Fields): Part[] {
   const sections: Fields[] = map["sections"] ?? [{ offset: { line: 0, column: 0 }, map }];
+  let count = 0;
   return sections.map(({ offset, map: part }) => {
     const { sources, sourceRoot, names, mappings } = part as Fields;
     if (!Array.isArray(sources) || typeof mappings !== "string") throw new Error("no mappings");
+    count += sources.length;
+    if (count > MAX_SOURCES) throw new BadInput("The source map is too large.", 413);
     const { line, column } = offset as Fields;
     if (![line, column].every((from) => Number.isInteger(from) && from >= 0 && from < 1e9))
       throw new Error("no offset");
-    const root = sourceRoot ? `${String(sourceRoot).replace(/\/$/, "")}/` : "";
+    const root = sourceRoot ? `${String(sourceRoot).slice(0, 500).replace(/\/$/, "")}/` : "";
     return {
       line,
       column,
-      sources: sources.map((source) => clean(root + String(source ?? "unknown"))),
+      sources: sources.map((source) => clean(root + String(source ?? "unknown").slice(0, 500))),
       names: Array.isArray(names) ? names.map((name) => String(name).slice(0, 200)) : [],
       mappings,
     };
@@ -96,8 +101,6 @@ class Table {
   readonly #sources: string[] = [];
   readonly #names: string[] = [];
   readonly size: number;
-  /** A line that a person wrote has fewer places. */
-  readonly isMinified: boolean;
 
   constructor(parts: Part[]) {
     let most = 0;
@@ -157,7 +160,6 @@ class Table {
       for (const name of names) this.#names.push(name);
     }
     this.#cells = cells.subarray(0, end);
-    this.isMinified = end / WIDTH / ((cells[end - WIDTH] ?? 0) + 1) > 20;
     const texts = [...this.#sources, ...this.#names];
     this.size = cells.byteLength + texts.reduce((sum, text) => sum + text.length + 40, 0);
   }
@@ -167,8 +169,14 @@ class Table {
    * script /cart.js.
    */
   isSource(path: string, script: string) {
-    const sources = this.#sources.map((source) => `/${source.replace(/^\.\//, "")}`);
-    return sources.some((source) => source.length > script.length && path.endsWith(source));
+    for (const source of this.#sources)
+      if (
+        source.length >= script.length &&
+        path.endsWith(source) &&
+        path.at(-source.length - 1) === "/"
+      )
+        return true;
+    return false;
   }
 
   /** The last place at or before that one, in the same line. All count from 0. */
@@ -189,8 +197,13 @@ class Table {
     );
     const file = this.#sources[source];
     if (start < 0 || at !== line || file === undefined) return undefined;
+    // A line that a person wrote has few places.
+    const isMinified = [start - 15 * WIDTH, start + 15 * WIDTH].some(
+      (near) => cells[near] === line,
+    );
     // Only a name at exactly that place is the one of what is there.
-    return { file, line: row, column: col, name: from === column ? this.#names[name] : undefined };
+    const called = from === column ? this.#names[name] : undefined;
+    return { file, line: row, column: col, name: called, isMinified };
   }
 }
 
@@ -251,7 +264,7 @@ export class SourceMaps {
       name,
       hash,
     );
-    this.#store.run("INSERT OR IGNORE INTO maps (hash, body) VALUES (?, ?)", hash, packed);
+    this.#store.run("INSERT OR REPLACE INTO maps (hash, body) VALUES (?, ?)", hash, packed);
     this.#store.run(
       `INSERT OR REPLACE INTO map_files (project, release, file, hash, size, used)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -267,6 +280,7 @@ export class SourceMaps {
       project,
     );
     this.#found.clear();
+    this.#cache.delete(hash);
     if (Number(kept?.["n"]) > this.maxKept) this.#makeRoom(project, release);
     if (other) this.dropUnused();
     return (
@@ -357,7 +371,11 @@ export class SourceMaps {
    */
   resolve(project: number, event: Event, now?: number): { event: Event; missing?: string } {
     const started = performance.now();
-    if (started - this.#busy.since > 60_000) this.#busy = { since: started, times: new Map() };
+    if (started - this.#busy.since > 60_000) {
+      this.#busy = { since: started, times: new Map() };
+      // What couldn't be read, for want of memory perhaps, gets another try.
+      for (const [hash, table] of this.#cache) if (!table) this.#cache.delete(hash);
+    }
     const { times } = this.#busy;
     const busy = times.get(project) ?? 0;
     if (now !== undefined && busy > MAX_BUSY) return { event };
@@ -370,8 +388,7 @@ export class SourceMaps {
       let known = files.get(file);
       if (!known) {
         const found = this.#find(project, event.release, file);
-        const isInTime = performance.now() - started < MAX_TIME;
-        const table = found && isInTime ? this.#load(found.hash) : undefined;
+        const table = found && files.size < MAX_FILES ? this.#load(found.hash) : undefined;
         const isRead = found && table?.isSource(pathOf(file) ?? "", found.file);
         known = { found, table: isRead ? undefined : table };
         files.set(file, known);
@@ -379,8 +396,7 @@ export class SourceMaps {
       // Only a minifier writes such long lines.
       if (!known.found && column > 500 && pathOf(file)) missing ??= file;
       const there = known.table?.find(line - 1, column - 1);
-      const { isMinified = false } = known.table ?? {};
-      return there && { ...there, line: there.line + 1, column: there.column + 1, isMinified };
+      return there && { ...there, line: there.line + 1, column: there.column + 1 };
     };
     /** Innermost first. */
     const all = (places: (Place | undefined)[]) => {
@@ -402,7 +418,7 @@ export class SourceMaps {
     const data = withPlaces(event.data as Fields | undefined, all);
     if (now !== undefined) {
       for (const { found } of files.values())
-        if (found && found.used < now - DAY) {
+        if (found && found.used < now - HOUR) {
           this.#store.run("UPDATE map_files SET used = ? WHERE rowid = ?", now, found.id);
           found.used = now;
         }

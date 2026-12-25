@@ -96,6 +96,20 @@ func TestSourcemaps(t *testing.T) {
 		equal(t, name, exists(name), want)
 	}
 
+	// Links to files count, and links to folders are named.
+	write("cache/l.js.map", `{"mappings":""}`)
+	write("links/x.js", "")
+	for from, to := range map[string]string{"cache/l.js.map": "links/l.js.map", "cache": "links/folder"} {
+		if err := os.Symlink(filepath.Join(folder, from), filepath.Join(folder, to)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "links", "--delete")
+	equal(t, "sent", len(sent), 1)
+	contains(t, got.stderr, "folder is left out")
+	equal(t, "link", exists("links/l.js.map"), false)
+	equal(t, "target", exists("cache/l.js.map"), true)
+
 	// One bad map doesn't stop the others, but a server with a problem does.
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
 		write("out/"+name+".js.map", `{"mappings":""}`)
