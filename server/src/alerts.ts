@@ -136,7 +136,10 @@ export class Alerts {
   #paused = new WeakMap<Channel, number>();
   /** What a full disk kept from being stored: which messages were sent, their threads, and when to
    * try again. */
-  #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
+  #unsaved = new Map<
+    number,
+    { sent: boolean; ref?: string | undefined; next: number; channel: Channel }
+  >();
 
   constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
     this.#store = store;
@@ -406,6 +409,10 @@ export class Alerts {
     );
   }
 
+  /** Do they share their threads? Incidents have keys of our own, which survive new settings. */
+  #isSame = (one: Channel, other: Channel) =>
+    one === other || (one.name === other.name && !!one.reserve && !!other.reserve);
+
   async #send(channel: Channel, delivery: Delivery) {
     const store = this.#store;
     const { id, alert, event, first, last, note } = delivery;
@@ -421,7 +428,9 @@ export class Alerts {
       alert,
       channel.name,
     )[0]?.["ref"] as string | undefined;
-    let thread = before?.ref ?? stored;
+    // The thread of old settings means nothing to new ones.
+    const isKnown = before && this.#isSame(before.channel, channel);
+    let thread = (isKnown ? before.ref : undefined) ?? stored;
     const message: Message = {
       id: String(id),
       event,
@@ -443,10 +452,8 @@ export class Alerts {
           (event === "updated" && this.#broke(alert, first, last))),
     };
     const remember = () => {
-      // It was removed or changed meanwhile, and the thread belongs to the old one. Incidents have
-      // keys of our own, which stay the same.
-      const current = this.channels.find(({ name }) => name === channel.name);
-      if (current !== channel && !(current?.reserve && channel.reserve)) return;
+      // It may have been removed or changed meanwhile.
+      if (!this.channels.some((one) => this.#isSame(one, channel))) return;
       if (thread === "")
         store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
       else if (thread && thread !== stored)
@@ -475,7 +482,7 @@ export class Alerts {
         });
         this.#unsaved.delete(id);
       } catch (error) {
-        this.#unsaved.set(id, { sent, ref: thread, next: Date.now() + 60_000 });
+        this.#unsaved.set(id, { sent, ref: thread, next: Date.now() + 60_000, channel });
         console.error(`Can't store what became of an alert to ${channel.name}:`, error);
       }
     };

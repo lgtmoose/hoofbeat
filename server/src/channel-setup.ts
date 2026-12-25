@@ -116,12 +116,15 @@ export function channelSetup(
     return { ...channel, name };
   }
 
-  const replace = (name: string, channel?: Channel) => {
-    const others = alerts.channels.filter((one) => one.name !== name);
-    alerts.channels = channel ? [...others, channel] : others;
-  };
   /** Why a stored channel can't be used, by name. */
   const broken = new Map<string, string>();
+  // A copy of the data, such as to practise a restore, must not alert anybody.
+  const isOff = env["HOOFBEAT_PAGE_CHANNELS"] === "false";
+  const replace = (name: string, channel?: Channel) => {
+    const others = alerts.channels.filter((one) => one.name !== name);
+    if (channel && isOff) broken.set(name, "HOOFBEAT_PAGE_CHANNELS=false turns it off");
+    alerts.channels = channel && !isOff ? [...others, channel] : others;
+  };
   /** Uses a channel as it is stored. */
   function load({ name, kind, settings }: Row) {
     let channel: Channel;
@@ -136,10 +139,7 @@ export function channelSetup(
     }
     replace(name, channel);
   }
-  // A copy of the data, such as to practise a restore, must not alert anybody.
-  if (env["HOOFBEAT_PAGE_CHANNELS"] === "false")
-    for (const { name } of rows()) broken.set(name, "HOOFBEAT_PAGE_CHANNELS=false turns it off");
-  else rows().forEach(load);
+  rows().forEach(load);
 
   /** Replaces a channel together with what `work` stores, so no message comes in between. */
   async function change<T>(work: (swap: typeof replace) => T): Promise<T> {
@@ -231,8 +231,8 @@ export function channelSetup(
         );
       const row = rows().find((one) => one.name === (old?.name ?? name)) as Row;
       if (made) {
-        swap(made.name, made);
         broken.delete(made.name);
+        swap(made.name, made);
       }
       return { channel: view(row), created: !old };
     });

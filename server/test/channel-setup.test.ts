@@ -353,6 +353,9 @@ test("mail goes to one address, and stored channels are there after a restart", 
     new URLSearchParams("action=test&id=2"),
   );
   assert.match(tested.body, /refused: HOOFBEAT_PAGE_CHANNELS=false turns it off/);
+  await off.save({ name: "#a", settings: { token: SECRET, channel: "#a" } });
+  assert.deepEqual(copy.channels, []);
+  assert.match((await off.answer(user, new URLSearchParams())).body, /false turns it off/);
 });
 
 test("new settings are tried at once, and settings that can't be stored aren't used", async (t) => {
@@ -388,6 +391,27 @@ test("new settings are tried at once, and settings that can't be stored aren't u
   );
   await alerts.test("#a");
   assert.equal(sent.splice(0)[0]?.[0], "#a");
+});
+
+test("a thread that a full disk kept from being stored isn't used for new settings", async (t) => {
+  const { store, api, slack, ping, answers, alerts, sent, tell, time } = await start(t);
+  t.mock.method(console, "error", () => undefined);
+  await slack("#a");
+  const write = store.write.bind(store);
+  answers.before = () => {
+    delete answers.before;
+    store.write = () => Promise.reject(new Error("disk full"));
+    return Promise.resolve();
+  };
+  assert.equal((await ping("a", "fail")).length, 1);
+  store.write = write;
+  await api("PUT", "/channels", { name: "#a", settings: { token: SECRET, channel: "#b" } });
+  time.now = Date.now() + 2 * 60_000;
+  await alerts.deliver(time.now);
+  assert.deepEqual(sent.splice(0), [], "it was sent already");
+  assert.deepEqual(store.rows("SELECT * FROM threads"), []);
+  await tell();
+  assert.deepEqual(await ping("a", "ok"), [["#b", "a recovered"]]);
 });
 
 test("a removed channel gets nothing, and one that takes its name starts afresh", async (t) => {
