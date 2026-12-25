@@ -640,6 +640,36 @@ test("an error has its own alert when no message about a job names it", async (t
   }
 });
 
+test("an error that breaks a job isn't hidden by an answer, and is a change of its time", async (t) => {
+  const { store, alerts, sent, tell } = await shared(t);
+  await store.write(() => store.addEvents(1, [event("back", "1", "a")]));
+  await fail(store, "b", "1");
+  await tell();
+  await store.write(() => store.resolve(1, "fixed", "Kim", Date.now() - 2 * HOUR));
+  // It comes back with a job that joins an older alert.
+  await store.write(() => store.run("UPDATE issues SET created = 1, first = 1"));
+  await store.write(() => store.run("UPDATE alerts SET opened = opened - ?", MINUTE));
+  const before = Date.now();
+  await store.write(() => store.addEvents(1, [event("back", "2", "a")]));
+  await fail(store, "a", "2");
+  await tell();
+  assert.deepEqual(sent, ["b is failing", "2 jobs need attention"]);
+  assert.equal(alerts.errors(1).length, 1);
+  assert.equal(store.movedIssues(before - 1, 10).length, 1);
+
+  // A job that is late already, and somebody knows.
+  const late = { job: "c", env: "production", state: "ok" as const, config: { grace: 1 } };
+  const config = { ...late.config, schedule: "every 1 minute" };
+  await store.write(() => store.ping(1, { ...late, config }, Date.now() - HOUR));
+  await store.write(() => store.tick(Date.now()));
+  await tell();
+  await store.write(() => alerts.acknowledge(1, "Kim", undefined, Date.now()));
+  await store.write(() => store.addEvents(1, [event("hidden", "1", "c")]));
+  await fail(store, "c", "1");
+  await tell(10_000);
+  assert.equal(sent.at(-1), "New error: TypeError: hidden");
+});
+
 test("many jobs that fail together leave their errors to a message of their own", async (t) => {
   const { store, sent, tell } = await shared(t);
   for (const job of ["a", "b", "c", "d", "e", "f"]) {

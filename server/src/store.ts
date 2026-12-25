@@ -952,9 +952,10 @@ export class Store {
   /** Issues that are new since then, came back or were marked by somebody, latest first. */
   movedIssues(since: number, limit: number, env?: string): (Issue & { moved: number })[] {
     return this.rows(
-      // One that comes back gets a new alert.
-      `SELECT issues.*, max(issues.created, coalesce(changed, 0), coalesce(opened, 0)) AS moved
-       FROM issues LEFT JOIN alerts ON alerts.id = alert
+      // One that comes back gets a new alert, or is in the one of a job that has just failed.
+      `SELECT issues.*, max(issues.created, coalesce(changed, 0),
+           coalesce(changes.time, opened, 0)) AS moved
+       FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
        WHERE moved > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY moved DESC LIMIT ?3`,
       since,
       env ?? null,

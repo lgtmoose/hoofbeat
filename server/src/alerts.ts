@@ -228,13 +228,14 @@ export class Alerts {
   }
 
   /** An error that made its job fail is told in the same message, which names it. Only with the
-   * changes from `first` on, whose message is not sent yet. */
+   * changes from `first` on, whose message is not sent yet. Whoever answered an alert did so without
+   * knowing of the error, and may not be called again about the job. */
   #joinJobs(first: number, now: number) {
     this.#store.run(
       `UPDATE issues SET told = 1, job = NULL, since = NULL, alert = found.alert, cause = found.id
        FROM (SELECT changes.id, alert, name, jobs.project, jobs.env FROM changes
          JOIN jobs ON jobs.id = job JOIN alerts ON alerts.id = alert
-         WHERE changes.id >= ? AND status = 'failing' AND closed IS NULL) AS found
+         WHERE changes.id >= ? AND status = 'failing' AND closed IS NULL AND acked IS NULL) AS found
        WHERE told = 0 AND status = 'open' AND job = name
          AND issues.project = found.project AND issues.env = found.env`,
       first,
@@ -405,7 +406,8 @@ export class Alerts {
         await store.write(() => {
           if (sql) store.run(sql, ...values, id);
           // Errors that no message names now, because this one was dropped, get their own alert.
-          if (sql?.startsWith("DELETE"))
+          // Not when somebody has answered, who saw them.
+          if (!acked && sql?.startsWith("DELETE"))
             store.run(
               `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
                  AND cause BETWEEN ?2 AND ?3 AND NOT EXISTS (
