@@ -74,7 +74,8 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
               (kind === "job" || job.site) &&
               (owner === undefined || job.project === owner) &&
               (name === undefined || job.name === name) &&
-              (env === undefined || job.env === env),
+              (env === undefined ||
+                (typeof env === "string" && job.env.toLowerCase() === env.toLowerCase())),
           );
         return { [path]: found };
       },

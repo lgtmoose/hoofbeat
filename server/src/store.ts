@@ -1079,9 +1079,9 @@ export class Store {
     const { release, service = "", commits: all } = sent;
     // Hosts write Production, and SDKs production.
     const env = sent.env.toLowerCase();
-    let [last, before] = this.rows(
-      `SELECT id, release, head, time, commits FROM deploys WHERE project = ? AND env = ? AND service = ?
-       ORDER BY id DESC LIMIT 2`,
+    let [last] = this.rows(
+      `SELECT id, release, head, time, commits, base FROM deploys WHERE project = ? AND env = ? AND service = ?
+       ORDER BY id DESC LIMIT 1`,
       project,
       env,
       service,
@@ -1097,7 +1097,7 @@ export class Store {
       isSame && last?.["commits"] === null && [head, release].includes(String(last["head"]));
     const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];
     if (isSame && !same && (!all.length || last?.["head"] === head)) return;
-    if (same) last = before;
+    if (same) last = last?.["base"] ? { head: last["base"] } : undefined;
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
     for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())

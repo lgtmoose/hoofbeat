@@ -138,6 +138,17 @@ test("a deploy lists the commits since the one before in the same place", async 
   await send("/d?service=y");
   await send("/d?service=y", { commits: [commit("d"), commit("c")] });
   assert.equal(store.deploys(1)[0]?.commits?.length, 1);
+  // Also when the one before is gone already.
+  await send("/1?service=quiet", { commits: [commit("a")] });
+  time.now += 100 * DAY;
+  await send("/2?service=quiet");
+  await store.prune(90, time.now);
+  await send("/2?service=quiet", { commits: [commit("b"), commit("a")] });
+  const quiet = store.deploys(9).filter(({ service }) => service === "quiet");
+  assert.deepEqual(
+    quiet.map(({ commits, base }) => [commits?.length, base]),
+    [[1, "a"]],
+  );
   await send("/main?service=y");
   time.now += 2 * HOUR;
   await send("/main?service=y", { commits: [commit("e"), commit("d")] });

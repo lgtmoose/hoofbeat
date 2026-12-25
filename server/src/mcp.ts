@@ -207,7 +207,8 @@ export function mcp(
       needs: "read",
       run: ({ env }) => {
         const filter = env === undefined ? {} : { env: text(env, "env") };
-        const here = (one: { env: string }) => !filter.env || one.env === filter.env;
+        const here = (one: { env: string }) =>
+          !filter.env || one.env.toLowerCase() === filter.env.toLowerCase();
         const open = alerts.open({ ...filter, limit: MAX_LISTED + 1 });
         const broken = store.jobs().filter((job) => here(job) && isBroken(job.state.status));
         const issues = store.issues("open", filter, MAX_LISTED + 1);
