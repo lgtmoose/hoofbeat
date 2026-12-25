@@ -602,7 +602,7 @@ export class Store {
     const cause = () => {
       const found = counts.isOwn ? undefined : this.#causeOf(project, env, event);
       // Until its own deploy is reported, the release says what to wait for.
-      const isSure = found?.service === "" || found?.service === service;
+      const isSure = found && (found.service === "" || found.service === service);
       const waits = isSure || counts.isOwn ? null : (release ?? null);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
@@ -1058,12 +1058,24 @@ export class Store {
       if (had.has(id)) for (const parent of parents) had.add(parent);
     const isKnown = all.some(({ id }) => id === last?.["head"]);
     const fresh = all.filter(({ id }) => !had.has(id));
-    const { by, url, repo, commits } = this.redact({
+    const {
+      by,
+      url,
+      repo,
+      commits: cleaned,
+    } = this.redact({
       by: sent.by,
       url: sent.url,
       repo: sent.repo,
+      // They are cut only afterwards: half a secret can't be recognised.
       commits: isKnown ? fresh.map(({ id, author, message }) => ({ id, author, message })) : null,
     });
+    const cut = (words: string, most: number) => words.slice(0, most).toWellFormed();
+    const commits = cleaned?.map(({ id, author, message }) => ({
+      id,
+      author: cut(author, 50),
+      message: cut(message, 100),
+    }));
     const added = this.run(
       `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1076,14 +1088,14 @@ export class Store {
       url ?? null,
       repo ?? null,
       all[0]?.id ?? release,
-      commits && JSON.stringify(commits),
+      commits ? JSON.stringify(commits) : null,
     );
     // A new version already runs, and can fail, before its deploy is over. A name that was used
     // long ago says nothing.
     this.run(
       `UPDATE issues SET deploy = ?1, came_in = NULL
        WHERE project = ?2 AND env = ?3 AND came_in = ?4 AND came >= ?6
-         AND iif(?5 = '', deploy IS NULL, came_from = ?5)`,
+         AND (?5 = '' OR came_from = ?5)`,
       Number(added.lastInsertRowid),
       project,
       env,
@@ -1135,14 +1147,16 @@ export class Store {
 
   /**
    * The deploy that an error comes from, as it arrives: the last one of its release, or without one
-   * the last before it. That of its own service goes first. Sentry's SDKs say the name of the machine
+   * the last before it. That of its own service goes first,
+   * and then one of all services. Sentry's SDKs say the name of the machine
    * as the service, so any other one with the same release will do.
    */
   #causeOf(project: number, env: string, { release, service, time }: Event) {
     const [found] = this.rows(
       `SELECT id, service FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
          THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
-       ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, id DESC LIMIT 1`,
+       ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, ?3 IS NOT NULL AND service = '' DESC,
+         id DESC LIMIT 1`,
       project,
       env,
       release ?? null,

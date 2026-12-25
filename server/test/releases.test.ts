@@ -38,10 +38,17 @@ async function start(t: TestContext) {
     });
     return [response.status, await response.json()] as [number, { ignored?: string }];
   };
-  const fail = (message: string, release?: string, service = "web") =>
+  const fail = (message: string, release?: string, service: string | null = "web") =>
     store.write(() =>
       store.addEvents(project, [
-        { time: time.now, kind: "error", env: "production", message, release, service },
+        {
+          time: time.now,
+          kind: "error",
+          env: "production",
+          message,
+          release,
+          service: service ?? undefined,
+        },
       ]),
     );
   const see = async (path: string) => {
@@ -72,7 +79,7 @@ test("a deploy lists the commits since the one before in the same place", async 
   // The same one again, from another machine.
   await send("/1.0", { commits: [commit("a")] });
   await send("/1.0?env=staging&service=api");
-  const password = "Set password=hunter2secret";
+  const password = `${"x".repeat(60)} https://deploy:hunter2secret@code.example.com/shop`;
   await send("/1.1", { commits: [commit("c"), commit("b", password), commit("a")] });
   // An older one is deployed again, so what it changes isn't among its commits.
   await send("/1.0", { commits: [commit("a")] });
@@ -206,7 +213,11 @@ test("a deploy shows the errors that it brought", async (t) => {
   assert.match(page, /3 new or returned\s+errors,\s+3\s+still\s+open/);
   assert.match(page, /shop\/compare\/a\.\.\.b"/);
   assert.match(page, /shop\/commit\/b">b<\/a>\s+&lt;b&gt;/);
-  assert.match(await see("/releases?env=none"), /No deploys yet/);
+  await store.write(() => store.addProject("blog"));
+  const blog = store.projects()[1];
+  const empty = await see(`/releases?project=${blog?.id}`);
+  assert.match(empty, /No deploys yet/);
+  assert.ok(empty.includes(`/deploy/${blog?.keys[0]?.key}/`));
   await store.flush();
   assert.match(await see("/events?kind=deploy"), /1\.1: Deployed/);
 
@@ -288,6 +299,14 @@ test("an error isn't blamed on a deploy that has nothing to do with it", async (
   assert.deepEqual(brought()[0], ["early"]);
   await send("/abc?service=web");
   assert.deepEqual(brought().slice(0, 2), [["early"], []]);
+  // Most programs name no service.
+  await fail("plain", "2.0", null);
+  await send("/2.0");
+  assert.deepEqual(brought()[0], ["plain"]);
+  // A deploy of everything counts more than one of another service.
+  await send("/2.0?service=api");
+  await fail("covered", "2.0", "web");
+  assert.deepEqual(brought().slice(0, 2), [[], ["covered", "plain"]]);
   // A release that ran long before anybody said so didn't bring its errors now.
   await fail("ancient", "0.9", "web");
   time.now += 2 * HOUR;

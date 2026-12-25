@@ -818,7 +818,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   function releasesPage(user: User, params: URLSearchParams): Page {
-    const found = store.deploys(MAX_DEPLOYS + 1, filterOf(params));
+    const filter = filterOf(params);
+    const found = store.deploys(MAX_DEPLOYS + 1, filter);
     const names = store.rows("SELECT env FROM deploys GROUP BY env ORDER BY max(id) DESC LIMIT 20");
     // Of a commit's ID, the start is enough.
     const short = (id: string) => (/^[0-9a-f]{40,}$/.test(id) ? id.slice(0, 7) : id);
@@ -880,7 +881,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         }
       </li>`;
     };
-    const { key } = store.projects()[0]?.keys[0] ?? { key: "<key>" };
+    const all = store.projects();
+    const project = filter.project ? all.find(({ id }) => id === filter.project) : all[0];
+    const key = project?.keys[0]?.key ?? "<key>";
     const body = html`${filters(
         "/releases",
         params,

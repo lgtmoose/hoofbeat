@@ -450,8 +450,8 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
       return known
         ? {
             id: known,
-            author: text(author, 50) ?? "",
-            message: text(message, 100) ?? "",
+            author: text(author) ?? "",
+            message: text(message, MAX_MESSAGE) ?? "",
             ...(Array.isArray(parents) && { parents: parents.slice(0, 20).map(String) }),
           }
         : [];
