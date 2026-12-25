@@ -819,7 +819,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   function releasesPage(user: User, params: URLSearchParams): Page {
     const found = store.deploys(MAX_DEPLOYS + 1, filterOf(params));
-    const names = store.rows("SELECT DISTINCT env FROM deploys ORDER BY env");
+    const names = store.rows("SELECT env FROM deploys GROUP BY env ORDER BY max(id) DESC LIMIT 20");
     // Of a commit's ID, the start is enough.
     const short = (id: string) => (/^[0-9a-f]{40,}$/.test(id) ? id.slice(0, 7) : id);
     const commits = ({ commits: all, repo, base: from, head }: Deploy) => {
@@ -848,8 +848,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const brought = store.brought(found);
     const line = (deploy: Deploy) => {
       const { release, service, time, by, url } = deploy;
-      const errors = brought.get(deploy.id) ?? [];
-      const open = errors.filter((issue) => issue.status === "open").length;
+      const errors = brought.get(deploy.id);
+      const open = errors?.filter((issue) => issue.status === "open").length;
       return html`<li>
         <div class="row">
           <strong class="short">${short(release)}</strong>
@@ -862,9 +862,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           >`
         }
         ${commits(deploy)}
+        ${!errors && html`<p class="muted">Too many errors since then to say which it brought.</p>`}
         ${
+          errors &&
           errors.length > 0 &&
-          html`<p class="${open > 0 ? "bad" : "muted"}">
+          html`<p class="${open ? "bad" : "muted"}">
               ${errors.length} new or returned ${errors.length === 1 ? "error" : "errors"}, ${open}
               still open
             </p>

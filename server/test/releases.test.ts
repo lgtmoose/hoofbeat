@@ -256,7 +256,51 @@ test("a rollback isn't blamed for what came before it", async (t) => {
   );
 });
 
-test("old deploys are deleted, apart from the last one of each place", async (t) => {
+test("an error isn't blamed on a deploy that has nothing to do with it", async (t) => {
+  const { store, send, fail, time, see, project } = await start(t);
+  const counts = () => {
+    const deploys = store.deploys(10);
+    const all = store.brought(deploys);
+    return deploys.map(({ id }) => all.get(id)?.length);
+  };
+  await send("/1?service=web");
+  time.now += MINUTE;
+  // The newest one before the error counts, also when it was for all services.
+  await send("/2");
+  time.now += MINUTE;
+  await fail("unnamed");
+  assert.deepEqual(counts(), [1, 0]);
+  // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy.
+  const event = { time: time.now, kind: "error" as const, env: "production" };
+  await store.write(() =>
+    store.addEvents(project, [{ ...event, message: "expires" }], { isOwn: true }),
+  );
+  assert.deepEqual(counts(), [1, 0]);
+  // However many there are elsewhere. With too many here, only what is known is said.
+  const flood = (env: string) =>
+    store.write(() =>
+      store.addEvents(
+        project,
+        Array.from({ length: 1000 }, (_, n) => ({
+          ...event,
+          env,
+          time: time.now,
+          type: `Flood${String(n).replace(/\d/g, (digit) => "abcdefghij".charAt(Number(digit)))}`,
+        })),
+      ),
+    );
+  await flood("staging");
+  assert.deepEqual(counts(), [1, 0]);
+  time.now += MINUTE;
+  await flood("production");
+  time.now += MINUTE;
+  await send("/3");
+  await send("/4");
+  assert.deepEqual(counts(), [0, undefined, undefined, undefined]);
+  assert.match(await see("/releases"), /Too many errors since then/);
+});
+
+test("old deploys are deleted, and the busiest places don't push out the others", async (t) => {
   const { store, send, time, project } = await start(t);
   await send("/1");
   await send("/2");
@@ -265,16 +309,24 @@ test("old deploys are deleted, apart from the last one of each place", async (t)
   await store.prune(90, time.now);
   assert.deepEqual(
     store.deploys(10).map(({ release, env }) => `${env} ${release}`),
-    ["staging 1", "production 2"],
+    [],
   );
+  const deploy = (env: string, release: string) =>
+    store.deploy(project, { release, env, commits: [] }, time.now);
   await store.write(() => {
-    for (let n = 0; n < 1005; n++)
-      store.deploy(project, { release: `r${n}`, env: "production", commits: [] }, time.now);
+    deploy("staging", "1");
+    for (let n = 0; n < 400; n++) deploy("production", `r${n}`);
   });
-  const kept = store.deploys(2000);
-  assert.equal(kept.length, 1000);
-  // However busy another place is.
-  assert.equal(kept.at(-1)?.env, "staging");
+  const count = (env: string) => store.deploys(9999, { env }).length;
+  assert.deepEqual([count("production"), count("staging")], [300, 1]);
+  await store.write(() => {
+    for (let n = 0; n < 1800; n++) {
+      deploy(`preview-${n}`, "1");
+      if (n % 600 === 0) deploy("production", `s${n}`);
+    }
+  });
+  assert.deepEqual([count("production"), count("staging")], [300, 0]);
+  assert.equal(store.deploys(9999).length, 2000);
   await store.removeProject(project);
   assert.equal(store.deploys(10).length, 0);
 });

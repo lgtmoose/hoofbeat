@@ -7,8 +7,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 )
+
+var commitID = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 type commit struct {
 	ID      string   `json:"id"`
@@ -37,9 +40,14 @@ func runDeploy(args []string) int {
 		release = strings.TrimSpace(os.Getenv("HOOFBEAT_RELEASE"))
 	}
 	if release != "" {
-		// What is checked out can be something else than a release that is a tag or a commit.
-		if own := latestCommits(release); own != nil {
+		// What is checked out can be something else than a release that is a tag or a commit. A build
+		// number can also be the start of a commit's ID.
+		if own := latestCommits("refs/tags/" + release); own != nil {
 			commits = own
+		} else if commitID.MatchString(release) && strings.ContainsAny(release, "abcdef") {
+			if own := latestCommits(release); own != nil && strings.HasPrefix(own[0].ID, release) {
+				commits = own
+			}
 		}
 	} else if len(commits) > 0 {
 		release = commits[0].ID

@@ -340,7 +340,7 @@ export function mcp(
     },
     recent_changes: {
       description:
-        "What changed lately, newest first: deploys with their commits and the ids of the errors that they brought, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
+        "What changed lately, newest first: deploys with their commits and the ids of the errors that they brought, if known, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
       properties: { env: TEXT, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: [],
       needs: "read",
@@ -366,7 +366,10 @@ export function mcp(
             release: deploy.release,
             by: deploy.by ?? undefined,
             commits: deploy.commits?.slice(0, MAX_LISTED),
-            issues: brought.get(deploy.id)?.map(({ id }) => id),
+            issues: brought
+              .get(deploy.id)
+              ?.slice(0, MAX_LISTED)
+              .map(({ id }) => id),
           })),
           jobs: jobs.slice(0, MAX_LISTED).map((change) => ({
             time: iso(Number(change["time"])),
@@ -380,7 +383,13 @@ export function mcp(
           issues: issues
             .slice(0, MAX_LISTED)
             .map(({ id, latest }) => ({ time: iso(latest), ...issueOf(id) })),
-          more: [deploys, jobs, issues].some((list) => list.length > MAX_LISTED),
+          more: [
+            deploys,
+            jobs,
+            issues,
+            ...deploys.map(({ commits }) => commits ?? []),
+            ...brought.values(),
+          ].some((list) => list.length > MAX_LISTED),
         };
       },
     },

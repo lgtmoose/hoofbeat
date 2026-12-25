@@ -147,7 +147,7 @@ export interface Issue {
   count: number;
   /** Every release that it was seen in, as JSON. */
   releases: string;
-  /** When it was new or last came back, and in which release. */
+  /** When it was new or last came back, and in which release. 0 for what Hoofbeat itself found. */
   moved: number;
   moved_in: string | null;
   /** When somebody last changed the status, and who. */
@@ -180,8 +180,11 @@ export interface Job {
 }
 
 const MAX_JOBS = 1000;
-/** The most deploys that a project keeps. Anyone with the public key can send more. */
-const MAX_DEPLOYS = 1000;
+/** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
+const MAX_DEPLOYS = 2000;
+const MAX_IN_PLACE = 300;
+/** The most errors of one environment that are looked at to say which deploy brought them. */
+const MAX_MOVED = 1000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -367,8 +370,24 @@ const MIGRATIONS = [
    ALTER TABLE issues ADD COLUMN moved INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE issues ADD COLUMN moved_in TEXT;
    UPDATE issues SET moved = first, moved_in = json_extract(releases, '$[0]');
-   CREATE INDEX issues_moved ON issues (moved);`,
+   CREATE INDEX issues_moved ON issues (project, env, moved);`,
 ];
+
+/** The deploys, of those in its environment, that brought an error. */
+function causesOf({ moved, moved_in: release, service }: Issue, deploys: Deploy[]): Deploy[] {
+  if (!release)
+    return deploys
+      .filter((one) => moved >= one.time && (!one.service || one.service === service))
+      .slice(0, 1);
+  // A new version already runs before its deploy is over.
+  const fits = deploys.filter((one) => one.release === release && moved >= (one.since ?? 0));
+  // Sentry's SDKs say the name of the machine as the service, so then each service may have it.
+  const latest = fits.filter(
+    (one, index) => fits.findIndex((other) => other.service === one.service) === index,
+  );
+  const own = latest.filter((one) => one.service === (service ?? ""));
+  return own.length ? own : latest;
+}
 
 function migrate(db: DatabaseSync) {
   const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
@@ -614,7 +633,7 @@ export class Store {
         Date.now(),
         job ?? null,
         job ? Date.now() : null,
-        time,
+        counts.isOwn ? 0 : time,
         release ?? null,
       );
       return Number(added.lastInsertRowid);
@@ -637,7 +656,7 @@ export class Store {
         `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, moved = ?, moved_in = ?
          WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
-        time,
+        counts.isOwn ? 0 : time,
         release ?? null,
         found.id,
       );
@@ -1068,15 +1087,16 @@ export class Store {
       all[0]?.id ?? release,
       commits && JSON.stringify(commits),
     );
-    // The last one of each place goes last: it says what the next one changes.
+    // Beyond the most, the places that were not deployed to for longest go, such as old previews.
     this.run(
-      `DELETE FROM deploys WHERE id IN (
+      `DELETE FROM deploys WHERE project = ?1 AND id NOT IN (
          SELECT id FROM (
-           SELECT id, id = max(id) OVER (PARTITION BY env, service) AS is_last
+           SELECT id, row_number() OVER (PARTITION BY env, service ORDER BY id DESC) AS n,
+             max(id) OVER (PARTITION BY env, service) AS latest
            FROM deploys WHERE project = ?1)
-         ORDER BY is_last, id
-         LIMIT max(0, (SELECT count(*) FROM deploys WHERE project = ?1) - ?2))`,
+         WHERE n <= ?2 ORDER BY latest DESC, id DESC LIMIT ?3)`,
       project,
+      MAX_IN_PLACE,
       MAX_DEPLOYS,
     );
     // As its type, the release is kept as it was sent, and is found by a search.
@@ -1105,33 +1125,28 @@ export class Store {
 
   /**
    * The errors that each of these deploys, newest first, brought or brought back. Such an error
-   * says its release, or it belongs to the deploy before it.
+   * says its release, or it belongs to the deploy before it. A deploy is left out when there were
+   * too many errors since then to know.
    */
   brought(deploys: Deploy[]): Map<number, Issue[]> {
     const found = new Map<number, Issue[]>(deploys.map(({ id }) => [id, []]));
-    const from = Math.min(...deploys.map(({ since }) => since ?? 0));
-    const issues = deploys.length
-      ? this.rows("SELECT * FROM issues WHERE moved >= ? ORDER BY moved DESC LIMIT 1000", from)
-      : [];
-    for (const issue of issues as unknown as Issue[]) {
-      const { project, env, moved, moved_in: release } = issue;
-      const isOwn = ({ service }: Deploy) => service === (issue.service ?? "");
-      const fits = deploys.filter(
-        (one) =>
-          one.project === project &&
-          one.env === env &&
-          // A new version already runs before its deploy is over.
-          (release
-            ? one.release === release && moved >= (one.since ?? 0)
-            : moved >= one.time && (!one.service || isOwn(one))),
-      );
-      // Only the latest of each service, and no other one when the error's own is there. Sentry's
-      // SDKs say the name of the machine instead.
-      const latest = fits.filter(
-        (one, index) => fits.findIndex(({ service }) => service === one.service) === index,
-      );
-      const own = latest.filter(isOwn);
-      for (const { id } of own.length ? own : latest) found.get(id)?.push(issue);
+    for (const place of new Set(
+      deploys.map(({ project, env }) => JSON.stringify([project, env])),
+    )) {
+      const [project, env] = JSON.parse(place) as [number, string];
+      const here = deploys.filter((one) => one.project === project && one.env === env);
+      const issues = this.rows(
+        `SELECT * FROM issues WHERE project = ? AND env = ? AND moved >= ?
+         ORDER BY moved DESC LIMIT ?`,
+        project,
+        env,
+        Math.max(1, Math.min(...here.map(({ since }) => since ?? 0))),
+        MAX_MOVED,
+      ) as unknown as Issue[];
+      for (const issue of issues)
+        for (const { id } of causesOf(issue, here)) found.get(id)?.push(issue);
+      const oldest = issues[MAX_MOVED - 1]?.moved ?? 0;
+      for (const { id, since } of here) if ((since ?? 0) < oldest) found.delete(id);
     }
     return found;
   }
@@ -1203,12 +1218,7 @@ export class Store {
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);
-      // The last one of each place says what the next one changes.
-      this.run(
-        `DELETE FROM deploys WHERE time < ? AND id NOT IN (
-           SELECT max(id) FROM deploys GROUP BY project, env, service)`,
-        before,
-      );
+      this.run("DELETE FROM deploys WHERE time < ?", before);
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

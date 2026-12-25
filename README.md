@@ -168,7 +168,7 @@ Say what you deployed, and the Releases page shows who brought what: the commits
 
 Use one of these, or a deploy can be there twice. If your code also says its release, with `HOOFBEAT_RELEASE` in our SDKs, give both the same name: then an error belongs to the release that it was first seen in. Errors without a release belong to the deploy before them, and if that names a service, only those of that service. Sentry's SDKs send the name of the machine as the service, so set a release there. An error that comes back moves to the deploy that brought it back. The same release twice in a row is one deploy, so several machines can all send it. After a rollback, or with fewer than all new commits in the checkout, the commits aren't known.
 
-Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps its last 1000 deploys, for as long as [other data](#old-data).
+Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps the last 300 deploys of each environment and service, 2000 in all, for as long as [other data](#old-data). Beyond that, the places that weren't deployed to for longest are forgotten first.
 
 ## What it accepts
 

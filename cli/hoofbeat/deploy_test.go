@@ -71,6 +71,13 @@ func TestDeploy(t *testing.T) {
 	equal(t, "path", sent[0].path, "/deploy/secretkey/2.0")
 	equal(t, "commits", len(commits(sent[0])), 2)
 
+	// A build number isn't the commit whose ID starts with it, and a tag is what it points to.
+	_, sent = deploy(nil, first[:4])
+	equal(t, "commits", len(commits(sent[0])), 2)
+	git("tag", "1.0", first)
+	_, sent = deploy(nil, "1.0")
+	equal(t, "commits", len(commits(sent[0])), 1)
+
 	s.Close()
 	got, _ = deploy(nil)
 	equal(t, "code", got.code, 0)
