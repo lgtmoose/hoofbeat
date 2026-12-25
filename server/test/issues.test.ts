@@ -755,6 +755,48 @@ test("an error isn't lost when one channel drops its message and another gives u
   assert.ok(sent.includes("New error: TypeError: left"), sent.join());
 });
 
+test("an error that only a channel for some jobs told of isn't lost for the others", async (t) => {
+  const { store } = await shared(t);
+  const sent: string[] = [];
+  let isUp = false;
+  const refuse = () => Promise.reject(new Error("no"));
+  const alerts = new Alerts(store, [
+    { name: "own", send: () => Promise.resolve(undefined) },
+    {
+      name: "all",
+      send: ({ title }) => (isUp ? Promise.resolve(void sent.push(title)) : refuse()),
+    },
+  ]);
+  const tell = async (later: number) => {
+    await store.write(() => alerts.group(Date.now() + later));
+    await alerts.deliver(Date.now() + later);
+  };
+  const limited = `INSERT INTO channels (name, kind, settings, changed, jobs)
+    VALUES ('own', 'slack', '{}', 0, '["a", "b"]')`;
+  await store.write(() => store.run(limited));
+
+  // The other channel gives up.
+  await store.write(() => store.addEvents(1, [event("lost", "1", "a")]));
+  await fail(store, "a", "1");
+  await tell(0);
+  await store.write(() => store.run("UPDATE deliveries SET created = 1"));
+  await tell(HOUR);
+  isUp = true;
+  await tell(2 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: lost"), sent.join());
+
+  // The job is deleted while its message waits.
+  isUp = false;
+  await store.write(() => store.addEvents(1, [event("left", "1", "b")]));
+  await fail(store, "b", "1");
+  await tell(3 * HOUR);
+  await store.write(() => store.remove(store.find(1, "b", "production") as Job, Date.now()));
+  isUp = true;
+  await tell(4 * HOUR);
+  await tell(5 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: left"), sent.join());
+});
+
 const event = (message: string, run?: string, job?: string): Event => ({
   time: Date.now(),
   kind: "error",

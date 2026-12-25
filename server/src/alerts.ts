@@ -5,7 +5,7 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
-import type { Store } from "./store.ts";
+import { TO_ALL, type Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
@@ -328,7 +328,7 @@ export class Alerts {
     // Who was told that it broke is also told how it ends, whatever was changed since.
     const hearing = this.channels.filter(({ name }) => !deaf.some((one) => one["name"] === name));
     for (const { name } of only ?? hearing) {
-      // One that only hears of it now, such as when its own job joins, gets all of it.
+      // One that only hears of it now, such as when its own job joins.
       const isFirst =
         event === "updated" &&
         !this.#store.rows("SELECT 1 FROM deliveries WHERE alert = ? AND channel = ?", alert, name)
@@ -339,7 +339,7 @@ export class Alerts {
         alert,
         name,
         isFirst ? "opened" : event,
-        isFirst ? 0 : first,
+        first,
         last,
         now,
         now,
@@ -482,7 +482,7 @@ export class Alerts {
             store.run(
               `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
                  AND cause BETWEEN ?2 AND ?3 AND NOT EXISTS (
-                   SELECT 1 FROM deliveries WHERE alert = ?1 AND event IN ('opened', 'updated')
+                   SELECT 1 FROM deliveries WHERE alert = ?1 AND ${TO_ALL}
                      AND cause BETWEEN first AND last AND iif(done IS NULL,
                        channel IN (SELECT value FROM json_each(?4)), error IS NULL))`,
               alert,

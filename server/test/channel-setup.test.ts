@@ -211,7 +211,8 @@ test("what waits for a channel goes to its new address, and to none after it is 
   );
   answers.slack = { ok: false, error: "old" };
   during(async () => {
-    await api("PUT", "/channels", { name: "#a", settings: other });
+    const settings = { ...other, token: `${SECRET}2` };
+    await api("PUT", "/channels", { name: "#a", settings });
   });
   assert.equal((await tell()).length, 1);
   delete answers.slack;
@@ -228,20 +229,20 @@ test("what waits for a channel goes to its new address, and to none after it is 
   assert.deepEqual(await tell(), []);
 });
 
-test("an incident is still closed when the settings of its channel are given again", async (t) => {
+test("an incident is still closed when its channel gets another key", async (t) => {
   const { store, api, ping } = await start(t);
-  const give = () =>
+  const give = (letter: string) =>
     api("PUT", "/channels", {
       name: "pager",
       kind: "pagerduty",
-      settings: { key: "a".repeat(32) },
+      settings: { key: letter.repeat(32) },
     });
-  await give();
+  await give("a");
   await ping("a", "fail");
   const threads = () => store.rows("SELECT ref FROM threads");
   const before = threads();
   assert.equal(before.length, 1);
-  await give();
+  await give("b");
   assert.deepEqual(threads(), before);
   await ping("a", "ok");
   assert.deepEqual(threads(), []);
@@ -253,7 +254,8 @@ test("a message on its way doesn't tie the old thread to new settings", async (t
   // The channel changes while Slack answers.
   answers.before = async () => {
     delete answers.before;
-    assert.equal((await slack("#a"))[0], 200);
+    const settings = { token: `${SECRET}2`, channel: "#a" };
+    assert.equal((await slack("#a", { settings }))[0], 200);
   };
   assert.equal((await ping("a", "fail")).length, 1);
   assert.deepEqual(store.rows("SELECT * FROM threads"), []);
@@ -430,10 +432,23 @@ test("a channel whose job joins an alert later hears that it opened", async (t) 
     [
       { channel: "#all", event: "opened", first: 1 },
       { channel: "#all", event: "updated", first: 2 },
-      { channel: "#payouts", event: "opened", first: 0 },
+      { channel: "#payouts", event: "opened", first: 2 },
     ],
   );
   assert.deepEqual(await tell(), []);
+});
+
+test("the same settings again change nothing", async (t) => {
+  const { store, slack, ping } = await start(t);
+  await slack("#a");
+  await ping("a", "fail");
+  const all = () => JSON.stringify(store.rows("SELECT * FROM channels, threads"));
+  const before = all();
+  assert.match(before, /#a/);
+  assert.equal((await slack("#a", { settings: { channel: "#a ", token: SECRET } }))[0], 200);
+  assert.equal(all(), before);
+  await slack("#a", { settings: { channel: "#b", token: SECRET } });
+  assert.deepEqual(store.rows("SELECT * FROM threads"), []);
 });
 
 test("a space around a name that was sent makes no difference", async (t) => {

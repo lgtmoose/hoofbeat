@@ -180,6 +180,13 @@ export function channelSetup(
     return found;
   };
 
+  const sorted = (settings: Settings) =>
+    JSON.stringify(
+      Object.entries(settings)
+        .map(([one, value]) => `${one} ${value.trim()}`)
+        .sort(),
+    );
+
   /** Adds a channel, or changes the one with this name. `given` went through `check()`. */
   async function save(given: Fields, isNew = false) {
     const name = given["name"] as string;
@@ -190,8 +197,11 @@ export function channelSetup(
         throw new BadInput("This name is kept for a channel of the environment variables.");
       const kind = (given["kind"] ?? old?.kind) as string | undefined;
       if (!kind) throw new BadInput("This needs a kind.");
-      const isOther = given["settings"] !== undefined || kind !== old?.kind;
       const settings = (given["settings"] ?? {}) as Settings;
+      // The same ones again, such as from a script, change nothing.
+      const isOther =
+        kind !== old?.kind ||
+        (given["settings"] !== undefined && sorted(settings) !== sorted(JSON.parse(old.settings)));
       const made = isOther ? make(old?.name ?? name, kind, settings) : undefined;
       const pick = (field: "envs" | "jobs") => {
         const all = given[field];
@@ -225,8 +235,8 @@ export function channelSetup(
              OR alert IN (SELECT id FROM alerts WHERE closed IS NULL))`,
           name,
         );
-      // What the old settings were refused for doesn't hold up the new ones.
-      if (old && made)
+      // Whoever gives settings has fixed something, so what waits is tried at once.
+      if (old && given["settings"])
         store.run(
           `UPDATE deliveries SET next = created, attempts = 0, error = NULL
            WHERE channel = ? AND done IS NULL`,

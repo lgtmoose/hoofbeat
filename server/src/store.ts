@@ -191,6 +191,9 @@ const EARLY_MS = 3_600_000;
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
 const MAX_ENVS = 50;
+/** Deliveries that tell of an error. One to a channel for some jobs isn't enough for everybody. */
+export const TO_ALL = `event IN ('opened', 'updated')
+  AND channel NOT IN (SELECT name FROM channels WHERE jobs IS NOT NULL)`;
 /** The most searches that run or wait for their turn. */
 const MAX_SEARCHES = 5;
 const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
@@ -1060,7 +1063,7 @@ export class Store {
       `UPDATE issues SET told = 0 WHERE status = 'open' AND ${caused}
          AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
          AND (SELECT max(done IS NOT NULL AND error IS NULL) FROM deliveries
-           WHERE alert = issues.alert AND event IN ('opened', 'updated')
+           WHERE alert = issues.alert AND ${TO_ALL}
              AND cause BETWEEN first AND last) = 0`,
       job.id,
     );
