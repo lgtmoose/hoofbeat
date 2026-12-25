@@ -164,7 +164,7 @@ export function mcp(
         name: job,
         status,
         reason,
-        ...(deployed && { deployed }),
+        ...(deployed && { deployed: deployed.map(({ text }) => text) }),
         ...(issue && { issue }),
       })),
     ...(alert.kind === "job" && {

@@ -379,7 +379,8 @@ test("an alert names what was deployed in the hour before", async (t) => {
       .open()
       .flatMap(({ jobs }) => jobs)
       .find(({ job }) => job === name)
-      ?.deployed?.join(" ");
+      ?.deployed?.map(({ text }) => text)
+      .join(" ");
   const ping = async (job: string, state: "run" | "fail" | "ok", config = {}, duration = 0) => {
     const sent = { job, state, env: "Österreich", message: "No disk", config, duration };
     await store.write(() => store.ping(project, sent, time.now));
@@ -413,7 +414,7 @@ test("an alert names what was deployed in the hour before", async (t) => {
   // It says only at its end how long it took.
   await ping("ended", "fail", {}, 600);
   assert.equal(told("ended"), first);
-  // A number that can't be right breaks nothing.
+  // Sent in milliseconds, which would be years.
   await ping("endless", "fail", {}, 1e13);
   assert.equal(told("endless"), first);
   await tick(12);
@@ -444,7 +445,7 @@ test("an alert names what was deployed in the hour before", async (t) => {
     await send(`/${release}?env=Österreich&service=${release}`);
   time.now += 1000;
   await ping("many", "fail");
-  assert.match(told("many") ?? "", /: b b\. Deployed at .*: c c\. And \d more deploys\.$/);
+  assert.match(told("many") ?? "", /: b b\. Deployed at .*: c c\.$/);
   // What works again has no cause.
   await ping("backup", "ok");
   assert.doesNotMatch(JSON.stringify(alerts.list(9)), /Recovered after[^}]*"deployed"/);
@@ -524,7 +525,7 @@ test("a job that was broken before an upgrade isn't blamed on a deploy of today"
 });
 
 test("a message says once what was deployed, and every job's reason fits", () => {
-  const deployed = ["Deployed at 25 Dec, 10:00 UTC: api 1.4 by Kim."];
+  const deployed = [{ id: 1, text: "Deployed at 25 Dec, 10:00 UTC: api 1.4 by Kim." }];
   const change = { env: "production", status: "failing" as const, time: 0, deployed };
   const jobs = Array.from({ length: 12 }, (_, index) => ({
     ...change,
@@ -535,6 +536,24 @@ test("a message says once what was deployed, and every job's reason fits", () =>
   assert.equal(text.length <= 1000, true);
   assert.equal(text.match(/: No disk\. x+…/g)?.length, 10);
   assert.match(text, /\nAnd 2 more\.\nDeployed at 25 Dec, 10:00 UTC: api 1\.4 by Kim\.$/);
+  // An error names the same deploy in other words, and what fits isn't cut.
+  const long = { id: 2, text: `Deployed at 25 Dec, 10:05 UTC: ${"a".repeat(300)}.` };
+  const [job] = jobs;
+  assert.ok(job);
+  const error = {
+    ...job,
+    deployed: [{ id: 1, text: "Deployed at 25 Dec, 10:00 UTC: 1.4." }, long],
+  };
+  assert.equal(
+    lines(
+      [
+        { ...job, reason: "Full." },
+        { ...error, reason: "Bad" },
+      ],
+      1000,
+    ),
+    `${job.job}: Full.\n${job.job}: Bad\n${deployed[0]?.text} ${long.text}`,
+  );
 });
 
 test("a rollback that fails before it is reported still gets its errors", async (t) => {

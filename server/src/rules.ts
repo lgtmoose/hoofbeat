@@ -311,7 +311,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
   state.runs = before.runs.filter((run) => run !== open);
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
-  const started = open?.at ?? Math.max(1, Math.round(now - (ping.duration ?? 0) * 1000));
+  // A number that is too large was sent in another unit.
+  const { duration: took = 0 } = ping;
+  const started =
+    open?.at ?? (took > 0 && took <= config.limit ? now - Math.round(took * 1000) : now);
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   const finished = ping.run ?? open?.id;

@@ -31,7 +31,7 @@ interface Change {
   status: Status;
   reason: string;
   /** Which deploys may be the cause. */
-  deployed?: string[];
+  deployed?: { id: number; text: string }[];
   time: number;
   /** Set when this is an error, and `job` its title. */
   issue?: number;
@@ -506,25 +506,25 @@ export class Alerts {
       const near = (
         deploy
           ? // Several services can share a release, and an error doesn't always say its own.
-            this.#store.rows(`SELECT time, release || ${by} WHERE id = ?`, deploy)
+            this.#store.rows(`SELECT id, time, release || ${by} WHERE id = ?`, deploy)
           : this.#store.rows(
-              `SELECT time, trim(service || ' ' || release) || ${by}
+              `SELECT id, time, trim(service || ' ' || release) || ${by}
                WHERE project = ? AND env = ? AND time BETWEEN ? AND ? ORDER BY time, id`,
               projectId,
               change.env.toLowerCase(),
               Number(broke) - DEPLOYED_MS,
               noticed ?? broke ?? 0,
             )
-      ) as { time: number; name: string }[];
+      ) as { id: number; time: number; name: string }[];
       if (!near.length) return change;
       // The two before it and the one after it, which can stop a run, are the likeliest.
       const after = near.findIndex(({ time }) => time > Number(broke));
       const end = after < 0 ? near.length : after;
       const shown = near.slice(Math.max(0, end - 2), end + 1);
       const zone = { ...DEFAULTS, ...(JSON.parse(config) as JobConfig) };
-      const deployed = shown.map(({ time, name }) => `Deployed ${clock(zone, time)}: ${name}.`);
-      const more = near.length - shown.length;
-      if (more) deployed.push(`And ${more} more deploy${more === 1 ? "" : "s"}.`);
+      const deployed = shown.map(({ id, time, name }) => {
+        return { id, text: `Deployed ${clock(zone, time)}: ${name}.` };
+      });
       return { ...change, deployed };
     });
   }
@@ -685,20 +685,30 @@ export const cut = (text: string, most: number) =>
 
 /** Why it is broken, and what was deployed around then. */
 export const why = ({ reason, deployed = [] }: Change) =>
-  [deployed.length ? reason.replace(/(?<![.!?])$/, ".") : reason, ...deployed].join(" ");
+  [
+    deployed.length ? reason.replace(/(?<![.!?])$/, ".") : reason,
+    ...deployed.map(({ text }) => text),
+  ].join(" ");
 
 /** One line for each change, or for the first ones, with no more than `most` characters in all.
  * What was deployed is said once, because one deploy can break them all. */
 export function lines(changes: Change[], most = Infinity): string {
-  const first = changes.slice(0, MAX_LINES);
-  const all = [...new Set(first.flatMap(({ deployed = [] }) => deployed))].join(" ");
-  const deployed = cut(all, Math.floor(most / 4));
-  const room = most - (deployed ? deployed.length + 1 : 0);
-  const each = Math.floor(room / Math.min(changes.length, MAX_LINES + 1)) - 1;
-  const shown = first.map((change) => cut(`${label(change)}: ${change.reason}`, each));
-  if (changes.length > MAX_LINES) shown.push(`And ${changes.length - MAX_LINES} more.`);
-  if (deployed) shown.push(deployed);
-  return shown.join("\n");
+  const some = changes.slice(0, MAX_LINES);
+  const more = changes.length > some.length ? [`And ${changes.length - some.length} more.`] : [];
+  const about = some.map((change) => `${label(change)}: ${change.reason}`);
+  // The first wins, because a job names the service too, and has a time zone.
+  const deploys = new Map(
+    some
+      .flatMap(({ deployed = [] }) => deployed.map(({ id, text }) => [id, text]))
+      .toReversed() as [number, string][],
+  );
+  const all = [...deploys].toSorted(([a], [b]) => a - b).map(([, text]) => text);
+  const whole = [...about, ...more, all.join(" ")].join("\n").trimEnd();
+  if (whole.length <= most) return whole;
+  // Each has its share, so one long text can't hide the others.
+  const deployed = cut(all.join(" "), Math.floor(most / 4));
+  const each = Math.floor((most - deployed.length) / (some.length + more.length)) - 1;
+  return [...about.map((text) => cut(text, each)), ...more, deployed].join("\n").trimEnd();
 }
 
 async function post(url: string, body: string, headers: Record<string, string>): Promise<Response> {
