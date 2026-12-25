@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -85,7 +86,13 @@ func runSourcemaps(args []string) int {
 	var pairs [][2]string
 	for _, script := range scripts {
 		for _, source := range mapsOf(folder, script) {
-			if exists[source] {
+			// world.map next to world.js can be something else.
+			ok := exists[source]
+			if ok && !mapFile.MatchString(source) {
+				_, err := packed(source)
+				ok = err == nil
+			}
+			if ok {
 				isMap[source] = true
 				pairs = append(pairs, [2]string{script, source})
 				break
@@ -150,6 +157,9 @@ func packed(path string) (string, error) {
 	var parsed map[string]any
 	if err := json.Unmarshal(text, &parsed); err != nil {
 		return "", err
+	}
+	if parsed["mappings"] == nil && parsed["sections"] == nil {
+		return "", errors.New("it has no mappings")
 	}
 	withoutCode(parsed)
 	var out bytes.Buffer

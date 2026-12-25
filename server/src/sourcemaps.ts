@@ -21,7 +21,7 @@ const MAX_SOURCES = 100_000;
 const MAX_SORTED = 300_000;
 /**
  * In milliseconds: how long all new errors of a project may take in a minute. Anyone can send
- * errors. Beyond that they are grouped as they were sent.
+ * errors. Beyond that, only the maps that are in memory are used.
  */
 const MAX_BUSY = 3000;
 const MAX_FRAMES = 100;
@@ -213,6 +213,7 @@ class Table {
 
 /** The path of a script, whatever its host or drive: /assets/cart.js. None for an installed library. */
 function pathOf(file: string): string | undefined {
+  if (file.length > 2000) return undefined;
   const address = file.replaceAll("\\", "/");
   try {
     const path = URL.canParse(address) ? new URL(address).pathname : `/${address}`;
@@ -358,9 +359,11 @@ export class SourceMaps {
     return found;
   }
 
-  #load(hash: string): Table | undefined {
+  /** One that isn't in memory takes long to load. */
+  #load(hash: string, mayLoad: boolean): Table | undefined {
     let table = this.#cache.get(hash);
     if (!this.#cache.has(hash)) {
+      if (!mayLoad) return undefined;
       const [row] = this.#store.rows("SELECT body FROM maps WHERE hash = ?", hash);
       try {
         const text = gunzipSync(row?.["body"] as Uint8Array).toString();
@@ -406,7 +409,7 @@ export class SourceMaps {
     }
     const { times } = this.#busy;
     const busy = times.get(project) ?? 0;
-    if (now !== undefined && busy > MAX_BUSY) return { event };
+    const mayLoad = now === undefined || busy <= MAX_BUSY;
     const files = new Map<string, { found?: Found | undefined; table?: Table | undefined }>();
     const known = new Map<string, Original | undefined>();
     let missing: string | undefined;
@@ -415,7 +418,10 @@ export class SourceMaps {
       let script = files.get(file);
       if (!script) {
         const found = this.#find(project, event.release, file);
-        script = { found, table: found && size < MAX_CACHED ? this.#load(found.hash) : undefined };
+        script = {
+          found,
+          table: found && size < MAX_CACHED ? this.#load(found.hash, mayLoad) : undefined,
+        };
         size += script.table?.size ?? 0;
         files.set(file, script);
       }
@@ -436,16 +442,19 @@ export class SourceMaps {
       const found = places.map(original);
       return found.map((one, index) => {
         if (!one) return undefined;
+        const { name = "" } = places[index] ?? {};
+        if (!one.isMinified) return { ...one, name };
         // t.submit [as onClick]. The class can have a new name in each build, and the method hasn't.
-        const [sent = "", property] = places[index]?.name.slice(0, 200).split(/ \[as |\]/) ?? [];
+        const [sent = "", property] = name.slice(0, 200).split(/ \[as |\]/);
         const own = sent.replace(/^.*[. ]/, "");
         // A minifier's own names are short, and change with each build too.
         const isName = /^[\w$]+$/.test(own);
-        if (isName && (own.length > 3 || !one.isMinified)) return { ...one, name: own };
-        // The place before says what it called. For a function without a name, that is only what the
-        // caller calls it, such as "callback".
-        const called = isName && found[index + 1]?.name;
-        return { ...one, name: called || property || (one.isMinified ? "" : own) };
+        if (isName && own.length > 3) return { ...one, name: own };
+        // The place before says what it called. For a function without a name, or in a library, that
+        // is only what the caller calls it, such as "callback".
+        const caller = found[index + 1];
+        const isKnown = isName && caller && !caller.file.includes("node_modules/");
+        return { ...one, name: (isKnown && caller.name) || property || "" };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);

@@ -85,6 +85,8 @@ func TestSourcemaps(t *testing.T) {
 	write("web/js/root.js", "x\n//# sourceMappingURL=/maps/root.js.map")
 	write("web/maps/root.js.map", `{"mappings":""}`)
 	write("web/js/plain.map", `{"mappings":""}`)
+	write("web/js/world.js", "")
+	write("web/js/world.map", `{"level":1}`)
 	write("web/maps/alone.js.map", `{"mappings":""}`)
 	write("web/js/out.js", "x\n//# sourceMappingURL=../../secret.map")
 	write("web/maps/m.map", `{"mappings":""}`)
@@ -102,7 +104,7 @@ func TestSourcemaps(t *testing.T) {
 		names += one.query.Get("file") + " "
 	}
 	equal(t, "files", names, "js/copy.js js/far.js js/main.js js/plain.js js/root.js ")
-	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/only.js.map.br": false, "web/js/far.js.map": false, "web/js/main.js.map": false, "web/js/plain.map": false, "web/maps/alone.js.map": false, "web/js/main.js": true, "secret.map": true} {
+	for name, want := range map[string]bool{"web/maps/m.map": false, "web/maps/m.map.gz": false, "web/city.map.gz": true, "web/js/world.map": true, "web/js/only.js.map.br": false, "web/js/far.js.map": false, "web/js/main.js.map": false, "web/js/plain.map": false, "web/maps/alone.js.map": false, "web/js/main.js": true, "secret.map": true} {
 		equal(t, name, exists(name), want)
 	}
 

@@ -349,8 +349,8 @@ test("keeps the names of code that isn't minified, and goes on without a broken 
   await upload("1", "cart.js", plain);
   const read = async (stack: string) => (await latest(await add(traced(stack, "1"))))?.stack;
   assert.equal(
-    await read("x\n    at add (/app/dist/cart.js:2:9)"),
-    "x\n    at add (src/cart.js:2:1)",
+    await read("x\n    at Cart.add (/app/dist/cart.js:2:9)"),
+    "x\n    at Cart.add (src/cart.js:2:1)",
   );
   // A map that is broken in the database doesn't cost the error.
   store.run("UPDATE maps SET body = ?", Buffer.from("broken"));
@@ -405,6 +405,16 @@ test("leaves out what a minifier or a long message adds", async (t) => {
         (await readable(`Error: x\n    at ${line}`))[1],
         line.endsWith("200") ? /at src\/\w+\.ts:/ : /a\.js:1:1/,
       );
+  // A library calls each of them by the name of its own variable.
+  await upload("1", "vendor.js", {
+    ...ONE.map,
+    sources: ONE.map.sources.map((_, index) => `../node_modules/lib/${index}.js`),
+  });
+  const vendor = caller.replace("a.js", "vendor.js");
+  assert.match(
+    (await readable(`x\n    at n (${at})\n    at c (${vendor})`))[1],
+    /at src\/price\.ts:12/,
+  );
   // What the object calls it doesn't change.
   assert.match(
     (await readable(`x\n    at e.<computed> [as append] (${at})`))[1],
