@@ -374,7 +374,7 @@ export function duration(seconds: number): string {
   return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }
 
-function clock(config: JobConfig, at: number): string {
+export function clock(config: JobConfig, at: number): string {
   const format = new Intl.DateTimeFormat("en-GB", {
     timeZone: config.timezone,
     day: "numeric",

@@ -8,7 +8,7 @@ import { Alerts, lines } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
-import { DEFAULTS, newJob, onPing, onTick } from "../src/rules.ts";
+import { DEFAULTS, clock, newJob, onPing, onTick } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -392,35 +392,46 @@ test("an alert names what was deployed in the hour before", async (t) => {
     }
     await group();
   };
+  /** The times are those of the job's time zone. */
+  const at = (when: number) => clock(DEFAULTS, when);
   await ping("early", "fail");
   await ping("slow", "run", { limit: 1200 });
   await ping("hourly", "ok", { schedule: "every 10 minutes", grace: 600 });
   await ping("second", "ok", { failures: 2 });
   await ping("long", "run");
   await tick(9);
+  const first = `Deployed ${at(time.now)}: api 1.4 by Kim.`;
   await send("/1.4?env=Österreich&service=api&by=Kim");
   await tick(4);
   await ping("backup", "fail");
   await ping("second", "fail");
   await ping("long", "fail");
-  assert.equal(told("long")?.deployed, "Deployed 9 minutes after: api 1.4 by Kim.");
-  const right = "Deployed 4 minutes before: api 1.4 by Kim.";
-  assert.equal(told("backup")?.deployed, right);
+  assert.equal(told("long")?.deployed, first);
+  assert.equal(told("backup")?.deployed, first);
   assert.equal(told("early")?.deployed, undefined);
   // It says only at its end how long it took.
   await ping("ended", "fail", {}, 600);
-  assert.equal(told("ended")?.deployed, "Deployed 6 minutes after: api 1.4 by Kim.");
+  assert.equal(told("ended")?.deployed, first);
   // A number that can't be right breaks nothing.
   await ping("endless", "fail", {}, 1e13);
-  assert.equal(told("endless")?.deployed, undefined);
+  assert.equal(told("endless")?.deployed, first);
   await tick(12);
   await send("/1.5?env=Österreich");
   // What counts is the first bad run.
   await ping("second", "fail");
-  assert.equal(told("second")?.deployed, `${right} Deployed 12 minutes after: 1.5.`);
+  assert.equal(told("second")?.deployed, `${first} Deployed ${at(time.now)}: 1.5.`);
   // One was due and the other had started before they were given up.
-  assert.equal(told("slow")?.deployed, "Deployed 9 minutes after: api 1.4 by Kim.");
-  assert.equal(told("hourly")?.deployed, "Deployed 1 minute before: api 1.4 by Kim.");
+  assert.equal(told("slow")?.deployed, first);
+  assert.equal(told("hourly")?.deployed, first);
+  // Of many, the closest are named.
+  for (const release of ["a", "b", "c"])
+    await send(`/${release}?env=Österreich&service=${release}`);
+  time.now += 1000;
+  await ping("many", "fail");
+  assert.match(
+    told("many")?.deployed ?? "",
+    /^Deployed at .*: b b\. Deployed at .*: c c\. And 3 more\.$/,
+  );
   // What works again has no cause.
   await ping("backup", "ok");
   assert.doesNotMatch(JSON.stringify(alerts.list(9)), /Recovered after[^}]*"deployed"/);

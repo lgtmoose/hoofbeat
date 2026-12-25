@@ -4,7 +4,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
-import { duration, isBroken, type Status } from "./rules.ts";
+import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
@@ -40,7 +40,12 @@ interface Change {
 }
 
 /** An error knows its deploy, and a job when it broke. */
-type Row = Change & { projectId: number; deploy?: number | null; broke?: number | null };
+interface Row extends Change {
+  projectId: number;
+  deploy?: number | null;
+  broke?: number | null;
+  config?: string;
+}
 
 export interface Message {
   /** The same on every try, so a receiver can drop a repeat. */
@@ -479,7 +484,7 @@ export class Alerts {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
-      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, project AS projectId, broke
+      `SELECT jobs.name AS job, env, status, reason, time, ${NAMED}, project AS projectId, broke, config
        FROM changes JOIN jobs ON jobs.id = job
        WHERE alert = ?1 AND changes.id BETWEEN ?2 AND ?3 ${latest ? only : ""}
        ORDER BY ${latest ? "status NOT IN ('late', 'failing')," : ""} changes.id`,
@@ -494,7 +499,7 @@ export class Alerts {
   /** Says which deploys were close, and leaves it to people which one it was. */
   #withDeploys(rows: unknown[]): Change[] {
     const by = "coalesce(' by ' || by, '') AS name FROM deploys";
-    return (rows as Row[]).map(({ projectId, deploy, broke, ...change }) => {
+    return (rows as Row[]).map(({ projectId, deploy, broke, config, ...change }) => {
       if (!isBroken(change.status)) return change;
       if (deploy) {
         // Several services can share a release, and an error doesn't always say its own.
@@ -503,27 +508,24 @@ export class Alerts {
           ? { ...change, deployed: `Came with the deploy of ${String(found["name"])}.` }
           : change;
       }
-      if (!broke) return change;
+      if (!broke || !config) return change;
       const near = this.#store.rows(
         `SELECT time, trim(service || ' ' || release) || ${by}
          WHERE project = ? AND env = ? AND time BETWEEN ? AND ? ORDER BY time, id`,
         projectId,
         change.env.toLowerCase(),
         broke - DEPLOYED_MS,
-        Math.min(broke + DEPLOYED_MS, change.time),
+        change.time,
       ) as { time: number; name: string }[];
-      const deployed = [
-        near.findLast(({ time }) => time <= broke),
-        // One in the middle of a run can stop it.
-        near.find(({ time }) => time > broke),
-      ].flatMap((found) => {
-        if (!found) return [];
-        const away = Math.abs(broke - found.time);
-        const unit = away < 60_000 ? 1000 : 60_000;
-        const long = duration((Math.round(away / unit) * unit) / 1000);
-        return `Deployed ${long} ${found.time > broke ? "after" : "before"}: ${found.name}.`;
-      });
-      return deployed.length ? { ...change, deployed: deployed.join(" ") } : change;
+      // The two before it and the one after it, which can stop a run, are the likeliest.
+      const after = near.findIndex(({ time }) => time > broke);
+      const end = after < 0 ? near.length : after;
+      const shown = near.slice(Math.max(0, end - 2), end + 1);
+      const said = shown.map(
+        ({ time, name }) => `Deployed ${clock(JSON.parse(config) as JobConfig, time)}: ${name}.`,
+      );
+      if (near.length > shown.length) said.push(`And ${near.length - shown.length} more.`);
+      return said.length ? { ...change, deployed: said.join(" ") } : change;
     });
   }
 
