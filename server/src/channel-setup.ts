@@ -218,7 +218,6 @@ export function channelSetup(
       // A thread of the old settings means nothing to the new ones, but an incident has a key of ours.
       if (made && !(made.reserve && kind === old?.kind))
         store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
-      alerts.retell(old?.name ?? name);
       // It has nothing to do with a removed channel of this name, whose sent messages stay listed.
       if (!old)
         store.run(
@@ -247,7 +246,6 @@ export function channelSetup(
     await change((swap) => {
       store.run("DELETE FROM channels WHERE id = ?", id);
       swap(name);
-      alerts.retell();
     });
   }
 
@@ -319,8 +317,8 @@ export function channelSetup(
             </li>`,
         )}
         ${list().map((one) => {
-          const trouble =
-            broken.get(one.name) ?? failing.find(({ channel }) => channel === one.name)?.error;
+          const refused = failing.find(({ channel }) => channel === one.name);
+          const trouble = broken.get(one.name) ?? refused?.error;
           return html`<li>
             <strong>${one.name}</strong><br />
             <small>${one.kind}${one.to && ` to ${one.to}`}. ${about(one)}</small>
@@ -339,6 +337,14 @@ export function channelSetup(
                   ${one.kind === "pagerduty" && "Resolve open incidents by hand before you remove this or give another key."}
                 </p>
                 ${settings(KINDS[one.kind] ?? {}, false)}
+                ${
+                  refused &&
+                  refused.waiting > 0 &&
+                  html`<p class="all">
+                    Messages that wait for it: ${refused.waiting}. With new settings they are sent.
+                    If you remove it, they are not, also not to other channels.
+                  </p>`
+                }
                 <div class="all actions">
                   <button name="action" value="change">Save</button>
                   <button name="action" value="delete" class="danger">Remove it</button>

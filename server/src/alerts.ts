@@ -270,28 +270,6 @@ export class Alerts {
     );
   }
 
-  /** Open errors that only wait for channels that are gone are told again, once another one hears
-   * them. That can be `added`, which isn't in use yet. Broken jobs have reminders. Runs inside
-   * `write()`. */
-  retell(added?: string) {
-    const about = `SELECT 1 FROM deliveries WHERE alert = place.alert
-      AND event IN ('opened', 'updated') AND coalesce(cause, first) BETWEEN first AND last`;
-    const isGone = "channel NOT IN (SELECT value FROM json_each(?1))";
-    const names = this.channels.map(({ name }) => name);
-    this.#store.run(
-      `UPDATE issues AS place SET told = 0 WHERE status = 'open' AND told = 1
-         AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
-         AND EXISTS (${about} AND done IS NULL AND ${isGone})
-         AND NOT EXISTS (${about} AND iif(done IS NULL, NOT ${isGone}, error IS NULL))
-         AND EXISTS (SELECT 1 FROM json_each(?2) AS one
-           LEFT JOIN channels ON channels.name = one.value
-           WHERE channels.name IS NULL OR (${HEARS} AND (jobs IS NULL OR owner IN (
-             SELECT jobs.id FROM jobs WHERE name IN (SELECT value FROM json_each(channels.jobs))))))`,
-      JSON.stringify(names),
-      JSON.stringify(added === undefined ? names : [...names, added]),
-    );
-  }
-
   /** The first new error is told at once. More of them wait, to share one message. */
   #groupIssues(now: number) {
     const store = this.#store;

@@ -416,47 +416,13 @@ test("a thread that a full disk kept from being stored isn't used for new settin
   assert.deepEqual(await ping("a", "ok"), [["#b", "a recovered"]]);
 });
 
-test("an error that only waited for a removed channel is told to the next one", async (t) => {
-  const { store, api, slack, answers, tell, time } = await start(t);
-  const fail = (message: string) =>
-    tell(() => store.addEvents(1, [{ time: time.now, kind: "error", message }]));
-  await slack("#a");
-  await fail("told");
-  answers.slack = { ok: false, error: "token_revoked" };
-  await fail("waits");
-  delete answers.slack;
-  await api("DELETE", "/channels/1");
-  assert.deepEqual(await tell(), []);
-  // These don't hear it, so it goes on waiting.
-  await slack("#jobs", { jobs: ["payouts"] });
-  await slack("#b", { envs: ["staging"] });
-  assert.deepEqual(await tell(), []);
-  await api("PUT", "/channels", { name: "#b", envs: null });
-  assert.deepEqual(await tell(), [["#b", "New error: waits"]]);
-
-  answers.slack = { ok: false, error: "token_revoked" };
-  await fail("also waits");
-  delete answers.slack;
-  await slack("#c");
-  await api("DELETE", "/channels/3");
-  assert.deepEqual(await tell(), [["#c", "New error: also waits"]]);
-
-  // One that takes its name also gets it.
-  answers.slack = { ok: false, error: "token_revoked" };
-  await fail("waits too");
-  delete answers.slack;
-  await api("DELETE", "/channels/4");
-  await slack("#c");
-  assert.deepEqual(await tell(), [["#c", "New error: waits too"]]);
-  assert.deepEqual(await tell(), []);
-});
-
 test("a removed channel gets nothing, and one that takes its name starts afresh", async (t) => {
-  const { store, api, slack, ping, answers, tell, time } = await start(t);
+  const { store, api, page, slack, ping, answers, tell, time } = await start(t);
   await slack("#a");
   answers.slack = { ok: false, error: "nope" };
   await ping("a", "fail");
   delete answers.slack;
+  assert.match((await page("/channels")).text, /Messages that wait for it: 1\. With new settings/);
   assert.equal((await api("DELETE", "/channels/1"))[0], 200);
   assert.equal((await api("DELETE", "/channels/1"))[0], 404);
   time.now += HOUR;
