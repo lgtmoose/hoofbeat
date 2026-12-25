@@ -69,6 +69,12 @@ func TestSourcemaps(t *testing.T) {
 		equal(t, name, exists(name), want)
 	}
 
+	// Next.js names a script and its map by what is in each.
+	write("next/static/0a.js", strings.Repeat("x", 2000)+"\n\n//# sourceMappingURL=1b%20c.js.map")
+	write("next/static/1b c.js.map", `{"mappings":""}`)
+	_, sent = send([]string{"HOOFBEAT_RELEASE=2"}, "next")
+	equal(t, "file", sent[0].query.Get("file"), "static/0a.js")
+
 	// One bad map doesn't stop the others, but a server with a problem does.
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
 		write("out/"+name+".js.map", `{"mappings":""}`)

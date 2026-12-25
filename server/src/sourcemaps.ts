@@ -19,8 +19,6 @@ const MAX_CACHED = 100_000_000;
  */
 const MAX_TIME = 500;
 const MAX_BUSY = 3000;
-/** What a project may keep, in bytes. The files that were not needed for longest go first. */
-const MAX_KEPT = 500_000_000;
 const MAX_FRAMES = 100;
 /** The releases that run now, as far as deploys are reported. */
 const RUNS = `EXISTS (SELECT 1 FROM deploys d WHERE d.project = map_files.project
@@ -42,12 +40,13 @@ interface Place {
   column: number;
 }
 
-/** The file as it is named in the project: webpack://shop/./src/cart.ts?1a2b is src/cart.ts. */
+/** The file as it is named in the project: webpack://shop/./src/cart.ts?1a2b is src/cart.ts, and
+ * so is turbopack:///[project]/src/cart.ts. */
 const clean = (source: string) =>
   source
     .replace(/^[\w-]+:\/\/[^/]*\//, "")
     .replace(/^(?:\.{0,2}\/)+/, "")
-    .replace(/\?.*$/, "")
+    .replace(/^\[project\]\/|\?.*$/g, "")
     // Without this, it looks like one of Node's own files.
     .replace(/^internal\//, "./$&")
     .slice(0, 300);
@@ -107,6 +106,12 @@ class Table {
       // Column, file, line, column and name. Each number is the difference to the one before.
       const now = [column, this.#sources.length, 0, 0, this.#names.length];
       let [line, field, value, shift] = [first, 0, 0, 0];
+      // The part before can reach into this one, which counts from its start on.
+      const isInside = () => {
+        const [row = -1, at = 0] = cells.subarray(Math.max(end - WIDTH, 0), end);
+        return row > first || (row === first && at >= column);
+      };
+      while (isInside()) end -= WIDTH;
       for (let index = 0; index <= mappings.length; index++) {
         const code = index < mappings.length ? mappings.charCodeAt(index) : 59;
         if (code === 44 || code === 59) {
@@ -164,12 +169,13 @@ class Table {
   }
 }
 
-/** The path of a script, whatever its host or drive: /assets/cart.js */
+/** The path of a script, whatever its host or drive: /assets/cart.js. None for an installed library. */
 function pathOf(file: string): string | undefined {
   const address = file.replaceAll("\\", "/");
   try {
     const path = URL.canParse(address) ? new URL(address).pathname : `/${address}`;
-    return /\.[cm]?js$/.test(path) ? decodeURIComponent(path) : undefined;
+    const isOwn = /\.[cm]?js$/.test(path) && !path.includes("/node_modules/");
+    return isOwn ? decodeURIComponent(path) : undefined;
   } catch {
     return undefined;
   }
@@ -183,6 +189,8 @@ interface Found {
 
 export class SourceMaps {
   readonly #store: Store;
+  /** What a project may keep, in bytes. The files that were not needed for longest go first. */
+  maxKept = 500_000_000;
   readonly #cache = new Map<string, Table>();
   /** How long each project's errors took since then. */
   #busy = { since: 0, times: new Map<number, number>() };
@@ -227,12 +235,21 @@ export class SourceMaps {
       packed.length,
       now,
     );
+    // This release first, as it isn't deployed yet. A map that several releases share counts once.
     this.#store.run(
-      `DELETE FROM map_files WHERE rowid IN (SELECT rowid FROM (
-         SELECT rowid, sum(size) OVER (ORDER BY ${RUNS} DESC, used DESC, rowid DESC) AS total
-         FROM map_files WHERE project = ?) WHERE total > ?)`,
+      `WITH ranked AS (
+         SELECT rowid AS id, hash, size, row_number() OVER (
+           ORDER BY release = ?2 DESC, ${RUNS} DESC, used DESC, rowid DESC) AS place
+         FROM map_files WHERE project = ?1),
+       counted AS (
+         SELECT id, place, iif(row_number() OVER (PARTITION BY hash ORDER BY place) = 1, size, 0) AS n
+         FROM ranked)
+       DELETE FROM map_files WHERE rowid IN (
+         SELECT id FROM (SELECT id, sum(n) OVER (ORDER BY place) AS total FROM counted)
+         WHERE total > ?3)`,
       project,
-      MAX_KEPT,
+      release,
+      this.maxKept,
     );
     this.dropUnused();
     return (
@@ -320,7 +337,11 @@ export class SourceMaps {
       return found.map((one, index) => {
         if (!one) return undefined;
         // t.submit [as onClick]. A minifier's own names are short and change with each build.
-        const own = places[index]?.name.replace(/ \[as .*$/, "").replace(/^.*[. ]/, "") ?? "";
+        const own =
+          places[index]?.name
+            .slice(0, 200)
+            .replace(/ \[as .*$/, "")
+            .replace(/^.*[. ]/, "") ?? "";
         // The place before says what it called.
         return { ...one, name: /\w{4,}$/.test(own) ? own : (found[index + 1]?.name ?? "") };
       });
@@ -370,31 +391,29 @@ function withPlaces(data: Fields | undefined, resolve: Resolve): Fields | undefi
   const sent = data?.["exception"];
   const errors: unknown = Array.isArray(sent) ? sent : sent?.["values"];
   if (!Array.isArray(errors)) return undefined;
-  let isChanged = false;
-  const values = errors.map((error: Fields | null) => {
-    const frames: unknown = error?.["stacktrace"]?.["frames"];
-    if (!Array.isArray(frames)) return error;
-    const inner = (frames as (Fields | null)[]).toReversed();
-    const found = resolve(
-      inner.map((frame) => {
-        const { function: name, abs_path, filename, lineno, colno } = frame ?? {};
-        const file = [abs_path, filename].find((one) => typeof one === "string" && pathOf(one));
-        return file && Number(lineno) && Number(colno)
-          ? { name: String(name ?? ""), file, line: Number(lineno), column: Number(colno) }
-          : undefined;
-      }),
-    );
-    if (!found.some(Boolean)) return error;
-    isChanged = true;
-    const readable = inner.map((frame, index) => {
-      const place = found[index];
-      if (!place) return frame;
-      const { name, file, line, column } = place;
-      // Whether it is the app's own code is seen by its real path.
-      const own = { in_app: undefined, abs_path: undefined };
-      return { ...frame, ...own, function: name, filename: file, lineno: line, colno: column };
-    });
-    return { ...error, stacktrace: { ...error?.["stacktrace"], frames: readable.toReversed() } };
+  // The last one is the error that was thrown, and the others are its causes.
+  const error = errors.at(-1) as Fields | null;
+  const frames: unknown = error?.["stacktrace"]?.["frames"];
+  if (!Array.isArray(frames)) return undefined;
+  const inner = (frames as (Fields | null)[]).toReversed();
+  const found = resolve(
+    inner.map((frame) => {
+      const { function: name, abs_path, filename, lineno, colno } = frame ?? {};
+      const file = [abs_path, filename].find((one) => typeof one === "string" && pathOf(one));
+      return file && Number(lineno) && Number(colno)
+        ? { name: String(name ?? ""), file, line: Number(lineno), column: Number(colno) }
+        : undefined;
+    }),
+  );
+  if (!found.some(Boolean)) return undefined;
+  const readable = inner.map((frame, index) => {
+    const place = found[index];
+    if (!place) return frame;
+    const { name, file, line, column } = place;
+    // Whether it is the app's own code is seen by its real path.
+    const own = { in_app: undefined, abs_path: undefined };
+    return { ...frame, ...own, function: name, filename: file, lineno: line, colno: column };
   });
-  return isChanged ? { ...data, exception: { values } } : undefined;
+  const stacktrace = { ...error?.["stacktrace"], frames: readable.toReversed() };
+  return { ...data, exception: { values: [...errors.slice(0, -1), { ...error, stacktrace }] } };
 }

@@ -181,6 +181,17 @@ test("reads what Firefox, Safari and Sentry's SDKs send", async (t) => {
   assert.match(String((await latest(issue))?.stack), /^at amountOf \(src\/price\.ts:12\)/);
   // What was sent stays as it was.
   assert.deepEqual((await latest(issue))?.data, data);
+  // With causes, and a name that some patterns take minutes for.
+  const [value] = data.exception.values;
+  const many = { stacktrace: { frames: Array.from({ length: 200 }, () => frames[0]) } };
+  assert.equal(
+    await add({ release: "1", data: { exception: { values: [many, many, value] } } }),
+    issue,
+  );
+  const named = frames.map((frame) => ({ ...frame, function: `${"a".repeat(500_000)}!` }));
+  const started = performance.now();
+  await add({ release: "1", data: { exception: { values: [{ stacktrace: { frames: named } }] } } });
+  assert.ok(performance.now() - started < 5000);
 });
 
 test("names files as the project does, and knows libraries by their real path", async (t) => {
@@ -213,6 +224,7 @@ test("names files as the project does, and knows libraries by their real path", 
       },
       "e.ts:1:1",
     ],
+    ["h.js", { sources: ["turbopack:///[project]/lib/h.js"] }, "lib/h.js:1:1"],
     ["internal/g.js", { sources: ["./internal/g.js"] }, "./internal/g.js:1:1"],
     ["f.js", { sources: ["../node_modules/lib/f.js"] }, "node_modules/lib/f.js:1:1"],
   ];
@@ -275,6 +287,32 @@ test("forgets source maps that are no longer needed", async (t) => {
   assert.deepEqual([count("map_files"), count("maps")], [0, 0]);
 });
 
+test("makes room for a new release with the maps that are needed least", async (t) => {
+  const { store, project, upload } = await start(t);
+  const files = () =>
+    store
+      .rows("SELECT release, file FROM map_files ORDER BY rowid")
+      .map((row) => String(row["release"]) + String(row["file"]));
+  const deploy = (release: string) =>
+    store.write(() =>
+      store.deploy(project, { env: release, release, time: Date.now(), commits: [] }, Date.now()),
+    );
+  await upload("1", "a.js", ONE.map);
+  await deploy("1");
+  await upload("2", "a.js", TWO.map);
+  // The same map as in the first release takes no more room.
+  store.maps.maxKept = Number(store.rows("SELECT sum(size) AS n FROM map_files")[0]?.["n"]);
+  await upload("3", "a.js", ONE.map);
+  assert.deepEqual(files(), ["1/a.js", "2/a.js", "3/a.js"]);
+  // What runs stays for longer than what doesn't, and the new one stays in any case.
+  await upload("4", "a.js", { ...ONE.map, sources: ["x.ts", "y.ts"] });
+  assert.deepEqual(files(), ["1/a.js", "3/a.js", "4/a.js"]);
+  store.maps.maxKept =
+    Number(store.rows("SELECT size AS n FROM map_files WHERE release = '4'")[0]?.["n"]) + 1;
+  await upload("4", "a.js", { ...ONE.map, sources: ["x.ts", "y.ts"] });
+  assert.deepEqual(files(), ["4/a.js"]);
+});
+
 test("a flood of errors with ever new maps can't keep the server busy", async (t) => {
   const { store, project, upload, add } = await start(t);
   const mappings = Array.from({ length: 250_000 }, () => "AAAA").join(",");
@@ -310,8 +348,31 @@ test("leaves out what a minifier or a long message adds", async (t) => {
     );
   const long = `Error: ${'"a": 1,\n'.repeat(300)}`;
   assert.match((await readable(`${long}\n    at n (${at})`))[1], /src\/price\.ts:12:26/);
+  // An installed library with a file of the same name.
+  const library = String(at).replace("/app/", "/app/node_modules/pg/");
+  assert.match((await readable(`Error: x\n    at n (${library})`))[1], /node_modules\/pg\/a\.js/);
   // Safari, outside of a function.
   assert.match((await readable(`n@${at}\nmodule code@${at}`))[1], /at src\/price\.ts:12:26$/);
+});
+
+test("ends a section of a map where the next one starts", async (t) => {
+  const { upload, add, latest } = await start(t);
+  const part = (column: number, source: string, mappings: string) => ({
+    offset: { line: 0, column },
+    map: { version: 3, names: [], sources: [source], mappings },
+  });
+  // The first has places at 0, 10 and 20, and the second starts at 15.
+  const sections = [part(0, "a.ts", "AAAA,UAAU,UAAU"), part(15, "b.ts", "AAAA,KAAK")];
+  assert.equal(await upload("1", "a.js", { version: 3, sections }), 200);
+  const stack = [1, 11, 15, 16, 21].map((column) => `    at (/a.js:1:${column})`).join("\n");
+  const event = await latest(await add(traced(stack.replaceAll("at (", "at x ("), "1")));
+  assert.deepEqual(String(event?.stack).match(/[ab]\.ts:\d+:\d+/g), [
+    "a.ts:1:1",
+    "a.ts:1:11",
+    "a.ts:1:11",
+    "b.ts:1:1",
+    "b.ts:1:6",
+  ]);
 });
 
 test("reads the same places as Node does", async (t) => {
