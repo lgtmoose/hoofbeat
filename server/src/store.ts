@@ -389,7 +389,7 @@ const MIGRATIONS = [
   // the check that raised it.
   `CREATE TABLE channels (
      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
-     settings TEXT NOT NULL, envs TEXT, jobs TEXT, project INTEGER);
+     settings TEXT NOT NULL, changed INTEGER NOT NULL, envs TEXT, jobs TEXT, project INTEGER);
    ALTER TABLE issues ADD COLUMN owner INTEGER;`,
 ];
 

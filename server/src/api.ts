@@ -50,9 +50,9 @@ interface Route {
 
 /** The role that a route needs. A new one that changes something is never for a reader. */
 const roleFor = (method: string, path: string): Role => {
+  if (path.startsWith("/channels")) return "admin";
   if (method === "GET") return "reader";
-  const isForAdmins = method === "DELETE" || /^\/(projects|channels)/.test(path);
-  return isForAdmins ? "admin" : "member";
+  return method === "DELETE" || path.startsWith("/projects") ? "admin" : "member";
 };
 
 /** Answers a request that has a token. `read` gives its body. */

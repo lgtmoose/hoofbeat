@@ -677,7 +677,7 @@ test("every route says the role that it needs, and holds everybody to it", async
       const real = path.slice("/api/v1".length).replace("{id}", "99").replace("{key}", "k");
       const call = async (token: string) =>
         (await api(token, method.toUpperCase(), real, method === "get" ? undefined : { no: 1 }))[0];
-      const mayRead = method === "get";
+      const mayRead = needs[name] === "reader";
       const answers = [await call(tokens.reader), await call(reading), await call(tokens.member)];
       const isRefused = answers.map((status) => status === 403);
       assert.deepEqual(isRefused, [!mayRead, !mayRead, needs[name] === "admin"], name);
@@ -690,6 +690,7 @@ test("every route says the role that it needs, and holds everybody to it", async
     "DELETE /jobs/{id}",
     "DELETE /projects/{id}",
     "DELETE /projects/{id}/keys/{key}",
+    "GET /channels",
     "POST /channels/{id}/test",
     "POST /projects",
     "POST /projects/{id}/keys",

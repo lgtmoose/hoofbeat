@@ -335,13 +335,24 @@ test("mail goes to one address, and stored channels are there after a restart", 
   const user = { name: "Sam", role: "admin" } as User;
   const again = channelSetup(store, later, {}, send);
   const { body } = await again.answer(user, new URLSearchParams());
-  assert.match(body, /It refuses alerts: This also needs HOOFBEAT_SMTP_URL/);
+  assert.match(body, /It can't send alerts: This also needs HOOFBEAT_SMTP_URL/);
   assert.deepEqual(await later.test(), {
     Kim: "Error: This also needs HOOFBEAT_SMTP_URL, HOOFBEAT_EMAIL_FROM.",
     "#a": "sent",
   });
   sent.splice(0);
   assert.equal((await ping("a", "fail")).length, 1);
+
+  // A copy of the data alerts nobody.
+  const copy = make();
+  const off = channelSetup(store, copy, { ...smtp, HOOFBEAT_PAGE_CHANNELS: "false" }, send);
+  assert.deepEqual(copy.channels, []);
+  const tested = await off.answer(
+    user,
+    new URLSearchParams(),
+    new URLSearchParams("action=test&id=2"),
+  );
+  assert.match(tested.body, /refused: HOOFBEAT_PAGE_CHANNELS=false turns it off/);
 });
 
 test("new settings are tried at once, and settings that can't be stored aren't used", async (t) => {
@@ -356,6 +367,12 @@ test("new settings are tried at once, and settings that can't be stored aren't u
   await slack("#a");
   await alerts.deliver(time.now);
   assert.equal(sent.splice(0).length, 1);
+
+  // It was given up, which says nothing about the settings that came later.
+  await store.write(() => store.run("UPDATE deliveries SET done = 5, error = 'nope'"));
+  assert.deepEqual(alerts.failing(), []);
+  await store.write(() => store.run("UPDATE deliveries SET done = ?", Date.now() + 1));
+  assert.equal(alerts.failing().length, 1);
 
   // As on a full disk: all that is stored together is refused.
   const change = (channel: string) =>
@@ -454,6 +471,8 @@ test("a refused form keeps what was filled in, and changes no other form", async
   await page("/channels", { action: "change", id: "1", project: "" });
   await page("/channels", { action: "change", id: "1", project: "2" });
   assert.equal((await api("GET", "/channels"))[1].channels[0].project, 2, "not the one called 2");
+  assert.equal((await api("PUT", "/channels", { name: "#a", project: "2" }))[1].project, 3);
+  assert.equal((await api("PUT", "/channels", { name: "#a", project: "blog" }))[1].project, 2);
   await store.removeProject(2);
   assert.match((await page("/channels")).text, /<option value="2" selected>a deleted project</);
   await page("/channels", { action: "change", id: "1", envs: "qa", project: "2" });

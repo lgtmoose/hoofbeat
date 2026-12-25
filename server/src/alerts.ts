@@ -635,7 +635,8 @@ export class Alerts {
         `SELECT channel, min(created) AS since, error,
            (SELECT count(*) FROM deliveries WHERE channel = ?1 AND done IS NULL) AS waiting
          FROM deliveries WHERE channel = ?1 AND error IS NOT NULL AND (done IS NULL OR done > (
-           SELECT coalesce(max(done), 0) FROM deliveries WHERE channel = ?1 AND error IS NULL))`,
+           SELECT coalesce(max(done), 0) FROM deliveries WHERE channel = ?1 AND error IS NULL)
+           AND done > coalesce((SELECT changed FROM channels WHERE name = ?1), 0))`,
         name,
       );
       return row?.["since"] ? [row as never] : [];

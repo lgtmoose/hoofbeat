@@ -209,7 +209,7 @@ aws cloudformation deploy --stack-name hoofbeat --template-file hoofbeat.yaml --
 
 The old volume stays, so you can go back with `VolumeId=<the old volume>`. Don't make `VolumeId` empty instead: that makes a new, empty volume. Delete it when you are sure, as it costs money and gets snapshots too. After a restore, an alert that was open back then may be sent again.
 
-**To practise,** make a second stack with another name, its own `/<name>/HOOFBEAT_TOKEN` and `VolumeId`. Give that volume the tag `hoofbeat` with the second stack's name. Don't copy the Slack and email settings, or it sends real alerts. Look at it with `sudo hoofbeat status`, then delete the stack and its volumes.
+**To practise,** make a second stack with another name, its own `/<name>/HOOFBEAT_TOKEN` and `VolumeId`. Give that volume the tag `hoofbeat` with the second stack's name. Before you make it, set `/<name>/HOOFBEAT_PAGE_CHANNELS` to `false`, because the channels of the Channels page are in the snapshot. Don't copy the Slack and email settings either. Otherwise it sends real alerts. Look at it with `sudo hoofbeat status`, then delete the stack and its volumes.
 
 **If the zone is down,** do the same in another zone with the real settings, and point the domain at the new address.
 

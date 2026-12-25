@@ -40,7 +40,7 @@ export const CHANNEL: Shape = {
   settings: {
     type: "object",
     additionalProperties: { type: "string" },
-    description: `All of them, because they replace the old ones. They are secret and never in an answer. ${Object.entries(
+    description: `All of them, because they replace the old ones. They are secret: an answer only has the Slack channel, address or chat, under "to". ${Object.entries(
       KINDS,
     )
       .map(([kind, all]) => `${kind}: ${Object.keys(all).join(", ")}`)
@@ -70,6 +70,8 @@ interface Row {
   name: string;
   kind: string;
   settings: string;
+  /** When it got these settings. */
+  changed: number;
   envs: string | null;
   jobs: string | null;
   project: number | null;
@@ -134,7 +136,10 @@ export function channelSetup(
     }
     replace(name, channel);
   }
-  rows().forEach(load);
+  // A copy of the data, such as to practise a restore, must not alert anybody.
+  if (env["HOOFBEAT_PAGE_CHANNELS"] === "false")
+    for (const { name } of rows()) broken.set(name, "HOOFBEAT_PAGE_CHANNELS=false turns it off");
+  else rows().forEach(load);
 
   /** Replaces a channel together with what `work` stores, so no message comes in between. */
   async function change<T>(work: (swap: typeof replace) => T): Promise<T> {
@@ -155,7 +160,7 @@ export function channelSetup(
     }
   }
 
-  const view = ({ settings, envs, jobs, project, ...row }: Row) => {
+  const view = ({ settings, changed: _, envs, jobs, project, ...row }: Row) => {
     const all = JSON.parse(settings) as Settings;
     return {
       ...row,
@@ -194,15 +199,15 @@ export function channelSetup(
       let project = old?.project ?? null;
       if (place === null) project = null;
       // One that was deleted since can stay.
-      else if (place !== undefined && Number(place) !== project)
-        project = projectOf(store, place).id;
+      else if (place !== undefined && place !== project) project = projectOf(store, place).id;
       store.run(
-        `INSERT INTO channels (name, kind, settings, envs, jobs, project) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, settings = excluded.settings,
+        `INSERT INTO channels (name, kind, settings, changed, envs, jobs, project) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, settings = excluded.settings, changed = excluded.changed,
            envs = excluded.envs, jobs = excluded.jobs, project = excluded.project`,
         old?.name ?? name,
         kind,
         isOther ? JSON.stringify(settings) : (old?.settings ?? ""),
+        isOther ? Date.now() : (old?.changed ?? 0),
         pick("envs"),
         pick("jobs"),
         project,
@@ -213,7 +218,7 @@ export function channelSetup(
       // It has nothing to do with a removed channel of this name, whose sent messages stay listed.
       if (!old)
         store.run(
-          `DELETE FROM deliveries WHERE channel = ? AND (done IS NULL OR error IS NOT NULL
+          `DELETE FROM deliveries WHERE channel = ? AND (done IS NULL
              OR alert IN (SELECT id FROM alerts WHERE closed IS NULL))`,
           name,
         );
@@ -314,7 +319,7 @@ export function channelSetup(
           return html`<li>
             <strong>${one.name}</strong><br />
             <small>${one.kind}${one.to && ` to ${one.to}`}. ${about(one)}</small>
-            ${trouble && html`<p class="bad">It refuses alerts: ${trouble}</p>`}
+            ${trouble && html`<p class="bad">It can't send alerts: ${trouble}</p>`}
             <form method="post" class="actions">
               <input type="hidden" name="id" value="${one.id}" />
               <button name="action" value="test" class="quiet">Send a test</button>
@@ -368,7 +373,8 @@ export function channelSetup(
     try {
       if (action === "test") {
         const said = Object.values(await test(id))[0];
-        if (said !== "sent") throw new BadInput(`The test was refused: ${said}`);
+        if (said !== "sent")
+          throw new BadInput(`The test was refused: ${said ?? broken.get(rowOf(id).name)}`);
         return redirect("/channels?done=sent");
       }
       if (action === "delete") {
