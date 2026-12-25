@@ -509,20 +509,17 @@ export class Alerts {
             this.#store.rows(`SELECT id, time, release || ${by} WHERE id = ?`, deploy)
           : this.#store.rows(
               `SELECT id, time, trim(service || ' ' || release) || ${by}
-               WHERE project = ? AND env = ? AND time BETWEEN ? AND ? ORDER BY time, id`,
+               WHERE project = ?1 AND env = ?2 AND time BETWEEN ?3 - ${DEPLOYED_MS} AND ?4
+               ORDER BY abs(time - ?3), id DESC LIMIT 3`,
               projectId,
               change.env.toLowerCase(),
-              Number(broke) - DEPLOYED_MS,
+              broke ?? 0,
               noticed ?? broke ?? 0,
             )
       ) as { id: number; time: number; name: string }[];
       if (!near.length) return change;
-      // The two before it and the one after it, which can stop a run, are the likeliest.
-      const after = near.findIndex(({ time }) => time > Number(broke));
-      const end = after < 0 ? near.length : after;
-      const shown = near.slice(Math.max(0, end - 2), end + 1);
       const zone = { ...DEFAULTS, ...(JSON.parse(config) as JobConfig) };
-      const deployed = shown.map(({ id, time, name }) => {
+      const deployed = near.map(({ id, time, name }) => {
         return { id, text: `Deployed ${clock(zone, time)}: ${name}.` };
       });
       return { ...change, deployed };
@@ -690,23 +687,26 @@ export const why = ({ reason, deployed = [] }: Change) =>
     ...deployed.map(({ text }) => text),
   ].join(" ");
 
+/** What was deployed when these broke, each once and the closest first. The first text wins, because
+ * a job names the service too, and has a time zone. */
+function deploysOf(changes: Change[]): string[] {
+  const found = new Map<number, string>();
+  for (const { id, text } of changes.flatMap(({ deployed = [] }) => deployed))
+    if (!found.has(id)) found.set(id, text);
+  return [...found.values()];
+}
+
 /** One line for each change, or for the first ones, with no more than `most` characters in all.
  * What was deployed is said once, because one deploy can break them all. */
 export function lines(changes: Change[], most = Infinity): string {
   const some = changes.slice(0, MAX_LINES);
   const more = changes.length > some.length ? [`And ${changes.length - some.length} more.`] : [];
   const about = some.map((change) => `${label(change)}: ${change.reason}`);
-  // The first wins, because a job names the service too, and has a time zone.
-  const deploys = new Map(
-    some
-      .flatMap(({ deployed = [] }) => deployed.map(({ id, text }) => [id, text]))
-      .toReversed() as [number, string][],
-  );
-  const all = [...deploys].toSorted(([a], [b]) => a - b).map(([, text]) => text);
-  const whole = [...about, ...more, all.join(" ")].join("\n").trimEnd();
+  const all = deploysOf(some).join(" ");
+  const whole = [...about, ...more, all].join("\n").trimEnd();
   if (whole.length <= most) return whole;
   // Each has its share, so one long text can't hide the others.
-  const deployed = cut(all.join(" "), Math.floor(most / 4));
+  const deployed = cut(all, Math.floor(most / 4));
   const each = Math.floor((most - deployed.length) / (some.length + more.length)) - 1;
   return [...about.map((text) => cut(text, each)), ...more, deployed].join("\n").trimEnd();
 }
@@ -784,9 +784,11 @@ export function webhook(url: string, secret: string): Channel {
       let body: string;
       let count = MAX_LINES;
       do {
-        const cut = (changes: Change[]) => changes.slice(0, count);
+        const cut = (changes: Change[]) =>
+          changes.slice(0, count).map(({ deployed: _, ...change }) => change);
+        const deploys = deploysOf([...message.changes, ...message.jobs].slice(0, MAX_LINES));
         const total = message.jobs.length;
-        const short = { changes: cut(message.changes), jobs: cut(message.jobs), total };
+        const short = { changes: cut(message.changes), jobs: cut(message.jobs), total, deploys };
         body = JSON.stringify({ ...message, ...short });
       } while (body.length > MAX_WEBHOOK && count--);
       const timestamp = String(Math.floor(Date.now() / 1000));

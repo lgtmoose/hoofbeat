@@ -445,7 +445,7 @@ test("an alert names what was deployed in the hour before", async (t) => {
     await send(`/${release}?env=Österreich&service=${release}`);
   time.now += 1000;
   await ping("many", "fail");
-  assert.match(told("many") ?? "", /: b b\. Deployed at .*: c c\.$/);
+  assert.match(told("many") ?? "", /: c c\. Deployed at .*: b b\. Deployed at .*: a a\.$/);
   // What works again has no cause.
   await ping("backup", "ok");
   assert.doesNotMatch(JSON.stringify(alerts.list(9)), /Recovered after[^}]*"deployed"/);

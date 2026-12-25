@@ -1536,7 +1536,7 @@ export class Store {
       // One that was failing and is late now broke before, and was noticed then.
       `INSERT INTO changes (job, time, previous, status, reason, broke, noticed)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, coalesce(iif(?7,
-         (SELECT noticed FROM changes WHERE job = ?1 ORDER BY id DESC LIMIT 1), NULL), ?2))`,
+         (SELECT coalesce(noticed, time) FROM changes WHERE job = ?1 ORDER BY id DESC LIMIT 1), NULL), ?2))`,
       job.id,
       now,
       previous,
