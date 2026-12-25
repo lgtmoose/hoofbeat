@@ -25,9 +25,12 @@ const MAX_WEBHOOK = 10_000;
 const NAMED = `(SELECT name FROM projects
   WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
 
+/** The names in a channel are trimmed, but those that a ping or an SDK sent aren't. */
+const trimmed = (name: string) => `trim(${name}, char(9, 10, 13, 32))`;
+
 /** Does a row of `channels` hear about a `place`, which has a project and an environment? */
 const HEARS = `coalesce(channels.project, place.project) = place.project
-  AND (envs IS NULL OR lower(place.env) IN (SELECT lower(value) FROM json_each(envs)))`;
+  AND (envs IS NULL OR lower(${trimmed("place.env")}) IN (SELECT lower(value) FROM json_each(envs)))`;
 
 interface Change {
   job: string;
@@ -316,7 +319,7 @@ export class Alerts {
     const deaf = this.#store.rows(
       `SELECT name FROM channels, alerts AS place WHERE place.id = ? AND NOT (${HEARS}
          AND (jobs IS NULL OR EXISTS (
-           SELECT 1 FROM jobs AS one WHERE name IN (SELECT value FROM json_each(channels.jobs))
+           SELECT 1 FROM jobs AS one WHERE ${trimmed("name")} IN (SELECT value FROM json_each(channels.jobs))
              AND id IN (SELECT job FROM changes WHERE alert = place.id
                UNION SELECT owner FROM issues WHERE alert = place.id))))
          AND name NOT IN (SELECT channel FROM deliveries WHERE alert = place.id)`,
@@ -347,7 +350,7 @@ export class Alerts {
     const found = this.#store.rows(
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
          SELECT 1 FROM channels WHERE ${HEARS}
-           AND (jobs IS NULL OR place.name IN (SELECT value FROM json_each(channels.jobs))))
+           AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
        UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
          SELECT 1 FROM channels WHERE ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,

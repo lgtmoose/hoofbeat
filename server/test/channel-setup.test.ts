@@ -416,6 +416,13 @@ test("a thread that a full disk kept from being stored isn't used for new settin
   assert.deepEqual(await ping("a", "ok"), [["#b", "a recovered"]]);
 });
 
+test("a space around a name that was sent makes no difference", async (t) => {
+  const { ping, page, slack } = await start(t);
+  await slack("#a", { jobs: ["backup "], envs: ["Live "] });
+  assert.equal((await ping("backup ", "fail", "live ")).length, 1);
+  assert.doesNotMatch((await page("/channels")).text, /No channel hears/);
+});
+
 test("a removed channel gets nothing, and one that takes its name starts afresh", async (t) => {
   const { store, api, page, slack, ping, answers, tell, time } = await start(t);
   await slack("#a");
