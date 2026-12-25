@@ -416,6 +416,29 @@ test("a thread that a full disk kept from being stored isn't used for new settin
   assert.deepEqual(await ping("a", "ok"), [["#b", "a recovered"]]);
 });
 
+test("an error that only waited for a removed channel is told to the next one", async (t) => {
+  const { store, api, slack, answers, tell, time } = await start(t);
+  const fail = (message: string) =>
+    tell(() => store.addEvents(1, [{ time: time.now, kind: "error", message }]));
+  await slack("#a");
+  await fail("told");
+  answers.slack = { ok: false, error: "token_revoked" };
+  await fail("waits");
+  delete answers.slack;
+  await api("DELETE", "/channels/1");
+  assert.deepEqual(await tell(), []);
+  await slack("#b");
+  assert.deepEqual(await tell(), [["#b", "New error: waits"]]);
+
+  answers.slack = { ok: false, error: "token_revoked" };
+  await fail("also waits");
+  delete answers.slack;
+  await slack("#c");
+  await api("DELETE", "/channels/2");
+  assert.deepEqual(await tell(), [["#c", "New error: also waits"]]);
+  assert.deepEqual(await tell(), []);
+});
+
 test("a removed channel gets nothing, and one that takes its name starts afresh", async (t) => {
   const { store, api, slack, ping, answers, tell, time } = await start(t);
   await slack("#a");
@@ -553,6 +576,13 @@ test("nothing is sent to a private address, unless a setting allows it", async (
   assert.equal(asked, 0);
   await assert.rejects(ask("http://169.254.169.254/", true), /private address/);
 
+  const own = safeFetch(true);
+  const init = { method: "POST" as const, headers: {}, body: "{}", redirect: "manual" as const };
+  const found = await own(`http://localhost:${port}/`, {
+    ...init,
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(found.status, 200, "a name of /etc/hosts");
   const answer = await ask(`http://hook.example:${port}/`, true, ["127.0.0.1"]);
   assert.deepEqual([answer.status, await answer.json()], [200, { a: "é" }]);
   assert.equal((await ask(`${origin}/away`, true)).status, 302);

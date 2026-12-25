@@ -3,7 +3,7 @@
 // it leads, so no address is connected to before it is known to be public.
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
-import { Resolver } from "node:dns/promises";
+import { lookup as askSystem, Resolver } from "node:dns/promises";
 import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -139,13 +139,21 @@ export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "re
 
 const AGENT = "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)";
 
+/** As fetch() does it, so it also knows /etc/hosts. */
+const ofSystem: Lookup = async (host) =>
+  (await askSystem(host, { all: true })).map(({ address }) => address);
+
 /** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
 export const safeFetch =
-  (allowPrivate: boolean, lookup: Lookup = lookUp): Send =>
+  (allowPrivate: boolean, lookup: Lookup = ofSystem): Send =>
   async (address, { headers, body, signal, method }) => {
     const url = new URL(address);
     const host = url.hostname.replace(/^\[|\]$/g, "");
-    const list = (isIP(host) ? [host] : await lookup(host))
+    const lost = (cause: unknown) => {
+      signal.throwIfAborted();
+      throw new Error("It can't be reached", { cause });
+    };
+    const list = (isIP(host) ? [host] : await lookup(host).catch(lost))
       .filter((one) => isAllowed(one, allowPrivate))
       .map((one) => ({ address: one, family: isIP(one) }));
     if (!list.length) {
@@ -165,10 +173,9 @@ export const safeFetch =
     // Also for what goes wrong after the answer began, which would otherwise stop Hoofbeat.
     request.on("error", () => undefined).end(body);
     // Not every end of a request is an error, such as an answer that wants another protocol.
-    const [response] = (await once(request, "response", { signal }).catch((error: unknown) => {
-      signal.throwIfAborted();
-      throw new Error("It can't be reached", { cause: error });
-    })) as [IncomingMessage];
+    const [response] = (await once(request, "response", { signal }).catch(lost)) as [
+      IncomingMessage,
+    ];
     // Its status is known, so an answer that breaks off is no reason to send it again.
     const text = await readPage(response).catch(() => "");
     const { statusCode: status = 500, headers: got } = response;

@@ -219,14 +219,16 @@ export function channelSetup(
       if (made && !(made.reserve && kind === old?.kind))
         store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
       // It has nothing to do with a removed channel of this name, whose sent messages stay listed.
-      if (!old)
+      if (!old) {
+        alerts.retell();
         store.run(
           `DELETE FROM deliveries WHERE channel = ? AND (done IS NULL
              OR alert IN (SELECT id FROM alerts WHERE closed IS NULL))`,
           name,
         );
+      }
       // What the old settings were refused for doesn't hold up the new ones.
-      else if (made)
+      if (old && made)
         store.run(
           `UPDATE deliveries SET next = created, attempts = 0, error = NULL
            WHERE channel = ? AND done IS NULL`,
@@ -246,6 +248,8 @@ export function channelSetup(
     await change((swap) => {
       store.run("DELETE FROM channels WHERE id = ?", id);
       swap(name);
+      // Without another channel, they wait for the next one.
+      if (alerts.channels.length) alerts.retell();
     });
   }
 

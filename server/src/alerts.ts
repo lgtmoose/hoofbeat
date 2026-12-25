@@ -270,6 +270,21 @@ export class Alerts {
     );
   }
 
+  /** Open errors that only wait for channels that are gone are told again, to those that are there.
+   * Broken jobs have reminders. Runs inside `write()`. */
+  retell() {
+    const about = `SELECT 1 FROM deliveries WHERE alert = issues.alert
+      AND event IN ('opened', 'updated') AND coalesce(cause, first) BETWEEN first AND last`;
+    const isGone = "channel NOT IN (SELECT value FROM json_each(?1))";
+    this.#store.run(
+      `UPDATE issues SET told = 0 WHERE status = 'open' AND told = 1
+         AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
+         AND EXISTS (${about} AND done IS NULL AND ${isGone})
+         AND NOT EXISTS (${about} AND iif(done IS NULL, NOT ${isGone}, error IS NULL))`,
+      this.#names(),
+    );
+  }
+
   /** The first new error is told at once. More of them wait, to share one message. */
   #groupIssues(now: number) {
     const store = this.#store;
