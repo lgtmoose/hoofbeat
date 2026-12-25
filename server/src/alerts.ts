@@ -518,7 +518,11 @@ export class Alerts {
   errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Change[] {
     const errors = this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED}, project AS projectId, deploy
+         last AS time, id AS issue, ${NAMED}, project AS projectId,
+         -- Not while its own deploy isn't reported yet. Without a release, only one shortly before.
+         (SELECT id FROM deploys WHERE id = issues.deploy AND came_in IS NULL
+            AND (release IN (SELECT value FROM json_each(releases))
+              OR first - time BETWEEN 0 AND ${DEPLOYED_MS})) AS deploy
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
@@ -669,8 +673,9 @@ export const cut = (text: string, most: number) =>
 /** Why it is broken. A long text leaves room for the deploy, because that is short and says more. */
 export function why({ reason, deployed }: Change, most = Infinity, start = ""): string {
   if (!deployed) return cut(start + reason, most);
-  const end = cut(deployed, Math.floor(most / 2));
-  return `${cut(start + reason, most - end.length - 2).replace(/(?<![.!?…])$/, ".")} ${end}`;
+  const text = start + reason;
+  const end = cut(deployed, Math.max(Math.floor(most / 2), most - text.length - 2));
+  return `${cut(text, most - end.length - 2).replace(/(?<![.!?…])$/, ".")} ${end}`;
 }
 
 /** One line for each change, or for the first ones, with no more than `most` characters each. */

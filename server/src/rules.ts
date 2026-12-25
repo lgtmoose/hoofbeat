@@ -309,6 +309,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
   state.runs = before.runs.filter((run) => run !== open);
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
+  const started = open?.at ?? now - (ping.duration ?? 0) * 1000;
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   const finished = ping.run ?? open?.id;
@@ -319,13 +320,13 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
         .map(({ name }) => name)
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
     if (broke)
-      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
+      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, started);
     return good(config, state, now);
   }
-  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, started);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
-  return bad(config, state, "failing", `The run reported a failure${detail}`, now, open?.at);
+  return bad(config, state, "failing", `The run reported a failure${detail}`, now, started);
 }
 
 /** Called every second: finds runs that took too long and runs that never started. */

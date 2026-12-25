@@ -379,8 +379,8 @@ test("an alert names what was deployed in the hour before", async (t) => {
       .open()
       .flatMap(({ jobs }) => jobs)
       .find(({ job }) => job === name);
-  const ping = async (job: string, state: "run" | "fail" | "ok", config = {}) => {
-    const sent = { job, state, env: "Österreich", message: "No disk", config };
+  const ping = async (job: string, state: "run" | "fail" | "ok", config = {}, duration = 0) => {
+    const sent = { job, state, env: "Österreich", message: "No disk", config, duration };
     await store.write(() => store.ping(project, sent, time.now));
     await group();
   };
@@ -407,6 +407,9 @@ test("an alert names what was deployed in the hour before", async (t) => {
   const right = "Deployed 4 minutes before: api 1.4 by Kim.";
   assert.equal(told("backup")?.deployed, right);
   assert.equal(told("early")?.deployed, undefined);
+  // It says only at its end how long it took.
+  await ping("ended", "fail", {}, 600);
+  assert.equal(told("ended")?.deployed, undefined);
   await tick(12);
   await send("/1.5?env=Österreich");
   // It is late now, and that isn't another break. Nor does the second bad run come from 1.5.
@@ -437,6 +440,16 @@ test("an alert names what was deployed in the hour before", async (t) => {
   assert.equal(told("New")?.deployed, undefined);
   await send("/3?service=web");
   assert.equal(told("New")?.deployed, "Came with the deploy of web 3.");
+  // Another service has a release with the same name.
+  await fail("Same name", "3", "api");
+  // Without a release, it belongs to the deploy before it. Only a recent one can be the cause.
+  await fail("Soon");
+  time.now += 2 * HOUR;
+  await fail("Much later");
+  await group();
+  assert.equal(told("Same name")?.deployed, undefined);
+  assert.equal(told("Soon")?.deployed, "Came with the deploy of web 3.");
+  assert.equal(told("Much later")?.deployed, undefined);
 });
 
 test("a job that was broken before an upgrade isn't blamed on a deploy of today", () => {
@@ -451,6 +464,8 @@ test("a long reason leaves room for the deploy", () => {
   const text = lines([{ ...change, reason: "x".repeat(500), deployed }], 90);
   assert.equal(text.length <= 90, true);
   assert.match(text, /^a: x+… Deployed 4 minutes before: api 1\.4/);
+  const long = `Deployed 4 minutes before: ${"a".repeat(40)} by Kim.`;
+  assert.equal(lines([{ ...change, reason: "New", deployed: long }], 90), `a: New. ${long}`);
   assert.equal(lines([{ ...change, reason: "New", deployed }]), `a: New. ${deployed}`);
 });
 
