@@ -20,7 +20,7 @@ const MAX_SOURCES = 100_000;
 /** The places of a map that isn't in order, which takes long to sort. */
 const MAX_SORTED = 300_000;
 /** How many places before an error its function can start. */
-const MAX_BACK = 20_000;
+const MAX_BACK = 2000;
 /**
  * In milliseconds: how long all new errors of a project may take in a minute. Anyone can send
  * errors. Beyond that, only the maps that are in memory are used.
@@ -116,7 +116,7 @@ class Table {
   readonly #sources: string[] = [];
   readonly #names: string[] = [];
   readonly size: number;
-  /** Lines have many places, on average. */
+  /** Lines have many places on average, or there are hardly any lines. */
   readonly #isDense: boolean;
 
   constructor(parts: Part[]) {
@@ -182,7 +182,7 @@ class Table {
     }
     this.#cells = cells.subarray(0, end);
     const lines = (cells[end - WIDTH] ?? 0) + 1;
-    this.#isDense = end / WIDTH / lines > 15;
+    this.#isDense = lines <= 3 || end / WIDTH / lines > 15;
     const texts = [...this.#sources, ...this.#names];
     this.size = cells.byteLength + texts.reduce((sum, text) => sum + text.length + 40, 0);
   }
@@ -210,8 +210,16 @@ class Table {
     const isMinified = this.#isDense || near.some((other) => cells[other] === line);
     // Only a name at exactly that place is the one of what is there.
     const called = from === column ? this.#names[name] : undefined;
+    const asked = new Map<string, boolean>();
     /** A function is declared a little before what is in it. */
     const isDeclared = (wanted: string) => {
+      const known = asked.get(wanted);
+      if (known !== undefined) return known;
+      const answer = wanted !== "" && looksBack(wanted);
+      asked.set(wanted, answer);
+      return answer;
+    };
+    const looksBack = (wanted: string) => {
       const first = Math.max(0, start - MAX_BACK * WIDTH);
       for (let other = start; other >= first && cells[other + 2] === source; other -= WIDTH)
         if (this.#names[cells[other + 5] ?? -1] === wanted) return true;
@@ -467,9 +475,14 @@ export class SourceMaps {
         // A minifier's own names are short, and change with each build too.
         const isName = /^[\w$]+$/.test(own);
         if (isName && own.length > 3) return { ...one, name: own };
+        // t.add is a method, and in HTMLButtonElement.n somebody's function n handles an event.
+        const isMethod = isName && own.length > 1 && /^[\w$]{1,3}\./.test(sent);
         // The place before says what it called. That can also be a variable, such as "callback".
         const called = (isName && found[index + 1]?.name) || "";
-        return { ...one, name: one.isDeclared(called) ? called : (property ?? "") };
+        return {
+          ...one,
+          name: one.isDeclared(called) ? called : (property ?? (isMethod ? own : "")),
+        };
       });
     };
     const data = withPlaces(event.data as Fields | undefined, all);

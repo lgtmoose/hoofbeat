@@ -344,7 +344,7 @@ test("keeps the names of code that isn't minified, and goes on without a broken 
     version: 3,
     names: [],
     sources: ["../src/cart.js"],
-    mappings: "AAAA;AACA",
+    mappings: "AAAA;AACA;AACA;AACA",
   };
   await upload("1", "cart.js", plain);
   const read = async (stack: string) => (await latest(await add(traced(stack, "1"))))?.stack;
@@ -405,6 +405,10 @@ test("leaves out what a minifier or a long message adds", async (t) => {
         (await readable(`Error: x\n    at ${line}`))[1],
         line.endsWith("200") ? /at src\/\w+\.ts:/ : /a\.js:1:1/,
       );
+  // A method keeps its name, and a small script is minified too.
+  assert.match((await readable(`x\n    at t.add (${at})`))[1], /at add \(src/);
+  await upload("1", "small.js", { ...ONE.map, mappings: "AAAA,CAAC" });
+  assert.match((await readable("x\n    at t (/small.js:1:2)"))[1], /at src\/price/);
   // A library calls each of them by the name of its own variable.
   await upload("1", "vendor.js", {
     ...ONE.map,
@@ -490,6 +494,20 @@ test("finds the app's file below many others", async (t) => {
   );
   const issue = await add(traced(["x", ...libraries, `    at n (${at})`].join("\n"), "1"));
   assert.equal(store.issue(issue)?.place, "price.ts");
+});
+
+test("one error with very many frames takes no longer than others", async (t) => {
+  const { store, project, upload } = await start(t);
+  const names = Array.from({ length: 50 }, (_, index) => `name${index}`);
+  const mappings = `AAAAA${",CAACC".repeat(49)}${",CAAC".repeat(200_000)}`;
+  await upload("1", "a.js", { version: 3, names, sources: ["a.ts"], mappings });
+  const lines = Array.from({ length: 30_000 }, (_, index) => {
+    return `    at n (/a.js:1:${index % 2 ? 150_000 : 1 + (index % 50)})`;
+  });
+  const event = { time: 0, kind: "error", ...traced(lines.join("\n"), "1") } as Event;
+  const started = performance.now();
+  store.maps.resolve(project, event);
+  assert.ok(performance.now() - started < 3000, String(performance.now() - started));
 });
 
 test("reads the same places as Node does", async (t) => {
