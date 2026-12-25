@@ -403,20 +403,23 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await ping("backup", "fail");
   await ping("second", "fail");
   await ping("long", "fail");
-  assert.equal(told("long")?.deployed, undefined);
+  assert.equal(told("long")?.deployed, "Deployed 9 minutes after: api 1.4 by Kim.");
   const right = "Deployed 4 minutes before: api 1.4 by Kim.";
   assert.equal(told("backup")?.deployed, right);
   assert.equal(told("early")?.deployed, undefined);
   // It says only at its end how long it took.
   await ping("ended", "fail", {}, 600);
-  assert.equal(told("ended")?.deployed, undefined);
+  assert.equal(told("ended")?.deployed, "Deployed 6 minutes after: api 1.4 by Kim.");
+  // A number that can't be right breaks nothing.
+  await ping("endless", "fail", {}, 1e13);
+  assert.equal(told("endless")?.deployed, undefined);
   await tick(12);
   await send("/1.5?env=Österreich");
-  // It is late now, and that isn't another break. Nor does the second bad run come from 1.5.
+  // What counts is the first bad run.
   await ping("second", "fail");
-  assert.equal(told("second")?.deployed, right);
+  assert.equal(told("second")?.deployed, `${right} Deployed 12 minutes after: 1.5.`);
   // One was due and the other had started before they were given up.
-  assert.equal(told("slow")?.deployed, undefined);
+  assert.equal(told("slow")?.deployed, "Deployed 9 minutes after: api 1.4 by Kim.");
   assert.equal(told("hourly")?.deployed, "Deployed 1 minute before: api 1.4 by Kim.");
   // What works again has no cause.
   await ping("backup", "ok");
@@ -433,14 +436,14 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await fail("First", "2");
   time.now += 20 * MINUTE;
   await group();
-  assert.equal(told("First")?.deployed, "Came with the deploy of web 2.");
+  assert.equal(told("First")?.deployed, "Came with the deploy of 2.");
   // Its own deploy is reported only later.
   await fail("New", "3");
   time.now += 6 * MINUTE;
   await group();
   assert.equal(told("New")?.deployed, undefined);
   await send("/3?service=web");
-  assert.equal(told("New")?.deployed, "Came with the deploy of web 3.");
+  assert.equal(told("New")?.deployed, "Came with the deploy of 3.");
   // Another service has a release with the same name.
   await fail("Same name", "3", "api");
   // Sentry's SDKs send the name of the machine.
@@ -451,8 +454,8 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await fail("Much later");
   await group();
   assert.equal(told("Same name")?.deployed, undefined);
-  assert.equal(told("Machine")?.deployed, "Came with the deploy of web 3.");
-  assert.equal(told("Soon")?.deployed, "Came with the deploy of web 3.");
+  assert.equal(told("Machine")?.deployed, "Came with the deploy of 3.");
+  assert.equal(told("Soon")?.deployed, "Came with the deploy of 3.");
   assert.equal(told("Much later")?.deployed, undefined);
   // Later errors that say the release don't change that.
   await fail("Much later", "3");
@@ -471,7 +474,7 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await fail("Much later");
   await group();
   assert.equal(told("Soon")?.deployed, undefined);
-  assert.equal(told("Much later")?.deployed, "Came with the deploy of web 4.");
+  assert.equal(told("Much later")?.deployed, "Came with the deploy of 4.");
 });
 
 test("a run that hangs broke its job when it started, though a later one was missed first", () => {

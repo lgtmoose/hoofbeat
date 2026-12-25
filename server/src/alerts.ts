@@ -491,25 +491,39 @@ export class Alerts {
     return this.errors(alert);
   }
 
+  /** Says which deploys were close, and leaves it to people which one it was. */
   #withDeploys(rows: unknown[]): Change[] {
-    return (rows as Row[]).map(({ projectId, deploy = null, broke = null, ...change }) => {
-      if (!isBroken(change.status) || !(deploy ?? broke)) return change;
-      const [found] = this.#store.rows(
-        `SELECT time, trim(service || ' ' || release) || coalesce(' by ' || by, '') AS name
-         FROM deploys WHERE id = ?1 OR ?1 IS NULL AND project = ?2 AND env = ?3
-           AND time BETWEEN ?4 - ${DEPLOYED_MS} AND ?4
-         ORDER BY time DESC, id DESC LIMIT 1`,
-        deploy,
+    const by = "coalesce(' by ' || by, '') AS name FROM deploys";
+    return (rows as Row[]).map(({ projectId, deploy, broke, ...change }) => {
+      if (!isBroken(change.status)) return change;
+      if (deploy) {
+        // Several services can share a release, and an error doesn't always say its own.
+        const [found] = this.#store.rows(`SELECT release || ${by} WHERE id = ?`, deploy);
+        return found
+          ? { ...change, deployed: `Came with the deploy of ${String(found["name"])}.` }
+          : change;
+      }
+      if (!broke) return change;
+      const near = this.#store.rows(
+        `SELECT time, trim(service || ' ' || release) || ${by}
+         WHERE project = ? AND env = ? AND time BETWEEN ? AND ? ORDER BY time, id`,
         projectId,
         change.env.toLowerCase(),
-        broke,
-      );
-      if (!found) return change;
-      const { name, time } = found as { name: string; time: number };
-      if (!broke) return { ...change, deployed: `Came with the deploy of ${name}.` };
-      const unit = broke - time < 60_000 ? 1000 : 60_000;
-      const ago = duration((Math.round((broke - time) / unit) * unit) / 1000);
-      return { ...change, deployed: `Deployed ${ago} before: ${name}.` };
+        broke - DEPLOYED_MS,
+        Math.min(broke + DEPLOYED_MS, change.time),
+      ) as { time: number; name: string }[];
+      const deployed = [
+        near.findLast(({ time }) => time <= broke),
+        // One in the middle of a run can stop it.
+        near.find(({ time }) => time > broke),
+      ].flatMap((found) => {
+        if (!found) return [];
+        const away = Math.abs(broke - found.time);
+        const unit = away < 60_000 ? 1000 : 60_000;
+        const long = duration((Math.round(away / unit) * unit) / 1000);
+        return `Deployed ${long} ${found.time > broke ? "after" : "before"}: ${found.name}.`;
+      });
+      return deployed.length ? { ...change, deployed: deployed.join(" ") } : change;
     });
   }
 
