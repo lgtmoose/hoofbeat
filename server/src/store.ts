@@ -1080,11 +1080,10 @@ export class Store {
     // Hosts write Production, and SDKs production.
     const env = sent.env.toLowerCase();
     let [last] = this.rows(
-      // A deploy of everything replaces one of a service, and the other way around.
-      `SELECT id, release, head, time, commits, base, EXISTS (SELECT 1 FROM deploys AS other
-           WHERE project = ?1 AND env = ?2 AND other.id > deploys.id
-             AND other.release <> deploys.release AND (?3 = '' OR other.service = '')) AS replaced
-       FROM deploys WHERE project = ?1 AND env = ?2 AND service = ?3 ORDER BY id DESC LIMIT 1`,
+      // What runs there now: a deploy of everything replaces one of a service, and the other way around.
+      `SELECT id, service, release, head, time, commits, base FROM deploys
+       WHERE project = ?1 AND env = ?2 AND (?3 = '' OR service IN ('', ?3))
+       ORDER BY id DESC LIMIT 1`,
       project,
       env,
       service,
@@ -1095,11 +1094,14 @@ export class Store {
     if (sent.time && time < Number(last?.["time"] ?? 0)) return;
     // A release can keep its name while its code changes. When one machine only knew the name, what
     // another one adds soon after belongs to the same deploy.
-    const isSame = last?.["release"] === release && !last["replaced"];
+    const isWide = ["", service].includes(String(last?.["service"]));
+    const isSame = last?.["release"] === release && isWide;
     const lacks =
       isSame && last?.["commits"] === null && [head, release].includes(String(last["head"]));
     const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];
     if (isSame && !same && (!all.length || last?.["head"] === head)) return;
+    // After one of a single service, the others can run anything.
+    if (!isWide) last = undefined;
     if (same) last = last?.["base"] ? { head: last["base"] } : undefined;
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
