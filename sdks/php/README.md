@@ -34,7 +34,7 @@ try {
 
 - **Your job always runs.** If Hoofbeat is down or not set up, `beat()` runs the job and only logs one warning.
 - **PHP waits while it sends.** A request gets two tries of 2 seconds each. So if Hoofbeat hangs, each call to `capture()` or `ping()` takes 4 seconds, a job 8 seconds more, and a job that fails 12. If DNS hangs too, each try can take longer without the curl extension or before PHP 8.3: 10 seconds in our test.
-- **Under PHP-FPM, errors are sent after the visitor has the answer.** The FPM process stays busy until then, and an open session stays locked. The signals of `beat()` and `ping()` are still sent at once.
+- **Under PHP-FPM, errors are sent after the visitor has the answer.** The FPM process stays busy until then, and an open session stays locked. What `beat()` and `ping()` send, also the error of a job, is still sent at once.
 - **Uncaught exceptions and fatal errors** are reported from the first call on. PHP's own output, its exit code and your handlers stay as they are. Call `Hoofbeat::init()` when the program starts, after a framework has set its handlers, or `Hoofbeat::init(uncaught: false)` to turn it off. Not reported: what goes wrong in a shutdown function that runs after Hoofbeat's, if it is a fatal error such as full memory, or, before PHP 8.3, any error.
 - **Don't call `exit()` in a job,** not even `exit(0)`. PHP doesn't say how a program ended, so the run is reported as failed.
 - **Arguments aren't sent** with a stack trace, as they can be passwords.

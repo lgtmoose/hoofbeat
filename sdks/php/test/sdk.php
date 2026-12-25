@@ -198,7 +198,7 @@ $tests['a job that ends the program has not finished'] = static function () use 
     $program('ini_set("memory_limit", "8M"); Hoofbeat::beat("job", function () { $all = []; while (true) { $all[] = new stdClass(); } });');
     $all = $requests();
     same(['run', 'fail'], $states($all), 'the states');
-    check(str_contains($all[1][1]['message'], 'memory size'), $all[1][1]['message']);
+    check(str_contains($all[2][1]['message'], 'memory size'), $all[2][1]['message']);
 
     // The warning takes the place of the fatal error, so the message must be right for both.
     $program('register_shutdown_function(fn () => @file_get_contents("/none"));

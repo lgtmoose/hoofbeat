@@ -108,7 +108,7 @@ final class Hoofbeat
                 // The error first, so the message about the job can name it.
                 if ($error) {
                     self::report($error, ['hoofbeat.job' => $job, 'hoofbeat.run' => $run], $env);
-                    self::sendIfDue();
+                    self::flush();
                 }
                 self::signal($job, $end + ['run' => $run, 'env' => $env]);
             }
@@ -268,10 +268,10 @@ final class Hoofbeat
             }
         }
         $send = static function () use ($problem, $jobs): void {
+            self::flush();
             foreach ($jobs as $run => [$job, , $env]) {
                 self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem, 'env' => $env]);
             }
-            self::flush();
             self::$isOver = true;
         };
         // Registered now, it runs after the shutdown functions of others, which may still print.
