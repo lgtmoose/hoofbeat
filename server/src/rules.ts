@@ -311,10 +311,6 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
   state.runs = before.runs.filter((run) => run !== open);
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
-  // A number that is too large was sent in another unit.
-  const { duration: took = 0 } = ping;
-  const started =
-    open?.at ?? (took > 0 && took <= config.limit ? now - Math.round(took * 1000) : now);
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   const finished = ping.run ?? open?.id;
@@ -325,13 +321,13 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
         .map(({ name }) => name)
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
     if (broke)
-      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, started);
+      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
     return good(config, state, now);
   }
-  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, started);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
-  return bad(config, state, "failing", `The run reported a failure${detail}`, now, started);
+  return bad(config, state, "failing", `The run reported a failure${detail}`, now, open?.at);
 }
 
 /** Called every second: finds runs that took too long and runs that never started. */
@@ -377,14 +373,22 @@ export function duration(seconds: number): string {
   return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }
 
-export function clock(config: JobConfig, at: number): string {
-  const format = new Intl.DateTimeFormat("en-GB", {
-    timeZone: config.timezone,
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
+/** Making one takes long. There are only so many time zones. */
+const formats = new Map<string, Intl.DateTimeFormat>();
+
+export function clock({ timezone }: Pick<JobConfig, "timezone">, at: number): string {
+  let format = formats.get(timezone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZoneName: "short",
+    });
+    if (formats.size > 100) formats.clear();
+    formats.set(timezone, format);
+  }
   return `at ${format.format(at)}`;
 }

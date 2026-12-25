@@ -4,7 +4,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { Refused, servicesFrom } from "./channels.ts";
-import { clock, DEFAULTS, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
+import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
@@ -38,6 +38,8 @@ interface Change {
   /** Set when there is more than one project. */
   project?: string | null;
 }
+
+const UTC = JSON.stringify({ timezone: "UTC" });
 
 /** An error knows its deploy, and a job when it broke. */
 interface Row extends Change {
@@ -345,7 +347,7 @@ export class Alerts {
 
   /** Every change of an alert, oldest first, or only the latest one of each job. */
   changes(alert: number, latest = false): Change[] {
-    return this.#changes(alert, 0, Number.MAX_SAFE_INTEGER, latest);
+    return this.#withDeploys(this.#changes(alert, 0, Number.MAX_SAFE_INTEGER, latest));
   }
 
   /** Sends what is due. A slow channel holds up only itself. */
@@ -378,7 +380,7 @@ export class Alerts {
   async #send(channel: Channel, delivery: Delivery) {
     const store = this.#store;
     const { id, alert, event, first, last, note } = delivery;
-    const jobs = this.#changes(alert, 0, last, true);
+    const jobs = this.#withDeploys(this.#changes(alert, 0, last, true));
     // An incident is still closed when nothing is left of what it was about.
     const isOver = event === "recovered" && channel.reserve;
     const { opened = 0, closed, acked, kind } = this.get(alert) ?? {};
@@ -397,7 +399,9 @@ export class Alerts {
       alert,
       title: note ? `${note}: ${title(jobs)}` : title(jobs),
       url: this.#options.link(alert),
-      changes: note ? broken : [...this.#changes(alert, first, last), ...causes(first)],
+      changes: note
+        ? broken
+        : [...this.#withDeploys(this.#changes(alert, first, last)), ...causes(first)],
       // Once the jobs work again, an error that is still open must not make it look broken.
       jobs: broken.length
         ? [...broken, ...causes(0), ...jobs.filter((job) => !isBroken(job.status))]
@@ -481,7 +485,7 @@ export class Alerts {
 
   /** The changes of an alert from `first` to `last`, or only the latest one of each job. What is
    * still broken comes first in the latest ones, because most readers see only the start. */
-  #changes(alert: number, first: number, last: number, latest = false): Change[] {
+  #changes(alert: number, first: number, last: number, latest = false): Row[] {
     const only = `AND changes.id IN (
       SELECT max(id) FROM changes WHERE alert = ?1 AND id <= ?3 GROUP BY job)`;
     const changes = this.#store.rows(
@@ -493,16 +497,16 @@ export class Alerts {
       first,
       last,
     );
-    if (changes.length || this.get(alert)?.kind === "job") return this.#withDeploys(changes);
-    return this.errors(alert);
+    if (changes.length || this.get(alert)?.kind === "job") return changes as unknown as Row[];
+    return this.#errors(alert);
   }
 
   /** Says which deploys were close, and leaves it to people which one it was. */
-  #withDeploys(rows: unknown[]): Change[] {
+  #withDeploys(rows: Row[], isShown = true): Change[] {
     const by = "coalesce(' by ' || by, '') AS name FROM deploys";
-    return (rows as Row[]).map((row) => {
-      const { projectId, deploy, broke, noticed, config = "{}", ...change } = row;
-      if (!isBroken(change.status) || !(deploy ?? broke)) return change;
+    return rows.map((row) => {
+      const { projectId, deploy, broke, noticed, config = UTC, ...change } = row;
+      if (!isShown || !isBroken(change.status) || !(deploy ?? broke)) return change;
       const near = (
         deploy
           ? // Several services can share a release, and an error doesn't always say its own.
@@ -518,7 +522,7 @@ export class Alerts {
             )
       ) as { id: number; time: number; name: string }[];
       if (!near.length) return change;
-      const zone = { ...DEFAULTS, ...(JSON.parse(config) as JobConfig) };
+      const zone = JSON.parse(config) as JobConfig;
       const deployed = near.map(({ id, time, name }) => {
         return { id, text: `Deployed ${clock(zone, time)}: ${name}.` };
       });
@@ -528,8 +532,12 @@ export class Alerts {
 
   /** The errors of an alert, the open ones first. Those of a job's alert made a job fail, in one of
    * the changes from `first` to `last`. */
-  errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Change[] {
-    const errors = this.#store.rows(
+  errors(alert: number, first?: number, last?: number): Change[] {
+    return this.#withDeploys(this.#errors(alert, first, last));
+  }
+
+  #errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Row[] {
+    return this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
          last AS time, id AS issue, ${NAMED}, project AS projectId,
          iif(sure, deploy, NULL) AS deploy
@@ -539,8 +547,7 @@ export class Alerts {
       alert,
       first,
       last,
-    );
-    return this.#withDeploys(errors);
+    ) as unknown as Row[];
   }
 
   /** Open alerts, newest first. With no limit, all of them. */
@@ -567,7 +574,11 @@ export class Alerts {
       )
       .map((alert) => ({
         ...(alert as unknown as Alert),
-        jobs: this.changes(Number(alert["id"]), true),
+        // The page of past alerts says less about each.
+        jobs: this.#withDeploys(
+          this.#changes(Number(alert["id"]), 0, Number.MAX_SAFE_INTEGER, true),
+          false,
+        ),
         deliveries: this.deliveries(Number(alert["id"])),
       }));
   }
@@ -786,7 +797,7 @@ export function webhook(url: string, secret: string): Channel {
       do {
         const cut = (changes: Change[]) =>
           changes.slice(0, count).map(({ deployed: _, ...change }) => change);
-        const deploys = deploysOf([...message.changes, ...message.jobs].slice(0, MAX_LINES));
+        const deploys = deploysOf([...message.changes, ...message.jobs]).slice(0, count);
         const total = message.jobs.length;
         const short = { changes: cut(message.changes), jobs: cut(message.jobs), total, deploys };
         body = JSON.stringify({ ...message, ...short });

@@ -381,8 +381,8 @@ test("an alert names what was deployed in the hour before", async (t) => {
       .find(({ job }) => job === name)
       ?.deployed?.map(({ text }) => text)
       .join(" ");
-  const ping = async (job: string, state: "run" | "fail" | "ok", config = {}, duration = 0) => {
-    const sent = { job, state, env: "Österreich", message: "No disk", config, duration };
+  const ping = async (job: string, state: "run" | "fail" | "ok", config = {}) => {
+    const sent = { job, state, env: "Österreich", message: "No disk", config };
     await store.write(() => store.ping(project, sent, time.now));
     await group();
   };
@@ -411,12 +411,6 @@ test("an alert names what was deployed in the hour before", async (t) => {
   assert.equal(told("long"), first);
   assert.equal(told("backup"), first);
   assert.equal(told("early"), undefined);
-  // It says only at its end how long it took.
-  await ping("ended", "fail", {}, 600);
-  assert.equal(told("ended"), first);
-  // Sent in milliseconds, which would be years.
-  await ping("endless", "fail", {}, 1e13);
-  assert.equal(told("endless"), first);
   await tick(12);
   await send("/1.5?env=Österreich");
   // What counts is the first bad run.
