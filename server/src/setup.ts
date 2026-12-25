@@ -194,7 +194,7 @@ function wrong(field: Field, value: unknown): string | undefined {
   if (types.includes("array"))
     return Array.isArray(value) &&
       value.length &&
-      value.every((one) => typeof one === "string" && one.trim() && one.length <= maxLength)
+      value.every((one) => typeof one === "string" && one && one.length <= maxLength)
       ? undefined
       : `must be a list of texts, each with ${maxLength} characters at most.`;
   if (types.includes("object"))
@@ -230,11 +230,12 @@ export function check(
   input: Fields,
   words: Record<string, string> = {},
 ): Fields {
+  const trim = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(trim);
+    return typeof value === "string" ? value.trim() : value;
+  };
   const given: Fields = Object.fromEntries(
-    Object.entries(input).map(([name, value]) => [
-      name,
-      typeof value === "string" && name !== "body" ? value.trim() : value,
-    ]),
+    Object.entries(input).map(([name, value]) => [name, name === "body" ? value : trim(value)]),
   );
   const missing = needed.find((name) => (given[name] ?? "") === "");
   for (const [name, value] of Object.entries(given)) {

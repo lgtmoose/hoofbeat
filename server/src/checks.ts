@@ -158,6 +158,8 @@ export const safeFetch =
       signal,
       agent: false,
       autoSelectFamily: true,
+      // Usually Node gives up after 250 ms, which is too short for another continent.
+      autoSelectFamilyAttemptTimeout: 2000,
       lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
     } as RequestOptions);
     request.end(body);
@@ -738,11 +740,12 @@ export class Checker {
   }
 
   /** Tells something about a check that works, as an error. Returns its issue. */
-  #warn({ project, env }: Job, now: number, message: string, fingerprint: string) {
+  #warn({ id, project, env }: Job, now: number, message: string, fingerprint: string) {
     // As it is, the numbers in it could be taken for a card's and removed.
     const data = { format: "check", fingerprint: [digest(fingerprint)] };
     const event: Event = { time: now, kind: "error", env, level: "warning", message, data };
     const [issue] = this.#store.addEvents(project, [event], { isOwn: true });
+    this.#store.run("UPDATE issues SET owner = ? WHERE id = ?", id, issue ?? 0);
     return this.#store.issue(issue ?? 0);
   }
 

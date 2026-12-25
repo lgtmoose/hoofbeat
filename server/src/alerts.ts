@@ -313,8 +313,9 @@ export class Alerts {
     const deaf = this.#store.rows(
       `SELECT name FROM channels, alerts AS place WHERE place.id = ? AND NOT (${HEARS}
          AND (jobs IS NULL OR EXISTS (
-           SELECT 1 FROM changes JOIN jobs AS one ON one.id = job
-           WHERE alert = place.id AND one.name IN (SELECT value FROM json_each(channels.jobs)))))
+           SELECT 1 FROM jobs AS one WHERE name IN (SELECT value FROM json_each(channels.jobs))
+             AND id IN (SELECT job FROM changes WHERE alert = place.id
+               UNION SELECT owner FROM issues WHERE alert = place.id))))
          AND name NOT IN (SELECT channel FROM deliveries WHERE alert = place.id)`,
       alert,
     );

@@ -385,10 +385,12 @@ const MIGRATIONS = [
    ALTER TABLE changes ADD COLUMN noticed INTEGER;
    ALTER TABLE issues ADD COLUMN sure INTEGER;
    CREATE INDEX deploys_time ON deploys (project, env, time);`,
-  // Without envs, jobs or a project, a channel hears about all of them.
+  // Without envs, jobs or a project, a channel hears about all of them. The owner of an error is
+  // the check that raised it.
   `CREATE TABLE channels (
      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
-     settings TEXT NOT NULL, envs TEXT, jobs TEXT, project INTEGER);`,
+     settings TEXT NOT NULL, envs TEXT, jobs TEXT, project INTEGER);
+   ALTER TABLE issues ADD COLUMN owner INTEGER;`,
 ];
 
 /**

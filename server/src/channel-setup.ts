@@ -56,7 +56,8 @@ export const CHANNEL: Shape = {
     type: ["array", "null"],
     items: { type: "string" },
     maxLength: 200,
-    description: "Only alerts about these jobs, by name. Null is all, and errors too",
+    description:
+      "Only alerts about these jobs and checks, by name. Null is all, and every error too",
   },
   project: {
     type: ["string", "integer", "null"],
@@ -117,23 +118,8 @@ export function channelSetup(
     const others = alerts.channels.filter((one) => one.name !== name);
     alerts.channels = channel ? [...others, channel] : others;
   };
-  /** Replaces a channel together with what `work` stores, so no message comes in between. */
-  async function change<T>(work: (swap: typeof replace) => T): Promise<T> {
-    let undo: (() => void) | undefined;
-    try {
-      return await store.write(() =>
-        work((name, channel) => {
-          const old = alerts.channels.find((one) => one.name === name);
-          undo = () => replace(name, old);
-          replace(name, channel);
-        }),
-      );
-    } catch (error) {
-      undo?.();
-      throw error;
-    }
-  }
-  for (const { name, kind, settings } of rows()) {
+  /** Uses a channel as it is stored. */
+  function load({ name, kind, settings }: Row) {
     let channel: Channel;
     try {
       channel = make(name, kind, JSON.parse(settings) as Settings);
@@ -143,6 +129,26 @@ export function channelSetup(
       channel = { name, send: () => Promise.reject(new Error(why)) };
     }
     replace(name, channel);
+  }
+  rows().forEach(load);
+
+  /** Replaces a channel together with what `work` stores, so no message comes in between. */
+  async function change<T>(work: (swap: typeof replace) => T): Promise<T> {
+    let changed: string | undefined;
+    try {
+      return await store.write(() =>
+        work((name, channel) => {
+          changed = name;
+          replace(name, channel);
+        }),
+      );
+    } catch (error) {
+      // The disk may be full. Then nothing was stored.
+      const row = rows().find(({ name }) => name === changed);
+      if (row) load(row);
+      else if (changed) replace(changed);
+      throw error;
+    }
   }
 
   const view = ({ settings, envs, jobs, project, ...row }: Row) => {
@@ -181,8 +187,11 @@ export function channelSetup(
         return all === null ? null : JSON.stringify(all);
       };
       const place = given["project"];
-      const isSame = place === undefined || (old && old.project === Number(place || NaN));
-      const project = isSame ? (old?.project ?? null) : place && projectOf(store, place).id;
+      let project = old?.project ?? null;
+      if (place === null) project = null;
+      // One that was deleted since can stay.
+      else if (place !== undefined && Number(place) !== project)
+        project = projectOf(store, place).id;
       store.run(
         `INSERT INTO channels (name, kind, settings, envs, jobs, project) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, settings = excluded.settings,
@@ -192,13 +201,20 @@ export function channelSetup(
         isOther ? JSON.stringify(settings) : (old?.settings ?? ""),
         pick("envs"),
         pick("jobs"),
-        project as number | null,
+        project,
       );
       // A thread of the old settings means nothing to the new ones, but an incident has a key of ours.
       if (made && !(made.reserve && kind === old?.kind))
         store.run("DELETE FROM threads WHERE channel = ?", old?.name ?? name);
       // What waited for a removed channel of this name is old by now.
       if (!old) store.run("DELETE FROM deliveries WHERE channel = ? AND done IS NULL", name);
+      // What the old settings were refused for doesn't hold up the new ones.
+      else if (made)
+        store.run(
+          `UPDATE deliveries SET next = created, attempts = 0, error = NULL
+           WHERE channel = ? AND done IS NULL`,
+          old.name,
+        );
       const row = rows().find((one) => one.name === (old?.name ?? name)) as Row;
       if (made) swap(made.name, made);
       return { channel: view(row), created: !old };
@@ -240,7 +256,7 @@ export function channelSetup(
       const isGone = project && !projects.some(({ id }) => String(id) === project);
       const all = [...projects, ...(isGone ? [{ id: project, name: "a deleted project" }] : [])];
       return html`${lines("envs", "Only these environments, one on each line", envs)}
-      ${lines("jobs", "Only alerts about these jobs, one name on each line", jobs)}
+      ${lines("jobs", "Only alerts about these jobs and checks, one name on each line", jobs)}
       ${
         all.length > 1 &&
         html`<label class="all"

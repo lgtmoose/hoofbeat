@@ -103,14 +103,14 @@ async function start(t: TestContext, fixed: Channel[] = [], env: Record<string, 
       text: await response.text(),
     };
   };
-  return { store, alerts, make, api, slack, ping, tell, page, time, answers, send, sent };
+  return { store, alerts, channels, make, api, slack, ping, tell, page, time, answers, send, sent };
 }
 
 test("a channel hears only about its environments, its project and its jobs", async (t) => {
   const { store, slack, ping, tell, time } = await start(t);
   await store.write(() => store.addProject("blog"));
   await slack("#all");
-  await slack("#staging", { envs: ["Staging", "preview"] });
+  await slack("#staging", { envs: ["Staging ", " preview"] });
   await slack("#blog", { project: "blog" });
   await slack("#payouts", { jobs: ["payouts", "refunds"] });
   const to = (sent: [string, string][]) => sent.map(([channel]) => channel);
@@ -123,6 +123,13 @@ test("a channel hears only about its environments, its project and its jobs", as
   // Errors that made no job fail aren't about a job.
   const error = { time: time.now, kind: "error" as const, type: "A", message: "x" };
   assert.deepEqual(to(await tell(() => store.addEvents(1, [error]))), ["#all"]);
+  // But one that a check raised itself is, such as about its certificate.
+  await tell(() => {
+    store.addEvents(1, [{ ...error, time: time.now, message: "y" }]);
+    store.run("UPDATE issues SET told = 1, owner = (SELECT id FROM jobs WHERE name = 'payouts')");
+  });
+  await store.write(() => store.run("UPDATE issues SET told = 0 WHERE id = 2"));
+  assert.deepEqual(to(await tell()), ["#all", "#payouts"]);
   assert.deepEqual(await ping("payouts", "fail", "laptop"), [], "a quiet environment stays quiet");
 });
 
@@ -288,6 +295,8 @@ test("what can't work is refused with words that help", async (t) => {
   );
   const spaced = { url: "https://hooks.exa mple/x", secret: "s" };
   await refused({ kind: "webhook", settings: spaced }, /url must be an address/);
+  await refused({ project: 0, kind: "slack", settings: { token: "a", channel: "b" } }, /no such/);
+  await refused({ envs: [" "] }, /envs must be a list of texts/);
   await refused({ envs: [] }, /envs must be a list of texts/);
   await refused({ envs: "staging" }, /envs must be a list of texts/);
   await refused(
@@ -317,6 +326,35 @@ test("mail goes to one address, and stored channels are there after a restart", 
   });
   sent.splice(0);
   assert.equal((await ping("a", "fail")).length, 1);
+});
+
+test("new settings are tried at once, and settings that can't be stored aren't used", async (t) => {
+  const { store, answers, alerts, channels, slack, sent, ping, time } = await start(t);
+  await slack("#a");
+  answers.slack = { ok: false, error: "nope" };
+  await ping("a", "fail");
+  delete answers.slack;
+  time.now -= 6 * 60_000;
+  await alerts.deliver(time.now);
+  assert.deepEqual(sent.splice(0), []);
+  await slack("#a");
+  await alerts.deliver(time.now);
+  assert.equal(sent.splice(0).length, 1);
+
+  // As on a full disk: all that is stored together is refused.
+  const change = (channel: string) =>
+    channels.save({ name: "#a", settings: { token: SECRET, channel } });
+  const broken = store.write(() => {
+    store.run("PRAGMA defer_foreign_keys = ON");
+    store.run("INSERT INTO keys (key, project, created) VALUES ('x', 99, 1)");
+  });
+  const all = await Promise.allSettled([change("#b"), change("#c"), broken]);
+  assert.deepEqual(
+    all.map(({ status }) => status),
+    Array(3).fill("rejected"),
+  );
+  await alerts.test("#a");
+  assert.equal(sent.splice(0)[0]?.[0], "#a");
 });
 
 test("a removed channel gets nothing, and one that takes its name starts afresh", async (t) => {
