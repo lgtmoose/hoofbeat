@@ -86,6 +86,19 @@ func TestDeploy(t *testing.T) {
 	_, sent = deploy(nil, strings.Repeat("ab", 20))
 	equal(t, "commits", len(commits(sent[0])), 0)
 
+	// In a shallow checkout, a branch can reach further back than the main line.
+	git("checkout", "-q", "-b", "side", first)
+	git("commit", "-q", "--allow-empty", "-m", "Side")
+	git("checkout", "-q", "-")
+	git("merge", "-q", "--no-ff", "-m", "Merge", "side")
+	full := folder
+	folder = t.TempDir()
+	git("clone", "-q", "--depth", "2", "file://"+full, ".")
+	_, sent = deploy(nil)
+	all = commits(sent[0])
+	equal(t, "commits", len(all), 2)
+	equal(t, "oldest", len(all[1].Parents), 0)
+
 	s.Close()
 	got, _ = deploy(nil)
 	equal(t, "code", got.code, 0)

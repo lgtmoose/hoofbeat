@@ -316,6 +316,29 @@ test("a rollback that fails before it is reported still gets its errors", async 
   );
 });
 
+test("the services and environments of a project don't get in each other's way", async (t) => {
+  const { send, fail, time, brought, store, project } = await start(t);
+  // A program that names no service, in a deploy that does.
+  await fail("early", "1", null);
+  await send("/1?service=web");
+  await send("/2?service=web");
+  time.now += DAY;
+  // All of it goes back.
+  await send("/1");
+  await fail("after", "1", "web");
+  assert.deepEqual(brought(), [["after"], [], ["early"]]);
+  // Beyond 50 environments, errors share one, but still say where they came from.
+  const event = { time: time.now, kind: "error" as const, message: "x" };
+  await store.write(() => {
+    for (let n = 0; n < 60; n++) store.addEvents(project, [{ ...event, env: `e${n}` }]);
+  });
+  const preview = { ...event, env: "preview", release: "3" };
+  await store.write(() => store.addEvents(project, [{ ...preview, message: "before" }]));
+  await send("/3?env=preview");
+  await store.write(() => store.addEvents(project, [{ ...preview, message: "later" }]));
+  assert.deepEqual(brought()[0], ["before", "later"]);
+});
+
 test("a rollback isn't blamed for what came before it", async (t) => {
   const { store, send, fail, time, brought } = await start(t);
   for (const release of ["1", "2", "1"]) {

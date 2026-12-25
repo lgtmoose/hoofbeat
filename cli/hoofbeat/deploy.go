@@ -87,9 +87,18 @@ func latestCommits(until string) (commits []commit, problem error) {
 		}
 		return nil, err
 	}
+	// At the edge of a shallow checkout, git doesn't know the parents, so what is older proves nothing.
+	edge := ""
+	if path, err := exec.Command("git", "rev-parse", "--git-path", "shallow").Output(); err == nil {
+		text, _ := os.ReadFile(strings.TrimSpace(string(path)))
+		edge = string(text)
+	}
 	for line := range strings.Lines(string(out)) {
 		if parts := strings.SplitN(strings.TrimSuffix(line, "\n"), "\x00", 4); len(parts) == 4 {
 			commits = append(commits, commit{ID: parts[0], Parents: strings.Fields(parts[1]), Author: parts[2], Message: parts[3]})
+			if strings.Contains(edge, parts[0]) {
+				break
+			}
 		}
 	}
 	return commits, nil

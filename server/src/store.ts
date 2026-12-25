@@ -375,6 +375,9 @@ const MIGRATIONS = [
    CREATE INDEX issues_deploy ON issues (deploy);`,
 ];
 
+/** What an error waits for: a deploy of this release to its own environment. */
+const cameIn = (env = "production", release = "") => JSON.stringify([env, release]);
+
 function migrate(db: DatabaseSync) {
   const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
   if (version > MIGRATIONS.length)
@@ -606,12 +609,12 @@ export class Store {
     // does a flood, which can be from several environments.
     const cause = () => {
       const isNone = counts.isOwn || isShared;
-      const found = isNone ? undefined : this.#causeOf(project, env, event);
+      const found = isNone ? undefined : this.#causeOf(project, event);
       // Until its own deploy is reported, the release says what to wait for.
       // A release that something else replaced long ago can also be on its way back.
       const isOwn = found?.service === "" || found?.service === service;
       const isSure = found && isOwn && (!found.replaced || time - found.replaced < EARLY_MS);
-      const waits = isSure || isNone ? null : (release ?? null);
+      const waits = isSure || isNone || !release ? null : cameIn(event.env, release);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
     const where = [service, release].filter(Boolean).join(" ");
@@ -1129,12 +1132,11 @@ export class Store {
     // long ago says nothing.
     this.run(
       `UPDATE issues SET deploy = ?1, came_in = NULL
-       WHERE project = ?2 AND env = ?3 AND came_in = ?4 AND came >= ?6
-         AND (?5 = '' OR came_from = ?5)`,
+       WHERE project = ?2 AND came_in = ?3 AND came >= ?5
+         AND (?4 = '' OR came_from IS NULL OR came_from = ?4)`,
       Number(added.lastInsertRowid),
       project,
-      env,
-      release,
+      cameIn(env, release),
       service,
       time - EARLY_MS,
     );
@@ -1179,18 +1181,17 @@ export class Store {
 
   /**
    * The deploy that an error comes from, as it arrives: the last one of its release, or without one
-   * the last before it. That of its own service goes first,
-   * and then one of all services. Sentry's SDKs say the name of the machine
+   * the last before it. One of its own service or of all of them
+   * goes first. Sentry's SDKs say the name of the machine
    * as the service, so any other one with the same release will do.
    */
-  #causeOf(project: number, env: string, { release, service, time }: Event) {
+  #causeOf(project: number, { env = "production", release, service, time }: Event) {
     const [found] = this.rows(
       `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE project = ?1 AND env = ?2
-           AND other.service = deploys.service AND other.id > deploys.id) AS replaced
+           AND other.service IN ('', ?4) AND other.id > deploys.id) AS replaced
        FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
          THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
-       ORDER BY ?3 IS NOT NULL AND service = ?4 DESC, ?3 IS NOT NULL AND service = '' DESC,
-         id DESC LIMIT 1`,
+       ORDER BY service IN ('', ?4) DESC, id DESC LIMIT 1`,
       project,
       env,
       release ?? null,
