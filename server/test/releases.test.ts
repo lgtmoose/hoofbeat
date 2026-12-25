@@ -8,7 +8,7 @@ import { Alerts, lines } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
-import { DEFAULTS, newJob, onPing } from "../src/rules.ts";
+import { DEFAULTS, newJob, onPing, onTick } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -426,6 +426,7 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await ping("last", "fail");
   assert.equal(told("last")?.deployed, undefined);
 
+  await send("/1?service=api");
   await send("/2?service=web");
   // The clock of a device can be wrong.
   time.now -= 10 * MINUTE;
@@ -442,12 +443,15 @@ test("an alert names what was deployed in the hour before", async (t) => {
   assert.equal(told("New")?.deployed, "Came with the deploy of web 3.");
   // Another service has a release with the same name.
   await fail("Same name", "3", "api");
+  // Sentry's SDKs send the name of the machine.
+  await fail("Machine", "3", "ip-10-0-3-7");
   // Without a release, it belongs to the deploy before it. Only a recent one can be the cause.
   await fail("Soon");
   time.now += 2 * HOUR;
   await fail("Much later");
   await group();
   assert.equal(told("Same name")?.deployed, undefined);
+  assert.equal(told("Machine")?.deployed, "Came with the deploy of web 3.");
   assert.equal(told("Soon")?.deployed, "Came with the deploy of web 3.");
   assert.equal(told("Much later")?.deployed, undefined);
   // Later errors that say the release don't change that.
@@ -468,6 +472,16 @@ test("an alert names what was deployed in the hour before", async (t) => {
   await group();
   assert.equal(told("Soon")?.deployed, undefined);
   assert.equal(told("Much later")?.deployed, "Came with the deploy of web 4.");
+});
+
+test("a run that hangs broke its job when it started, though a later one was missed first", () => {
+  const config = { ...DEFAULTS, schedule: "every 1 hour", limit: 7200 };
+  let state = onPing(config, newJob(config, 0), { state: "run", run: "a" }, HOUR);
+  for (let now = HOUR; now <= 3 * HOUR + MINUTE; now += MINUTE / 2) {
+    state = onTick(config, state, now);
+    if (now === 2 * HOUR + 10 * MINUTE) assert.equal(state.broke, 2 * HOUR);
+  }
+  assert.equal(state.broke, HOUR);
 });
 
 test("a job that was broken before an upgrade isn't blamed on a deploy of today", () => {

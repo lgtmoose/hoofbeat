@@ -519,7 +519,7 @@ export class Alerts {
     const errors = this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
          last AS time, id AS issue, ${NAMED}, project AS projectId,
-         iif(sure AND came_in IS NULL, deploy, NULL) AS deploy -- Unless it waits for its own.
+         iif(sure, deploy, NULL) AS deploy
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,

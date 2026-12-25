@@ -661,8 +661,11 @@ export class Store {
       const only = isLive ? service : null;
       const waits =
         (isLive && isOwn) || isNone || !release ? null : cameIn(event.env, release, only);
-      // Without a release, only a deploy shortly before is likely to be the cause.
-      const isSure = !!release || (found && time - found.time < EARLY_MS);
+      // Without a release, only a deploy shortly before is likely to be the cause. With one, another
+      // service's deploy isn't, unless nothing is deployed as this service, such as a machine's name.
+      const isSure = release
+        ? isLive && (isOwn || !this.#isDeployed(project, service))
+        : found && time - found.time < EARLY_MS;
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time, isSure ? 1 : 0];
     };
     const where = [service, release].filter(Boolean).join(" ");
@@ -1209,7 +1212,7 @@ export class Store {
     // A new version already runs, and can fail, before its deploy is over. A name that was used
     // long ago says nothing.
     this.run(
-      `UPDATE issues SET deploy = ?1, came_in = NULL
+      `UPDATE issues SET deploy = ?1, came_in = NULL, sure = 1
        WHERE project = ?2 AND came >= ?5 AND (came_in = ?6
          OR came_in = ?3 AND (?4 = '' OR came_from IS NULL OR came_from = ?4))`,
       Number(added.lastInsertRowid),
@@ -1262,6 +1265,10 @@ export class Store {
       "SELECT * FROM issues WHERE deploy = ? ORDER BY status = 'open' DESC, count DESC LIMIT 101";
     return this.rows(sql, deploy) as unknown as Issue[];
   }
+
+  #isDeployed = (project: number, service: string) =>
+    this.rows("SELECT 1 FROM deploys WHERE project = ? AND service = ? LIMIT 1", project, service)
+      .length > 0;
 
   /**
    * The deploy that an error comes from, as it arrives: the last one of its release, or without one
