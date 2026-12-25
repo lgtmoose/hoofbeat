@@ -18,7 +18,12 @@ const SPANS: Record<string, [string, number]> = {
   "30d": ["30 days", 30 * 1440],
   "90d": ["90 days", 90 * 1440],
 };
-const KINDS: Record<Event["kind"], string> = { error: "Errors", log: "Logs", ping: "Job runs" };
+const KINDS: Record<Event["kind"], string> = {
+  error: "Errors",
+  log: "Logs",
+  ping: "Job runs",
+  deploy: "Deploys",
+};
 /** What a job said, in words. */
 const STATES: Record<string, string> = { run: "started", ok: "finished", fail: "failed" };
 
@@ -59,6 +64,7 @@ export function eventPages(
   /** Where an event belongs: the page of its job or its issue, unless that was deleted. */
   function owner({ kind, project, type, env, issue }: Found): Html | undefined {
     if (issue) return store.issue(issue) && html`<a href="/errors/${issue}">All of this error</a>`;
+    if (kind === "deploy") return html`<a href="/releases">All releases</a>`;
     if (kind !== "ping") return undefined;
     const sql = "SELECT id FROM jobs WHERE project = ? AND name = ? AND env = ?";
     const [job] = store.rows(sql, project, type ?? null, env ?? null);
@@ -222,8 +228,9 @@ export function eventPages(
       ${message && html`<pre>${message}</pre>`}
       <h2 id="around">Around this</h2>
       <p class="muted">
-        What ${service ? html`<strong>${service}</strong> and the jobs` : "this environment"} sent
-        in the 5 minutes before and after, newest first. At most the 40 closest.
+        What
+        ${service ? html`<strong>${service}</strong>, the jobs and the deploys` : "this environment"}
+        sent in the 5 minutes before and after, newest first. At most the 40 closest.
         <a href="/events?${everything.toString()}">Everything in ${env}</a>
       </p>
       ${

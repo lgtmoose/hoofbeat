@@ -67,15 +67,18 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       fields: { ...setup.PLACE, env: setup.PLACE.name },
       run: ({ input: { name, env, project } }) => {
         const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
-        const found = store
-          .jobs()
-          .filter(
-            (job) =>
-              (kind === "job" || job.site) &&
-              (owner === undefined || job.project === owner) &&
-              (name === undefined || job.name === name) &&
-              (env === undefined || job.env === env),
-          );
+        const found = store.jobs().filter(
+          (job) =>
+            (kind === "job" || job.site) &&
+            (owner === undefined || job.project === owner) &&
+            (name === undefined || job.name === name) &&
+            (env === undefined ||
+              job.env === env ||
+              // With a name, it is one job, and that has exactly this environment.
+              (name === undefined &&
+                typeof env === "string" &&
+                job.env.toLowerCase() === env.toLowerCase())),
+        );
         return { [path]: found };
       },
     },
@@ -193,10 +196,25 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       fields: { limit: LIMIT },
       run: ({ input }) => ({ changes: store.changes(Number(input["limit"] ?? 100)) }),
     },
+    "GET /deploys": {
+      summary:
+        "Lists deploys, newest first, with their commits since the one before. Null when that isn't known",
+      fields: {
+        env: setup.PLACE.name,
+        project: setup.PLACE.project,
+        limit: { ...LIMIT, maximum: 100 },
+      },
+      run: ({ input: { env, project, limit = 100 } }) => ({
+        deploys: store.deploys(Number(limit), {
+          env: env as string | undefined,
+          project: project === undefined ? undefined : setup.projectOf(store, project).id,
+        }),
+      }),
+    },
     "GET /events": {
       summary: "Lists what was sent, newest first",
       fields: {
-        kind: { type: "string", enum: ["error", "log", "ping"], default: "error" },
+        kind: { type: "string", enum: ["error", "log", "ping", "deploy"], default: "error" },
         limit: LIMIT,
       },
       run: async ({ input: { kind = "error", limit = 100 } }) => {

@@ -1,6 +1,6 @@
 // Storage for one organisation, in one folder: SQLite holds state, DuckDB holds events.
 // An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
@@ -66,7 +66,7 @@ export interface Ping extends PingInput {
 /** One row of the `events` table. */
 export interface Event {
   time: number;
-  kind: "error" | "log" | "ping";
+  kind: "error" | "log" | "ping" | "deploy";
   env?: string | undefined;
   service?: string | undefined;
   release?: string | undefined;
@@ -77,6 +77,45 @@ export interface Event {
   span?: string | undefined;
   data?: unknown;
   issue?: number;
+}
+
+export interface Commit {
+  id: string;
+  author: string;
+  message: string;
+}
+export interface DeployInput {
+  release: string;
+  env: string;
+  service?: string | undefined;
+  by?: string | undefined;
+  /** Where to read about the deploy itself. */
+  url?: string | undefined;
+  /** The page of the repository. */
+  repo?: string | undefined;
+  /** When it was over, if that isn't now. */
+  time?: number | undefined;
+  /** The latest ones, newest first. Without parents, each one follows the next. */
+  commits: (Commit & { parents?: string[] })[];
+}
+export interface Deploy {
+  id: number;
+  project: number;
+  env: string;
+  /** Empty when none was named. */
+  service: string;
+  release: string;
+  time: number;
+  by: string | null;
+  url: string | null;
+  repo: string | null;
+  /** The commit that it was made from, or its release when no commits were sent. */
+  head: string;
+  /** Since the deploy before, or null when that isn't known. */
+  commits: Commit[] | null;
+  /** The head and the time of the one before. */
+  base: string | null;
+  since: number | null;
 }
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
@@ -110,6 +149,8 @@ export interface Issue {
   count: number;
   /** Every release that it was seen in, as JSON. */
   releases: string;
+  /** The deploy that brought it, or brought it back. */
+  deploy: number | null;
   /** When somebody last changed the status, and who. */
   changed: number | null;
   changed_by: string | null;
@@ -140,6 +181,11 @@ export interface Job {
 }
 
 const MAX_JOBS = 1000;
+/** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
+const MAX_DEPLOYS = 2000;
+const MAX_IN_PLACE = 300;
+/** How long a new version may run before its deploy is reported. */
+const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -317,7 +363,24 @@ const MIGRATIONS = [
   `ALTER TABLE issues ADD COLUMN job TEXT;
    ALTER TABLE issues ADD COLUMN since INTEGER;
    ALTER TABLE issues ADD COLUMN cause INTEGER;`,
+  `CREATE TABLE deploys (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     env TEXT NOT NULL, service TEXT NOT NULL, release TEXT NOT NULL, time INTEGER NOT NULL,
+     by TEXT, url TEXT, repo TEXT, head TEXT NOT NULL, commits TEXT, base TEXT, since INTEGER);
+   CREATE INDEX deploys_place ON deploys (project, env, service, id);
+   ALTER TABLE issues ADD COLUMN deploy INTEGER;
+   ALTER TABLE issues ADD COLUMN came_in TEXT;
+   ALTER TABLE issues ADD COLUMN came_from TEXT;
+   ALTER TABLE issues ADD COLUMN came INTEGER;
+   CREATE INDEX issues_deploy ON issues (deploy);`,
 ];
+
+/**
+ * What an error waits for: a deploy of this release to its own environment. With a service, only one
+ * of exactly that, because the error is listed with a deploy of the same release already.
+ */
+const cameIn = (env = "production", release = "", service: string | null = null) =>
+  JSON.stringify([env.toLowerCase(), release, service]);
 
 function migrate(db: DatabaseSync) {
   const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
@@ -337,6 +400,7 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
+  #salt = "";
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -371,6 +435,7 @@ export class Store {
     this.#reader = reader;
     const salt = this.meta("salt") ?? randomBytes(16).toString("hex");
     this.meta("salt", salt);
+    this.#salt = salt;
     this.#redact = redactor(salt, options);
     this.#redactSettings = redactor(salt, { ...options, keepIps: true });
   }
@@ -479,6 +544,24 @@ export class Store {
     return found && Number(found["project"]);
   }
 
+  /**
+   * The secret that a project reports deploys with. A browser shows the project's own key to
+   * everybody, who could then say that anything was deployed. This one goes away with that key.
+   */
+  deployKey(key: string) {
+    const hash = createHmac("sha256", this.#salt).update(`deploy ${key}`).digest("hex");
+    // By its start, it is recognised as a secret where it is in the output of a job.
+    return `hoof_deploy_${hash.slice(0, 32)}`;
+  }
+
+  deployOwner(given: string, now: number): number | undefined {
+    if (!/^hoof_deploy_[0-9a-f]{32}$/.test(given)) return undefined;
+    const found = this.rows("SELECT key FROM keys").find(({ key }) =>
+      timingSafeEqual(Buffer.from(this.deployKey(String(key))), Buffer.from(given)),
+    );
+    return found && this.owner(String(found["key"]), now);
+  }
+
   /** Deletes a project and everything that it ever sent. */
   async removeProject(id: number) {
     await this.write(() => {
@@ -486,7 +569,7 @@ export class Store {
       this.run("DELETE FROM changes WHERE job IN (SELECT id FROM jobs WHERE project = ?)", id);
       this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, id);
       this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, id);
-      for (const table of ["alerts", "issues", "jobs", "keys"])
+      for (const table of ["alerts", "deploys", "issues", "jobs", "keys"])
         this.run(`DELETE FROM ${table} WHERE project = ?`, id);
       this.run("DELETE FROM projects WHERE id = ?", id);
     });
@@ -516,6 +599,7 @@ export class Store {
     const { time, service, release } = event;
     let { env = "production" } = event;
     let { hash, title, place } = describe(event);
+    let isShared = false;
     const find = () =>
       this.rows(
         "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?",
@@ -541,15 +625,30 @@ export class Store {
         env = "production";
         // That there are too many is news, whichever job it was.
         job = undefined;
+        isShared = true;
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
     }
+    // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy. Nor
+    // does a flood, which can be from several environments.
+    const cause = () => {
+      const isNone = counts.isOwn || isShared;
+      const found = isNone ? undefined : this.#causeOf(project, event);
+      // Until its own deploy is reported, the release says what to wait for.
+      // A release that something else replaced long ago can also be on its way back.
+      const isOwn = !service || found?.service === "" || found?.service === service;
+      const isLive = found && (!found.replaced || time - found.replaced < EARLY_MS);
+      const only = isLive ? service : null;
+      const waits =
+        (isLive && isOwn) || isNone || !release ? null : cameIn(event.env, release, only);
+      return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
+    };
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -563,6 +662,7 @@ export class Store {
         Date.now(),
         job ?? null,
         job ? Date.now() : null,
+        ...cause(),
       );
       return Number(added.lastInsertRowid);
     }
@@ -581,8 +681,11 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        "UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ? WHERE id = ?",
+        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?,
+           came_from = ?, came = ?
+         WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
+        ...cause(),
         found.id,
       );
     // Nobody was told yet, so the message about the job can still name it.
@@ -603,7 +706,7 @@ export class Store {
     limit = 200,
   ): Issue[] {
     return this.rows(
-      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR env = ?2)
+      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR lower(env) = lower(?2))
          AND (?3 IS NULL OR project = ?3)
          AND instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
        ORDER BY last DESC LIMIT ?4`,
@@ -617,7 +720,7 @@ export class Store {
 
   countIssues({ env, project }: Filter): number {
     const sql = `SELECT count(*) AS n FROM issues WHERE status = 'open'
-      AND (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)`;
+      AND (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)`;
     return Number(this.rows(sql, env ?? null, project ?? null)[0]?.["n"]);
   }
 
@@ -676,7 +779,8 @@ export class Store {
     add(before, (value) => `seq < ${value}::BIGINT`);
     add(project, (value) => `project = ${value}::BIGINT`);
     add(kind, (value) => `kind = ${value}`);
-    add(env, (value) => `env = ${value}`);
+    // Whatever their case, as a host and an SDK can write the same name in two ways.
+    add(env, (value) => `lower(env) = lower(${value})`);
     add(service, (value) => `service = ${value}`);
     add(level, (value) => `starts_with(lower(level), lower(${value}))`);
     add(text, (value) =>
@@ -694,7 +798,7 @@ export class Store {
     const found = await this.#read(
       `SELECT ${LISTED} FROM events
        WHERE time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT) AND project = $3
-         AND env IS NOT DISTINCT FROM $4 AND ($5 IS NULL OR service = $5 OR kind = 'ping')
+         AND lower(env) IS NOT DISTINCT FROM lower($4) AND ($5 IS NULL OR service = $5 OR kind IN ('ping', 'deploy'))
        ORDER BY abs(epoch_ms(events.time) - $6::BIGINT), abs(events.seq - $7::BIGINT) LIMIT 41`,
       [time - span, time + span, project, env ?? null, service ?? null, time, seq],
     );
@@ -953,7 +1057,7 @@ export class Store {
     return this.rows(
       `SELECT changes.id, jobs.name AS job, project, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job
-       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+       WHERE (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)
        ORDER BY changes.id DESC LIMIT ?3`,
       env ?? null,
       project ?? null,
@@ -962,17 +1066,204 @@ export class Store {
   }
 
   /** Issues that are new since then, came back or were marked by somebody, latest first. */
-  movedIssues(since: number, limit: number, env?: string): (Issue & { moved: number })[] {
+  movedIssues(since: number, limit: number, env?: string): (Issue & { latest: number })[] {
     return this.rows(
       // One that comes back gets a new alert, or is in the one of a job that has just failed.
       `SELECT issues.*, max(issues.created, coalesce(changed, 0),
-           coalesce(changes.time, opened, 0)) AS moved
+           coalesce(changes.time, opened, 0)) AS latest
        FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
-       WHERE moved > ?1 AND (?2 IS NULL OR issues.env = ?2) ORDER BY moved DESC LIMIT ?3`,
+       WHERE latest > ?1 AND (?2 IS NULL OR lower(issues.env) = lower(?2)) ORDER BY latest DESC LIMIT ?3`,
       since,
       env ?? null,
       limit,
-    ) as unknown as (Issue & { moved: number })[];
+    ) as unknown as (Issue & { latest: number })[];
+  }
+
+  /**
+   * Records a deploy, and says what is missing from it. The same one again, such as from each of
+   * several machines, changes nothing.
+   */
+  deploy(project: number, sent: DeployInput, now: number): string | undefined {
+    const { release, service = "", commits: all } = sent;
+    // Hosts write Production, and SDKs production.
+    const env = sent.env.toLowerCase();
+    this.#correctDeploys(now);
+    let [last] = this.rows(
+      // What runs there now: a deploy of everything replaces one of a service, and the other way around.
+      `SELECT id, service, release, head, time, commits, base FROM deploys
+       WHERE project = ?1 AND env = ?2 AND (?3 = '' OR service IN ('', ?3))
+       ORDER BY time DESC, id DESC LIMIT 1`,
+      project,
+      env,
+      service,
+    );
+    const head = all[0]?.id ?? release;
+    const time = Math.min(sent.time ?? now, now);
+    // GitHub can send one again long after, when a newer one is there.
+    const [newer] = this.rows(
+      `SELECT 1 FROM deploys WHERE project = ? AND env = ? AND service IN ('', ?)
+         AND (time > ? OR (time = ? AND release = ?)) LIMIT 1`,
+      project,
+      env,
+      service,
+      time,
+      time,
+      release,
+    );
+    if (sent.time && newer) return "This isn't newer than the last deploy, so it isn't recorded.";
+    // A release can keep its name while its code changes. When one machine only knew the name, what
+    // another one adds soon after belongs to the same deploy.
+    const isWide = ["", service].includes(String(last?.["service"]));
+    const isSame = last?.["release"] === release && isWide;
+    const lacks =
+      isSame && last?.["commits"] === null && [head, release].includes(String(last["head"]));
+    const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];
+    if (isSame && !same && (!all.length || last?.["head"] === head)) return;
+    // After one of a single service, the others can run anything.
+    if (!isWide) last = undefined;
+    if (same) last = last?.["base"] ? { head: last["base"] } : undefined;
+    // What the deploy before had: its head, and all that this was made from.
+    const had = new Set([last?.["head"]]);
+    for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
+      if (had.has(id)) for (const parent of parents) had.add(parent);
+    const fresh = all.filter(({ id }) => !had.has(id));
+    // A branch that was merged can begin before the oldest that was sent.
+    const listed = new Set(all.map(({ id }) => id));
+    const isKnown =
+      listed.has(String(last?.["head"])) &&
+      fresh.every(({ parents = [] }) => parents.every((id) => had.has(id) || listed.has(id)));
+    const problem =
+      last && all.length && !isKnown
+        ? `The commits don't all go back to the last deploy (${String(last["head"])}), so what is new isn't known.`
+        : undefined;
+    // The team's own servers are no secret, but an address in a message can be a person's.
+    const links = this.redact({ url: sent.url, repo: sent.repo });
+    const cleaned = this.#redact.clean({
+      by: sent.by,
+      // They are cut only afterwards: half a secret can't be recognised.
+      commits: isKnown ? fresh.map(({ id, author, message }) => ({ id, author, message })) : null,
+    });
+    const cut = (words: string, most: number) => words.slice(0, most).toWellFormed();
+    // A setting can take out whole fields, which leaves only words in their place.
+    const link = (given?: string) => (given && URL.canParse(given) ? given : null);
+    const [by, url, repo] = [cleaned.by ?? null, link(links.url), link(links.repo)];
+    const commits = Array.isArray(cleaned.commits)
+      ? cleaned.commits.map(({ id, author, message }) => ({
+          id,
+          author: cut(author, 50),
+          message: cut(message, 100),
+        }))
+      : null;
+    const stored = commits && JSON.stringify(commits);
+    if (same) {
+      this.run(
+        `UPDATE deploys SET head = ?, commits = ?, by = coalesce(by, ?), url = coalesce(url, ?),
+           repo = coalesce(repo, ?) WHERE id = ?`,
+        head,
+        stored,
+        by,
+        url,
+        repo,
+        Number(same),
+      );
+      return problem;
+    }
+    const added = this.run(
+      `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits, base, since)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      project,
+      env,
+      service,
+      release,
+      time,
+      by,
+      url,
+      repo,
+      head,
+      stored,
+      last?.["head"] ?? null,
+      last?.["time"] ?? null,
+    );
+    // A new version already runs, and can fail, before its deploy is over. A name that was used
+    // long ago says nothing.
+    this.run(
+      `UPDATE issues SET deploy = ?1, came_in = NULL
+       WHERE project = ?2 AND came >= ?5 AND (came_in = ?6
+         OR came_in = ?3 AND (?4 = '' OR came_from IS NULL OR came_from = ?4))`,
+      Number(added.lastInsertRowid),
+      project,
+      cameIn(env, release),
+      service,
+      time - EARLY_MS,
+      cameIn(env, release, service),
+    );
+    // Beyond the most, the oldest go first, and the last one of each place only after them.
+    this.run(
+      `DELETE FROM deploys WHERE project = ?1 AND id NOT IN (
+         SELECT id FROM (
+           SELECT id, row_number() OVER (PARTITION BY env, service ORDER BY id DESC) AS n
+           FROM deploys WHERE project = ?1)
+         WHERE n <= ?2 ORDER BY n > 1, id DESC LIMIT ?3)`,
+      project,
+      MAX_IN_PLACE,
+      MAX_DEPLOYS,
+    );
+    // As its type, the release is kept as it was sent, and is found by a search.
+    const message = by ? `Deployed by ${by}` : "Deployed";
+    const event = { time, kind: "deploy" as const, env: sent.env, service: sent.service, release };
+    this.addEvents(project, [{ ...event, type: release, message, data: { url, commits } }]);
+    return problem;
+  }
+
+  /** After a clock that was ahead, the next deploys would be older than one that is over. */
+  #correctDeploys(now: number) {
+    this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
+  }
+
+  /** The latest deploys, newest first. */
+  deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
+    return this.rows(
+      `SELECT * FROM deploys WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+       ORDER BY time DESC, id DESC LIMIT ?3`,
+      env?.toLowerCase() ?? null,
+      project ?? null,
+      limit,
+    ).map((row) => ({
+      ...(row as unknown as Deploy),
+      commits: JSON.parse((row["commits"] as string | null) ?? "null") as Commit[] | null,
+    }));
+  }
+
+  /** The errors that a deploy brought or brought back, at most 101, and the open ones first. */
+  brought(deploy: number): Issue[] {
+    const sql =
+      "SELECT * FROM issues WHERE deploy = ? ORDER BY status = 'open' DESC, count DESC LIMIT 101";
+    return this.rows(sql, deploy) as unknown as Issue[];
+  }
+
+  /**
+   * The deploy that an error comes from, as it arrives: the last one of its release, or without one
+   * the last before it. One of its own service or of all of them goes first. Sentry's SDKs say the
+   * name of the machine as the service, so any other one with the same release will do.
+   */
+  #causeOf(project: number, { env = "production", release, service, time }: Event) {
+    const [found] = this.rows(
+      // When it was replaced is looked up only for the one that is found: a flood of errors asks often.
+      `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
+           AND project = ?1 AND env = ?2 AND other.service IN ('', ?4, found.service)
+             AND (other.time, other.id) > (found.time, found.id)
+         ) AS replaced
+       FROM (SELECT id, service, time FROM deploys WHERE project = ?1 AND env = ?2 AND CASE WHEN ?3 IS NULL
+           THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
+         ORDER BY service IN ('', ?4) DESC, time <= ?5 + ?6 DESC, time DESC, id DESC LIMIT 1) AS found`,
+      project,
+      env.toLowerCase(),
+      release ?? null,
+      service ?? "",
+      time,
+      EARLY_MS,
+    );
+    return found as { id: number; service: string; replaced: number | null } | undefined;
   }
 
   /** Checks every job against the clock. */
@@ -982,6 +1273,7 @@ export class Store {
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
     const isBack = now < alive;
+    if (isBack) this.#correctDeploys(now);
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
@@ -1042,6 +1334,14 @@ export class Store {
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);
+      // The last one of each place can still run, and says what the next one changes. After a year,
+      // it is more likely from a preview that is gone.
+      this.run(
+        `DELETE FROM deploys WHERE time < ?1 AND (time < ?2 OR id NOT IN (
+           SELECT max(id) FROM deploys GROUP BY project, env, service))`,
+        before,
+        now - 366 * 86_400_000,
+      );
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

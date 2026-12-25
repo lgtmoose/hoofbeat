@@ -58,8 +58,8 @@ func say(format string, values ...any) { fmt.Fprintf(&shown, format, values...) 
 func note(problem string) { fmt.Fprintln(os.Stderr, "hoofbeat: "+short(mask(problem))) }
 
 var (
-	pingKey = regexp.MustCompile(`((?:/(?:p|ping)|hc-ping\.com)/)(?:[^/\s'"?#]+(/)|[\w-]{16,})`)
-	dsnKey  = regexp.MustCompile(`HOOFBEAT_DSN(?:\s+|\S){0,50}?://([^/\s"'@:]{8,})[^/\s"'@]*@`)
+	pingKey = regexp.MustCompile(`((?:/(?:p|ping)|hc-ping\.com)/)(?:[^/\s'"?#]+(/)|[\w-]{16,})|hoof_\w{30,}`)
+	dsnKey  = regexp.MustCompile(`HOOFBEAT_(?:DEPLOY_)?DSN(?:\s+|\S){0,50}?://([^/\s"'@:]{8,})[^/\s"'@]*@`)
 	urlUser = regexp.MustCompile(`(\w://)[^/\s'"]+@`)
 )
 

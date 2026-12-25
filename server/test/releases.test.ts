@@ -1,0 +1,562 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { serve } from "../src/http.ts";
+import { agentToken } from "../src/mcp.ts";
+import { parseDeploy } from "../src/ingest.ts";
+import { Store } from "../src/store.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+async function start(t: TestContext, options = {}) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder, options);
+  const project = await store.write(() => store.addProject("shop"));
+  const key = store.deployKey(store.projects()[0]?.keys[0]?.key ?? "");
+  const time = { now: Date.now() };
+  const alerts = new Alerts(store, []);
+  const url = new URL("https://hoof.example");
+  const server = serve(store, alerts, "admin", url, () => time.now).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  const send = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const response = await fetch(`${origin}/deploy/${key}${path}`, {
+      method: "POST",
+      headers,
+      ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }),
+    });
+    return [response.status, await response.json()] as [
+      number,
+      { ignored?: string; warnings?: string[] },
+    ];
+  };
+  const fail = (message: string, release?: string, service: string | null = "web") =>
+    store.write(() =>
+      store.addEvents(project, [
+        {
+          time: time.now,
+          kind: "error",
+          env: "production",
+          message,
+          release,
+          service: service ?? undefined,
+        },
+      ]),
+    );
+  const see = async (path: string) => {
+    const login = await fetch(`${origin}/login`, {
+      method: "POST",
+      redirect: "manual",
+      body: new URLSearchParams({ name: "Sam", token: "admin" }),
+    });
+    const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
+    return (await fetch(origin + path, { headers: { cookie } })).text();
+  };
+  /** What each deploy brought, the newest deploy first. */
+  const brought = () =>
+    store.deploys(10).map(({ id }) =>
+      store
+        .brought(id)
+        .map(({ title }) => title)
+        .toSorted(),
+    );
+  return { store, time, send, fail, see, origin, project, brought };
+}
+
+const commit = (id: string, message = `Change ${id}`) => ({ id, author: "Kim", message });
+
+test("a deploy lists the commits since the one before in the same place", async (t) => {
+  const { store, send, time } = await start(t);
+  const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
+  assert.deepEqual(await send("/1.0", { commits: [commit("a")] }), [202, {}]);
+  // The same one again, from another machine.
+  await send("/1.0", { commits: [commit("a")] });
+  await send("/1.0?env=staging&service=api");
+  const password = `${"x".repeat(60)} https://deploy:hunter2secret@code.example.com/shop`;
+  const person = "Block 203.0.113.77";
+  await send("/1.1", { commits: [commit("c"), commit("b", password), commit("a")] });
+  // An older one is deployed again, so what it changes isn't among its commits.
+  await send("/1.0", { commits: [commit("a")] });
+  await send("/again", { commits: [commit("a")] });
+  const found = store.deploys(10).toReversed();
+  assert.deepEqual(
+    found.map(({ release, env, service, base, commits }) => [
+      release,
+      env,
+      service,
+      base,
+      commits?.map(({ id }) => id),
+    ]),
+    [
+      ["1.0", "production", "", null, undefined],
+      ["1.0", "staging", "api", null, undefined],
+      ["1.1", "production", "", "a", ["c", "b"]],
+      ["1.0", "production", "", "c", undefined],
+      ["again", "production", "", "a", []],
+    ],
+  );
+  assert.ok(!JSON.stringify(found).includes("hunter2secret"));
+  await send("/ip?service=ip", { commits: [commit("a")] });
+  await send("/ip2?service=ip", { commits: [commit("b", person), commit("a")] });
+  assert.equal(store.deploys(1)[0]?.commits?.[0]?.message, "Block 203.0.113.0");
+  // Nor does one without all of the branch that was merged.
+  await send("/1?service=old", { commits: [parents("a")] });
+  const cut = [parents("m", "a", "side"), parents("a", "root")];
+  assert.ok((await send("/2?service=old", { commits: cut }))[1].warnings);
+  assert.equal(store.deploys(1)[0]?.commits, null);
+  // A list of only the new ones doesn't say where it begins.
+  await send("/1?service=short", { commits: [commit("a")] });
+  const [, short] = await send("/2?service=short", { commits: [commit("c"), commit("b")] });
+  assert.match(String(short.warnings), /all go back to the last deploy \(a\)/);
+  // The code can change while the name stays. All services had the first commit before.
+  await send("/same?service=y", { commits: [commit("a")] });
+  await send("/same?service=y", { commits: [commit("b"), commit("a")] });
+  await send("/same?service=y");
+  const same = store.deploys(10).filter(({ service }) => service === "y");
+  assert.deepEqual(
+    same.map(({ commits }) => commits?.length),
+    [1, 0],
+  );
+  // One machine knows only the name, and another one the commits.
+  await send("/next?service=y");
+  await send("/next?service=y&by=kim", { commits: [commit("c"), commit("b"), commit("a")] });
+  const [filled, older] = store.deploys(10).filter(({ service }) => service === "y");
+  assert.deepEqual([filled?.commits?.length, filled?.by, older?.release], [1, "kim", "same"]);
+  // Also when the name is the commit, but not when that was long ago.
+  await send("/d?service=y");
+  await send("/d?service=y", { commits: [commit("d"), commit("c")] });
+  assert.equal(store.deploys(1)[0]?.commits?.length, 1);
+  // Also when the one before is gone already.
+  await send("/1?service=quiet", { commits: [commit("a")] });
+  time.now += 100 * DAY;
+  await send("/2?service=quiet");
+  await store.prune(90, time.now);
+  await send("/2?service=quiet", { commits: [commit("b"), commit("a")] });
+  const quiet = store.deploys(9).filter(({ service }) => service === "quiet");
+  assert.deepEqual(
+    quiet.map(({ commits, base }) => [commits?.length, base]),
+    [[1, "a"]],
+  );
+  await send("/main?service=y");
+  time.now += 2 * HOUR;
+  await send("/main?service=y", { commits: [commit("e"), commit("d")] });
+  const again = store.deploys(10).filter(({ release }) => release === "main");
+  assert.equal(again.length, 2);
+  // Of a branch that was merged, all commits are new, however old they are.
+  const branch = [parents("old", "a"), parents("a")];
+  await send("/1?env=tree", { commits: [parents("a")] });
+  await send("/merged?env=tree", {
+    commits: [parents("m", "a", "new"), parents("new", "old"), ...branch],
+  });
+  await send("/2?service=x", { commits: [parents("a")] });
+  const main = [parents("side", "a"), parents("a"), parents("older", "root")];
+  await send("/3?service=x", { commits: [parents("m", "a", "older"), ...main, parents("root")] });
+  assert.deepEqual(
+    [0, 2].map((index) => store.deploys(3)[index]?.commits?.map(({ id }) => id)),
+    [
+      ["m", "side", "older", "root"],
+      ["m", "new", "old"],
+    ],
+  );
+  assert.equal(store.deploys(10, { env: "staging" }).length, 1);
+});
+
+test("what isn't a deploy is refused or left out", async (t) => {
+  const { store, send, origin, see } = await start(t);
+  assert.equal((await send(""))[0], 400);
+  assert.equal((await send("/%E0%A4%A"))[0], 400);
+  assert.equal((await send("/1", "{"))[0], 400);
+  // Their own key is a secret, also in what a job prints.
+  const secret = store.deployKey(store.projects()[0]?.keys[0]?.key ?? "");
+  assert.ok(!store.redact(`+ curl ${origin}/deploy/${secret}/1`).includes(secret));
+  // The key that browsers show isn't enough.
+  const shown = store.projects()[0]?.keys[0]?.key;
+  const other = await fetch(`${origin}/deploy/${shown}/1`, { method: "POST" });
+  assert.equal(other.status, 401);
+  assert.equal(store.deploys(10).length, 0);
+  // Names and addresses are cleaned like all that is stored, and a release is kept as it is.
+  const author = "kim@example.com";
+  await send("/1.4.2.7?env=x&by=kim@example.com&url=https://10.1.2.3/a?token=abcd1234efgh5678");
+  await send("/2?env=x", { commits: [{ id: "a", author }, { id: "1.4.2.7" }] });
+  const cleaned = store.deploys(2);
+  assert.ok(!/kim@|abcd1234/.test(JSON.stringify(cleaned)), JSON.stringify(cleaned));
+  assert.match(cleaned[1]?.url ?? "", /^https:\/\/10\.1\.2\.3\/a/);
+  await store.flush();
+  const [event] = await store.query("SELECT type, message FROM events ORDER BY seq LIMIT 1");
+  assert.equal(event?.["type"], "1.4.2.7");
+  // An emoji that is cut in half would break a link.
+  await send("/1?env=cut&repo=https://a.example", { commits: [{ id: "a" }] });
+  await send("/2?env=cut&repo=https://a.example", {
+    commits: [{ id: `${"x".repeat(199)}😀` }, { id: "a" }],
+  });
+  assert.match(await see("/releases?env=cut"), /1 commit</);
+  // Only links that a page can safely show are kept.
+  await send("/1?url=javascript:alert(1)&repo=data:text/html,x", { commits: [3, {}, { id: 4 }] });
+  const [found] = store.deploys(1);
+  assert.deepEqual([found?.url, found?.repo, found?.head], [null, null, "4"]);
+});
+
+test("a field that must not be kept isn't, and the deploy still counts", async (t) => {
+  const { store, send, time } = await start(t, { remove: ["commits", "url"] });
+  await send("/1", { commits: [commit("a")] });
+  // The clock was ahead, and is right again.
+  await store.write(() => store.tick(time.now));
+  time.now -= HOUR;
+  await store.write(() => store.tick(time.now));
+  await send("/2?url=https://ci.example", { commits: [commit("b"), commit("a")] });
+  const [last] = store.deploys(10);
+  assert.deepEqual([last?.release, last?.commits, last?.url], ["2", null, null]);
+  assert.equal(last?.time, time.now);
+  time.now += 2 * MINUTE;
+  // GitHub says when it was over, which is a little earlier.
+  const status = { state: "success", created_at: new Date(time.now - MINUTE).toISOString() };
+  const body = { deployment_status: status, deployment: { sha: "3", environment: "production" } };
+  assert.deepEqual((await send("", body, { "x-github-event": "deployment_status" }))[1], {});
+  assert.equal(store.deploys(1)[0]?.release, "3");
+});
+
+test("GitHub reports its deployments by itself", async (t) => {
+  const { store, send, project, time } = await start(t);
+  const body = (state: string) => ({
+    deployment_status: { state, log_url: "", target_url: "https://ci.example/7" },
+    deployment: { sha: "abc", environment: "Staging", creator: { login: "kim" } },
+    repository: { html_url: "https://github.com/a/shop/" },
+  });
+  const event = { "x-github-event": "deployment_status", "content-type": "application/json" };
+  assert.ok((await send("", { zen: "x" }, { "x-github-event": "ping" }))[1].ignored);
+  assert.ok((await send("", body("pending"), event))[1].ignored);
+  assert.equal(store.deploys(10).length, 0);
+  await send("?service=web", body("success"), event);
+  const [found] = store.deploys(10);
+  const { release, env, service, by, url, repo, commits } = found ?? {};
+  assert.deepEqual(
+    [release, env, service, by, url, repo, commits],
+    ["abc", "staging", "web", "kim", "https://ci.example/7", "https://github.com/a/shop", null],
+  );
+  // Unless JSON is chosen there, it sends a form.
+  const form = new URLSearchParams({ payload: JSON.stringify(body("success")) }).toString();
+  const type = "application/x-www-form-urlencoded";
+  await send("?env=live", form, { ...event, "content-type": type });
+  assert.equal(store.deploys(1)[0]?.env, "live");
+  // Its environments can have capital letters, and so can those of errors.
+  await store.write(() => {
+    const early = { time: time.now, kind: "error" as const, env: "QA", release: "abc" };
+    store.addEvents(project, [{ ...early, message: "early" }]);
+    const deployment = { ...body("success").deployment, environment: "QA" };
+    const parsed = parseDeploy({ ...body("success"), deployment }, {}, "deployment_status");
+    assert.ok(parsed);
+    store.deploy(project, parsed, time.now);
+    store.addEvents(project, [{ ...early, message: "late" }]);
+  });
+  const [qa] = store.deploys(1, { env: "QA" });
+  assert.equal(store.brought(qa?.id ?? 0).length, 2);
+  await store.flush();
+  const events = await store.search({ env: "QA", from: 0, to: time.now + HOUR }, 9);
+  assert.deepEqual(events.map(({ kind }) => kind).sort(), ["deploy", "error", "error"]);
+  // One that is sent again when a newer one is there changes nothing.
+  const at = (created_at: string) => ({
+    ...body("success"),
+    deployment_status: { state: "success", created_at },
+  });
+  await send("/newer?env=live");
+  const again = await send("?env=live", at("2020-01-01T00:00:00Z"), event);
+  assert.match(String(again[1].warnings), /isn't newer/);
+  assert.equal(store.deploys(1)[0]?.release, "newer");
+  // One of everything counts, although a single service was a little faster, but only once.
+  await send("/web?env=both&service=web");
+  await send("?env=both", at("2020-01-01T00:00:00Z"), event);
+  await send("/web2?env=both&service=web");
+  await send("?env=both", at("2020-01-01T00:00:00Z"), event);
+  assert.deepEqual(
+    store.deploys(9, { env: "both" }).map(({ release }) => release),
+    ["web2", "web", "abc"],
+  );
+  // What was said late doesn't run now, where something else came after it.
+  await store.write(() =>
+    store.addEvents(project, [
+      { time: time.now + 1000, kind: "error", env: "both", service: "web", message: "mine" },
+    ]),
+  );
+  assert.equal(store.brought(store.deploys(1, { env: "both" })[0]?.id ?? 0).length, 1);
+  await send("?env=other", at("2020-01-01T00:00:00Z"), event);
+  assert.equal(store.deploys(1, { env: "other" })[0]?.time, Date.parse("2020-01-01T00:00:00Z"));
+  // Any other form has the fields themselves.
+  await send("/2", "env=staging&service=web", { "content-type": type });
+  const [last] = store.deploys(1);
+  assert.deepEqual([last?.env, last?.service], ["staging", "web"]);
+  await send("/3", ` {"env": "json"}`, { "content-type": type });
+  assert.equal(store.deploys(1)[0]?.env, "json");
+  assert.equal((await send("/4", "a&".repeat(200), { "content-type": type }))[0], 413);
+  assert.equal((await send("/4", "x", { "content-type": "multipart/form-data" }))[0], 415);
+});
+
+test("a deploy shows the errors that it brought", async (t) => {
+  const { store, send, fail, time, see, origin, brought } = await start(t);
+  await send("/1.0", { commits: [commit("a")] });
+  time.now += MINUTE;
+  await fail("old", "1.0");
+  await fail("back", "1.0");
+  await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
+  time.now += MINUTE;
+  // The new version already runs before its deploy is over.
+  await fail("early", "1.1");
+  await send("/1.1?repo=https://github.com/a/shop", { commits: [commit("b", "<b>"), commit("a")] });
+  time.now += MINUTE;
+  await fail("back", "1.1");
+  await fail("old", "1.1");
+  await fail("no release");
+  const first = ["old"];
+  assert.deepEqual(brought(), [["back", "early", "no release"], first]);
+  time.now += MINUTE;
+  await send("/1.2");
+  assert.deepEqual(brought(), [[], ["back", "early", "no release"], first]);
+  // An error of another service isn't its fault.
+  await send("/9?service=api");
+  await fail("web again");
+  assert.deepEqual(brought()[0], []);
+  // Unless it says the release: Sentry's SDKs send the name of the machine as the service.
+  await fail("machine", "9", "ip-10-0-3-7");
+  assert.deepEqual(brought()[0], ["machine"]);
+
+  const page = await see("/releases");
+  assert.match(page, /3 new or returned\s+errors,\s+3\s+still\s+open/);
+  assert.match(page, /shop\/compare\/a\.\.\.b"/);
+  assert.match(page, /shop\/commit\/b">b<\/a>\s+&lt;b&gt;/);
+  await store.write(() => store.addProject("blog"));
+  const blog = store.projects()[1];
+  const empty = await see(`/releases?project=${blog?.id}`);
+  assert.match(empty, /No deploys yet/);
+  assert.ok(empty.includes(`/deploy/${store.deployKey(blog?.keys[0]?.key ?? "")}<`));
+  await store.flush();
+  assert.match(await see("/events?kind=deploy"), /1\.1: Deployed/);
+
+  const response = await fetch(`${origin}/api/v1/deploys?limit=2`, {
+    headers: { authorization: "Bearer admin" },
+  });
+  const { deploys } = (await response.json()) as { deploys: { release: string }[] };
+  assert.deepEqual(
+    deploys.map(({ release }) => release),
+    ["9", "1.2"],
+  );
+  const answer = await fetch(`${origin}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${agentToken("admin", "read")}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "recent_changes", arguments: {} },
+    }),
+  });
+  const said = await answer.text();
+  assert.match(said, /1\.1/);
+  assert.match(said, /&lt;b>|<b>/);
+});
+
+test("a rollback that fails before it is reported still gets its errors", async (t) => {
+  const { send, fail, time, brought, store, project } = await start(t);
+  await send("/1");
+  time.now += DAY;
+  await send("/2");
+  time.now += DAY;
+  await fail("schema", "1");
+  assert.deepEqual(brought(), [[], ["schema"]]);
+  time.now += MINUTE;
+  await send("/1");
+  assert.deepEqual(brought(), [["schema"], [], []]);
+  // What the new machines say can come in just after the deploy, with a time before it.
+  const batch = { time: time.now - 1000, kind: "error" as const, release: "1" };
+  await store.write(() =>
+    store.addEvents(project, [{ ...batch, env: "production", message: "batched" }]),
+  );
+  assert.deepEqual(brought()[0], ["batched", "schema"]);
+  // A phone that was offline tells of something that happened before that.
+  const late = { time: time.now - 2 * DAY, kind: "error" as const, release: "1" };
+  await store.write(() =>
+    store.addEvents(project, [{ ...late, env: "production", message: "offline" }]),
+  );
+  assert.deepEqual(brought(), [["batched", "schema"], [], ["offline"]]);
+  // What it can be compared with is known for longer than the one before.
+  time.now += 89 * DAY;
+  await store.prune(90, time.now);
+  assert.deepEqual(
+    store.deploys(9).map(({ release, base }) => [release, base]),
+    [["1", "2"]],
+  );
+});
+
+test("the services and environments of a project don't get in each other's way", async (t) => {
+  const { send, fail, time, brought, store, project } = await start(t);
+  // A program that names no service, in a deploy that does.
+  await fail("early", "1", null);
+  await send("/1?service=web");
+  await send("/2?service=web");
+  time.now += DAY;
+  // All of it goes back.
+  await send("/1");
+  await fail("after", "1", "web");
+  assert.deepEqual(brought(), [["after"], [], ["early"]]);
+  // One that is listed with a deploy already stays there when another service gets the same release.
+  await send("/abc?service=api");
+  await fail("nameless", "abc", null);
+  await send("/abc?service=web");
+  assert.deepEqual(brought().slice(0, 2), [[], ["nameless"]]);
+  // Also in turns, and each machine can still say the same.
+  const before = store.deploys(99).length;
+  for (const path of ["/8", "/9?service=web", "/8", "/8", "/9?service=web", "/9?service=web"])
+    await send(path);
+  assert.equal(store.deploys(99).length, before + 4);
+  // Sentry's SDKs say the machine, so nothing else is known of what is listed already.
+  await send("/12?service=web");
+  await fail("machine", "12", "ip-10-0-3-7");
+  await send("/12");
+  assert.deepEqual(brought().slice(0, 2), [[], ["machine"]]);
+  // After one service alone, nobody knows what the others ran.
+  await send("/10", { commits: [{ id: "x" }] });
+  await send("/11?service=web", { commits: [{ id: "y" }, { id: "x" }] });
+  assert.equal(store.deploys(1)[0]?.commits?.length, 1);
+  assert.deepEqual((await send("/10", { commits: [{ id: "x" }] }))[1], {});
+  assert.deepEqual([store.deploys(1)[0]?.commits, store.deploys(1)[0]?.release], [null, "10"]);
+  // Beyond 50 environments, errors share one, but still say where they came from.
+  const event = { time: time.now, kind: "error" as const, message: "x" };
+  await store.write(() => {
+    for (let n = 0; n < 60; n++) store.addEvents(project, [{ ...event, env: `e${n}` }]);
+  });
+  const preview = { ...event, env: "preview", release: "3" };
+  await store.write(() => store.addEvents(project, [{ ...preview, message: "before" }]));
+  await send("/3?env=preview");
+  await store.write(() => store.addEvents(project, [{ ...preview, message: "later" }]));
+  assert.deepEqual(brought()[0], ["before", "later"]);
+});
+
+test("a rollback isn't blamed for what came before it", async (t) => {
+  const { store, send, fail, time, brought } = await start(t);
+  for (const release of ["1", "2", "1"]) {
+    await send(`/${release}`);
+    // The first one ran for long.
+    time.now += store.deploys(9).length === 1 ? DAY : MINUTE;
+    if (release === "1" && store.deploys(9).length === 1) await fail("first", "1");
+    await fail("unnamed");
+    // Old machines still run for a while.
+    if (release === "2") await fail("late", "1");
+    time.now += MINUTE;
+  }
+  assert.deepEqual(brought(), [[], [], ["first", "late", "unnamed"]]);
+  // One that comes back belongs to the deploy that brought it back, also without a release.
+  await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
+  time.now += 2 * HOUR;
+  await fail("unnamed");
+  await fail("again", "1");
+  assert.deepEqual(
+    brought(),
+    [["again", "unnamed"], [], ["first", "late"]].map((all) => all.toSorted()),
+  );
+});
+
+test("an error isn't blamed on a deploy that has nothing to do with it", async (t) => {
+  const { store, send, fail, time, see, project, brought } = await start(t);
+  await send("/1?service=web");
+  time.now += MINUTE;
+  // The newest one before the error counts, also when it was for all services.
+  await send("/2");
+  time.now += MINUTE;
+  await fail("unnamed");
+  assert.deepEqual(brought(), [["unnamed"], []]);
+  // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy.
+  const event = { time: time.now, kind: "error" as const, env: "production" };
+  await store.write(() =>
+    store.addEvents(project, [{ ...event, message: "expires" }], { isOwn: true }),
+  );
+  assert.deepEqual(brought(), [["unnamed"], []]);
+  // Nor from one of a service that it isn't in, also when it was in that before.
+  await send("/3?service=api");
+  await fail("shared", undefined, "web");
+  await store.write(() => store.resolve(3, "fixed", "Sam", time.now));
+  time.now += 2 * HOUR;
+  await fail("shared", undefined, "api");
+  assert.deepEqual(brought(), [["shared"], ["unnamed"], []]);
+  // Services that share a release, each of which can fail before its own deploy is reported.
+  await send("/abc?service=api");
+  await fail("early", "abc", "web");
+  assert.deepEqual(brought()[0], ["early"]);
+  await send("/abc?service=web");
+  assert.deepEqual(brought().slice(0, 2), [["early"], []]);
+  // Most programs name no service.
+  await fail("plain", "2.0", null);
+  await send("/2.0");
+  assert.deepEqual(brought()[0], ["plain"]);
+  // It has every service already, so nothing changes for one of them.
+  await send("/2.0?service=api");
+  await fail("covered", "2.0", "web");
+  assert.deepEqual(brought().slice(0, 2), [["covered", "plain"], ["early"]]);
+  // A release that ran long before anybody said so didn't bring its errors now.
+  await fail("ancient", "0.9", "web");
+  time.now += 2 * HOUR;
+  await send("/0.9?service=web");
+  assert.deepEqual(brought()[0], []);
+  // With more than the page can count, it says so.
+  const letters = (n: number) =>
+    String(n).replace(/\d/g, (digit) => "abcdefghij".charAt(Number(digit)));
+  const many = Array.from({ length: 150 }, (_, n) => ({
+    ...event,
+    time: time.now,
+    type: `E${letters(n)}`,
+  }));
+  await send("/5");
+  await store.write(() => store.addEvents(project, many));
+  assert.match(await see("/releases"), /more than 100 new or returned/);
+  // The open ones aren't hidden by others that happened more often.
+  const [latest] = store.deploys(1);
+  const all = store.rows("SELECT id FROM issues WHERE deploy = ? LIMIT 101", latest?.id ?? 0);
+  await store.write(() => {
+    for (const { id } of all) store.resolve(Number(id), "fixed", "Sam", time.now);
+  });
+  assert.match(await see("/releases"), /,\s+49\s+still\s+open/);
+});
+
+test("old deploys are deleted apart from the last ones, and the busiest places don't push out the others", async (t) => {
+  const { store, send, time, project } = await start(t);
+  await send("/1");
+  await send("/2");
+  await send("/1?env=staging");
+  time.now += 100 * DAY;
+  await store.prune(90, time.now);
+  assert.deepEqual(
+    store.deploys(10).map(({ release, env }) => `${env} ${release}`),
+    ["staging 1", "production 2"],
+  );
+  const deploy = (env: string, release: string) =>
+    store.deploy(project, { release, env, commits: [] }, time.now);
+  await store.write(() => {
+    deploy("staging", "1");
+    for (let n = 0; n < 400; n++) deploy("production", `r${n}`);
+  });
+  const count = (env: string) => store.deploys(9999, { env }).length;
+  assert.deepEqual([count("production"), count("staging")], [300, 1]);
+  await store.write(() => {
+    for (let n = 0; n < 1800; n++) {
+      deploy(`preview-${n}`, "1");
+    }
+  });
+  // Each keeps its last one, however many others there are.
+  assert.deepEqual([count("production"), count("staging")], [199, 1]);
+  assert.equal(store.deploys(9999).length, 2000);
+  await store.removeProject(project);
+  assert.equal(store.deploys(10).length, 0);
+});

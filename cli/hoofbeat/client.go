@@ -38,6 +38,11 @@ func parseDSN(dsn string) (origin, key string, err error) {
 }
 
 func newClient(env string) *client {
+	return newClientWith("HOOFBEAT_DSN", env)
+}
+
+// newClientWith takes the server's address from the variable with that name.
+func newClientWith(variable, env string) *client {
 	if env == "" {
 		env = strings.TrimSpace(os.Getenv("HOOFBEAT_ENV"))
 	}
@@ -53,8 +58,8 @@ func newClient(env string) *client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	var err error
-	if c.origin, c.key, err = parseDSN(os.Getenv("HOOFBEAT_DSN")); err != nil {
-		c.warn(err.Error())
+	if c.origin, c.key, err = parseDSN(os.Getenv(variable)); err != nil {
+		c.warn(strings.Replace(err.Error(), "HOOFBEAT_DSN", variable, 1))
 	}
 	return c
 }
@@ -87,26 +92,31 @@ func printable(text string) string {
 
 // send reports to the server, and tries once more when the server can't be reached or has an error.
 func (c *client) send(job string, fields url.Values, output string) {
+	c.post("p", job, fields, "text/plain", output)
+}
+
+// post sends a body to /<kind>/<key>/<name>.
+func (c *client) post(kind, name string, fields url.Values, contentType, body string) {
 	if c.origin == "" {
 		return
 	}
 	fields.Set("env", c.env)
-	problem, again := c.try(job, fields, output)
+	address := c.origin + "/" + kind + "/" + url.PathEscape(c.key) + "/" + url.PathEscape(name) + "?" + fields.Encode()
+	problem, again := c.try(address, contentType, body)
 	if again {
-		problem, _ = c.try(job, fields, output)
+		problem, _ = c.try(address, contentType, body)
 	}
 	if problem != "" {
 		c.warn(problem)
 	}
 }
 
-func (c *client) try(job string, fields url.Values, output string) (problem string, again bool) {
-	address := c.origin + "/p/" + url.PathEscape(c.key) + "/" + url.PathEscape(job) + "?" + fields.Encode()
-	request, err := http.NewRequest("POST", address, strings.NewReader(output))
+func (c *client) try(address, contentType, text string) (problem string, again bool) {
+	request, err := http.NewRequest("POST", address, strings.NewReader(text))
 	if err != nil {
 		return "the report can't be sent", false
 	}
-	request.Header.Set("Content-Type", "text/plain")
+	request.Header.Set("Content-Type", contentType)
 	request.Header.Set("User-Agent", "hoofbeat-cli")
 	response, err := c.http.Do(request)
 	if err != nil {

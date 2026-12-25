@@ -386,6 +386,7 @@ test("the description has every route, and every route that it has answers", asy
     "GET /issues",
     "PUT /issues/{id}",
     "GET /changes",
+    "GET /deploys",
     "GET /events",
     "POST /backup",
     "GET /openapi.json",

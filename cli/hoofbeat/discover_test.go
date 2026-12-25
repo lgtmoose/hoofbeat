@@ -249,7 +249,8 @@ func TestTheEnvironmentGoesOnTheChangedLine(t *testing.T) {
 }
 
 func TestDiscoverShowsNoKeys(t *testing.T) {
-	m := newMachine(t, "0 2 * * * a && curl https://h.example/p/otherkey/a?state=ok\n"+
+	m := newMachine(t, "0 1 * * * /home/deploy/shop/d; curl https://h.example/deploy/hoof_deploy_0123456789abcdef0123456789abcdef/1\n"+
+		"0 2 * * * a && curl https://h.example/p/otherkey/a?state=ok\n"+
 		"0 3 * * * b; curl https://hc.example/ping/pingkey/b http://name:word@h.example/x; echo secretkey\n"+
 		"0 4 * * * c; curl https://hc.example/ping/0b5b7c1e-6b1f-4c1b-9d59-3b1f5a0c7a11\n")
 	m.write("etc/crontab", "0 2 * * * root HOOFBEAT_DSN=https://dsnkey@h.example/1 d\n")
@@ -262,6 +263,7 @@ func TestDiscoverShowsNoKeys(t *testing.T) {
 		}
 	}
 	contains(t, shown, "https://h.example/p/<key>/a?state=ok")
+	contains(t, shown, "/home/deploy/shop/d; curl https://h.example/deploy/<key>/1")
 	contains(t, m.read(), "https://h.example/p/otherkey/a?state=ok")
 }
 

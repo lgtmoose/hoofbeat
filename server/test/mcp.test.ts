@@ -150,7 +150,7 @@ test("a flood of errors still fits in one answer", async (t) => {
   await store.write(() =>
     first.slice(1).forEach(({ id }) => store.resolve(id, "fixed", "Sam", Date.now())),
   );
-  const left = (await call("list_problems", { env })).alerts.at(-1);
+  const left = (await call("list_problems", { env: String(env).toUpperCase() })).alerts.at(-1);
   assert.equal(left.about[0].issue, first[0]?.id);
   assert.equal(left.about[0].status, "failing");
   const { stack } = (await call("get_issue", { id: found.issues[0].id })).latest[0];

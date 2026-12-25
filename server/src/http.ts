@@ -25,6 +25,9 @@ const PING_PATHS = [
   /^(?:\/ping)?\/(?<key>[0-9a-f]{32})\/(?<job>[^/]+)(?:\/(?<state>start|fail|log|\d{1,3}))?\/?$/,
 ];
 
+/** The release can also be in the body. */
+const DEPLOY_PATH = /^\/deploy\/(?<key>\w+)(?:\/(?<release>[^/]+))?\/?$/;
+
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/i.exec(request.headers.authorization ?? "")?.[1];
 
@@ -156,6 +159,28 @@ export function serve(
     });
   }
 
+  function deploy(request: IncomingMessage, url: URL, match: Record<string, string>) {
+    const owner = store.deployOwner(match["key"] ?? "", clock());
+    if (!owner) throw new BadInput("This needs the deploy key from the Releases page.", 401);
+    const event = request.headers["x-github-event"];
+    return withBody(request, async (body) => {
+      const given = Object.fromEntries(url.searchParams);
+      try {
+        if (match["release"]) given["release"] = decodeURIComponent(match["release"]);
+      } catch {
+        throw new BadInput("The release is not valid.");
+      }
+      const parsed = ingest.parseDeploy(
+        ingest.deployBody(body, request.headers["content-type"] ?? ""),
+        given,
+        event && String(event),
+      );
+      if (!parsed) return { ignored: "Only deployments that succeeded are recorded." };
+      const problem = await store.write(() => store.deploy(owner, parsed, clock()));
+      return problem ? { warnings: [problem] } : {};
+    });
+  }
+
   async function logs(request: IncomingMessage) {
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
@@ -231,6 +256,11 @@ export function serve(
     if (method === "POST" && pathname === "/v1/logs") return logs(request);
     if (method === "POST" && /^\/api\/\d+\/envelope\/?$/.test(pathname))
       return envelope(request, url);
+    const deployed = method === "POST" && DEPLOY_PATH.exec(pathname)?.groups;
+    if (deployed) {
+      response.statusCode = 202;
+      return deploy(request, url, deployed);
+    }
     const match = PING_PATHS.map((path) => path.exec(pathname)?.groups).find(Boolean);
     if (match && ["GET", "HEAD", "POST"].includes(method ?? "")) {
       response.statusCode = 202;

@@ -17,7 +17,7 @@ import {
   type JobConfig,
   type PingState,
 } from "./rules.ts";
-import type { Event, Ping } from "./store.ts";
+import type { DeployInput, Event, Ping } from "./store.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
@@ -54,7 +54,7 @@ const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 export const text = (value: unknown, max = MAX_NAME): string | undefined => {
   if (typeof value !== "string" && typeof value !== "number") return undefined;
   // NUL and broken surrogate pairs are valid in JSON but not in every database.
-  return String(value).replaceAll("\0", "").toWellFormed().slice(0, max) || undefined;
+  return String(value).replaceAll("\0", "").slice(0, max).toWellFormed() || undefined;
 };
 const number = (value: unknown): number | undefined =>
   value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : undefined;
@@ -406,6 +406,73 @@ function sentryConfig(value: unknown): Fields {
     recoveries: input["recovery_threshold"],
   };
   return Object.fromEntries(Object.entries(given).filter(([, v]) => v !== undefined && v !== null));
+}
+
+/** The most commits of one deploy. */
+const MAX_COMMITS = 200;
+const address = (value: unknown) => {
+  const given = text(value, 1000);
+  return given && /^https?:$/.test(URL.parse(given)?.protocol ?? "") ? given : undefined;
+};
+
+/** What a deploy's body says. GitHub's webhooks are a form with one field, unless JSON is chosen. */
+export function deployBody(body: Buffer, type: string): Fields {
+  if (type.includes("multipart")) throw new BadInput("Send JSON or a simple form.", 415);
+  if (!body.length) return {};
+  // curl -d calls everything a form.
+  if (!type.includes("form") || /^\s*\{/.test(body.subarray(0, 100).toString()))
+    return parseJson(body);
+  // A form that is parsed takes many times the memory.
+  if (body.length > MAX_PING_BODY || body.filter((byte) => byte === 38).length > 100)
+    throw new BadInput("There is too much in the form.", 413);
+  const { payload, ...sent } = Object.fromEntries(new URLSearchParams(body.toString()));
+  return payload ? parseJson(Buffer.from(payload)) : sent;
+}
+
+/**
+ * What was deployed. The fields in the address count more than those of the body, which can be a
+ * webhook from GitHub about a deployment. Nothing is returned for one that isn't a success.
+ */
+export function parseDeploy(sent: Fields, given: Fields, event?: string): DeployInput | undefined {
+  let input = { ...sent, ...given };
+  if (event) {
+    const { state, log_url, target_url, created_at } = fields(sent["deployment_status"]);
+    if (event !== "deployment_status" || state !== "success") return undefined;
+    const { sha, environment, creator } = fields(sent["deployment"]);
+    input = {
+      release: sha,
+      // Like most errors have it.
+      env: text(environment)?.toLowerCase(),
+      by: fields(creator)["login"],
+      url: log_url || target_url,
+      repo: fields(sent["repository"])["html_url"],
+      ...given,
+      time: Date.parse(String(created_at)) || undefined,
+    };
+  }
+  const release = text(input["release"]);
+  if (!release) throw new BadInput("This needs a release.");
+  const commits = list(input["commits"]).slice(0, MAX_COMMITS).map(fields);
+  return {
+    release,
+    time: event ? number(input["time"]) : undefined,
+    env: text(input["env"]) ?? "production",
+    service: text(input["service"]),
+    by: text(input["by"]),
+    url: address(input["url"]),
+    repo: address(input["repo"])?.replace(/\/+$/, ""),
+    commits: commits.flatMap(({ id, author, message, parents }) => {
+      const known = text(id);
+      return known
+        ? {
+            id: known,
+            author: text(author) ?? "",
+            message: text(message, MAX_MESSAGE) ?? "",
+            ...(Array.isArray(parents) && { parents: parents.slice(0, 20).map(String) }),
+          }
+        : [];
+    }),
+  };
 }
 
 export interface Batch {

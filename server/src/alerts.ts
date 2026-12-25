@@ -501,7 +501,7 @@ export class Alerts {
   open({ env, limit = -1 }: { env?: string; limit?: number } = {}): (Alert & { jobs: Change[] })[] {
     return (
       this.#store.rows(
-        `SELECT * FROM alerts WHERE closed IS NULL AND (?1 IS NULL OR env = ?1)
+        `SELECT * FROM alerts WHERE closed IS NULL AND (?1 IS NULL OR lower(env) = lower(?1))
          ORDER BY id DESC LIMIT ?2`,
         env ?? null,
         limit,

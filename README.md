@@ -150,6 +150,28 @@ jobs:
 
 Not covered: alert channels and who is responsible for a job, which can't be set over the API yet. `env` is `production` unless the entry says something else, whatever `HOOFBEAT_ENV` is. The server must be at least as new as the command line. `sync` asks once for each entry, one after the other. There is no command that writes a file from what the server has: `GET /api/v1/jobs` lists it.
 
+## Releases
+
+Say what you deployed, and the Releases page shows who brought what: the commits since the deploy before, and the errors that are new or came back with it. Coding agents see the same in `recent_changes`, and deploys are on the Events page, next to what happened around them.
+
+Deploys have an address of their own, on the Releases page of anyone who can change things. Keep it secret, unlike the DSN, which browsers show to everybody: put it into your CI's secrets. It stops working when you delete the project's key that it was made from, which is the newest one.
+
+- **With GitHub's deployments,** nothing in CI changes. They exist when a workflow job has an `environment`, and when a host such as Vercel reports to GitHub. In the repository's settings, add a webhook to `https://hoofbeat.example.com/deploy/<deploy key>` with the content type `application/json` and only the event "Deployment statuses". This has a link to compare the commits, but not a list of them. Capital letters in the name of an environment make no difference, so Vercel's `Production` is the `production` of your errors. With several projects, Vercel calls it `Production – web`, which nothing else does, so use the command line for that. If you add `?service=web` or `?env=production`, that counts for all of them.
+- **With the command line,** as the last step of a deploy, with `HOOFBEAT_DEPLOY_DSN` from the Releases page, and after `actions/checkout` with `fetch-depth: 200`, and `fetch-tags: true` if you name tags. A release that isn't a tag, with or without a `v` before it, is taken to be what is checked out:
+
+  ```bash
+  hoofbeat deploy --env production          # the commit that is checked out
+  hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
+  ```
+
+  It sends the last 200 commits: their IDs, their authors' names and the first lines of their messages. The server keeps those that are new to that environment and service. Like `ping`, it never fails a deploy.
+
+- **With plain HTTP:** `curl -X POST "https://hoofbeat.example.com/deploy/<deploy key>/1.4.2?env=production"`. The other fields are `service`, `by`, `url` and `repo`, and the body can be `{"commits": [{"id": "…", "author": "…", "message": "…"}]}`, newest first. They must reach back to the commit that was deployed before, or what is new isn't known, and the answer says so. Without `parents`, a list of IDs, each commit is taken to follow the next.
+
+Use one of these, or a deploy can be there twice. If your code also says its release, with `HOOFBEAT_RELEASE` in our SDKs, give both the same name: then an error belongs to the release that it was first seen in. Errors without a release belong to the deploy before them, and if that names a service, only those of that service. Sentry's SDKs send the name of the machine as the service, so set a release there. Even then, an error that arrives before a deploy with a service is reported isn't listed with it. From other senders, errors of the new release count when they arrive in the hour before, but not when you go back to a release that was replaced less than an hour ago: machines that still ran it look the same. Nor do they if the release keeps its name while its code changes, so give each deploy a name of its own. An error that comes back moves to the deploy that brought it back. The same release twice in a row is one deploy, unless its latest commit is another one, so several machines can all send it. After a rollback, with fewer than all new commits in the checkout, or when you deploy everything after a single service, the commits aren't known.
+
+Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps the last 300 deploys of each environment and service, 2000 in all, for as long as [other data](#old-data), and the last one of each for a year. Beyond that, the oldest deploys are forgotten first, and the last one of each environment and service only at the end.
+
 ## What it accepts
 
 | Sender                     | What to change                                                                              |
@@ -272,7 +294,7 @@ Minified code can't be grouped well yet, because its names change with every bui
 
 ## Events
 
-The Events page searches everything that was sent: errors, logs and job runs, by text, kind, project, environment, service, level and time. Each event opens to all of its data and to what happened around it: what the same service and the jobs sent in the 5 minutes before and after.
+The Events page searches everything that was sent: errors, logs, job runs and deploys, by text, kind, project, environment, service, level and time. Each event opens to all of its data and to what happened around it: what the same service and the jobs sent, and what was deployed, in the 5 minutes before and after.
 
 - **Text** is found in messages, error types and job names, in any case. The rest of an event's data isn't searched.
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.
@@ -353,7 +375,7 @@ Until you add somebody, everybody signs in with the admin token and types a name
 | `member` | Also change everything but people, projects and keys. Can't delete jobs either |
 | `admin`  | Everything, and only admins see the People page and the agents' shared tokens  |
 
-Hoofbeat looks up the person at every request, so a new role or a removal counts from the next one, also for open pages and tokens. A key only sends data, as it does in a browser, but whoever has one can send false data. The names on answers and changes are those of the accounts. When an admin leaves, [replace the admin token](#projects-and-keys) too, because the shared agent tokens don't end with the account. An admin can also sign in as anybody with a link, and add a passkey or token there, so if you don't trust them, end the access of everybody else too.
+Hoofbeat looks up the person at every request, so a new role or a removal counts from the next one, also for open pages and tokens. A key only sends data, as it does in a browser, but whoever has one can send false data. The names on answers and changes are those of the accounts. When an admin leaves, [replace the admin token](#projects-and-keys) too, because the shared agent tokens don't end with the account. Nor does the address for deploys, which every member sees: it only sends deploys, and goes away with the project's key. An admin can also sign in as anybody with a link, and add a passkey or token there, so if you don't trust them, end the access of everybody else too.
 
 - **The admin token still signs in** as an admin with any name, so you can get back in when no admin is left. Keep it with whoever runs the server.
 - **By a link from an admin:** without mail, the People page shows a link for each person that you add, and "Make a sign-in link" makes another. Give it to them in a way that you trust. It works once, for 24 hours, and a newer one ends it. All open ones end when an admin is removed, gets another role or has their access ended, and with another admin token. With mail, or if a mail can't be sent, the button works too.
