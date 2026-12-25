@@ -50,7 +50,8 @@ type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {};
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-const text = (value: unknown, max = MAX_NAME): string | undefined => {
+/** Text as it is stored. The names of jobs and runs also come through here. */
+export const text = (value: unknown, max = MAX_NAME): string | undefined => {
   if (typeof value !== "string" && typeof value !== "number") return undefined;
   // NUL and broken surrogate pairs are valid in JSON but not in every database.
   return String(value).replaceAll("\0", "").toWellFormed().slice(0, max) || undefined;

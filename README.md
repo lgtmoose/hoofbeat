@@ -260,7 +260,7 @@ Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://
 Errors with the same type, thrown at the same place in your own code, are one issue. Line numbers, IDs and build hashes don't matter, and a `fingerprint` from a Sentry SDK is respected.
 
 - **You hear about an error once,** when it is new. More new errors within 5 minutes share the next message.
-- **An error that breaks a job is in the alert of the job,** and has no other one. Our SDKs say which run it came from. It gets its own alert as well if it also happens outside of the job, if it came back after a fix, or if the job was failing before.
+- **A new error that makes a job fail is in the alert of the job,** and has no other one. Our SDKs say which run it came from. It gets its own alert if the job was failing before, if it came back after a fix, or once it also happens elsewhere, unless it makes that other job fail.
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
 - **Ignore it,** and it is still counted, but you never hear about it.
 

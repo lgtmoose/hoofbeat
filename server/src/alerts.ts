@@ -245,7 +245,7 @@ export class Alerts {
       );
       if (found)
         store.run(
-          "UPDATE issues SET told = 2, run = NULL, alert = ? WHERE id = ?",
+          "UPDATE issues SET told = 2, alert = ? WHERE id = ?",
           found["alert"] as number,
           id,
         );
@@ -391,7 +391,7 @@ export class Alerts {
       url: this.#options.link(alert),
       changes: note
         ? jobs.filter((job) => isBroken(job.status))
-        : this.#changes(alert, first, last),
+        : [...this.#changes(alert, first, last), ...this.#joined(alert, first, last)],
       jobs,
       urgent:
         !closed &&
@@ -469,6 +469,21 @@ export class Alerts {
     );
     if (changes.length || this.get(alert)?.kind === "job") return changes as unknown as Change[];
     return this.errors(alert);
+  }
+
+  /** The errors that made its jobs fail from `first` to `last`. */
+  #joined(alert: number, first: number, last: number): Change[] {
+    const ids = this.#store
+      .rows(
+        `SELECT issues.id FROM issues JOIN changes ON changes.alert = issues.alert
+           AND changes.run = json_extract(issues.run, '$.run')
+         WHERE issues.alert = ? AND told = 2 AND changes.id BETWEEN ? AND ?`,
+        alert,
+        first,
+        last,
+      )
+      .map(({ id }) => id);
+    return ids.length ? this.errors(alert).filter(({ issue }) => ids.includes(issue)) : [];
   }
 
   /** The errors of an alert, also those that were told with their job, the open ones first. */

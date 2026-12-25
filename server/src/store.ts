@@ -8,7 +8,7 @@ import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import type { Secrets, Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
-import { MAX_MESSAGE } from "./ingest.ts";
+import { MAX_MESSAGE, text } from "./ingest.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import {
   DEFAULTS,
@@ -116,7 +116,7 @@ export interface Issue {
   /** 1 once it had an alert of its own, 2 when it was only in the alert of its job. */
   told: number;
   alert: number | null;
-  /** While it waits for the alert of its job: a `JobRun`, as JSON. */
+  /** The run that it waits for or was told with: a `JobRun`, as JSON. */
   run: string | null;
 }
 /** The run that an error came from, and when that was noted. */
@@ -193,14 +193,6 @@ interface Stored {
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
   JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
-
-/** The run of a job that an error came from, as our SDKs name it. */
-function runOf({ data }: Event): string | null {
-  const sent = (data as { attributes?: Record<string, unknown> } | undefined)?.attributes;
-  const [job, run] = [sent?.["hoofbeat.job"], sent?.["hoofbeat.run"]];
-  if (typeof job !== "string" || typeof run !== "string") return null;
-  return JSON.stringify({ job, run, at: Date.now() } satisfies JobRun);
-}
 
 /** One step per release that changes the tables. Never edit a step that has been released. */
 const MIGRATIONS = [
@@ -508,14 +500,22 @@ export class Store {
   addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
     return events.map((sent) => {
       const event = this.#clean(sent);
-      const issue = event.kind === "error" ? this.#issue(project, event, counts) : undefined;
+      const issue =
+        event.kind === "error" ? this.#issue(project, event, this.#runOf(sent), counts) : undefined;
       this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
       return issue;
     });
   }
 
+  /** The run of a job that an error came from, as our SDKs name it. */
+  #runOf({ data }: Event): JobRun | undefined {
+    const sent = (data as { attributes?: Record<string, unknown> } | undefined)?.attributes;
+    const [job, run] = [text(sent?.["hoofbeat.job"]), text(sent?.["hoofbeat.run"])];
+    return job && run ? { job, run: this.#redact.text(run), at: Date.now() } : undefined;
+  }
+
   /** Counts an error under its issue, and opens the issue if it is new or came back. */
-  #issue(project: number, event: Event, counts: Counts): number {
+  #issue(project: number, event: Event, from: JobRun | undefined, counts: Counts): number {
     const { time, service, release } = event;
     let { env = "production" } = event;
     let { hash, title, place } = describe(event);
@@ -542,11 +542,13 @@ export class Store {
         const day = new Date().toISOString().slice(0, 10);
         [hash, title, place] = [`other ${day}`, `More than ${MAX_ISSUES} new errors in a day`, ""];
         env = "production";
+        // That there are too many is news, whichever job it was.
+        from = undefined;
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
     }
     const where = [service, release].filter(Boolean).join(" ");
-    const run = runOf(event);
+    const run = from ? JSON.stringify(from) : null;
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
@@ -587,9 +589,9 @@ export class Store {
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         found.id,
       );
-    // It also happens outside of the job, so the alert of the job is not enough.
-    else if (found.status === "open" && found.told !== 1 && !run)
-      this.run("UPDATE issues SET told = 0, run = NULL WHERE id = ?", found.id);
+    // It also happens elsewhere, so the alert of that job is not enough.
+    else if (found.told !== 1 && found.run && from?.job !== (JSON.parse(found.run) as JobRun).job)
+      this.run("UPDATE issues SET told = 0, run = ? WHERE id = ?", run, found.id);
     return found.id;
   }
 
@@ -913,6 +915,13 @@ export class Store {
   /** Forgets a job. Its past runs stay in the event database. */
   remove(job: Job, now: number) {
     this.closeWarnings(job.id, now);
+    // A message that waits won't be sent without the job, so its errors get one of their own.
+    this.run(
+      `UPDATE issues SET told = 0, run = NULL WHERE told = 2 AND alert IN (
+         SELECT alert FROM deliveries WHERE done IS NULL)
+         AND alert IN (SELECT alert FROM changes WHERE job = ?)`,
+      job.id,
+    );
     this.run("DELETE FROM changes WHERE job = ?", job.id);
     this.run("DELETE FROM jobs WHERE id = ?", job.id);
     this.#closeAlerts(now);
