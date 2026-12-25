@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts, lines, type Message } from "../src/alerts.ts";
+import { Alerts, lines, type Channel, type Message } from "../src/alerts.ts";
 import { describe } from "../src/grouping.ts";
 import { parseEnvelope } from "../src/ingest.ts";
 import { Store, type Event, type Job } from "../src/store.ts";
@@ -790,11 +790,24 @@ test("an error that only a channel for some jobs told of isn't lost for the othe
   await store.write(() => store.addEvents(1, [event("left", "1", "b")]));
   await fail(store, "b", "1");
   await tell(3 * HOUR);
+  // What the other channel is later makes no difference.
+  await store.write(() => store.run("DELETE FROM channels"));
   await store.write(() => store.remove(store.find(1, "b", "production") as Job, Date.now()));
   isUp = true;
   await tell(4 * HOUR);
   await tell(5 * HOUR);
   assert.ok(sent.includes("New error: TypeError: left"), sent.join());
+
+  // Nobody heard of it, and only then there is a channel for all jobs.
+  const [all] = alerts.channels.splice(1);
+  await store.write(() => store.run(limited.replace('"b"', '"c"')));
+  await store.write(() => store.addEvents(1, [event("late", "1", "c")]));
+  await fail(store, "c", "1");
+  await store.write(() => alerts.group(Date.now() + 6 * HOUR));
+  alerts.channels.push(all as Channel);
+  await store.write(() => store.remove(store.find(1, "c", "production") as Job, Date.now()));
+  await tell(7 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: late"), sent.join());
 });
 
 const event = (message: string, run?: string, job?: string): Event => ({

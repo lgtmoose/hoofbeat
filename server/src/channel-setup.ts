@@ -235,8 +235,8 @@ export function channelSetup(
              OR alert IN (SELECT id FROM alerts WHERE closed IS NULL))`,
           name,
         );
-      // Whoever gives settings has fixed something, so what waits is tried at once.
-      if (old && given["settings"])
+      // What the old settings were refused for doesn't hold up the new ones.
+      if (old && made)
         store.run(
           `UPDATE deliveries SET next = created, attempts = 0, error = NULL
            WHERE channel = ? AND done IS NULL`,

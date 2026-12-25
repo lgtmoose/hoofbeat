@@ -371,7 +371,7 @@ test("new settings are tried at once, and settings that can't be stored aren't u
   time.now -= 6 * 60_000;
   await alerts.deliver(time.now);
   assert.deepEqual(sent.splice(0), []);
-  await slack("#a");
+  await slack("#a", { settings: { token: `${SECRET}2`, channel: "#a" } });
   await alerts.deliver(time.now);
   assert.equal(sent.splice(0).length, 1);
 

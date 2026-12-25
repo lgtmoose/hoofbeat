@@ -191,9 +191,6 @@ const EARLY_MS = 3_600_000;
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
 const MAX_ENVS = 50;
-/** Deliveries that tell of an error. One to a channel for some jobs isn't enough for everybody. */
-export const TO_ALL = `event IN ('opened', 'updated')
-  AND channel NOT IN (SELECT name FROM channels WHERE jobs IS NOT NULL)`;
 /** The most searches that run or wait for their turn. */
 const MAX_SEARCHES = 5;
 const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
@@ -389,11 +386,13 @@ const MIGRATIONS = [
    ALTER TABLE issues ADD COLUMN sure INTEGER;
    CREATE INDEX deploys_time ON deploys (project, env, time);`,
   // Without envs, jobs or a project, a channel hears about all of them. The owner of an error is
-  // the check that raised it.
+  // the check that raised it. A narrow delivery went to a channel for some jobs, so others may not
+  // have heard of its errors.
   `CREATE TABLE channels (
      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
      settings TEXT NOT NULL, changed INTEGER NOT NULL, envs TEXT, jobs TEXT, project INTEGER);
-   ALTER TABLE issues ADD COLUMN owner INTEGER;`,
+   ALTER TABLE issues ADD COLUMN owner INTEGER;
+   ALTER TABLE deliveries ADD COLUMN narrow INTEGER;`,
 ];
 
 /**
@@ -1062,8 +1061,8 @@ export class Store {
     this.run(
       `UPDATE issues SET told = 0 WHERE status = 'open' AND ${caused}
          AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
-         AND (SELECT max(done IS NOT NULL AND error IS NULL) FROM deliveries
-           WHERE alert = issues.alert AND ${TO_ALL}
+         AND (SELECT max(done IS NOT NULL AND error IS NULL AND narrow IS NOT 1) FROM deliveries
+           WHERE alert = issues.alert AND event IN ('opened', 'updated')
              AND cause BETWEEN first AND last) = 0`,
       job.id,
     );
