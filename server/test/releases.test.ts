@@ -216,6 +216,11 @@ test("a field that must not be kept isn't, and the deploy still counts", async (
   await send("/2?url=https://ci.example", { commits: [commit("b"), commit("a")] });
   const [last] = store.deploys(10);
   assert.deepEqual([last?.release, last?.commits, last?.url], ["2", null, null]);
+  // GitHub's own time is right all along.
+  const status = { state: "success", created_at: new Date(time.now - MINUTE).toISOString() };
+  const body = { deployment_status: status, deployment: { sha: "3", environment: "production" } };
+  assert.deepEqual((await send("", body, { "x-github-event": "deployment_status" }))[1], {});
+  assert.equal(store.deploys(1)[0]?.release, "3");
 });
 
 test("GitHub reports its deployments by itself", async (t) => {

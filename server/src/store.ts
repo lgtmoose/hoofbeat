@@ -1091,17 +1091,19 @@ export class Store {
       service,
     );
     const head = all[0]?.id ?? release;
+    const when = Math.min(sent.time ?? now, now);
     // After a clock that was ahead, what is reported now is still the latest.
-    const time = sent.time ? Math.min(sent.time, now) : Math.max(now, Number(last?.["time"] ?? 0));
+    const time = Number(last?.["time"]) > now ? Number(last?.["time"]) : when;
     // GitHub can send one again long after, when a newer one is there.
     const [newer] = this.rows(
       `SELECT 1 FROM deploys WHERE project = ? AND env = ? AND service IN ('', ?)
-         AND (time > ? OR (time = ? AND release = ?)) LIMIT 1`,
+         AND time <= ? AND (time > ? OR (time = ? AND release = ?)) LIMIT 1`,
       project,
       env,
       service,
-      time,
-      time,
+      now,
+      when,
+      when,
       release,
     );
     if (sent.time && newer) return "This isn't newer than the last deploy, so it isn't recorded.";
@@ -1188,7 +1190,7 @@ export class Store {
       project,
       cameIn(env, release),
       service,
-      time - EARLY_MS,
+      when - EARLY_MS,
     );
     // Beyond the most, the oldest go first, and the last one of each place only after them.
     this.run(
