@@ -441,7 +441,7 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
     const { sha, environment, creator } = fields(sent["deployment"]);
     input = {
       release: sha,
-      // Hosts write Production, and SDKs production.
+      // Like most errors have it.
       env: text(environment)?.toLowerCase(),
       by: fields(creator)["login"],
       url: log_url || target_url,

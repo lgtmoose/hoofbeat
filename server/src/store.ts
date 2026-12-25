@@ -184,6 +184,8 @@ const MAX_JOBS = 1000;
 /** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
+/** Anyone with the public key can invent more, which would push out the real ones. */
+const MAX_NEW_PLACES = 200; // each day
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -376,7 +378,7 @@ const MIGRATIONS = [
 ];
 
 /** What an error waits for: a deploy of this release to its own environment. */
-const cameIn = (env = "production", release = "") => JSON.stringify([env, release]);
+const cameIn = (env = "production", release = "") => JSON.stringify([env.toLowerCase(), release]);
 
 function migrate(db: DatabaseSync) {
   const version = Number(db.prepare("PRAGMA user_version").get()?.["user_version"]);
@@ -396,6 +398,8 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
+  /** How many places each project got today. */
+  #places = { day: 0, counts: new Map<number, number>() };
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -1052,9 +1056,14 @@ export class Store {
     ) as unknown as (Issue & { latest: number })[];
   }
 
-  /** Records a deploy. The same one again, such as from each of several machines, changes nothing. */
-  deploy(project: number, sent: DeployInput, now: number) {
-    const { release, env, service = "", commits: all } = sent;
+  /**
+   * Records a deploy, and says what is missing from it. The same one again, such as from each of
+   * several machines, changes nothing.
+   */
+  deploy(project: number, sent: DeployInput, now: number): string | undefined {
+    const { release, service = "", commits: all } = sent;
+    // Hosts write Production, and SDKs production.
+    const env = sent.env.toLowerCase();
     let [last, before] = this.rows(
       `SELECT id, release, head, time, commits FROM deploys WHERE project = ? AND env = ? AND service = ?
        ORDER BY id DESC LIMIT 2`,
@@ -1074,11 +1083,16 @@ export class Store {
     const same = lacks && all.length && time - Number(last?.["time"]) < EARLY_MS && last?.["id"];
     if (isSame && !same && (!all.length || last?.["head"] === head)) return;
     if (same) last = before;
+    if (!last && !same) this.#addPlace(project, now);
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
     for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
       if (had.has(id)) for (const parent of parents) had.add(parent);
     const isKnown = all.some(({ id }) => id === last?.["head"]);
+    const problem =
+      last && all.length && !isKnown
+        ? `The commits don't go back to the last deploy (${String(last["head"])}), so what is new isn't known.`
+        : undefined;
     const fresh = all.filter(({ id }) => !had.has(id));
     // The team's own servers are no secret, but an address in a message can be a person's.
     const links = this.redact({ url: sent.url, repo: sent.repo });
@@ -1110,7 +1124,7 @@ export class Store {
         repo,
         Number(same),
       );
-      return;
+      return problem;
     }
     const added = this.run(
       `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits, base, since)
@@ -1140,22 +1154,34 @@ export class Store {
       service,
       time - EARLY_MS,
     );
-    // Beyond the most, the places that were not deployed to for longest go, such as old previews.
+    // Beyond the most, each place keeps its newest, and those not deployed to for longest go first.
     this.run(
       `DELETE FROM deploys WHERE project = ?1 AND id NOT IN (
          SELECT id FROM (
            SELECT id, row_number() OVER (PARTITION BY env, service ORDER BY id DESC) AS n,
              max(id) OVER (PARTITION BY env, service) AS latest
            FROM deploys WHERE project = ?1)
-         WHERE n <= ?2 ORDER BY latest DESC, id DESC LIMIT ?3)`,
+         WHERE n <= ?2 ORDER BY n, latest DESC LIMIT ?3)`,
       project,
       MAX_IN_PLACE,
       MAX_DEPLOYS,
     );
     // As its type, the release is kept as it was sent, and is found by a search.
     const message = by ? `Deployed by ${by}` : "Deployed";
-    const event = { time, kind: "deploy" as const, env, service: sent.service, release };
+    const event = { time, kind: "deploy" as const, env: sent.env, service: sent.service, release };
     this.addEvents(project, [{ ...event, type: release, message, data: { url, commits } }]);
+    return problem;
+  }
+
+  #addPlace(project: number, now: number) {
+    const day = Math.floor(now / 86_400_000);
+    if (this.#places.day !== day) this.#places = { day, counts: new Map() };
+    const count = (this.#places.counts.get(project) ?? 0) + 1;
+    if (count > MAX_NEW_PLACES)
+      throw new StoreError(
+        `This project already got ${MAX_NEW_PLACES} new environments and services today.`,
+      );
+    this.#places.counts.set(project, count);
   }
 
   /** The latest deploys, newest first. */
@@ -1163,7 +1189,7 @@ export class Store {
     return this.rows(
       `SELECT * FROM deploys WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
        ORDER BY id DESC LIMIT ?3`,
-      env ?? null,
+      env?.toLowerCase() ?? null,
       project ?? null,
       limit,
     ).map((row) => ({
@@ -1181,9 +1207,8 @@ export class Store {
 
   /**
    * The deploy that an error comes from, as it arrives: the last one of its release, or without one
-   * the last before it. One of its own service or of all of them
-   * goes first. Sentry's SDKs say the name of the machine
-   * as the service, so any other one with the same release will do.
+   * the last before it. One of its own service or of all of them goes first. Sentry's SDKs say the
+   * name of the machine as the service, so any other one with the same release will do.
    */
   #causeOf(project: number, { env = "production", release, service, time }: Event) {
     const [found] = this.rows(
@@ -1195,7 +1220,7 @@ export class Store {
            THEN time <= ?5 AND service IN ('', ?4) ELSE release = ?3 END
          ORDER BY service IN ('', ?4) DESC, id DESC LIMIT 1) AS found`,
       project,
-      env,
+      env.toLowerCase(),
       release ?? null,
       service ?? "",
       time,

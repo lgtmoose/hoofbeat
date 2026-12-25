@@ -175,8 +175,8 @@ export function serve(
         event && String(event),
       );
       if (!parsed) return { ignored: "Only deployments that succeeded are recorded." };
-      await store.write(() => store.deploy(owner, parsed, clock()));
-      return {};
+      const problem = await store.write(() => store.deploy(owner, parsed, clock()));
+      return problem ? { warnings: [problem] } : {};
     });
   }
 

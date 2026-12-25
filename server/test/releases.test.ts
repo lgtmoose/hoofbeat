@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
+import { parseDeploy } from "../src/ingest.ts";
 import { Store } from "../src/store.ts";
 
 const MINUTE = 60_000;
@@ -36,7 +37,10 @@ async function start(t: TestContext, options = {}) {
       headers,
       ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }),
     });
-    return [response.status, await response.json()] as [number, { ignored?: string }];
+    return [response.status, await response.json()] as [
+      number,
+      { ignored?: string; warnings?: string[] },
+    ];
   };
   const fail = (message: string, release?: string, service: string | null = "web") =>
     store.write(() =>
@@ -106,6 +110,10 @@ test("a deploy lists the commits since the one before in the same place", async 
   await send("/ip?service=ip", { commits: [commit("a")] });
   await send("/ip2?service=ip", { commits: [commit("b", person), commit("a")] });
   assert.equal(store.deploys(1)[0]?.commits?.[0]?.message, "Block 203.0.113.0");
+  // A list of only the new ones doesn't say where it begins.
+  await send("/1?service=short", { commits: [commit("a")] });
+  const [, short] = await send("/2?service=short", { commits: [commit("c"), commit("b")] });
+  assert.match(String(short.warnings), /go back to the last deploy \(a\)/);
   // The code can change while the name stays.
   await send("/same?service=y", { commits: [commit("a")] });
   await send("/same?service=y", { commits: [commit("b"), commit("a")] });
@@ -187,7 +195,7 @@ test("a field that must not be kept isn't, and the deploy still counts", async (
 });
 
 test("GitHub reports its deployments by itself", async (t) => {
-  const { store, send } = await start(t);
+  const { store, send, project } = await start(t);
   const body = (state: string) => ({
     deployment_status: { state, log_url: "", target_url: "https://ci.example/7" },
     deployment: { sha: "abc", environment: "Staging", creator: { login: "kim" } },
@@ -209,6 +217,18 @@ test("GitHub reports its deployments by itself", async (t) => {
   const type = "application/x-www-form-urlencoded";
   await send("?env=live", form, { ...event, "content-type": type });
   assert.equal(store.deploys(1)[0]?.env, "live");
+  // Its environments can have capital letters, and so can those of errors.
+  await store.write(() => {
+    const early = { time: Date.now(), kind: "error" as const, env: "QA", release: "abc" };
+    store.addEvents(project, [{ ...early, message: "early" }]);
+    const deployment = { ...body("success").deployment, environment: "QA" };
+    const parsed = parseDeploy({ ...body("success"), deployment }, {}, "deployment_status");
+    assert.ok(parsed);
+    store.deploy(project, parsed, Date.now());
+    store.addEvents(project, [{ ...early, message: "late" }]);
+  });
+  const [qa] = store.deploys(1, { env: "QA" });
+  assert.equal(store.brought(qa?.id ?? 0).length, 2);
   // One that is sent again when a newer one is there changes nothing.
   const at = (created_at: string) => ({
     ...body("success"),
@@ -445,12 +465,20 @@ test("old deploys are deleted apart from the last ones, and the busiest places d
   assert.deepEqual([count("production"), count("staging")], [300, 1]);
   await store.write(() => {
     for (let n = 0; n < 1800; n++) {
+      if (n % 150 === 0) time.now += DAY;
       deploy(`preview-${n}`, "1");
-      if (n % 600 === 0) deploy("production", `s${n}`);
     }
   });
-  assert.deepEqual([count("production"), count("staging")], [300, 0]);
+  // Each keeps its last one, whatever anybody else sends.
+  assert.deepEqual([count("production"), count("staging")], [199, 1]);
   assert.equal(store.deploys(9999).length, 2000);
+  time.now += DAY;
+  await send("/new");
+  await store.write(() => {
+    for (let n = 0; n < 200; n++) deploy(`made-up-${n}`, "1");
+  });
+  assert.equal((await send("/1?env=one-more"))[0], 400);
+  assert.equal((await send("/newer"))[0], 202);
   await store.removeProject(project);
   assert.equal(store.deploys(10).length, 0);
 });
