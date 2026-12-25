@@ -5,12 +5,14 @@ import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import { once } from "node:events";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { BlockList, connect, isIP, isIPv4, isIPv6, type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
+import type { Send } from "./channels.ts";
 import { VERSION } from "./health.ts";
 import { duration } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
@@ -134,6 +136,40 @@ export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "re
   const isMissing = !/"code":"(?!ENOTFOUND|ENODATA)/.test(JSON.stringify(await all));
   throw new Failed(isMissing ? `The name ${host} was not found` : `Looking up ${host} failed`);
 }
+
+/** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
+export const safeFetch =
+  (allowPrivate: boolean, lookup: Lookup = lookUp): Send =>
+  async (address, { headers, body, signal, method }) => {
+    const url = new URL(address);
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const list = (isIP(host) ? [host] : await lookup(host))
+      .filter((one) => isAllowed(one, allowPrivate))
+      .map((one) => ({ address: one, family: isIP(one) }));
+    if (!list.length) {
+      const reason = "a private address, which HOOFBEAT_CHECK_PRIVATE=true allows";
+      throw new Error(`This leads to ${reason}`, { cause: { code: reason } });
+    }
+    const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+      method,
+      headers: { ...headers, "content-length": Buffer.byteLength(body) },
+      signal,
+      agent: false,
+      autoSelectFamily: true,
+      lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
+    } as RequestOptions);
+    request.end(body);
+    const [response] = (await once(request, "response").catch((error: unknown) => {
+      signal.throwIfAborted();
+      throw new Error("It can't be reached", { cause: error });
+    })) as [IncomingMessage];
+    request.on("error", () => undefined);
+    // Its status is known, so an answer that breaks off is no reason to send it again.
+    const text = await readPage(response).catch(() => "");
+    const { statusCode: status = 500, headers: got } = response;
+    const wait = got["retry-after"];
+    return new Response(text || null, { status, headers: wait ? { "retry-after": wait } : {} });
+  };
 
 const WORDS = new Map([
   ["ECONNREFUSED", "The connection was refused"],

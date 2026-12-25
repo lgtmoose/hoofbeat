@@ -21,6 +21,8 @@ export interface Field {
   format?: "date-time";
   /** Of an object. */
   additionalProperties?: { type: "string" };
+  /** Of a list, where `maxLength` is that of each text. */
+  items?: { type: "string" };
 }
 export type Shape = Record<string, Field>;
 export type Kind = "job" | "check";
@@ -189,6 +191,12 @@ function wrong(field: Field, value: unknown): string | undefined {
   if (value === null && types.includes("null")) return undefined;
   if (types.includes("boolean"))
     return typeof value === "boolean" ? undefined : "must be true or false.";
+  if (types.includes("array"))
+    return Array.isArray(value) &&
+      value.length &&
+      value.every((one) => typeof one === "string" && one.trim() && one.length <= maxLength)
+      ? undefined
+      : `must be a list of texts, each with ${maxLength} characters at most.`;
   if (types.includes("object"))
     return typeof value === "object" &&
       !Array.isArray(value) &&
@@ -250,6 +258,7 @@ export function fromText(shape: Shape, sent: URLSearchParams): Fields {
     if (given === undefined) continue;
     if (!given) found[name] = null;
     else if (type.includes("object")) found[name] = fields.headersOf(given);
+    else if (type.includes("array")) found[name] = given.split(/\s*\n\s*/);
     else found[name] = type.includes("string") ? given : Number(given);
   }
   return found;

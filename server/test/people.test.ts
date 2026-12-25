@@ -685,12 +685,15 @@ test("every route says the role that it needs, and holds everybody to it", async
     }
   const admins = Object.keys(needs).filter((name) => needs[name] === "admin");
   assert.deepEqual(admins.sort(), [
+    "DELETE /channels/{id}",
     "DELETE /checks/{id}",
     "DELETE /jobs/{id}",
     "DELETE /projects/{id}",
     "DELETE /projects/{id}/keys/{key}",
+    "POST /channels/{id}/test",
     "POST /projects",
     "POST /projects/{id}/keys",
+    "PUT /channels",
     "PUT /projects/{id}",
   ]);
   for (const wrong of ["", "nonsense", agentToken("admin", "setup")])

@@ -43,6 +43,18 @@ interface Facts {
   thread: string | undefined;
 }
 
+/** The part of fetch() that is used here. */
+export type Send = (
+  url: string,
+  init: {
+    method: "POST";
+    headers: Record<string, string>;
+    body: string;
+    redirect: "manual";
+    signal: AbortSignal;
+  },
+) => Promise<Response>;
+
 interface Request {
   url: string;
   body: object;
@@ -96,7 +108,7 @@ function withParams(address: string, params: Record<string, string>): string {
   return url.href;
 }
 
-const SERVICES: Service[] = [
+export const SERVICES: Service[] = [
   {
     name: "pagerduty",
     settings: {
@@ -312,7 +324,7 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
 }
 
 /** Sends one request. An error has the reason that the service gave, without `secrets`. */
-async function call({ url, body, headers }: Request, secrets: string[]) {
+async function call({ url, body, headers }: Request, secrets: string[], fetch: Send) {
   let response: Response;
   try {
     response = await fetch(url, {
@@ -355,6 +367,7 @@ async function call({ url, body, headers }: Request, secrets: string[]) {
 export function servicesFrom(
   env: Record<string, string | undefined>,
   via = (url: string) => url,
+  fetch: Send = globalThis.fetch,
 ): Channel[] {
   return SERVICES.flatMap(({ name, settings, requests, ref, closes }) => {
     const names = Object.keys(settings);
@@ -373,7 +386,7 @@ export function servicesFrom(
     const secrets = values.flatMap(
       (value) => value.replace(/%\w\w/g, " ").match(/[\w-]{8,}/g) ?? [],
     );
-    const send = (request: Request) => call({ ...request, url: via(request.url) }, secrets);
+    const send = (request: Request) => call({ ...request, url: via(request.url) }, secrets, fetch);
     const channel: Channel = {
       name,
       ...(closes && { reserve }),

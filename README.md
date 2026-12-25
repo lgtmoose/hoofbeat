@@ -264,7 +264,7 @@ Not covered: checks from more than one place, steps in a browser, and ping (ICMP
 
 ## Alerts
 
-Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
+An admin adds these on the **Channels** page or with `PUT /api/v1/channels`, as many as you like of each kind. Or set one of each with environment variables. Without a choice, each one gets every alert, so a second one covers for the first when it's down.
 
 | Channel         | Variables                                                                                                                                        |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -282,8 +282,11 @@ Set up any of these with environment variables. Each one gets every alert, so a 
 > [!NOTE]
 > The channels from PagerDuty to Pushover were written from each service's public documentation and tested with a local stand-in. None was tried against the real service yet, so send a test first. The addresses of webhooks and the ntfy topic are secrets too.
 
-Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
+Then send a test, with the button on the page or with `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
 
+- **Who hears about what:** a channel from the page can be for some environments, one project or some jobs, such as `#staging` for staging only. The page names the jobs that no channel hears about. Those from environment variables hear everything, so move one to the page to limit it. An alert that several jobs share goes whole to everybody who hears about one of them. A channel for some jobs hears nothing about errors that made no job fail. `HOOFBEAT_QUIET_ENVS` still counts for all.
+- **Settings of a channel are secret:** nobody can read them back, but they are in the database and its backups as they are, so protect those. To change one, give all of them again. Open problems then start a new thread.
+- **Channels from the page don't reach private addresses,** unless `HOOFBEAT_CHECK_PRIVATE=true`.
 - **One problem is one thread:** when it opens, when it changes and when it recovers. Jobs that break within 5 minutes of each other share it.
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
 - **No answer** means a reminder every 4 hours until someone answers or it recovers. Errors have no reminders, so nothing to snooze.
@@ -493,18 +496,18 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 
 ## Settings
 
-| Variable                 | Default                 | Meaning                                                   |
-| ------------------------ | ----------------------- | --------------------------------------------------------- |
-| `PORT`                   | `4417`                  | Port to listen on                                         |
-| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys       |
-| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                       |
-| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts         |
-| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off               |
-| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                          |
-| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more |
-| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses          |
-| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in           |
-| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                         |
+| Variable                 | Default                 | Meaning                                                                     |
+| ------------------------ | ----------------------- | --------------------------------------------------------------------------- |
+| `PORT`                   | `4417`                  | Port to listen on                                                           |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                         |
+| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                         |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                           |
+| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                 |
+| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                            |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                   |
+| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks and channels from the page use private addresses |
+| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in                             |
+| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                                           |
 
 ## Licence
 

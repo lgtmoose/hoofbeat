@@ -1,0 +1,348 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts, type Channel } from "../src/alerts.ts";
+import { channelSetup } from "../src/channel-setup.ts";
+import type { Send } from "../src/channels.ts";
+import { safeFetch } from "../src/checks.ts";
+import { serve } from "../src/http.ts";
+import { Store } from "../src/store.ts";
+
+const HOUR = 3_600_000;
+const SECRET = "s3cretS3cretS3cret";
+
+async function listen(t: TestContext, answer: RequestListener) {
+  const server = createServer(answer).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+async function start(t: TestContext, fixed: Channel[] = [], env: Record<string, string> = {}) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  await store.write(() => store.addProject("shop"));
+  const make = () => new Alerts(store, [...fixed], { quiet: ["laptop"], remindMs: 4 * HOUR });
+  const alerts = make();
+  /** What arrived: at which channel, and its first line or its title. */
+  const sent: [to: string, text: string][] = [];
+  const answers: { slack?: object; before?: () => Promise<void> } = {};
+  const send: Send = async (url, { body }) => {
+    await answers.before?.();
+    const said = JSON.parse(body) as Record<string, string>;
+    const to = said["channel"] ?? new URL(url).host;
+    if (!url.endsWith("chat.update"))
+      sent.push([
+        to,
+        (said["title"] ?? said["text"]?.split("\n")[0] ?? "").replace(/^. |\*/gu, ""),
+      ]);
+    const ok = { ok: true, channel: to, ts: String(sent.length) };
+    return Response.json(answers.slack ?? ok);
+  };
+  const channels = channelSetup(store, alerts, env, send);
+  const url = new URL("https://hoof.example");
+  const time = { now: Date.now() };
+  const server = serve(store, alerts, "admin", url, () => time.now, false, {}, channels);
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  // oxlint-disable-next-line typescript/no-explicit-any
+  const api = async (method: string, path: string, body?: object): Promise<[number, any]> => {
+    const response = await fetch(`${origin}/api/v1${path}`, {
+      method,
+      headers: { authorization: "Bearer admin", "content-type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    return [response.status, await response.json()];
+  };
+  /** Adds a Slack channel that is called like the one it posts to. */
+  const slack = (name: string, rest: object = {}) =>
+    api("PUT", "/channels", {
+      name,
+      kind: "slack",
+      settings: { token: SECRET, channel: name },
+      ...rest,
+    });
+  const tell = async (work: () => unknown = () => undefined) => {
+    await store.write(work);
+    await store.write(() => alerts.group(time.now));
+    await alerts.deliver(time.now);
+    time.now += 6 * 60_000;
+    return sent.splice(0);
+  };
+  const ping = (job: string, state: "ok" | "fail", place = "production", project = 1) =>
+    tell(() => store.ping(project, { job, env: place, state, message: "boom" }, time.now));
+  const signIn = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const cookie = String(signIn.headers.get("set-cookie")).split(";")[0] as string;
+  const page = async (path: string, form?: Record<string, string>) => {
+    const response = await fetch(origin + path, {
+      redirect: "manual",
+      headers: { cookie },
+      ...(form && { method: "POST", body: new URLSearchParams(form) }),
+    });
+    return {
+      status: response.status,
+      to: response.headers.get("location"),
+      text: await response.text(),
+    };
+  };
+  return { store, alerts, make, api, slack, ping, tell, page, time, answers, send, sent };
+}
+
+test("a channel hears only about its environments, its project and its jobs", async (t) => {
+  const { store, slack, ping, tell, time } = await start(t);
+  await store.write(() => store.addProject("blog"));
+  await slack("#all");
+  await slack("#staging", { envs: ["Staging", "preview"] });
+  await slack("#blog", { project: "blog" });
+  await slack("#payouts", { jobs: ["payouts", "refunds"] });
+  const to = (sent: [string, string][]) => sent.map(([channel]) => channel);
+
+  assert.deepEqual(to(await ping("a", "fail")), ["#all"]);
+  assert.deepEqual(to(await ping("a", "fail", "staging")), ["#all", "#staging"]);
+  assert.deepEqual(to(await ping("a", "fail", "production", 2)), ["#all", "#blog"]);
+  assert.deepEqual(to(await ping("payouts", "fail")), ["#all", "#payouts"]);
+  assert.deepEqual(to(await ping("payouts", "ok")), ["#all", "#payouts"]);
+  // Errors that made no job fail aren't about a job.
+  const error = { time: time.now, kind: "error" as const, type: "A", message: "x" };
+  assert.deepEqual(to(await tell(() => store.addEvents(1, [error]))), ["#all"]);
+  assert.deepEqual(await ping("payouts", "fail", "laptop"), [], "a quiet environment stays quiet");
+});
+
+test("whoever owns one job of a shared alert hears about it from then on", async (t) => {
+  const { slack, ping, tell, time } = await start(t);
+  await slack("#payouts", { jobs: ["payouts"] });
+  assert.deepEqual(await ping("a", "fail"), []);
+  time.now -= 5 * 60_000;
+  assert.deepEqual(await ping("payouts", "fail"), [["#payouts", "2 jobs need attention"]]);
+  await ping("payouts", "ok");
+  assert.deepEqual(await ping("a", "ok"), [["#payouts", "All 2 jobs recovered"]]);
+  assert.deepEqual(await tell(), []);
+});
+
+test("a change keeps what is left out, and new settings start a new thread", async (t) => {
+  const { store, alerts, api, slack, ping } = await start(t);
+  const [status, added] = await slack("#a", { envs: ["production"] });
+  assert.deepEqual(
+    [status, added],
+    [
+      201,
+      {
+        id: 1,
+        name: "#a",
+        kind: "slack",
+        to: "#a",
+        envs: ["production"],
+        jobs: null,
+        project: null,
+      },
+    ],
+  );
+  await ping("a", "fail");
+  const threads = () => store.rows("SELECT channel, ref FROM threads");
+  const [before] = threads();
+  const [, more] = await api("PUT", "/channels", { name: "#A", jobs: ["a"] });
+  assert.deepEqual([more.name, more.envs, more.jobs, more.to], ["#a", ["production"], ["a"], "#a"]);
+  assert.deepEqual(threads(), [before]);
+  const [, less] = await api("PUT", "/channels", { name: "#a", envs: null, jobs: null });
+  assert.deepEqual([less.envs, less.jobs], [null, null]);
+
+  await api("PUT", "/channels", { name: "#a", settings: { token: SECRET, channel: "#b" } });
+  assert.deepEqual(threads(), []);
+  assert.deepEqual(await ping("a", "ok"), [["#b", "a recovered"]]);
+  assert.equal(alerts.channels.length, 1);
+});
+
+test("a message on its way doesn't tie the old thread to new settings", async (t) => {
+  const { store, answers, slack, ping } = await start(t);
+  await slack("#a");
+  // The channel changes while Slack answers.
+  answers.before = async () => {
+    delete answers.before;
+    assert.equal((await slack("#a"))[0], 200);
+  };
+  assert.equal((await ping("a", "fail")).length, 1);
+  assert.deepEqual(store.rows("SELECT * FROM threads"), []);
+  assert.deepEqual(await ping("a", "ok"), [["#a", "a recovered"]]);
+  assert.equal(store.rows("SELECT * FROM threads").length, 1);
+});
+
+test("secrets are never shown again", async (t) => {
+  const { api, slack, page } = await start(t);
+  const url = `https://hooks.example/${SECRET}`;
+  const [, added] = await api("PUT", "/channels", {
+    name: "hook",
+    kind: "webhook",
+    settings: { url, secret: SECRET },
+  });
+  assert.equal(added.to, null);
+  await slack("#a");
+  const [, listed] = await api("GET", "/channels");
+  assert.equal(listed.channels.length, 2);
+  const shown = JSON.stringify(listed) + (await page("/channels")).text;
+  assert.ok(!shown.includes(SECRET));
+  // One setting alone can't send the other secrets somewhere else.
+  const only = { name: "hook", settings: { url: "https://other.example" } };
+  assert.deepEqual(await api("PUT", "/channels", only), [
+    400,
+    { error: "This also needs secret." },
+  ]);
+});
+
+test("what can't work is refused with words that help", async (t) => {
+  const mail: Channel = { name: "email a@example.com", send: () => Promise.resolve(undefined) };
+  const { api, slack } = await start(t, [mail]);
+  const refused = async (body: object, reason: RegExp) => {
+    const [status, { error }] = await api("PUT", "/channels", { name: "x", ...body });
+    assert.equal(status, 400);
+    assert.match(error, reason);
+  };
+  await refused({}, /needs a kind/);
+  await refused({ kind: "fax" }, /kind must be one of: slack, email, webhook, pagerduty/);
+  await refused({ kind: "discord" }, /needs its settings: url/);
+  await refused(
+    { kind: "discord", settings: { url: "https://a.b" } },
+    /^url is wrong\. It must be/,
+  );
+  await refused({ kind: "discord", settings: { to: "x" } }, /"to" is no setting of discord: url/);
+  await refused({ kind: "telegram", settings: { chat: "1" } }, /^This also needs token\.$/);
+  await refused({ kind: "email", settings: { to: "a@b.example" } }, /needs HOOFBEAT_SMTP_URL/);
+  await refused({ kind: "webhook", settings: { url: "ftp://a", secret: "s" } }, /url must start/);
+  await refused({ envs: [] }, /envs must be a list of texts/);
+  await refused({ envs: "staging" }, /envs must be a list of texts/);
+  await refused(
+    { project: "nope", kind: "slack", settings: { token: "a", channel: "b" } },
+    /no such/,
+  );
+  for (const name of ["Slack", "email a@example.com"])
+    assert.match((await slack(name))[1].error, /kept for a channel of the environment variables/);
+  assert.deepEqual((await api("GET", "/channels"))[1], { channels: [], others: [mail.name] });
+});
+
+test("mail goes to one address, and stored channels are there after a restart", async (t) => {
+  const smtp = { HOOFBEAT_SMTP_URL: "smtp://127.0.0.1:1", HOOFBEAT_EMAIL_FROM: "a@b.example" };
+  const { store, api, slack, make, send, sent, ping } = await start(t, [], smtp);
+  const add = (to: string) =>
+    api("PUT", "/channels", { name: "Kim", kind: "email", settings: { to } });
+  assert.match((await add("a@b.example, c@d.example"))[1].error, /a channel of its own/);
+  assert.equal((await add("kim@example.com"))[1].to, "kim@example.com");
+  await slack("#a");
+
+  // The mail server isn't set any more.
+  const later = make();
+  channelSetup(store, later, {}, send);
+  assert.deepEqual(await later.test(), {
+    Kim: "Error: This also needs HOOFBEAT_SMTP_URL, HOOFBEAT_EMAIL_FROM.",
+    "#a": "sent",
+  });
+  sent.splice(0);
+  assert.equal((await ping("a", "fail")).length, 1);
+});
+
+test("a removed channel gets nothing, and one that takes its name starts afresh", async (t) => {
+  const { store, api, slack, ping, answers, tell, time } = await start(t);
+  await slack("#a");
+  answers.slack = { ok: false, error: "nope" };
+  await ping("a", "fail");
+  delete answers.slack;
+  assert.equal((await api("DELETE", "/channels/1"))[0], 200);
+  assert.equal((await api("DELETE", "/channels/1"))[0], 404);
+  time.now += HOUR;
+  assert.deepEqual(await tell(), []);
+  await slack("#a");
+  assert.deepEqual(await tell(), []);
+  assert.equal(store.rows("SELECT * FROM deliveries").length, 0);
+  assert.deepEqual(await ping("a", "ok"), [["#a", "a recovered"]]);
+});
+
+test("the page adds, tests, changes and removes channels, and says what nobody hears", async (t) => {
+  const { page, ping, api, answers, sent } = await start(t);
+  await ping("payouts", "fail", "staging");
+  await ping("mine", "fail", "laptop");
+  assert.match((await page("/channels")).text, /nobody is told/);
+  const form = (await page("/channels?kind=slack")).text;
+  assert.match(form, /name="set-token"/);
+
+  const fields = { action: "add", kind: "slack", name: "Ops <1>", envs: "production\r\nqa\r\n" };
+  const missing = await page("/channels", { ...fields, "set-channel": "#ops" });
+  assert.equal(missing.status, 400);
+  assert.match(missing.text, /This also needs token\./);
+  assert.match(missing.text, /value="Ops &lt;1&gt;"/);
+  const added = await page("/channels", { ...fields, "set-channel": "#ops", "set-token": SECRET });
+  assert.deepEqual([added.status, added.to], [303, "/channels?done=saved"]);
+  const again = await page("/channels", { ...fields, "set-channel": "#ops", "set-token": SECRET });
+  assert.match(again.text, /a channel with this name already/);
+
+  const { text } = await page("/channels");
+  assert.match(text, /No channel hears about:\s+payouts \(staging\)\./);
+  assert.match(text, /slack to #ops\. Hears everything in production, qa\./);
+  assert.equal((await page("/channels", { action: "test", id: "1" })).to, "/channels?done=sent");
+  assert.equal(sent.at(-1)?.[0], "#ops");
+  answers.slack = { ok: false, error: "not_in_channel" };
+  assert.match((await page("/channels", { action: "test", id: "1" })).text, /not_in_channel/);
+  delete answers.slack;
+
+  await page("/channels", { action: "change", id: "1", envs: "", jobs: "payouts\npay, all" });
+  const [, { channels }] = await api("GET", "/channels");
+  assert.deepEqual([channels[0].envs, channels[0].jobs], [null, ["payouts", "pay, all"]]);
+  assert.doesNotMatch((await page("/channels")).text, /No channel hears/);
+  assert.equal(
+    (await page("/channels", { action: "delete", id: "1" })).to,
+    "/channels?done=deleted",
+  );
+  assert.deepEqual((await api("GET", "/channels"))[1].channels, []);
+});
+
+test("nothing is sent to a private address, unless a setting allows it", async (t) => {
+  let asked = 0;
+  const origin = await listen(t, (request, response) => {
+    asked++;
+    if (request.url === "/slow") return;
+    if (request.url === "/away") response.writeHead(302, { location: "/" }).end();
+    else if (request.url === "/busy") response.writeHead(429, { "retry-after": "7" }).end("{}");
+    else request.pipe(response);
+  });
+  const ask = (address: string, isAllowed: boolean, names: string[] = [], ms = 5000) =>
+    safeFetch(isAllowed, () => Promise.resolve(names))(address, {
+      method: "POST",
+      headers: { "x-a": "b" },
+      body: '{"a":"é"}',
+      redirect: "manual",
+      signal: AbortSignal.timeout(ms),
+    });
+  const { port } = new URL(origin);
+  for (const [address, names] of [
+    [origin, []],
+    [`http://[::1]:${port}`, []],
+    [`http://2130706433:${port}`, []],
+    [`http://hook.example:${port}`, ["127.0.0.1", "10.0.0.1"]],
+    ["http://169.254.169.254/", []],
+  ] as [string, string[]][])
+    await assert.rejects(ask(address, false, names), /private address/, address);
+  assert.equal(asked, 0);
+  await assert.rejects(ask("http://169.254.169.254/", true), /private address/);
+
+  const answer = await ask(`http://hook.example:${port}/`, true, ["127.0.0.1"]);
+  assert.deepEqual([answer.status, await answer.json()], [200, { a: "é" }]);
+  assert.equal((await ask(`${origin}/away`, true)).status, 302);
+  assert.equal((await ask(`${origin}/busy`, true)).headers.get("retry-after"), "7");
+  await assert.rejects(ask(`${origin}/slow`, true, [], 100), { name: "TimeoutError" });
+  await assert.rejects(ask("http://127.0.0.1:1", true), /can't be reached/);
+});

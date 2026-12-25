@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Alerts } from "./alerts.ts";
 import { api } from "./api.ts";
+import { channelSetup } from "./channel-setup.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { agentToken, mcp } from "./mcp.ts";
@@ -45,10 +46,11 @@ export function serve(
   clock = Date.now,
   allowPrivate = false,
   ways: Ways = {},
+  channels = channelSetup(store, alerts),
 ): Server {
-  const pages = web(store, alerts, { token, url, clock, ways });
+  const pages = web(store, alerts, { token, url, clock, ways, channels });
   const answer = mcp(store, alerts, url, clock, allowPrivate);
-  const answerApi = api(store, alerts, url, clock);
+  const answerApi = api(store, alerts, url, clock, channels);
   const project = (key: string | null | undefined): number => {
     const found = store.owner(key ?? "", clock());
     if (!found) throw new BadInput("Unknown project key.", 401);

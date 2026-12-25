@@ -385,6 +385,10 @@ const MIGRATIONS = [
    ALTER TABLE changes ADD COLUMN noticed INTEGER;
    ALTER TABLE issues ADD COLUMN sure INTEGER;
    CREATE INDEX deploys_time ON deploys (project, env, time);`,
+  // Without envs, jobs or a project, a channel hears about all of them.
+  `CREATE TABLE channels (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+     settings TEXT NOT NULL, envs TEXT, jobs TEXT, project INTEGER);`,
 ];
 
 /**
