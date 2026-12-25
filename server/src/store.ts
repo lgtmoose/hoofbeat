@@ -1093,7 +1093,17 @@ export class Store {
     const head = all[0]?.id ?? release;
     const time = Math.min(sent.time ?? now, now);
     // GitHub can send one again long after, when a newer one is there.
-    if (sent.time && time < Number(last?.["time"] ?? 0)) return;
+    const [newer] = this.rows(
+      `SELECT 1 FROM deploys WHERE project = ? AND env = ? AND service IN ('', ?)
+         AND (time > ? OR (time = ? AND release = ?)) LIMIT 1`,
+      project,
+      env,
+      service,
+      time,
+      time,
+      release,
+    );
+    if (sent.time && newer) return "This isn't newer than the last deploy, so it isn't recorded.";
     // A release can keep its name while its code changes. When one machine only knew the name, what
     // another one adds soon after belongs to the same deploy.
     const isWide = ["", service].includes(String(last?.["service"]));

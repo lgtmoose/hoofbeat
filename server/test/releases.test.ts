@@ -262,8 +262,18 @@ test("GitHub reports its deployments by itself", async (t) => {
     deployment_status: { state: "success", created_at },
   });
   await send("/newer?env=live");
-  await send("?env=live", at("2020-01-01T00:00:00Z"), event);
+  const again = await send("?env=live", at("2020-01-01T00:00:00Z"), event);
+  assert.match(String(again[1].warnings), /isn't newer/);
   assert.equal(store.deploys(1)[0]?.release, "newer");
+  // One of everything counts, although a single service was a little faster, but only once.
+  await send("/web?env=both&service=web");
+  await send("?env=both", at("2020-01-01T00:00:00Z"), event);
+  await send("/web2?env=both&service=web");
+  await send("?env=both", at("2020-01-01T00:00:00Z"), event);
+  assert.deepEqual(
+    store.deploys(9, { env: "both" }).map(({ release }) => release),
+    ["web2", "abc", "web"],
+  );
   await send("?env=other", at("2020-01-01T00:00:00Z"), event);
   assert.equal(store.deploys(1)[0]?.time, Date.parse("2020-01-01T00:00:00Z"));
   // Any other form has the fields themselves.
