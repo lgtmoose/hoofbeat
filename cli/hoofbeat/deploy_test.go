@@ -1,0 +1,76 @@
+package main
+
+import (
+	"encoding/json"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestDeploy(t *testing.T) {
+	s := newServer(t)
+	folder := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		command := exec.Command("git", append([]string{"-C", folder, "-c", "user.name=Kim Doe", "-c", "user.email=kim@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		out, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	deploy := func(settings []string, args ...string) (outcome, []ping) {
+		t.Helper()
+		before := len(s.all())
+		command := hoofbeat(append([]string{"HOOFBEAT_DSN=" + s.dsn(), "HOOFBEAT_RELEASE=", "GITHUB_REPOSITORY="}, settings...), append([]string{"deploy"}, args...)...)
+		command.Dir = folder
+		return finish(t, command), s.all()[before:]
+	}
+
+	// Without git, the release has to be said.
+	got, sent := deploy(nil)
+	equal(t, "code", got.code, 2)
+	equal(t, "sent", len(sent), 0)
+	_, sent = deploy(nil, "1.0/a b", "--env", "staging", "--service", "web")
+	equal(t, "path", sent[0].path, "/deploy/secretkey/1.0%2Fa%20b")
+	equal(t, "query", sent[0].query.Encode(), "env=staging&service=web")
+	equal(t, "body", sent[0].body, `{"commits":null}`)
+
+	git("init", "-q")
+	git("commit", "-q", "--allow-empty", "-m", "First")
+	first := git("rev-parse", "HEAD")
+	git("commit", "-q", "--allow-empty", "-m", "Second \"one\"\n\nMore")
+	second := git("rev-parse", "HEAD")
+	commits := func(one ping) (found []commit) {
+		var body struct{ Commits []commit }
+		if err := json.Unmarshal([]byte(one.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Commits
+	}
+	github := []string{"GITHUB_REPOSITORY=a/shop", "GITHUB_SERVER_URL=https://github.com", "GITHUB_RUN_ID=7", "GITHUB_ACTOR=kim"}
+	got, sent = deploy(github)
+	equal(t, "code", got.code, 0)
+	equal(t, "path", sent[0].path, "/deploy/secretkey/"+second)
+	equal(t, "query", sent[0].query.Encode(), "by=kim&env=production&repo=https%3A%2F%2Fgithub.com%2Fa%2Fshop&url=https%3A%2F%2Fgithub.com%2Fa%2Fshop%2Factions%2Fruns%2F7")
+	all := commits(sent[0])
+	equal(t, "commits", len(all), 2)
+	equal(t, "newest", all[0], commit{second, "Kim Doe", `Second "one"`})
+	if strings.Contains(sent[0].body, "example.com") {
+		t.Error("an email address was sent")
+	}
+
+	// A release that is a commit has its own history, and another name has that of what is checked out.
+	_, sent = deploy(nil, first)
+	equal(t, "commits", len(commits(sent[0])), 1)
+	_, sent = deploy([]string{"HOOFBEAT_RELEASE=2.0"})
+	equal(t, "path", sent[0].path, "/deploy/secretkey/2.0")
+	equal(t, "commits", len(commits(sent[0])), 2)
+
+	s.Close()
+	got, _ = deploy(nil)
+	equal(t, "code", got.code, 0)
+	if !strings.Contains(got.stderr, "can't be reached") {
+		t.Errorf("no warning: %q", got.stderr)
+	}
+}

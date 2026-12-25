@@ -150,6 +150,26 @@ jobs:
 
 Not covered: alert channels and who is responsible for a job, which can't be set over the API yet. `env` is `production` unless the entry says something else, whatever `HOOFBEAT_ENV` is. The server must be at least as new as the command line. `sync` asks once for each entry, one after the other. There is no command that writes a file from what the server has: `GET /api/v1/jobs` lists it.
 
+## Releases
+
+Say what you deployed, and the Releases page shows who brought what: the commits since the deploy before, and the errors that are new or came back with it. Coding agents see the same in `recent_changes`, and deploys are on the Events page, next to what happened around them.
+
+- **With GitHub's deployments,** nothing in CI changes. They exist when a workflow job has an `environment`, and when a host such as Vercel reports to GitHub. In the repository's settings, add a webhook to `https://hoofbeat.example.com/deploy/<key>` with the content type `application/json` and only the event "Deployment statuses". This has a link to compare the commits, but not a list of them. If you add `?service=web` or `?env=production`, that counts for all of them.
+- **With the command line,** as the last step of a deploy, after `actions/checkout` with `fetch-depth: 200`:
+
+  ```bash
+  hoofbeat deploy --env production          # the commit that is checked out
+  hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
+  ```
+
+  It sends the last 200 commits: their IDs, their authors' names and the first lines of their messages. The server keeps those that are new to that environment and service. Like `ping`, it never fails a deploy.
+
+- **With plain HTTP:** `curl -X POST "https://hoofbeat.example.com/deploy/<key>/1.4.2?env=production"`. The other fields are `service`, `by`, `url` and `repo`, and the body can be `{"commits": [{"id": "…", "author": "…", "message": "…"}]}`, newest first.
+
+Use one of these, or a deploy can be there twice. If your code also says its release, with `HOOFBEAT_RELEASE` in our SDKs, give both the same name: then an error belongs to the release that it was first seen in. Errors without a release belong to the deploy before them. The same release twice in a row is one deploy, so several machines can all send it. After a rollback, or with fewer than all new commits in the checkout, the commits aren't known.
+
+Not covered yet: alerts that name the deploy, a warning when a release does worse than the one before, and crash-free sessions. A project keeps its last 1000 deploys, for as long as [other data](#old-data).
+
 ## What it accepts
 
 | Sender                     | What to change                                                                              |
@@ -272,7 +292,7 @@ Minified code can't be grouped well yet, because its names change with every bui
 
 ## Events
 
-The Events page searches everything that was sent: errors, logs and job runs, by text, kind, project, environment, service, level and time. Each event opens to all of its data and to what happened around it: what the same service and the jobs sent in the 5 minutes before and after.
+The Events page searches everything that was sent: errors, logs, job runs and deploys, by text, kind, project, environment, service, level and time. Each event opens to all of its data and to what happened around it: what the same service and the jobs sent, and what was deployed, in the 5 minutes before and after.
 
 - **Text** is found in messages, error types and job names, in any case. The rest of an event's data isn't searched.
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.

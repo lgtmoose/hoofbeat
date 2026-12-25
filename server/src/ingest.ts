@@ -17,7 +17,7 @@ import {
   type JobConfig,
   type PingState,
 } from "./rules.ts";
-import type { Event, Ping } from "./store.ts";
+import type { DeployInput, Event, Ping } from "./store.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
@@ -406,6 +406,51 @@ function sentryConfig(value: unknown): Fields {
     recoveries: input["recovery_threshold"],
   };
   return Object.fromEntries(Object.entries(given).filter(([, v]) => v !== undefined && v !== null));
+}
+
+/** The most commits of one deploy. */
+const MAX_COMMITS = 200;
+const address = (value: unknown) => {
+  const given = text(value, 1000);
+  return given && /^https?:$/.test(URL.parse(given)?.protocol ?? "") ? given : undefined;
+};
+
+/**
+ * What was deployed. The fields in the address count more than those of the body, which can be a
+ * webhook from GitHub about a deployment. Nothing is returned for one that isn't a success.
+ */
+export function parseDeploy(sent: Fields, given: Fields, event?: string): DeployInput | undefined {
+  let input = { ...sent, ...given };
+  if (event) {
+    const { state, log_url, target_url } = fields(sent["deployment_status"]);
+    if (event !== "deployment_status" || state !== "success") return undefined;
+    const { sha, environment, creator } = fields(sent["deployment"]);
+    input = {
+      release: sha,
+      env: environment,
+      by: fields(creator)["login"],
+      url: log_url || target_url,
+      repo: fields(sent["repository"])["html_url"],
+      ...given,
+    };
+  }
+  const release = text(input["release"]);
+  if (!release) throw new BadInput("This needs a release.");
+  const commits = list(input["commits"]).slice(0, MAX_COMMITS).map(fields);
+  return {
+    release,
+    env: text(input["env"]) ?? "production",
+    service: text(input["service"]),
+    by: text(input["by"]),
+    url: address(input["url"]),
+    repo: address(input["repo"])?.replace(/\/+$/, ""),
+    commits: commits.flatMap(({ id, author, message }) => {
+      const known = text(id);
+      return known
+        ? { id: known, author: text(author, 100) ?? "", message: text(message, 200) ?? "" }
+        : [];
+    }),
+  };
 }
 
 export interface Batch {

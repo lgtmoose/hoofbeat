@@ -346,9 +346,10 @@ li[aria-current] {
   header > nav {
     order: 1;
     flex: 1 0 100%;
-    flex-wrap: nowrap;
     justify-content: space-between;
     margin: 0;
+    column-gap: 6px;
+    font-size: 14px;
   }
   .job {
     grid-template-columns: 1fr;

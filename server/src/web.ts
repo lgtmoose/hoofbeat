@@ -19,6 +19,7 @@ import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
   STATUS_DAYS,
+  type Deploy,
   type Filter,
   type Issue,
   type IssueStatus,
@@ -32,6 +33,8 @@ const DAY = 86_400_000;
 const MAX_LINES = 5;
 /** How long a job can be paused for on its page, in hours. */
 const PAUSES = [1, 4, 24, 168];
+/** The most deploys on one page. */
+const MAX_DEPLOYS = 50;
 /** The most errors on one page. */
 const MAX_ISSUES = 200;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
@@ -111,7 +114,7 @@ export function page(layout: Layout): Page {
   const brand = html`<a class="home" href="/">hoofbeat</a>`;
   const menu = html`<nav aria-label="Main">
       ${link("/", "Jobs")} ${link("/errors", "Errors")} ${link("/checks", "Checks")}
-      ${link("/alerts", "Alerts")} ${link("/events", "Events")}
+      ${link("/alerts", "Alerts")} ${link("/releases", "Releases")} ${link("/events", "Events")}
     </nav>
     <details class="menu">
       <summary>${user?.name}</summary>
@@ -814,6 +817,88 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: issue.title, body, user });
   }
 
+  function releasesPage(user: User, params: URLSearchParams): Page {
+    const found = store.deploys(MAX_DEPLOYS + 1, filterOf(params));
+    const names = store.rows("SELECT DISTINCT env FROM deploys ORDER BY env");
+    // Of a commit's ID, the start is enough.
+    const short = (id: string) => (/^[0-9a-f]{40,}$/.test(id) ? id.slice(0, 7) : id);
+    const commits = ({ commits: all, repo, base: from, head }: Deploy) => {
+      const compare = repo && from && `${repo}/compare/${encodeURIComponent(`${from}...${head}`)}`;
+      const link = compare && html`<a href="${compare}">Compare</a>`;
+      if (!all) return html`<p class="muted">Its commits aren't known. ${link}</p>`;
+      if (!all.length) return html`<p class="muted">No new commits.</p>`;
+      return html`<details>
+        <summary>${all.length} ${all.length === 1 ? "commit" : "commits"}</summary>
+        <ul>
+          ${all.map(
+            ({ id, author, message }) =>
+              html`<li>
+                ${
+                  repo
+                    ? html`<a href="${repo}/commit/${encodeURIComponent(id)}">${short(id)}</a>`
+                    : short(id)
+                }
+                ${message} <small>${author}</small>
+              </li>`,
+          )}
+        </ul>
+        ${link}
+      </details>`;
+    };
+    const line = (deploy: Deploy) => {
+      const { release, service, time, by, url } = deploy;
+      const errors = store.brought(deploy);
+      const open = errors.filter((issue) => issue.status === "open").length;
+      return html`<li>
+        <div class="row">
+          <strong class="short">${short(release)}</strong>
+          <small>${tags(deploy)} ${service} ${ago(time)}</small>
+        </div>
+        ${
+          (by || url) &&
+          html`<small
+            >${by && `By ${by}.`} ${url && html`<a href="${url}">See the deploy</a>`}</small
+          >`
+        }
+        ${commits(deploy)}
+        ${
+          errors.length > 0 &&
+          html`<p class="${open > 0 ? "bad" : "muted"}">
+              ${errors.length} new or returned ${errors.length === 1 ? "error" : "errors"}, ${open}
+              still open
+            </p>
+            <ul>
+              ${errors
+                .slice(0, MAX_LINES)
+                .map(
+                  ({ id, title: name, status }) =>
+                    html`<li>
+                      <a class="short" href="/errors/${id}">${name}</a> <small>${status}</small>
+                    </li>`,
+                )}
+            </ul>`
+        }
+      </li>`;
+    };
+    const { key } = store.projects()[0]?.keys[0] ?? { key: "<key>" };
+    const body = html`${filters(
+        "/releases",
+        params,
+        names.map(({ env }) => String(env)),
+      )}
+      ${
+        !found.length &&
+        html`<p>No deploys yet. Send one at the end of each deploy, or let GitHub do it:</p>
+          <pre>curl -X POST "${base.origin}/deploy/${key}/1.4.2?env=production"</pre>
+          <p>With <code>hoofbeat deploy</code>, this page also lists the commits.</p>`
+      }
+      <ul>
+        ${found.slice(0, MAX_DEPLOYS).map(line)}
+      </ul>
+      ${found.length > MAX_DEPLOYS && html`<p>These are the newest ${MAX_DEPLOYS}.</p>`}`;
+    return page({ heading: "Releases", body, user, at: "/releases", refresh: 60 });
+  }
+
   function projectsPage(user: User, problem?: string): Page {
     const projects = store.projects();
     const jobs = store.jobs();
@@ -1034,6 +1119,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         "/alerts",
         "/events",
         "/projects",
+        "/releases",
         "/status",
       ].includes(pathname)
     )
@@ -1087,6 +1173,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       if (found) return found;
     }
     if (pathname === "/alerts") return history.list(user, searchParams);
+    if (pathname === "/releases") return releasesPage(user, searchParams);
     if (pathname === "/events") return events.list(user, searchParams);
     const event = kind === "events" && (await events.one(user, Number(id)));
     if (event) return event;

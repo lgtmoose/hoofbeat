@@ -66,7 +66,7 @@ export interface Ping extends PingInput {
 /** One row of the `events` table. */
 export interface Event {
   time: number;
-  kind: "error" | "log" | "ping";
+  kind: "error" | "log" | "ping" | "deploy";
   env?: string | undefined;
   service?: string | undefined;
   release?: string | undefined;
@@ -77,6 +77,44 @@ export interface Event {
   span?: string | undefined;
   data?: unknown;
   issue?: number;
+}
+
+export interface Commit {
+  id: string;
+  author: string;
+  message: string;
+}
+export interface DeployInput {
+  release: string;
+  env: string;
+  service?: string | undefined;
+  by?: string | undefined;
+  /** Where to read about the deploy itself. */
+  url?: string | undefined;
+  /** The page of the repository. */
+  repo?: string | undefined;
+  /** The latest ones, newest first. Those of the deploy before are cut off. */
+  commits: Commit[];
+}
+export interface Deploy {
+  id: number;
+  project: number;
+  env: string;
+  /** Empty when none was named. */
+  service: string;
+  release: string;
+  time: number;
+  by: string | null;
+  url: string | null;
+  repo: string | null;
+  /** The commit that it was made from, or its release when no commits were sent. */
+  head: string;
+  /** Since the deploy before, or null when that isn't known. */
+  commits: Commit[] | null;
+  /** The head and the time of the one before, and the time of the one after. */
+  base: string | null;
+  since: number | null;
+  until: number | null;
 }
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
@@ -140,6 +178,8 @@ export interface Job {
 }
 
 const MAX_JOBS = 1000;
+/** The most deploys that a project keeps. Anyone with the public key can send more. */
+const MAX_DEPLOYS = 1000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -317,6 +357,11 @@ const MIGRATIONS = [
   `ALTER TABLE issues ADD COLUMN job TEXT;
    ALTER TABLE issues ADD COLUMN since INTEGER;
    ALTER TABLE issues ADD COLUMN cause INTEGER;`,
+  `CREATE TABLE deploys (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     env TEXT NOT NULL, service TEXT NOT NULL, release TEXT NOT NULL, time INTEGER NOT NULL,
+     by TEXT, url TEXT, repo TEXT, head TEXT NOT NULL, commits TEXT);
+   CREATE INDEX deploys_place ON deploys (project, env, service, id);`,
 ];
 
 function migrate(db: DatabaseSync) {
@@ -486,7 +531,7 @@ export class Store {
       this.run("DELETE FROM changes WHERE job IN (SELECT id FROM jobs WHERE project = ?)", id);
       this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, id);
       this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, id);
-      for (const table of ["alerts", "issues", "jobs", "keys"])
+      for (const table of ["alerts", "deploys", "issues", "jobs", "keys"])
         this.run(`DELETE FROM ${table} WHERE project = ?`, id);
       this.run("DELETE FROM projects WHERE id = ?", id);
     });
@@ -694,7 +739,7 @@ export class Store {
     const found = await this.#read(
       `SELECT ${LISTED} FROM events
        WHERE time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT) AND project = $3
-         AND env IS NOT DISTINCT FROM $4 AND ($5 IS NULL OR service = $5 OR kind = 'ping')
+         AND env IS NOT DISTINCT FROM $4 AND ($5 IS NULL OR service = $5 OR kind IN ('ping', 'deploy'))
        ORDER BY abs(epoch_ms(events.time) - $6::BIGINT), abs(events.seq - $7::BIGINT) LIMIT 41`,
       [time - span, time + span, project, env ?? null, service ?? null, time, seq],
     );
@@ -975,6 +1020,82 @@ export class Store {
     ) as unknown as (Issue & { moved: number })[];
   }
 
+  /** Records a deploy. The same one again, such as from each of several machines, changes nothing. */
+  deploy(project: number, sent: DeployInput, now: number) {
+    const { release, env, service, by = null, url = null, repo = null } = sent;
+    const [last] = this.rows(
+      `SELECT release, head FROM deploys WHERE project = ? AND env = ? AND service = ?
+       ORDER BY id DESC LIMIT 1`,
+      project,
+      env,
+      service ?? "",
+    );
+    if (last?.["release"] === release) return;
+    const end = sent.commits.findIndex(({ id }) => id === last?.["head"]);
+    const commits = sent.commits
+      .slice(0, Math.max(end, 0))
+      .map((commit) => ({ ...commit, message: this.#redact.text(commit.message) }));
+    this.run(
+      `INSERT INTO deploys (project, env, service, release, time, by, url, repo, head, commits)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      project,
+      env,
+      service ?? "",
+      release,
+      now,
+      by,
+      url,
+      repo,
+      sent.commits[0]?.id ?? release,
+      end < 0 ? null : JSON.stringify(commits),
+    );
+    this.run(
+      `DELETE FROM deploys WHERE project = ?1 AND id <= (
+         SELECT id FROM deploys WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)`,
+      project,
+      MAX_DEPLOYS,
+    );
+    const message = `Deployed ${release}${by ? ` by ${by}` : ""}`;
+    this.addEvents(project, [
+      { time: now, kind: "deploy", env, service, release, message, data: { url, commits } },
+    ]);
+  }
+
+  /** The latest deploys, newest first. */
+  deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
+    return this.rows(
+      `SELECT * FROM (
+         SELECT *, lag(head) OVER place AS base, lag(time) OVER place AS since,
+           lead(time) OVER place AS until
+         FROM deploys WINDOW place AS (PARTITION BY project, env, service ORDER BY id))
+       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2) ORDER BY id DESC LIMIT ?3`,
+      env ?? null,
+      project ?? null,
+      limit,
+    ).map((row) => ({
+      ...(row as unknown as Deploy),
+      commits: JSON.parse((row["commits"] as string | null) ?? "null") as Commit[] | null,
+    }));
+  }
+
+  /** The errors that a deploy brought, or brought back. Those without a release go by the time. */
+  brought({ project, env, service, release, time, since, until }: Deploy): Issue[] {
+    return this.rows(
+      `SELECT * FROM issues WHERE project = ?1 AND env = ?2 AND (?3 = '' OR service = ?3)
+         AND (first >= ?4 AND json_extract(releases, '$[0]') = ?5
+           OR releases = '[]' AND first >= ?6 AND (?7 IS NULL OR first < ?7)
+           OR instr(reason, 'Came back in ' || ?5 || ' after ') = 1)
+       ORDER BY count DESC LIMIT 100`,
+      project,
+      env,
+      service,
+      since ?? 0,
+      release,
+      time,
+      until,
+    ) as unknown as Issue[];
+  }
+
   /** Checks every job against the clock. */
   tick(now: number) {
     this.ticked = Date.now();
@@ -1042,6 +1163,12 @@ export class Store {
       this.run("DELETE FROM alerts WHERE closed < ?", before);
       const over = "DELETE FROM sessions WHERE created <= ? OR used <= ?";
       this.run(over, now - SESSION.most, now - SESSION.idle);
+      // The last one of each place says what the next one changes.
+      this.run(
+        `DELETE FROM deploys WHERE time < ? AND id NOT IN (
+           SELECT max(id) FROM deploys GROUP BY project, env, service)`,
+        before,
+      );
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

@@ -193,10 +193,21 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
       fields: { limit: LIMIT },
       run: ({ input }) => ({ changes: store.changes(Number(input["limit"] ?? 100)) }),
     },
+    "GET /deploys": {
+      summary:
+        "Lists deploys, newest first, with their commits since the one before. Null when that isn't known",
+      fields: { env: setup.PLACE.name, project: setup.PLACE.project, limit: LIMIT },
+      run: ({ input: { env, project, limit = 100 } }) => ({
+        deploys: store.deploys(Number(limit), {
+          env: env as string | undefined,
+          project: project === undefined ? undefined : setup.projectOf(store, project).id,
+        }),
+      }),
+    },
     "GET /events": {
       summary: "Lists what was sent, newest first",
       fields: {
-        kind: { type: "string", enum: ["error", "log", "ping"], default: "error" },
+        kind: { type: "string", enum: ["error", "log", "ping", "deploy"], default: "error" },
         limit: LIMIT,
       },
       run: async ({ input: { kind = "error", limit = 100 } }) => {

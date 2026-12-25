@@ -72,7 +72,7 @@ interface Tool {
   run: (input: Fields) => unknown;
 }
 
-const KINDS = { error: "error", log: "log", run: "ping" } as const;
+const KINDS = { error: "error", log: "log", run: "ping", deploy: "deploy" } as const;
 /** How much of a message is repeated for each event of a search. */
 const MAX_SHORT = 300;
 const HOUR = 3_600_000;
@@ -273,7 +273,7 @@ export function mcp(
     },
     search_events: {
       description:
-        "Searches everything that was sent: errors, logs and job runs, newest first. The last 24 hours unless you give `from`. Messages are cut. To go on, pass `next_before` as `before`.",
+        "Searches everything that was sent: errors, logs, job runs and deploys, newest first. The last 24 hours unless you give `from`. Messages are cut. To go on, pass `next_before` as `before`.",
       properties: {
         text: { type: "string", description: "In the message, the error type or the job's name" },
         kind: { type: "string", enum: Object.keys(KINDS) },
@@ -340,7 +340,7 @@ export function mcp(
     },
     recent_changes: {
       description:
-        "What changed lately, newest first: jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
+        "What changed lately, newest first: deploys with their commits and the ids of the errors that they brought, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
       properties: { env: TEXT, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: [],
       needs: "read",
@@ -352,8 +352,21 @@ export function mcp(
           .changes(MAX_LISTED + 1, { env })
           .filter((change) => Number(change["time"]) > since);
         const issues = store.movedIssues(since, MAX_LISTED + 1, env);
+        const deploys = store
+          .deploys(MAX_LISTED + 1, { env })
+          .filter((deploy) => deploy.time > since);
         return {
           since: iso(since),
+          deploys: deploys.slice(0, MAX_LISTED).map((deploy) => ({
+            time: iso(deploy.time),
+            project: store.projectName(deploy.project),
+            env: deploy.env,
+            service: deploy.service || undefined,
+            release: deploy.release,
+            by: deploy.by ?? undefined,
+            commits: deploy.commits?.slice(0, MAX_LISTED),
+            issues: store.brought(deploy).map(({ id }) => id),
+          })),
           jobs: jobs.slice(0, MAX_LISTED).map((change) => ({
             time: iso(Number(change["time"])),
             job: change["job"],
@@ -366,7 +379,7 @@ export function mcp(
           issues: issues
             .slice(0, MAX_LISTED)
             .map(({ id, moved }) => ({ time: iso(moved), ...issueOf(id) })),
-          more: [jobs, issues].some((list) => list.length > MAX_LISTED),
+          more: [deploys, jobs, issues].some((list) => list.length > MAX_LISTED),
         };
       },
     },

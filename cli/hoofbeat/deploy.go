@@ -1,0 +1,76 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+type commit struct {
+	ID      string `json:"id"`
+	Author  string `json:"author"`
+	Message string `json:"message"`
+}
+
+// runDeploy must never break a deploy: what goes wrong is only a warning.
+func runDeploy(args []string) int {
+	flags := flag.NewFlagSet("deploy", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	for _, name := range []string{"env", "service", "url"} {
+		flags.String(name, "", "")
+	}
+	words, code, ok := parse(flags, args)
+	if !ok {
+		return code
+	}
+	if len(words) > 1 {
+		return misuse("Use: hoofbeat deploy [release].")
+	}
+	commits := latestCommits("HEAD")
+	release := strings.TrimSpace(strings.Join(words, ""))
+	if release == "" {
+		release = strings.TrimSpace(os.Getenv("HOOFBEAT_RELEASE"))
+	}
+	if release != "" {
+		// What is checked out can be something else than a release that is a tag or a commit.
+		if own := latestCommits(release); own != nil {
+			commits = own
+		}
+	} else if len(commits) > 0 {
+		release = commits[0].ID
+	} else {
+		return misuse("Say which release was deployed: hoofbeat deploy <release>.")
+	}
+	fields := given(flags)
+	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
+		repo = os.Getenv("GITHUB_SERVER_URL") + "/" + repo
+		fields.Set("repo", repo)
+		if run := os.Getenv("GITHUB_RUN_ID"); run != "" && !fields.Has("url") {
+			fields.Set("url", repo+"/actions/runs/"+run)
+		}
+		if by := os.Getenv("GITHUB_ACTOR"); by != "" {
+			fields.Set("by", by)
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"commits": commits}) // It holds only text.
+	newClient(fields.Get("env")).post("deploy", release, fields, "application/json", string(body))
+	return 0
+}
+
+// latestCommits returns those up to a commit, newest first. The server knows which are new to it.
+func latestCommits(until string) (commits []commit) {
+	// A branch or a tag can hold anything but a NUL and a line break, and a name can hold neither.
+	out, err := exec.Command("git", "log", "-n", "200", "--format=%H%x00%an%x00%s", "--end-of-options", until, "--").Output()
+	if err != nil {
+		return nil
+	}
+	for line := range strings.Lines(string(out)) {
+		if parts := strings.SplitN(strings.TrimSuffix(line, "\n"), "\x00", 3); len(parts) == 3 {
+			commits = append(commits, commit{parts[0], parts[1], parts[2]})
+		}
+	}
+	return commits
+}
