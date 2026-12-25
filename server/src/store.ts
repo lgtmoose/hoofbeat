@@ -382,6 +382,7 @@ const MIGRATIONS = [
    CREATE INDEX map_files_hash ON map_files (hash);
    CREATE INDEX deploys_release ON deploys (project, release);`,
   `ALTER TABLE changes ADD COLUMN broke INTEGER;
+   ALTER TABLE issues ADD COLUMN sure INTEGER;
    CREATE INDEX deploys_time ON deploys (project, env, time);`,
 ];
 
@@ -660,14 +661,16 @@ export class Store {
       const only = isLive ? service : null;
       const waits =
         (isLive && isOwn) || isNone || !release ? null : cameIn(event.env, release, only);
-      return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
+      // Without a release, only a deploy shortly before is likely to be the cause.
+      const isSure = !!release || (found && time - found.time < EARLY_MS);
+      return [found?.id ?? null, waits, waits && (service ?? null), waits && time, isSure ? 1 : 0];
     };
     const where = [service, release].filter(Boolean).join(" ");
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came, sure)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -701,7 +704,7 @@ export class Store {
     if (found.status === "fixed" && back)
       this.run(
         `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?,
-           came_from = ?, came = ?
+           came_from = ?, came = ?, sure = ?
          WHERE id = ?`,
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         ...cause(),
@@ -1268,7 +1271,7 @@ export class Store {
   #causeOf(project: number, { env = "production", release, service, time }: Event) {
     const [found] = this.rows(
       // When it was replaced is looked up only for the one that is found: a flood of errors asks often.
-      `SELECT id, service, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
+      `SELECT id, service, time, (SELECT min(time) FROM deploys AS other WHERE ?3 IS NOT NULL
            AND project = ?1 AND env = ?2 AND other.service IN ('', ?4, found.service)
              AND (other.time, other.id) > (found.time, found.id)
          ) AS replaced
@@ -1282,7 +1285,8 @@ export class Store {
       time,
       EARLY_MS,
     );
-    return found as { id: number; service: string; replaced: number | null } | undefined;
+    return found as
+      { id: number; service: string; time: number; replaced: number | null } | undefined;
   }
 
   /** Checks every job against the clock. */

@@ -233,7 +233,7 @@ function bad(
   now: number,
   at = now,
 ) {
-  const broke = state.bad ? (state.broke ?? state.since) : at;
+  const broke = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
   const next = { ...state, bad: state.bad + 1, good: 0, broke };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;

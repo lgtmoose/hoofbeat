@@ -519,10 +519,7 @@ export class Alerts {
     const errors = this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
          last AS time, id AS issue, ${NAMED}, project AS projectId,
-         -- Not while its own deploy isn't reported yet. Without a release, only one shortly before.
-         (SELECT id FROM deploys WHERE id = issues.deploy AND came_in IS NULL
-            AND (release IN (SELECT value FROM json_each(releases))
-              OR first - time BETWEEN 0 AND ${DEPLOYED_MS})) AS deploy
+         iif(sure AND came_in IS NULL, deploy, NULL) AS deploy -- Unless it waits for its own.
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,

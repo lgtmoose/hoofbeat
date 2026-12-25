@@ -450,12 +450,33 @@ test("an alert names what was deployed in the hour before", async (t) => {
   assert.equal(told("Same name")?.deployed, undefined);
   assert.equal(told("Soon")?.deployed, "Came with the deploy of web 3.");
   assert.equal(told("Much later")?.deployed, undefined);
+  // Later errors that say the release don't change that.
+  await fail("Much later", "3");
+  assert.equal(told("Much later")?.deployed, undefined);
+  // What counts is when it came back, not when it was first seen.
+  const fix = (title: string) => {
+    const { id = 0 } = store.issues("open").find((issue) => issue.title === title) ?? {};
+    return store.write(() => store.resolve(id, "fixed", "Sam", time.now));
+  };
+  await fix("Soon");
+  await fix("Much later");
+  time.now += DAY;
+  await fail("Soon");
+  await send("/4?service=web");
+  time.now += MINUTE;
+  await fail("Much later");
+  await group();
+  assert.equal(told("Soon")?.deployed, undefined);
+  assert.equal(told("Much later")?.deployed, "Came with the deploy of web 4.");
 });
 
 test("a job that was broken before an upgrade isn't blamed on a deploy of today", () => {
   const old = { ...newJob(DEFAULTS, 0), status: "failing" as const, since: HOUR, bad: 3 };
   const state = onPing(DEFAULTS, old, { state: "fail" }, DAY);
   assert.equal(state.broke, HOUR);
+  // One that still worked breaks only now.
+  const well = { ...old, status: "ok" as const, bad: 1 };
+  assert.equal(onPing({ ...DEFAULTS, failures: 2 }, well, { state: "fail" }, DAY).broke, DAY);
 });
 
 test("a long reason leaves room for the deploy", () => {

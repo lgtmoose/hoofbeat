@@ -381,9 +381,10 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     store.remove(store.job(2) as Job, now);
   });
   await store.write(() => new Alerts(store, []).group(now));
-  // The steps before didn't keep this.
+  // The steps before didn't keep these.
   await store.write(() => {
     store.run("UPDATE changes SET broke = NULL");
+    store.run("UPDATE issues SET sure = NULL");
   });
   await store.close();
 
@@ -409,7 +410,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
     ALTER TABLE issues DROP COLUMN came;
-    ALTER TABLE changes DROP COLUMN broke; DROP TABLE maps; DROP TABLE map_files;
+    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [
