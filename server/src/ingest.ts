@@ -422,7 +422,7 @@ const address = (value: unknown) => {
 export function parseDeploy(sent: Fields, given: Fields, event?: string): DeployInput | undefined {
   let input = { ...sent, ...given };
   if (event) {
-    const { state, log_url, target_url } = fields(sent["deployment_status"]);
+    const { state, log_url, target_url, created_at } = fields(sent["deployment_status"]);
     if (event !== "deployment_status" || state !== "success") return undefined;
     const { sha, environment, creator } = fields(sent["deployment"]);
     input = {
@@ -433,6 +433,7 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
       url: log_url || target_url,
       repo: fields(sent["repository"])["html_url"],
       ...given,
+      time: Date.parse(String(created_at)) || undefined,
     };
   }
   const release = text(input["release"]);
@@ -440,6 +441,7 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
   const commits = list(input["commits"]).slice(0, MAX_COMMITS).map(fields);
   return {
     release,
+    time: event ? number(input["time"]) : undefined,
     env: text(input["env"]) ?? "production",
     service: text(input["service"]),
     by: text(input["by"]),

@@ -102,6 +102,15 @@ test("a deploy lists the commits since the one before in the same place", async 
     ],
   );
   assert.ok(!JSON.stringify(found).includes("hunter2secret"));
+  // The code can change while the name stays.
+  await send("/same?service=y", { commits: [commit("a")] });
+  await send("/same?service=y", { commits: [commit("b"), commit("a")] });
+  await send("/same?service=y");
+  const same = store.deploys(10).filter(({ service }) => service === "y");
+  assert.deepEqual(
+    same.map(({ commits }) => commits?.length),
+    [1, undefined],
+  );
   // Of a branch that was merged, all commits are new, however old they are.
   const parents = (id: string, ...all: string[]) => ({ ...commit(id), parents: all });
   const branch = [parents("old", "a"), parents("a")];
@@ -172,6 +181,16 @@ test("GitHub reports its deployments by itself", async (t) => {
   const type = "application/x-www-form-urlencoded";
   await send("?env=live", form, { ...event, "content-type": type });
   assert.equal(store.deploys(1)[0]?.env, "live");
+  // One that is sent again when a newer one is there changes nothing.
+  const at = (created_at: string) => ({
+    ...body("success"),
+    deployment_status: { state: "success", created_at },
+  });
+  await send("/newer?env=live");
+  await send("?env=live", at("2020-01-01T00:00:00Z"), event);
+  assert.equal(store.deploys(1)[0]?.release, "newer");
+  await send("?env=other", at("2020-01-01T00:00:00Z"), event);
+  assert.equal(store.deploys(1)[0]?.time, Date.parse("2020-01-01T00:00:00Z"));
   // Any other form has the fields themselves.
   await send("/2", "env=staging&service=web", { "content-type": type });
   const [last] = store.deploys(1);

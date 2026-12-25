@@ -72,6 +72,8 @@ interface Tool {
   run: (input: Fields) => unknown;
 }
 
+/** The most commits of one deploy. All of them are on the Releases page. */
+const MAX_COMMITS = 5;
 const KINDS = { error: "error", log: "log", run: "ping", deploy: "deploy" } as const;
 /** How much of a message is repeated for each event of a search. */
 const MAX_SHORT = 300;
@@ -340,7 +342,7 @@ export function mcp(
     },
     recent_changes: {
       description:
-        "What changed lately, newest first: deploys with their commits and the ids of the errors that they brought, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
+        "What changed lately, newest first: deploys with their latest commits and the ids of the errors that they brought, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
       properties: { env: TEXT, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: [],
       needs: "read",
@@ -364,7 +366,8 @@ export function mcp(
             service: deploy.service || undefined,
             release: deploy.release,
             by: deploy.by ?? undefined,
-            commits: deploy.commits?.slice(0, MAX_LISTED),
+            commits: deploy.commits?.slice(0, MAX_COMMITS),
+            commit_count: deploy.commits?.length,
             issues: store
               .brought(deploy.id)
               .slice(0, MAX_LISTED)
@@ -382,13 +385,9 @@ export function mcp(
           issues: issues
             .slice(0, MAX_LISTED)
             .map(({ id, latest }) => ({ time: iso(latest), ...issueOf(id) })),
-          more: [
-            deploys,
-            jobs,
-            issues,
-            ...deploys.map(({ commits }) => commits ?? []),
-            ...deploys.map(({ id }) => store.brought(id)),
-          ].some((list) => list.length > MAX_LISTED),
+          more: [deploys, jobs, issues, ...deploys.map(({ id }) => store.brought(id))].some(
+            (list) => list.length > MAX_LISTED,
+          ),
         };
       },
     },

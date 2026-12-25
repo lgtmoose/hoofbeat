@@ -93,6 +93,8 @@ export interface DeployInput {
   url?: string | undefined;
   /** The page of the repository. */
   repo?: string | undefined;
+  /** When it was over, if that isn't now. */
+  time?: number | undefined;
   /** The latest ones, newest first. Without parents, each one follows the next. */
   commits: (Commit & { parents?: string[] })[];
 }
@@ -570,6 +572,7 @@ export class Store {
     const { time, service, release } = event;
     let { env = "production" } = event;
     let { hash, title, place } = describe(event);
+    let isShared = false;
     const find = () =>
       this.rows(
         "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?",
@@ -595,15 +598,18 @@ export class Store {
         env = "production";
         // That there are too many is news, whichever job it was.
         job = undefined;
+        isShared = true;
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
       found = find();
     }
-    // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy.
+    // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy. Nor
+    // does a flood, which can be from several environments.
     const cause = () => {
-      const found = counts.isOwn ? undefined : this.#causeOf(project, env, event);
+      const isNone = counts.isOwn || isShared;
+      const found = isNone ? undefined : this.#causeOf(project, env, event);
       // Until its own deploy is reported, the release says what to wait for.
       const isSure = found && (found.service === "" || found.service === service);
-      const waits = isSure || counts.isOwn ? null : (release ?? null);
+      const waits = isSure || isNone ? null : (release ?? null);
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time];
     };
     const where = [service, release].filter(Boolean).join(" ");
@@ -1051,7 +1057,12 @@ export class Store {
       env,
       service,
     );
-    if (last?.["release"] === release) return;
+    const head = all[0]?.id ?? release;
+    const time = Math.min(sent.time ?? now, now);
+    // A release can keep its name while its code changes.
+    if (last?.["release"] === release && (!all.length || last["head"] === head)) return;
+    // GitHub can send one again long after, when a newer one is there.
+    if (time < Number(last?.["time"] ?? 0)) return;
     // What the deploy before had: its head, and all that this was made from.
     const had = new Set([last?.["head"]]);
     for (const [index, { id, parents = [all[index + 1]?.id] }] of all.entries())
@@ -1083,11 +1094,11 @@ export class Store {
       env,
       service,
       release,
-      now,
+      time,
       by ?? null,
       url ?? null,
       repo ?? null,
-      all[0]?.id ?? release,
+      head,
       commits ? JSON.stringify(commits) : null,
     );
     // A new version already runs, and can fail, before its deploy is over. A name that was used
@@ -1101,7 +1112,7 @@ export class Store {
       env,
       release,
       service,
-      Math.max(Number(last?.["time"] ?? 0), now - EARLY_MS),
+      time - EARLY_MS,
     );
     // Beyond the most, the places that were not deployed to for longest go, such as old previews.
     this.run(
@@ -1117,7 +1128,7 @@ export class Store {
     );
     // As its type, the release is kept as it was sent, and is found by a search.
     const message = by ? `Deployed by ${by}` : "Deployed";
-    const event = { time: now, kind: "deploy" as const, env, service: sent.service, release };
+    const event = { time, kind: "deploy" as const, env, service: sent.service, release };
     this.addEvents(project, [{ ...event, type: release, message, data: { url, commits } }]);
   }
 
