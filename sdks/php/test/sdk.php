@@ -121,6 +121,13 @@ $tests['a server that is silent still gets the failure of a job, after one try t
     same(['run', 'run', 'error', 'fail', 'fail', 'error', 'error'], $all, 'the requests');
 };
 
+$tests['a program that ends in a job is not disturbed by a server that is gone'] = static function () use ($program): void {
+    [, $output, $warning] = $program('set_error_handler(fn ($c, $text) => throw new ErrorException($text));
+        Hoofbeat::init(dsn: "http://key@127.0.0.1:1/1");
+        Hoofbeat::beat("job", function () { register_shutdown_function(fn () => print("end")); throw new DomainException("mine"); });');
+    check(str_contains($output . $warning, 'mine') && !str_contains($output . $warning, 'ErrorException'), "$output $warning");
+};
+
 $tests['an answer without an end is not read to the end'] = static function () use ($folder, $dsn): void {
     file_put_contents("$folder/answer", 'no end');
     $begin = microtime(true);

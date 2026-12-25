@@ -414,10 +414,12 @@ export class Alerts {
               `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
                  AND cause BETWEEN ?2 AND ?3 AND NOT EXISTS (
                    SELECT 1 FROM deliveries WHERE alert = ?1 AND event IN ('opened', 'updated')
-                     AND cause BETWEEN first AND last AND (done IS NULL OR error IS NULL))`,
+                     AND cause BETWEEN first AND last AND iif(done IS NULL,
+                       channel IN (SELECT value FROM json_each(?4)), error IS NULL))`,
               alert,
               first,
               last,
+              this.#names(),
             );
           remember();
         });
@@ -548,6 +550,9 @@ export class Alerts {
     });
   }
 
+  /** As JSON. A channel that was removed since can't take its messages any more. */
+  #names = () => JSON.stringify(this.channels.map(({ name }) => name));
+
   isQuiet = (env: string) => this.#options.quiet.includes(env);
 
   /** Has a message been refused at least four times (over a minute)? Or once, over five minutes
@@ -558,8 +563,7 @@ export class Alerts {
         `SELECT 1 FROM deliveries WHERE done IS NULL AND (attempts > 3 OR attempts > 0 AND created < ?)
            AND channel IN (SELECT value FROM json_each(?)) LIMIT 1`,
         Date.now() - 5 * 60_000,
-        // A channel that was removed since can't take its messages any more.
-        JSON.stringify(this.channels.map(({ name }) => name)),
+        this.#names(),
       ).length > 0
     );
   }

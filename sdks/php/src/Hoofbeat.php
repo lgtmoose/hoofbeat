@@ -276,7 +276,7 @@ final class Hoofbeat
             }
         }
         $send = static function () use ($problem, $jobs): void {
-            self::sendErrors(1);
+            self::quietly(static fn () => self::sendErrors(1));
             foreach ($jobs as $run => [$job, , $env]) {
                 self::ping($job, ['state' => 'fail', 'run' => $run, 'message' => $problem, 'env' => $env]);
             }

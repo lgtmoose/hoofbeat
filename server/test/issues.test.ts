@@ -737,6 +737,18 @@ test("an error isn't lost when one channel drops its message and another gives u
   await tell(2 * HOUR);
   await tell(3 * HOUR);
   assert.ok(sent.includes("New error: TypeError: lost"), sent.join());
+
+  // The chat is removed from the settings while its message waits.
+  isUp = false;
+  await store.write(() => store.addEvents(1, [event("left", "1", "b")]));
+  await fail(store, "b", "1");
+  await tell(4 * HOUR);
+  await store.write(() => store.ping(1, { job: "b", env: "production", state: "ok" }, Date.now()));
+  alerts.channels.shift();
+  isUp = true;
+  await tell(5 * HOUR);
+  await tell(6 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: left"), sent.join());
 });
 
 const event = (message: string, run?: string, job?: string): Event => ({
