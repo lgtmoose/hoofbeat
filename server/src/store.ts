@@ -769,7 +769,11 @@ export class Store {
   }
 
   /** Deletes a project and everything that it ever sent. */
-  async removeProject(id: number) {
+  removeProject(id: number) {
+    return this.#freeing(() => this.#removeProject(id));
+  }
+
+  async #removeProject(id: number) {
     await this.write(() => {
       this.#erase(id);
       this.run("DELETE FROM keys WHERE project = ?", id);
@@ -838,14 +842,13 @@ export class Store {
 
   /** Others get their turn after each step, as this can go on for long. */
   async #removeInSteps(where: () => string) {
-    this.#removing++;
     await this.#apart(async (own) => {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
         if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
-    }).finally(() => this.#removing--);
+    });
   }
 
   /** Returns the issue of each error. */
@@ -1624,7 +1627,17 @@ export class Store {
   }
 
   /** Deletes what is older than `days`. What is still broken or unanswered stays. */
-  async prune(days: number, now: number) {
+  prune(days: number, now: number) {
+    return this.#freeing(() => this.#prune(days, now));
+  }
+
+  /** Nothing is deleted early meanwhile, as this may make enough room. */
+  async #freeing(work: () => Promise<void>) {
+    this.#removing++;
+    await work().finally(() => this.#removing--);
+  }
+
+  async #prune(days: number, now: number) {
     const before = now - days * 86_400_000;
     const history = now - Math.max(days, STATUS_DAYS) * 86_400_000;
     await this.write(() => {
@@ -1677,10 +1690,11 @@ export class Store {
     const { blocks, bsize } = statfsSync(this.folder);
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
-    if (this.#removing) return; // That may make enough room.
     this.#cleaning = this.#apart(async (own) => {
       if ((await this.#used(own)) <= limit || !(await this.#measure(own))) return;
-      await this.#alone(() => this.#shrink(own, limit, now));
+      await this.#alone(async () => {
+        if (!this.#removing) await this.#shrink(own, limit, now);
+      });
     });
     await this.#cleaning.then(
       () => (this.roomError = undefined),

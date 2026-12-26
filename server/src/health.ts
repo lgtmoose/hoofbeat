@@ -5,6 +5,7 @@ import type { Store } from "./store.ts";
 
 /** Set when the image is built. */
 export const VERSION = process.env["HOOFBEAT_VERSION"] || "development";
+const NO_ROOM = "Old events can't be deleted, so the disk can fill up.";
 export const UNDELIVERED = "Alerts can't be delivered.";
 /** Below this many bytes the disk counts as nearly full. */
 export const MIN_FREE = 200 * 1024 * 1024;
@@ -15,7 +16,7 @@ export async function problems(store: Store, alerts: Alerts) {
   if (stuck) found.push("Jobs are not being checked.");
   else if (Date.now() - store.saved > 30_000) found.push("Job checks can't be saved.");
   if (store.flushError) found.push("Events can't be moved to the event database.");
-  if (store.roomError) found.push("Old events can't be deleted, so the disk can fill up.");
+  if (store.roomError) found.push(NO_ROOM);
   if (store.dueChecks(Date.now() - 300_000).jobs.length) found.push("Website checks are behind.");
   if (alerts.overdue()) found.push(UNDELIVERED);
   if (alerts.channels.some(({ isBroken }) => isBroken))
@@ -29,7 +30,9 @@ export async function problems(store: Store, alerts: Alerts) {
 export async function heartbeat(url: string, store: Store, alerts: Alerts): Promise<void> {
   try {
     const { found } = await problems(store, alerts);
-    if (!found.length) await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    // Without room, all else still works, until the disk is nearly full. That is another problem.
+    if (found.every((one) => one === NO_ROOM))
+      await fetch(url, { signal: AbortSignal.timeout(10_000) });
     else console.error("No heartbeat was sent:", found.join(" "));
   } catch (error) {
     console.error("The heartbeat failed:", String(error));
