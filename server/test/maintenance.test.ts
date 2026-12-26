@@ -349,6 +349,17 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   away = resume(slow, away, at("2026-01-04T04:10Z"));
   assert.equal(away.due, at("2026-01-04T07:00Z"));
 
+  // It pinged while it was paused, after the maintenance, so it had none since.
+  const half = { ...DEFAULTS, schedule: "every 12 hours", maintenance: NIGHTLY };
+  away = pause(half, newJob(half, at("2026-01-04T00:30Z")), "Sam", at("2026-01-04T01:00Z"));
+  away = onPing(half, away, { state: "ok" }, at("2026-01-04T14:30Z"));
+  away = resume(half, away, at("2026-01-04T15:00Z"));
+  assert.equal(onTick(half, away, at("2026-01-05T02:00Z")).due, at("2026-01-05T16:00Z"));
+  // A check with no schedule has no next time.
+  const bare = { ...DEFAULTS, maintenance: weekly };
+  const result = { state: "ok", isCheck: true } as const;
+  assert.equal(onPing(bare, newJob(bare, 0), result, at("2026-01-04T02:30Z")).due, null);
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -460,6 +471,19 @@ test("another schedule and a clock that was ahead don't undo a maintenance", asy
   assert.equal(state()?.status, "new");
   await until("2026-01-04T03:25Z");
   assert.equal(state()?.status, "late");
+});
+
+test("a miss before a maintenance is told, also when the clock steps back in it", async (t) => {
+  const { store, api, until } = await start(t);
+  const maintenance = "0 2 * * 0 for 2 hours";
+  await api("PUT", "/jobs", { name: "export", schedule: "58 1 * * *", maintenance });
+  const state = () => store.jobs()[0]?.state;
+  await until("2026-01-04T03:00Z");
+  assert.equal(state()?.owed, at("2026-01-04T01:58Z"));
+  await store.write(() => store.tick(at("2026-01-04T02:59:00Z")));
+  await until("2026-01-04T04:01Z");
+  assert.equal(state()?.status, "late");
+  assert.match(state()?.reason ?? "", /^Expected a run at 4 Jan, 01:58 UTC/);
 });
 
 test("a ping can't set maintenance, or take it away", async (t) => {

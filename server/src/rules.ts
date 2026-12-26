@@ -219,7 +219,8 @@ export function resume(
   const isInterval = intervalSeconds(config.schedule ?? "");
   const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
   const stays = planned && planned >= end;
-  const work = stays && lastWork(config, state.since, end);
+  // A ping after it says that the job came back.
+  const work = stays && lastWork(config, Math.max(state.since, state.lastPing ?? 0), end);
   const kept = { ...state, due: stays ? planned : next, ...(stays && moved && { moved }) };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
@@ -330,7 +331,8 @@ export function restart(config: JobConfig, before: JobState, now: number): JobSt
   const due = nextDue(config, now);
   const state = before.status === "paused" ? { ...before, planned: due } : { ...before, due };
   delete state.moved;
-  delete state.owed;
+  // The clock may have been ahead.
+  if (Number(state.owed) > now) delete state.owed;
   return state;
 }
 
@@ -417,7 +419,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     delete state.owed;
     // One each night may always be during the work, and would never tell anything.
     const window = ping.isCheck && maintenanceOf(config, now);
-    if (window && window.from <= now) state.due = Math.min(Number(state.due), window.until);
+    if (window && window.from <= now && state.due) state.due = Math.min(state.due, window.until);
   }
 
   if (ping.state === "run") {
@@ -485,10 +487,11 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
 export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
   const last = lastWork(config, from, to);
   const known = last ? skip(config, before, last) : before;
-  const isMissed = [before.due, known.due, known.owed].some(
-    (due) => due && due < to && due + config.grace * 1000 > from,
-  );
-  const state = isMissed ? restart(config, known, to) : known;
+  const isHidden = (due?: number | null) =>
+    Boolean(due && due < to && due + config.grace * 1000 > from);
+  const state =
+    isHidden(before.due) || isHidden(known.due) ? restart(config, known, to) : { ...known };
+  if (isHidden(state.owed)) delete state.owed;
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
   return { ...state, due: dueAfterWork(config, state.due, to), runs };
 }

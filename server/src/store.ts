@@ -1094,12 +1094,12 @@ export class Store {
       work.from <= now &&
       !(left && left.from <= now && left.until >= work.until) &&
       Number(state.due ?? state.planned) >= work.until;
-    const isMoved =
-      isCut || config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
-    const isFresh = isMoved && state.due === job.state.due;
-    const next = isFresh ? restart(config, state, now) : state;
-    // What was missed before it still counts.
-    this.#save(job, config, isCut && state.owed ? { ...next, owed: state.owed } : next, now);
+    const isOther =
+      config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
+    const isFresh = (isCut || isOther) && state.due === job.state.due;
+    const next = isFresh ? restart(config, state, now) : { ...state };
+    if (isOther) delete next.owed;
+    this.#save(job, config, next, now);
   }
 
   /** Adds a job before its first ping. */
