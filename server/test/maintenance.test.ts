@@ -13,6 +13,8 @@ import {
   onOutage,
   onPing,
   onTick,
+  pause,
+  resume,
   windowsOf,
   type JobConfig,
   type JobState,
@@ -262,6 +264,55 @@ test("a maintenance that takes longer, or another right after it, moves an inter
     assert.deepEqual([state.status, state.due], ["ok", at("2026-01-04T06:10Z")]);
     assert.equal(onTick(then, state, at("2026-01-04T06:16Z")).status, "late");
   }
+});
+
+test("each fresh time gets a whole interval after a maintenance, and a miss before it counts", () => {
+  const weekly = "0 2 * * 0 for 2 hours";
+  const config = { ...DEFAULTS, schedule: "every 1 hour", maintenance: weekly };
+  const tick = (state: JobState, iso: string) => onTick(config, state, at(iso));
+  let state = onPing(
+    config,
+    newJob(config, at("2026-01-04T01:00Z")),
+    { state: "ok" },
+    at("2026-01-04T01:30Z"),
+  );
+  state = tick(state, "2026-01-04T02:00Z");
+  assert.equal(state.due, at("2026-01-04T05:00Z"));
+  // Paused before it could ping, and resumed a week later.
+  state = pause(config, state, "Sam", at("2026-01-04T04:30Z"));
+  state = resume(config, state, at("2026-01-11T01:30Z"));
+  assert.equal(tick(state, "2026-01-11T02:00Z").due, at("2026-01-11T05:00Z"));
+
+  // Hoofbeat was down for all of it.
+  const slow = { ...config, schedule: "every 3 hours" };
+  const ran = onPing(
+    slow,
+    newJob(slow, at("2026-01-04T01:00Z")),
+    { state: "ok" },
+    at("2026-01-04T01:30Z"),
+  );
+  const back = onOutage(slow, ran, at("2026-01-04T01:55Z"), at("2026-01-04T04:01Z"));
+  assert.equal(back.due, at("2026-01-04T07:00Z"));
+
+  const missed = (minute: string) =>
+    play(
+      { schedule: "every 24 hours", maintenance: weekly },
+      [[`2026-01-03T01:${minute}Z`, "ok"]],
+      "2026-01-04T05:00Z",
+      `2026-01-03T01:${minute}Z`,
+    ).seen.slice(1);
+  assert.deepEqual(missed("57"), ["04T04:00 late"]);
+  assert.deepEqual(missed("59"), []);
+});
+
+test("a check that runs during each maintenance runs again at the end", () => {
+  const config = { ...DEFAULTS, schedule: "every 1 day", maintenance: NIGHTLY };
+  const start = newJob(config, at("2026-01-04T02:30Z"));
+  const ping = { state: "fail", isCheck: true } as const;
+  const during = onPing(config, start, ping, at("2026-01-04T02:30Z"));
+  assert.deepEqual([during.status, during.due], ["new", at("2026-01-04T04:00Z")]);
+  const after = onPing(config, during, ping, at("2026-01-04T04:00Z"));
+  assert.deepEqual([after.status, after.due], ["failing", at("2026-01-05T04:00Z")]);
 });
 
 test("an earlier end and an outage of Hoofbeat's find nothing that was missed", () => {

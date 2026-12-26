@@ -62,8 +62,6 @@ export interface Ping extends PingInput {
   /** What the job printed: text, or JSON. */
   output?: unknown;
   config?: Partial<JobConfig>;
-  /** Hoofbeat itself sends this, as the result of a website check. */
-  isCheck?: true;
 }
 
 /** One row of the `events` table. */
@@ -1090,6 +1088,7 @@ export class Store {
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const due = nextDue(config, now);
     const next = state.status === "paused" ? { ...state, planned: due } : { ...state, due };
+    delete next.moved;
     this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
   }
 

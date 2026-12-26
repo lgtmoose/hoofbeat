@@ -205,7 +205,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, broke: _, ...state }: JobState,
+  { until, planned, moved, broke: _, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -216,10 +216,12 @@ export function resume(
   // with an interval that is paused often would never be late.
   const isInterval = intervalSeconds(config.schedule ?? "");
   const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
-  const due = planned && planned >= end ? planned : next;
+  const stays = planned && planned >= end;
+  const due = stays ? planned : next;
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
-  return { ...state, status, reason, since, bad, good, runs, due: atOnce ? now : due };
+  const kept = { ...state, ...(stays && moved && { moved }) };
+  return { ...kept, status, reason, since, bad, good, runs, due: atOnce ? now : due };
 }
 
 /** Resumes a job whose pause is over. */
@@ -293,6 +295,8 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
   let due = dueAfterWork(config, state.due);
   let { moved } = state;
   const interval = intervalSeconds(config.schedule ?? "");
+  // This one was missed before the work began. A minute is for clocks and slow starts.
+  if (interval && Number(state.due) < from - 60_000) return state;
   if (due !== null && interval && from <= (moved ?? from)) {
     moved = until;
     due = Math.max(due, until + interval * 1000);
@@ -344,6 +348,8 @@ export interface PingInput {
   why?: string;
   /** Seconds that the run took. */
   duration?: number;
+  /** Hoofbeat itself sends this, as the result of a website check. */
+  isCheck?: true;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
 }
@@ -376,6 +382,9 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (startsSlot) {
     state = { ...state, due: dueAfterPing(config, now) };
     delete state.moved;
+    // One each night may always be during the work, and would never tell anything.
+    const window = ping.isCheck && maintenanceOf(config, now);
+    if (window && window.from <= now) state.due = Math.min(Number(state.due), window.until);
   }
 
   if (ping.state === "run") {
@@ -438,11 +447,20 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
 }
 
 /** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
-export function onOutage(config: JobConfig, state: JobState, from: number, to: number): JobState {
+export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
+  // A ping may have been lost, so an interval may begin again after the last maintenance, and also
+  // after the next.
+  let last: Window | undefined;
+  let next = maintenanceOf(config, Math.max(from, to - MAX_WINDOW));
+  for (; next && next.from < to; next = maintenanceOf(config, next.until)) last = next;
+  let state = { ...before };
+  delete state.moved;
+  if (last) state = { ...skip(config, state, last) };
+  delete state.moved;
   const missed = state.due !== null && state.due < to && state.due + config.grace * 1000 > from;
   return {
     ...state,
-    due: missed ? nextDue(config, to) : state.due,
+    due: missed ? dueAfterWork(config, nextDue(config, to)) : state.due,
     runs: state.runs.map((run) => ({ ...run, unsure: true })),
   };
 }
