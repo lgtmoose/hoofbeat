@@ -27,6 +27,7 @@ import {
   type Job,
   type Run,
   type Store,
+  sameEnv,
 } from "./store.ts";
 
 const DAY = 86_400_000;
@@ -342,7 +343,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
     const jobIn = ({ project, name }: Job) => `${project} ${name}`;
-    const live = all.filter(({ env }) => env.toLowerCase() === "production");
+    const live = all.filter(({ env }) => sameEnv(env) === "production");
     const known = new Set(live.map(jobIn));
     const missing = jobs.filter(
       (job) =>

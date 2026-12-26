@@ -7,7 +7,7 @@ import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
 import { DEFAULTS, MAX_RULE_TEXT, pause, resume, type JobConfig } from "./rules.ts";
-import { StoreError, type Job, type Project, type Store } from "./store.ts";
+import { sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
 
 export type Fields = Record<string, unknown>;
 export interface Field {
@@ -523,10 +523,10 @@ export const saveProject = (store: Store, given: Fields, id?: number) =>
 
 export async function removeEnvironment(store: Store, id: number, env: unknown) {
   const { name } = projectById(store, id);
-  const given = String(env).toLowerCase();
-  const found = store.environments(id).find((one) => one.toLowerCase() === given);
-  if (!found) throw new BadInput(`The project ${name} has no environment with this name.`, 404);
-  await store.removeProject(id, found);
+  const given = sameEnv(String(env));
+  if (!store.environments(id).includes(given))
+    throw new BadInput(`The project ${name} has no environment with this name.`, 404);
+  await store.removeEnvironment(id, given);
 }
 
 export const addKey = (store: Store, id: number) =>

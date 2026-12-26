@@ -104,14 +104,14 @@ test("deleting an environment takes all of it, and nothing else", async (t) => {
 
 test("capitals, events that wait and an interruption leave nothing behind", async (t) => {
   const { folder, store, send, api, count } = await start(t);
-  await send(1, "Staging");
-  await send(1, "staging");
-  assert.deepEqual(store.environments(1), ["staging"]);
+  for (const env of ["Staging", "staging", "staging\r", "PRODUCCIÓN", "producción"])
+    await send(1, env);
+  assert.deepEqual(store.environments(1), ["producción", "staging"]);
   // Nothing is lost when it doesn't get to its end, so it can be asked again.
   const cut = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
-  await assert.rejects(store.removeProject(1, "staging"), /disk is full/);
+  await assert.rejects(store.removeEnvironment(1, "staging"), /disk is full/);
   cut.mock.restore();
-  assert.deepEqual(store.environments(1), ["staging"]);
+  assert.deepEqual(store.environments(1), ["producción", "staging"]);
 
   // During a backup, events wait in SQLite.
   const copy = store.backup(join(folder, "copy"));
@@ -121,8 +121,12 @@ test("capitals, events that wait and an interruption leave nothing behind", asyn
   await Promise.all([copy, gone]);
   assert.equal((await gone).status, 200);
   await store.flush();
-  for (const env of ["Staging", "staging"]) assert.deepEqual(await count(1, env), [0, 0, 0, 0]);
+  for (const env of ["Staging", "staging", "staging\r"])
+    assert.deepEqual(await count(1, env), [0, 0, 0, 0]);
   assert.equal((await count(1, "production"))[3], 1);
+  await api("DELETE", "/projects/1/environments", { name: "Producción" });
+  assert.deepEqual(await count(1, "PRODUCCIÓN"), [0, 0, 0, 0]);
+  assert.deepEqual(store.environments(1), []);
 });
 
 test("the dashboard hints at a job that is missing from production", async (t) => {
@@ -146,4 +150,24 @@ test("the dashboard hints at a job that is missing from production", async (t) =
   await send(1, "production", "payout");
   assert.deepEqual(await hint(), []);
   assert.equal(store.jobs().length, 6);
+});
+
+test("steady traffic doesn't keep a backup or a delete waiting", async (t) => {
+  const { store, send } = await start(t);
+  await send(1, "staging");
+  let isOver = false;
+  const event = { time: Date.now(), kind: "log" as const, env: "production", message: "more" };
+  // Each round finds something new, so without a way out it never ends.
+  const write = store.write.bind(store);
+  t.mock.method(store, "write", <T>(work: () => T) =>
+    write(() => {
+      if (!isOver) store.addEvents(1, [event]);
+      return work();
+    }),
+  );
+  await store.write(() => undefined);
+  const flushing = store.flush();
+  await store.removeEnvironment(1, "staging").finally(() => (isOver = true));
+  await flushing;
+  assert.deepEqual(store.environments(1), []);
 });

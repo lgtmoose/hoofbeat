@@ -417,6 +417,9 @@ function migrate(db: DatabaseSync) {
 
 const remove = (path: string) => rmSync(path, { recursive: true, force: true });
 
+/** Whoever deletes an environment sees no difference between " Staging" and "staging". */
+export const sameEnv = (env: string) => env.trim().toLowerCase();
+
 export class StoreError extends Error {}
 
 export class Store {
@@ -442,6 +445,8 @@ export class Store {
   #redact: ReturnType<typeof redactor>;
   #redactSettings: ReturnType<typeof redactor>;
   #last = 0;
+  /** How many wait for the flush to end. */
+  #waiting = 0;
   /** What a request does is noted under `by`, which is set once that is known. */
   readonly asker = new AsyncLocalStorage<{ by?: string }>();
   #by: string | undefined;
@@ -465,6 +470,7 @@ export class Store {
     this.folder = folder;
     this.#db = db;
     watch(db, () => this.#by ?? null);
+    db.function("same_env", { deterministic: true }, (env) => sameEnv(String(env)));
     this.#instance = instance;
     this.#duck = duck;
     this.#reader = reader;
@@ -630,53 +636,67 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Those with a job, an alert, an error or a deploy. Capitals make no difference. */
+  /** Those with a job, an alert, an error or a deploy. */
   environments(project: number): string[] {
     const from = ["jobs", "alerts", "issues", "deploys"].map(
-      (table) => `SELECT lower(env) AS env FROM ${table} WHERE project = ?1`,
+      (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
   }
 
   /** Does something while no events are moved to DuckDB. New ones wait in SQLite. */
   async #alone(work: () => Promise<void>): Promise<void> {
+    this.#waiting++;
     while (this.#flushing) await this.#flushing;
+    this.#waiting--;
     const done = work();
     this.#flushing = done.catch(() => undefined).then(() => (this.#flushing = undefined));
     return done;
   }
 
-  /** Deletes a project, or only one of its environments, and everything that it ever sent. */
-  removeProject(id: number, env?: string) {
-    const place = env === undefined ? [id] : [id, env];
-    const where = (project = "project", name = "env") =>
-      `WHERE ${project} = ?${env === undefined ? "" : ` AND lower(${name}) = lower(?)`}`;
+  /** Deletes a project and everything that it ever sent. */
+  async removeProject(id: number) {
+    await this.write(() => {
+      this.#erase(id);
+      this.run("DELETE FROM keys WHERE project = ?", id);
+      this.run("DELETE FROM map_files WHERE project = ?", id);
+      this.run("DELETE FROM projects WHERE id = ?", id);
+      this.maps.dropUnused();
+    });
+    await this.flush();
+    await this.#dropOrphans();
+  }
+
+  /** Deletes one of `environments()` and everything that it ever sent. */
+  removeEnvironment(id: number, env: string) {
     // The events go first. If this is interrupted, the rest is still there, to be deleted again.
     return this.#alone(async () => {
-      await this.#duck.run(`DELETE FROM events ${where()}`, place);
+      const all = await this.query(`SELECT DISTINCT env FROM events WHERE project = ${id}`);
+      for (const { env: one } of all as { env: string }[])
+        if (sameEnv(one) === env)
+          await this.#duck.run(`DELETE FROM events WHERE project = ${id} AND env = $1`, [one]);
       await this.write(() => {
-        const waiting = where("json_extract(event, '$.project')", "json_extract(event, '$.env')");
-        this.run(`DELETE FROM pending ${waiting}`, ...place);
-        const alerts = `(SELECT id FROM alerts ${where()})`;
-        this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where()})`, ...place);
-        this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...place);
-        this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...place);
-        for (const table of ["alerts", "deploys", "issues", "jobs"])
-          this.run(`DELETE FROM ${table} ${where()}`, ...place);
-        if (env !== undefined) {
-          const project = this.projects().find((one) => one.id === id)?.name;
-          this.note(`deleted the environment ${env} of the project ${project}`);
-          return;
-        }
-        this.run("DELETE FROM keys WHERE project = ?", id);
-        this.run("DELETE FROM map_files WHERE project = ?", id);
-        this.run("DELETE FROM projects WHERE id = ?", id);
-        this.maps.dropUnused();
+        this.#erase(id, env);
+        const project = this.projects().find((one) => one.id === id)?.name;
+        this.note(`deleted the environment ${env} of the project ${project}`);
       });
     });
   }
 
-  /** Deletes the events of projects that are gone. Runs hourly: one can arrive meanwhile. */
+  #erase(...place: [project: number, env?: string]) {
+    const where = `WHERE project = ?${place.length > 1 ? " AND same_env(env) = ?" : ""}`;
+    const values = place as SQLInputValue[];
+    const alerts = `(SELECT id FROM alerts ${where})`;
+    this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...values);
+    this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...values);
+    this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...values);
+    for (const table of ["alerts", "deploys", "issues", "jobs"])
+      this.run(`DELETE FROM ${table} ${where}`, ...values);
+    const waiting = `SELECT seq, event ->> 'project' AS project, event ->> 'env' AS env FROM pending`;
+    this.run(`DELETE FROM pending WHERE seq IN (SELECT seq FROM (${waiting}) ${where})`, ...values);
+  }
+
+  /** Deletes the events of projects that are gone. Also runs hourly, in case it was interrupted. */
   #dropOrphans() {
     const ids = this.projects().map(({ id }) => id);
     return this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
@@ -1435,6 +1455,8 @@ export class Store {
       if (!batch.length) return;
       await this.#insert(batch);
       await this.write(() => this.run("DELETE FROM pending WHERE seq <= ?", this.#last));
+      // Under steady traffic, there would always be more.
+      if (this.#waiting) return;
     }
   }
 
