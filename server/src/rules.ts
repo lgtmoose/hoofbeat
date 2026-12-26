@@ -387,11 +387,14 @@ export interface PingInput {
   metrics?: Record<string, number>;
 }
 
+/** A report that is younger is not late: its time of arrival counts. */
+export const LATE_MS = 3000;
+
 /** The open run that a ping finishes. An end without a run ID belongs to the latest one before it. */
 export const matchRun = ({ runs }: JobState, { run, arrived }: PingInput, now: number) =>
   run === undefined
     ? runs.findLast(({ at }) => !arrived || at <= now)
-    : runs.find((open) => open.id === run && !(arrived && open.again && open.again > now));
+    : runs.find((open) => open.id === run && !(arrived && (open.again ?? open.at) > now + LATE_MS));
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
@@ -470,7 +473,8 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
       return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
     // The alert came after this run, and is about another one, or none.
     const isOther = arrived && open && isBroken(state.status) && now < state.since;
-    if (isOther && !(state.status === "late" && startsSlot)) return state;
+    const isAwaited = startsSlot || Number(open?.at) >= (before.broke ?? state.since);
+    if (isOther && !(state.status === "late" && isAwaited)) return state;
     return good(config, state, now);
   }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);

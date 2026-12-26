@@ -5,6 +5,7 @@ import { api } from "./api.ts";
 import { channelSetup } from "./channel-setup.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
+import { LATE_MS } from "./rules.ts";
 import { agentToken, mcp } from "./mcp.ts";
 import { callerOf, may, nameIn, type Caller, type Ways } from "./people.ts";
 import { same } from "./sign-in.ts";
@@ -161,7 +162,7 @@ export function serve(
     const waited = 1000 * Number(age) + clock() - Number(received);
     const batch = { pings: [parsed], events: [], ignored: [] };
     // Less is just a slow network. Then the time of arrival counts.
-    return record(owner, batch, waited >= 3000 ? Math.min(KEPT_MS, waited) : 0);
+    return record(owner, batch, waited >= LATE_MS ? Math.min(KEPT_MS, waited) : 0);
   }
 
   async function envelope(request: IncomingMessage, url: URL) {

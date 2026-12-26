@@ -697,6 +697,13 @@ test("a start that was sent during a restart isn't missed", async () => {
   const { state } = store.jobs().find((job) => job.name === "c")!;
   assert.equal(state.status, "late");
   assert.equal(state.runs.length, 0);
+  // Unless it is the run that was waited for, and only its reports were held up.
+  await store.write(() => {
+    const ping = { job: "c", env: "production", run: "y", arrived: begin + 72_000 };
+    store.ping(1, { ...ping, state: "run" }, begin + 60_000);
+    store.ping(1, { ...ping, state: "ok" }, begin + 69_500);
+  });
+  assert.equal(store.jobs().find((job) => job.name === "c")?.state.status, "ok");
   // Nor is a dead job excused again when each night has a restart.
   await tick(86_400_000, 86_400_000);
   await store.close();
