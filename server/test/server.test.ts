@@ -293,7 +293,10 @@ test("a report that is sent again under its ID counts once", async (t) => {
       headers: { authorization: `Bearer ${key}`, "idempotency-key": id },
     });
   const answers = await Promise.all([send("1"), send("1"), send("2"), send("3", "odd")]);
-  assert.deepEqual(answers.map((answer) => answer.status).toSorted(), [202, 202, 202, 400]);
+  assert.deepEqual(
+    answers.map((answer) => answer.status),
+    [202, 202, 202, 400],
+  );
   assert.equal((await send("1")).status, 202);
   assert.equal((await send("3")).status, 202, "a refused one was not taken");
   await store.flush();

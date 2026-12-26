@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Alerts } from "./alerts.ts";
 import { api } from "./api.ts";
@@ -242,19 +243,22 @@ export function serve(
   }
 
   /** What was taken in lately. Our SDKs send the same ID with each try, as an answer can get lost. */
-  const taken = new Map<string, Promise<unknown>>();
+  const taken = new Map<string, { at: number; done: Promise<unknown> }>();
   function once(request: IncomingMessage, work: () => Promise<unknown>): Promise<unknown> {
-    const id = request.headers["idempotency-key"];
-    const sender = bearer(request);
-    if (typeof id !== "string" || !sender) return work();
-    const key = `${sender} ${id.slice(0, 100)}`;
+    const { authorization = "", "idempotency-key": id } = request.headers;
+    if (!id) return work();
+    const all = [authorization, request.method, request.url, id].join("\n");
+    const key = createHash("sha256").update(all).digest("base64");
     const before = taken.get(key);
     // When that one failed, such as when its sender gave up in the middle, this one counts.
-    if (before) return before.catch(() => once(request, work));
+    if (before) return before.done.catch(() => once(request, work));
+    const at = performance.now();
+    for (const [old, one] of taken)
+      if (taken.size >= 10_000 || one.at < at - 60_000) taken.delete(old);
+      else break;
     const done = work();
-    taken.set(key, done);
+    taken.set(key, { at, done });
     done.catch(() => taken.delete(key));
-    if (taken.size > 10_000) taken.delete(taken.keys().next().value ?? "");
     return done;
   }
 

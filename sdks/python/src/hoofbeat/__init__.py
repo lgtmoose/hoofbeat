@@ -19,10 +19,10 @@ Work = TypeVar("Work", bound=Callable[..., Any])
 TRY = 2  # Seconds for one try. Every request gets two.
 REQUEST = 2 * TRY
 END = 2 * REQUEST  # A job's end first waits for its start.
-KEEP, PAUSE = 30, 2  # What failed twice waits in line so long, and is tried again so often.
+LATE_TRIES, PAUSE = 15, 2  # What failed twice is tried so often again, after so many seconds each.
 MAX_ERRORS = 100  # On their way at once. A loop of errors must not start endless threads.
-# Its ID, the request that reports its start, its numbers, and when it began.
-Run = tuple[str, "Future[None]", "dict[str, float]", float]
+# Its ID, the request that reports its start, its numbers, whether it is over, and when it began.
+Run = tuple[str, "Future[None]", "dict[str, float]", "list[int]", float]
 
 
 class _AnyAnswer(urllib.request.HTTPErrorProcessor):
@@ -42,11 +42,9 @@ _hooks: list[Any] = []
 # Taking the only item out works once, whichever thread is first. A lock could stay locked in a fork.
 _may_warn, _may_hook = [1], [1]
 _free = [1] * MAX_ERRORS
+_late = [1] * MAX_ERRORS  # Places for what is tried again later.
 _taken: dict[object, float] = {}  # A place for each error on its way, and when its time is up.
 _exiting: list[int] = []
-# What waits for the server to come back: since when, and what tries it and says if it failed again.
-_late: list[tuple[float, Callable[[], bool]]] = []
-_busy, _planned = [0.0], [0.0]  # Until when somebody sends those, and will look at them again.
 
 
 def _text(value: Any) -> str:
@@ -68,11 +66,7 @@ def _warn(problem: str) -> None:
 def init(*, dsn: str | None = None, env: str | None = None, release: str | None = None,
          service: str | None = None, uncaught: bool = True) -> None:
     """Optional: what isn't given comes from HOOFBEAT_DSN, _ENV, _RELEASE and _SERVICE."""
-    before = _settings.get("now")
-    now = _settings["now"] = _read(dsn, env, release, service, uncaught)
-    if before and (before["origin"], before["key"]) != (now["origin"], now["key"]):
-        _late.clear()  # What waits for another server would keep the rest waiting.
-        _busy[0] = 0.0
+    _settings["now"] = _read(dsn, env, release, service, uncaught)
     _hook()
 
 
@@ -110,10 +104,11 @@ def _ready() -> dict[str, Any]:
 
 
 def _post(url: str, key: str, body: Any, name: str, tries: int = 2) -> bool:
-    """Returns whether it can help to try again later."""
+    """Whether it can help to try again later."""
     problem, again, stop = "", False, time.monotonic() + REQUEST
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}",
-               "Idempotency-Key": name,  # An answer can get lost. The server then knows the next try.
+               # An answer can get lost. This tells the server that the next try is the same report.
+               "Idempotency-Key": name,
                "User-Agent": "hoofbeat-python"}  # Some firewalls refuse Python's usual one.
     for _ in range(tries):
         try:
@@ -139,68 +134,45 @@ def _post(url: str, key: str, body: Any, name: str, tries: int = 2) -> bool:
     return again
 
 
-def _send_late() -> None:
-    """Sends what waits, oldest first, until one fails again."""
-    now = time.monotonic()
-    if _busy[0] > now:
+def _post_later(url: str, key: str, body: Any, name: str, over: list[int]) -> None:
+    """Goes on in the background, as Hoofbeat may only be restarting."""
+    try:
+        _late.pop()
+    except IndexError:
         return
-    _busy[0] = now + REQUEST  # An answer that never ends doesn't stop the others for longer.
-    while _late and time.monotonic() < now + TRY:
-        first = _late[0]
-        if time.monotonic() - first[0] < KEEP and first[1]():
-            break
-        if first in _late:
-            _late.remove(first)
-    _busy[0] = 0.0
-
-
-def _plan() -> None:
-    def work() -> None:
+    for _ in range(LATE_TRIES):
         time.sleep(PAUSE)
-        _planned[0] = 0.0
-        if _late:
-            _plan()  # First, as sending can take for ever.
-            _send_late()
-
-    if _planned[0] < time.monotonic():
-        _planned[0] = time.monotonic() + 2 * PAUSE
-        try:
-            threading.Thread(target=work, name="hoofbeat", daemon=True).start()
-        except RuntimeError:
-            pass
+        if over or not _post(url, key, body, name, 1):
+            break
+    _late.append(1)
 
 
-def _send(path: str, body: Any, after: Future[None] | None = None,
+def _send(path: str, body: Any, after: Future[None] | None = None, over: list[int] = [],
           release: Callable[[], None] = lambda: None) -> Future[None]:
     """Sends in a thread of its own, because only that can be left behind when a request hangs."""
     settings, done = _ready(), Future()  # type: ignore[var-annotated]
     done.set_running_or_notify_cancel()  # From here on, nobody can cancel it.
     name = str(uuid.uuid4())
 
-    def work(can_wait: bool = True) -> None:
+    def work(is_alone: bool = True) -> None:
+        url, again = f"{settings['origin']}{path.format(key=settings['key'])}", False
         try:
             if after:
-                wait([after], REQUEST + 1)  # A little more than its two tries take.
+                wait([after], REQUEST)
             if settings["origin"]:
-                url = f"{settings['origin']}{path.format(key=settings['key'])}"
-                is_behind = can_wait and bool(_late)
-                if (is_behind or _post(url, settings["key"], body, name)) and can_wait:
-                    if len(_late) < MAX_ERRORS:
-                        _late.append((time.monotonic(),
-                                      lambda: _post(url, settings["key"], body, name, 1)))
-                    if is_behind:
-                        _send_late()
-                    _plan()
+                again = _post(url, settings["key"], body, name)
         finally:
             _sending.discard(done)
             release()
             done.set_result(None)
+        if again and is_alone:
+            _post_later(url, settings["key"], body, name, over)
 
     _sending.add(done)
     try:
         threading.Thread(target=work, name="hoofbeat", daemon=True).start()
     except RuntimeError:  # There can't be more threads, or Python is about to exit.
-        work(can_wait=False)
+        work(is_alone=False)
     return done
 
 
@@ -210,7 +182,8 @@ def flush() -> None:
     _sending.difference_update(late)  # An answer that never ends: don't wait for it again.
 
 
-def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None) -> Future[None]:
+def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None,
+          over: list[int] = []) -> Future[None]:
     def endless(value: Any) -> bool:  # JSON has no such numbers.
         return isinstance(value, float) and not math.isfinite(value)
 
@@ -221,7 +194,7 @@ def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None) -
         body["numbers"] = {_text(name): _text(value) if endless(value) else value
                            for name, value in body["numbers"].items()}
     path = "/p/{key}/" + quote(_text(job), safe="", errors="replace")
-    return _send(path, {"env": _ready()["env"], **body}, after)
+    return _send(path, {"env": _ready()["env"], **body}, after, over)
 
 
 def ping(job: str, state: str = "ok", *, run: str | None = None, message: str | None = None,
@@ -233,7 +206,8 @@ def ping(job: str, state: str = "ok", *, run: str | None = None, message: str | 
     fields = dict(state=state, run=run, message=message, count=count, schedule=schedule,
                   timezone=timezone, grace=grace, limit=limit, failures=failures,
                   rules=rules, numbers=numbers)
-    wait([_ping(job, fields)], REQUEST)
+    over = [1] if state == "run" else []  # A start that comes later could come after its end.
+    wait([_ping(job, fields, over=over)], REQUEST)
 
 
 class beat:
@@ -255,10 +229,10 @@ class beat:
     def __enter__(self) -> dict[str, float]:
         if self._numbers:
             _warn("numbers= only works on a function. Write `with beat(...) as numbers:`")
-        run, numbers = str(uuid.uuid4()), dict[str, float]()
+        run, numbers, over = str(uuid.uuid4()), dict[str, float](), list[int]()
         # Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
-        started = _ping(self._job, {"state": "run", "run": run, **self._options})
-        this = (run, started, numbers, time.monotonic())
+        started = _ping(self._job, {"state": "run", "run": run, **self._options}, over=over)
+        this = (run, started, numbers, over, time.monotonic())
         self._runs.append(this)
         _open.set((*_open.get(), this))
         return numbers
@@ -271,9 +245,9 @@ class beat:
             self._runs.remove(last)
         except (IndexError, ValueError):
             last = self._runs.pop()
-        run, started, numbers, begin = last
-        # The server would count the time that an end has to wait for it.
-        ended = {"run": run, "duration": time.monotonic() - begin}
+        run, started, numbers, over, begin = last
+        ended = {"run": run, "duration": time.monotonic() - begin}  # The report can arrive late.
+        over.append(1)  # A start that still isn't sent is given up, or it could come after the end.
         _open.set(tuple(one for one in _open.get() if one != last))
         # A generator that isn't read to its end is closed, which is no failure. An async function
         # that is closed didn't finish.
@@ -414,8 +388,7 @@ def _forked() -> None:  # The parent's threads aren't in its child.
     _sending.clear()
     _taken.clear()
     _free[:] = [1] * MAX_ERRORS
-    _late.clear()  # The parent sends them.
-    _busy[0] = _planned[0] = 0.0
+    _late[:] = [1] * MAX_ERRORS
 
 
 def _exit() -> None:

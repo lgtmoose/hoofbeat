@@ -15,33 +15,24 @@ module Hoofbeat
   LIMIT = 9
   # More errors than this at once wait for each other.
   MAX_SENDING = 20
-  # What failed twice waits in line so long, is tried again so often, and there are at most so many.
-  KEEP = 30
+  # What failed twice is tried this often again, after a pause each time, and this many at once.
+  LATE_TRIES = 15
   PAUSE = 2
   MAX_LATE = 100
   MAX_ANSWER = 10_000
   # What a method of a strange error or value may raise. Not what stops the program.
   FAILURES = [StandardError, ScriptError, SystemStackError].freeze
-  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :KEEP, :PAUSE, :MAX_LATE, :MAX_ANSWER, :FAILURES
+  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :LATE_TRIES, :PAUSE, :MAX_LATE, :MAX_ANSWER, :FAILURES
 
   # Errors that were reported, so one that nothing rescues after that is not reported again.
   @reported = ObjectSpace::WeakMap.new
-  # What waits for the server to come back, oldest first.
-  @late = []
-  @lock = Mutex.new
-  @turn = Mutex.new
 
   class << self
     # Optional. `dsn` is https://<key>@<host>/<project>, and defaults to HOOFBEAT_DSN.
     # `uncaught: false` doesn't report the error that ends the program.
     def init(dsn: nil, env: nil, release: nil, service: nil, uncaught: true)
       @uncaught = uncaught
-      before = @target
       @target = parse(dsn || setting("HOOFBEAT_DSN"))
-      if before != @target # What waits for another server would keep the rest waiting.
-        @late.clear
-        @turn = Mutex.new
-      end
       unless @at_exit
         @at_exit = true
         at_exit { finish($!) }
@@ -63,7 +54,8 @@ module Hoofbeat
       begun = now
       begin
         # Not waited for: the job starts at once.
-        started = signal(job, **options, state: "run", run: run)
+        over = []
+        started = signal(job, **options, state: "run", run: run, over: over)
         result = yield
         found = count(numbers, result)
         result
@@ -72,6 +64,8 @@ module Hoofbeat
       ensure
         # Also reached by `return` and `break` in the block, which are not failures, and by a child
         # that the job forked, which doesn't speak for the job.
+        # A start that still isn't sent is given up, or it could come after the end.
+        over&.push(true)
         ended(job, run, error, options[:env], started, found, now - begun) if Process.pid == pid
       end
     end
@@ -80,7 +74,8 @@ module Hoofbeat
     # `state` is run, ok, fail or log. Other options: run, message, count, numbers (a hash), and
     # the settings of beat.
     def ping(job, state: "ok", **options)
-      wait(signal(job, **options, state: state))
+      # A start that comes later could come after its end.
+      wait(signal(job, **options, state: state, over: state.to_s == "run" ? [true] : []))
     end
 
     # Reports an error, without waiting for it.
@@ -134,7 +129,7 @@ module Hoofbeat
     end
 
     # Everything is on its way before this waits, so nothing that stops the waiting can lose it.
-    # The server would count the time that an end has to wait for it, so it gets the duration.
+    # The reports can arrive late, so they say how long the run took.
     def ended(job, run, error, env, started, numbers, duration)
       problem = case error
                 # A thread that is killed also gets here, without an error.
@@ -163,14 +158,14 @@ module Hoofbeat
       flush
     end
 
-    def signal(job, after: nil, **options)
+    def signal(job, after: nil, over: [], **options)
       init unless @settings
       body = { env: @settings[:env], **options.compact }.to_h do |name, value|
         # JSON has no NaN. As text, the server says that it isn't a number, and still counts the run.
         plain = value.transform_values { |v| v.is_a?(Numeric) && v.finite? ? v : text(v) } if name == :numbers && value.is_a?(Hash)
         [name, plain || (value.is_a?(Numeric) ? value : text(value))]
       end
-      post(body, after) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
+      post(body, after, over) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
     end
 
     def report(error, attributes, env = nil)
@@ -251,79 +246,51 @@ module Hoofbeat
     end
 
     # Sends in a thread, once the thread `after` is done, so the end of a run never comes first.
-    def post(body, after = nil)
+    def post(body, after = nil, over = [])
       target = @target or return
       json = JSON.generate(body)
       path = yield(target.user)
       id = SecureRandom.uuid
       work = lambda do |alone|
         after&.join
-        try = ->(most) { deliver(target, path, json, alone, id, most) }
-        if !alone && @late.any?
-          wait_in_line(try)
-          send_late
-        elsif try.call(2) && !alone
-          wait_in_line(try)
-        end
-        nil
+        deliver(target, path, json, id, alone)
       end
       thread = Thread.new do
-        work.call(false)
+        again = work.call(false)
         Thread.current[:sent] = true
+        deliver_later(target, path, json, id, over) if again
       end
       thread[:hoofbeat] = work
       thread
     rescue ThreadError # The program is ending, or has too many threads.
       work.call(true)
+      nil
     rescue StandardError => e
       warn_once(e.message)
     end
 
-    def wait_in_line(try)
-      @lock.synchronize do
-        @late << [now, Process.pid, try] if @late.size < MAX_LATE
-        @looking = nil unless @looking&.alive? # A fork has only the thread that made it.
-        @looking ||= Thread.new do
-          loop do
-            sleep PAUSE
-            send_late
-            done = @lock.synchronize do
-              @looking = nil if @late.empty?
-              @late.empty?
-            end
-            break if done
-          end
+    # Goes on in the background, as Hoofbeat may only be restarting. Nothing waits for it.
+    def deliver_later(target, path, json, id, over)
+      return if Thread.list.count { |thread| thread[:hoofbeat_late] } >= MAX_LATE
+
+      thread = Thread.new do
+        LATE_TRIES.times do
+          sleep PAUSE
+          break if over.any? || !deliver(target, path, json, id, false, 1)
         end
       end
+      thread[:hoofbeat_late] = true
     rescue ThreadError
       nil # The program is ending, or has too many threads.
     end
 
-    # Sends what waits, oldest first, until one fails again.
-    def send_late
-      turn = @turn
-      return unless turn.try_lock # Somebody else does.
-
-      begin
-        stop = now + TIMEOUT
-        while (first = @late.first) && now < stop
-          since, pid, try = first
-          break if now - since < KEEP && pid == Process.pid && try.call(1)
-
-          @lock.synchronize { @late.shift if @late.first.equal?(first) }
-        end
-      ensure
-        turn.unlock
-      end
-    end
-
     # Returns whether it can help to try again later.
-    def deliver(target, path, json, alone, id, most)
+    def deliver(target, path, json, id, alone, most = 2)
       tries ||= 0
       # Timeout needs a thread of its own.
       limit = alone ? nil : TIMEOUT
       status, answer = Timeout.timeout(limit, nil, "no answer within #{TIMEOUT} seconds") do
-        attempt(target, path, json, alone, id)
+        attempt(target, path, json, id, alone)
       end
       raise "the server answered #{status}" if status >= 500
 
@@ -338,10 +305,11 @@ module Hoofbeat
       true
     end
 
-    def attempt(target, path, json, alone, id)
+    def attempt(target, path, json, id, alone)
       headers = { "content-type" => "application/json", "authorization" => "Bearer #{target.user}",
                   "accept-encoding" => "identity",
-                  "idempotency-key" => id } # An answer can get lost. The server then knows the next try.
+                  # An answer can get lost. This tells the server that the next try is the same report.
+                  "idempotency-key" => id }
       http = Net::HTTP.new(target.hostname, target.port)
       http.use_ssl = target.scheme == "https"
       limit_steps(http) if alone

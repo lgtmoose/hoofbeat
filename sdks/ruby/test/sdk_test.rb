@@ -104,12 +104,12 @@ class SdkTest < Minitest::Test
       start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       _, warning = capture_io { assert_equal 7, Hoofbeat.beat("job") { 7 } }
       assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, :<, 9
-      assert_equal %w[run run run], @server.states, "it is tried twice, and the end waits behind it"
+      assert_equal %w[run run ok ok], @server.states, "each is tried twice, and the start comes first"
       assert_equal 1, warning.scan("Hoofbeat:").size, warning
     end
   end
 
-  def test_what_failed_twice_is_sent_later_and_in_order
+  def test_what_failed_twice_is_sent_later
     working = @server.answer
     @server.answer = BAD_ANSWERS["an error"]
     capture_io do
@@ -117,15 +117,14 @@ class SdkTest < Minitest::Test
       Hoofbeat.capture(StandardError.new("later"))
       Hoofbeat.flush
     end
-    @server.requests.clear
+    before = @server.states.size
+    assert_equal 2, @server.errors.size
     @server.answer = working
-    sleep 2.7
-    assert_equal %w[run ok], @server.states
-    assert_operator @server.pings.last.last["duration"], :<, 1, "without its time in line"
-    assert_equal 1, @server.errors.size
+    sleep 3
+    assert_equal %w[ok], @server.states.drop(before), "no start comes after its end"
+    assert_equal 3, @server.errors.size
     sleep 2.5
-    Hoofbeat.beat("job") { 7 }
-    assert_equal %w[run ok run ok], @server.states, "each once, and directly again"
+    assert_equal [before + 1, 3], [@server.states.size, @server.errors.size], "once"
   end
 
   def test_an_answer_without_an_end_is_not_read_to_the_end

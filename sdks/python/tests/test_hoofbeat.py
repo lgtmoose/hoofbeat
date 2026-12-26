@@ -17,8 +17,6 @@ from unittest import mock
 import hoofbeat
 from hoofbeat import beat, capture, flush, init, ping
 
-LATE = ["run", "run"]  # Both tries of the start failed.
-
 
 class Receiver(ThreadingHTTPServer):
     """Keeps what it gets, and answers in the way that `mode` says."""
@@ -401,11 +399,7 @@ class Trouble(Case):
         begin = time.monotonic()
         self.assertEqual(beat("job")(lambda: 7)(), 7)
         self.assertLess(time.monotonic() - begin, most)
-        states = self.server.states()
-        if sent == LATE:  # The end waits behind its start, which can be tried a third time.
-            self.assertIn(states, (LATE, [*LATE, "run"]))
-        else:
-            self.assertEqual(states, sent)
+        self.assertEqual(self.server.states(), sent)
         error = ValueError("mine")
         begin = time.monotonic()
         with self.assertRaises(ValueError) as caught, beat("job"):
@@ -415,24 +409,22 @@ class Trouble(Case):
 
     def test_a_server_error_is_tried_twice(self):
         self.server.mode = "500"
-        self.run_job(2, LATE)
+        self.run_job(2, ["run", "run", "ok", "ok"])
 
-    def test_what_failed_twice_is_sent_later_and_in_order(self):
+    def test_what_failed_twice_is_sent_later(self):
         self.server.mode = "500"
-        self.run_job(2, LATE)
+        self.run_job(2, ["run", "run", "ok", "ok"])
         capture(ValueError("later"))
         flush()
         self.server.requests.clear()
         self.server.mode = "ok"
-        time.sleep(2.5)
-        self.assertEqual(self.server.states(), ["run", "ok", "run", "fail"])
-        self.assertLess(self.server.requests[1][1]["duration"], 1, "without its time in line")
+        time.sleep(3)
+        self.assertEqual(
+            sorted(self.server.states()), ["fail", "ok"], "no start comes after its end"
+        )
         self.assertEqual(len(self.server.errors()), 2)
         time.sleep(2.5)
-        self.assertEqual(len(self.server.requests), 6, "once")
-        with beat("job"):
-            pass
-        self.assertEqual(self.server.states()[4:], ["run", "ok"], "directly again")
+        self.assertEqual(len(self.server.requests), 4, "once")
 
     def test_a_refusal_is_not_tried_again(self):
         self.server.mode = "401"
@@ -445,11 +437,11 @@ class Trouble(Case):
 
     def test_rubbish(self):
         self.server.mode = "rubbish"
-        self.run_job(2, LATE)
+        self.run_job(2, ["run", "run", "ok", "ok"])
 
     def test_a_server_that_hangs(self):
         self.server.mode = "hang"
-        self.run_job(8.5, LATE)
+        self.run_job(8.5, ["run", "run", "ok", "ok"])
 
     def test_an_answer_that_never_ends(self):
         self.server.mode = "drip-head"
@@ -475,6 +467,7 @@ class Trouble(Case):
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
             self.run_job(2, ["run", "ok"])
 
+    @mock.patch.object(hoofbeat, "LATE_TRIES", 0)  # They would take the places of other tests.
     def test_errors_never_pile_up(self):
         self.server.mode = "hang"
         begin = time.monotonic()
@@ -514,6 +507,7 @@ class Trouble(Case):
             [{"env": "test", "state": "ok", **more} for more in ({}, {}, {"count": 0})],
         )
 
+    @mock.patch.object(hoofbeat, "LATE_TRIES", 0)
     def test_a_burst_of_errors_stays_under_the_limit(self):
         self.server.mode = "hang"
         together = threading.Barrier(150)
@@ -530,7 +524,6 @@ class Trouble(Case):
         self.assertEqual(len(hoofbeat._sending), 100)
         flush()
         self.server.mode = "ok"
-        time.sleep(3)  # Those wait in line.
         self.server.requests.clear()
         for number in range(100):  # Every place is free again.
             capture(ValueError(number))
