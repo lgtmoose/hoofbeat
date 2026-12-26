@@ -1682,6 +1682,7 @@ export class Store {
         const all = await used();
         return all > limit ? all : 0;
       };
+      // Once a disk is full, this stops DuckDB until there is room again. So it has to come before.
       const all = await over();
       if (!all) return;
       // A search that is still running can keep all that the last round deleted. Then wait a little.
@@ -1745,8 +1746,8 @@ export class Store {
     // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
     // not that of what they held before.
     // That writes the 122,880 rows around them again, 2,048 at once. Version 0.3 stored events of up
-    // to 1 MB: when those there don't fit in the memory, their space has to wait.
-    const near = `bytes IS NULL AND seq >= ${from - 123_000} AND seq < ${from + 323_000}`;
+    // to 1 MB, without their size: when those there don't fit in the memory, their space has to wait.
+    const near = `coalesce(bytes, 200000) > 199_999 AND seq >= ${from - 123_000} AND seq < ${from + 323_000}`;
     const fits = await own.run(`SELECT sum(strlen(data)) FROM events WHERE ${near}`).then(
       () => true,
       (error: unknown) => {
@@ -1849,11 +1850,16 @@ export class Store {
     return Number(this.rows("SELECT count(*) AS n FROM pending")[0]?.["n"]);
   }
 
+  /** Long deletions end at their next step, and go on after the start. */
+  stop() {
+    this.#isClosing = true;
+  }
+
   async close() {
     const empty = async () => {
       while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
     };
-    this.#isClosing = true;
+    this.stop();
     // Again and again, as it does nothing between two queries.
     const stop = setInterval(() => this.#cleaner?.interrupt(), 20);
     await this.#cleaning?.catch(() => undefined);

@@ -107,6 +107,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     clearInterval(cleaner);
     clearInterval(maker);
     checker.isStopped = true;
+    store.stop();
     server.close(() => void store.close().then(() => process.exit(0)));
     server.closeIdleConnections();
   });
