@@ -369,6 +369,23 @@ func TestWhatFailedTwiceIsSentLater(t *testing.T) {
 	equal(t, len(r.states()), 2)
 }
 
+func TestErrorsLeaveRoomForTheEndsOfRunsLater(t *testing.T) {
+	r := start(t)
+	r.set("500")
+	for i := 0; i < 80; i++ {
+		hoofbeat.Capture(errors.New("many"), nil)
+	}
+	hoofbeat.Flush()
+	hoofbeat.Ping("job", hoofbeat.PingOptions{State: "ok"})
+	hoofbeat.Flush()
+	r.set("202")
+	time.Sleep(3 * time.Second)
+	equal(t, r.states(), []string{"ok"})
+	if got := len(r.errors()); got == 0 || got > 50 { // Other tests can hold places for a while.
+		t.Errorf("%d errors", got)
+	}
+}
+
 func TestNoServer(t *testing.T) {
 	r := start(t)
 	r.Close()
