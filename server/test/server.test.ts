@@ -3,9 +3,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
@@ -283,6 +284,96 @@ test("an empty schedule takes the job's schedule away, and other settings don't"
   assert.equal(job?.config.schedule, undefined);
   assert.deepEqual([job?.config.timezone, job?.config.grace], ["Asia/Tokyo", 90]);
   assert.equal(job?.state.due, null, "so it can't be late");
+});
+
+test("a late end says when it ended, and doesn't overrule a newer run", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { store, key, origin } = await start(t);
+  const send = (state: string, run: string, age: number) =>
+    fetch(`${origin}/p/${key}/job?state=${state}&run=${run}`, {
+      method: "POST",
+      headers: { "hoofbeat-age": String(age) },
+    });
+  await send("run", "a", 0);
+  t.mock.timers.tick(40_000);
+  await send("ok", "a", 30);
+  await store.flush();
+  const seconds = "SELECT (data ->> 'seconds')::INTEGER AS seconds FROM events ORDER BY seq DESC";
+  assert.equal((await store.query(seconds))[0]?.["seconds"], 10);
+  await send("run", "b", 0);
+  await send("run", "c", 0);
+  t.mock.timers.tick(10_000);
+  await send("ok", "c", 0);
+  await send("fail", "b", 5);
+  const [job] = store.jobs();
+  assert.equal(job?.state.status, "ok");
+  assert.equal(job?.state.runs.length, 0);
+  // Without an ID, it is the run before the one that is open.
+  const plain = (state: string, age: number) =>
+    fetch(`${origin}/p/${key}/loop?state=${state}`, {
+      method: "POST",
+      headers: { "hoofbeat-age": String(age) },
+    });
+  await plain("run", 0);
+  t.mock.timers.tick(20_000);
+  await plain("run", 0);
+  assert.equal(store.jobs()[1]?.state.status, "failing");
+  await plain("ok", 5);
+  assert.equal(store.jobs()[1]?.state.status, "ok");
+  assert.equal(store.jobs()[1]?.state.runs.length, 1);
+  // A start that arrives after its end opens nothing, also when another run ended meanwhile.
+  await send("ok", "y", 4);
+  await send("ok", "x", 6);
+  await send("run", "x", 8);
+  assert.deepEqual(store.jobs()[0]?.state.runs, []);
+  // The proxy lets the newer start through first. It has newer settings, too.
+  await plain("ok", 0);
+  t.mock.timers.tick(5000);
+  await plain("run&schedule=every+6+hours", 2);
+  await plain("run&schedule=every+1+hour", 9);
+  assert.deepEqual(
+    [store.jobs()[1]?.state.status, store.jobs()[1]?.config.schedule],
+    ["ok", "every 6 hours"],
+  );
+  // The second attempt has the ID of the first, whose end is late.
+  await send("run", "2026-01-01", 0);
+  t.mock.timers.tick(45_000);
+  await send("run", "2026-01-01", 0);
+  await send("fail", "2026-01-01", 35);
+  assert.equal(store.jobs()[0]?.state.runs.length, 1);
+  await send("ok", "2026-01-01", 0);
+  assert.equal(store.jobs()[0]?.state.runs.length, 0);
+  // Under 1.5 seconds, it is only the network that was slow.
+  await send("fail", "d", 1);
+  assert.equal(store.jobs()[0]?.state.status, "failing");
+});
+
+test("a report that is sent again under its ID counts once", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = (id: string, state = "ok", body = "") =>
+    fetch(`${origin}/p/${key}/job?state=${state}`, {
+      method: "POST",
+      body,
+      headers: { authorization: `Bearer ${key}`, "idempotency-key": id },
+    });
+  const answers = await Promise.all([send("1"), send("1"), send("2"), send("3", "odd")]);
+  assert.deepEqual(
+    answers.map((answer) => answer.status),
+    [202, 202, 202, 400],
+  );
+  // As when its connection was lost before its body was complete.
+  const broken = connect(Number(new URL(origin).port), "localhost");
+  broken.write(
+    `POST /p/${key}/job?state=ok HTTP/1.1\r\nhost: a\r\nauthorization: Bearer ${key}\r\nidempotency-key: 4\r\ncontent-length: 5\r\n\r\n`,
+  );
+  await sleep(50);
+  assert.equal((await send("4")).status, 202);
+  broken.destroy();
+  assert.equal((await send("1")).status, 202);
+  assert.equal((await send("3")).status, 202, "a refused one was not taken");
+  assert.equal((await send("1", "ok", "more")).status, 202, "this is another report");
+  await store.flush();
+  assert.equal((await store.query("SELECT 1 FROM events")).length, 5);
 });
 
 test("a run that starts again under its ID keeps an alert open until it ends well", async (t) => {
@@ -606,6 +697,87 @@ test("a late job is found by the clock, and an outage of Hoofbeat's is not held 
   });
   assert.equal(store.jobs()[0]?.state.status, "late");
   assert.equal(store.changes().length, 1);
+  await store.close();
+});
+
+test("a run that ended during a restart isn't too long", async () => {
+  const path = folder();
+  const begin = Date.parse("2026-01-05T01:00:00Z");
+  let store = await Store.open(path);
+  const ping = { job: "a", env: "production", run: "x", config: { limit: 60 } };
+  await store.write(() => {
+    store.addProject("test");
+    store.ping(1, { ...ping, state: "run" }, begin);
+    store.tick(begin + 35_000);
+  });
+  await store.close();
+  store = await Store.open(path);
+  const state = () => store.jobs()[0]!.state;
+  await store.write(() => store.tick(begin + 65_000));
+  assert.equal(state().runs.length, 1);
+  await store.write(() => store.ping(1, { ...ping, state: "ok" }, begin + 66_000, begin + 40_000));
+  await store.write(() => store.tick(begin + 70_000));
+  assert.deepEqual([state().status, state().runs], ["ok", []]);
+  await store.close();
+});
+
+test("a start that was sent during a restart isn't missed", async () => {
+  const path = folder();
+  const begin = Date.parse("2026-01-05T01:59:50Z");
+  const config = { schedule: "0 2 * * *", grace: 60 };
+  let store = await Store.open(path);
+  await store.write(() => {
+    store.addProject("test");
+    store.ping(1, { job: "a", env: "production", state: "ok", config }, begin - 3_600_000);
+    store.tick(begin);
+  });
+  const status = () => store.jobs()[0]?.state.status;
+  const tick = (from: number, to: number) =>
+    store.write(() => {
+      for (let now = begin + from; now <= begin + to; now += 1000) store.tick(now);
+    });
+  await store.close();
+  store = await Store.open(path);
+  await tick(20_000, 180_000);
+  assert.equal(status(), "ok");
+  // One that was due long before a restart, or after it, is missed as always.
+  await store.write(() =>
+    store.ping(
+      1,
+      { job: "b", env: "production", state: "ok", config: { ...config, grace: 3600 } },
+      begin - 3_600_000,
+    ),
+  );
+  await tick(180_000, 1_800_000);
+  await store.close();
+  store = await Store.open(path);
+  await tick(1_802_000, 3_700_000);
+  assert.equal(store.jobs().find((job) => job.name === "b")?.state.status, "late");
+  // An end from before that says how the run before went, and not that this one started.
+  await store.write(() => {
+    const ping = { job: "c", env: "production", config };
+    store.ping(1, { ...ping, state: "run", run: "x" }, begin - 60_000);
+    for (let now = begin; now <= begin + 71_000; now += 1000) store.tick(now);
+    assert.equal(store.jobs().find((job) => job.name === "c")?.state.status, "late");
+    store.ping(1, { ...ping, state: "ok", run: "x" }, begin + 72_000, begin + 69_000);
+  });
+  const { state } = store.jobs().find((job) => job.name === "c")!;
+  assert.equal(state.status, "late");
+  assert.equal(state.runs.length, 0);
+  // Unless it is the run that was waited for, and only its reports were held up.
+  await store.write(() => {
+    const ping = { job: "c", env: "production", run: "y" };
+    const now = begin + 72_000;
+    store.ping(1, { ...ping, state: "run" }, now, begin + 60_000);
+    store.ping(1, { ...ping, state: "ok" }, now, begin + 69_500);
+  });
+  assert.equal(store.jobs().find((job) => job.name === "c")?.state.status, "ok");
+  // Nor is a dead job excused again when each night has a restart.
+  await tick(86_400_000, 86_400_000);
+  await store.close();
+  store = await Store.open(path);
+  await tick(86_420_000, 86_580_000);
+  assert.equal(status(), "late");
   await store.close();
 });
 

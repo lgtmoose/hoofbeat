@@ -1,7 +1,7 @@
 // Storage for one organisation, in one folder: SQLite holds state, DuckDB holds events.
 // An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
@@ -11,6 +11,7 @@ import { canRepeat, type Secrets, type Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
+import { firstMoment, hear, trim, type Moment } from "./late.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import {
@@ -20,11 +21,10 @@ import {
   broken,
   isBroken,
   maintenanceOf,
-  matchRun,
   newJob,
   nextDue,
   onOutage,
-  onPing,
+  onRestart,
   onTick,
   wake,
   type JobConfig,
@@ -64,6 +64,8 @@ export interface Ping extends PingInput {
   /** What the job printed: text, or JSON. */
   output?: unknown;
   config?: Partial<JobConfig>;
+  /** When it was sent, as far as that is known. */
+  made?: number;
 }
 
 /** One row of the `events` table. */
@@ -516,6 +518,13 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
+  /** Reports that waited for the start can still come, so no job is judged yet. */
+  isWaiting = false;
+  #process = randomUUID();
+  #alive = 0;
+  /** For reports that arrive late. */
+  #past = new Map<number, Moment[]>();
+  #unedited = new Map<number, Moment[]>();
   #salt = "";
   readonly maps = new SourceMaps(this);
   /** When the results of those checks last reached the disk. */
@@ -1034,8 +1043,10 @@ export class Store {
     const rows = await this.query(
       `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message, data
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
-         AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT $4`,
-      [job.project, job.name, job.env, limit],
+         AND level IN ('ok', 'fail')
+       -- Not first when the clock was ahead for a while.
+       ORDER BY epoch_ms(time) > $5, time DESC, seq DESC LIMIT $4`,
+      [job.project, job.name, job.env, limit, Date.now() + 600_000],
     );
     return rows.map(({ data, ...row }) => {
       const {
@@ -1171,7 +1182,8 @@ export class Store {
   }
 
   /** Records a ping and updates its job, creating the job on its first ping. */
-  ping(project: number, sent: Ping, now: number): Job {
+  /** `at` is when the ping was made, if it had to wait for Hoofbeat. */
+  ping(project: number, sent: Ping, now: number, at = now): Job {
     // The message also ends up in the job's reason, and from there in alerts.
     // JSON is cleaned by the names of its fields first.
     const { output } = sent;
@@ -1189,22 +1201,28 @@ export class Store {
     // The key may be public, and only Hoofbeat knows how its own checks went.
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
-    const config = { ...(found?.config ?? DEFAULTS), ...ping.config };
-    let before = found?.state ?? newJob(config, now);
-    if (
-      found &&
-      config.schedule + config.timezone !== found.config.schedule + found.config.timezone
-    )
-      before = afresh({ ...before, due: nextDue(config, now) });
-    const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
-    if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
-    const state = onPing(config, before, ping, now);
-    const job = found ?? this.#createJob(project, ping, config, before, now);
+    // The first 300 characters of a message are enough for the reason.
+    const short = {
+      ...ping,
+      output: undefined,
+      ...(message && { message: message.trimStart().slice(0, 400) }),
+    };
+    const first = firstMoment({ ...DEFAULTS, ...ping.config }, at);
+    const { mine, moments } = hear(
+      found ? this.#pastOf(found) : [first],
+      short,
+      now,
+      at,
+      !this.isWaiting,
+    );
+    const { config, state } = moments.at(-1)!;
+    const job = found ?? this.#createJob(project, ping, config, first.state, now);
     this.#save(job, config, state, now);
-    const run = ping.run ?? open?.id;
+    if (!ping.isCheck) this.#past.set(job.id, moments);
+    const run = ping.run ?? mine.open?.id;
     this.addEvents(project, [
       {
-        time: now,
+        time: at,
         kind: "ping",
         env: ping.env,
         level: ping.state,
@@ -1213,12 +1231,22 @@ export class Store {
         data: {
           ...ping.metrics,
           run: run && this.#redact.text(run),
-          seconds: ping.duration ?? null,
-          broke: broken(config, before, ping),
+          seconds: mine.timed.duration ?? null,
+          broke: broken(mine.config, mine.before, mine.timed),
         },
       },
     ]);
     return { ...job, config, state };
+  }
+
+  /** How a job was in the last minutes. Forgotten when something else has changed it. */
+  #pastOf({ id, config, state }: Job): Moment[] {
+    const now = JSON.stringify([config, state]);
+    const isSame = (past?: Moment[]) =>
+      JSON.stringify([past?.at(-1)?.config, past?.at(-1)?.state]) === now;
+    // A change by hand can be undone, as when it was only tried.
+    const past = [this.#past.get(id), this.#unedited.get(id)].find(isSame);
+    return past ?? [{ at: 0, config, state }];
   }
 
   find(...place: [project: number, name: string, env: string]): Job | undefined {
@@ -1239,7 +1267,13 @@ export class Store {
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const due = nextDue(config, now);
     const next = afresh({ ...state, ...(state.status === "paused" ? { planned: due } : { due }) });
-    this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
+    const after = moved && state.due === job.state.due ? next : state;
+    const past = this.#pastOf(job);
+    this.#unedited.set(job.id, past);
+    this.#save(job, config, after, now);
+    const isResumed = job.state.status === "paused" && after.status !== "paused";
+    const resumed = isResumed ? now : past.at(-1)!.resumed;
+    this.#past.set(job.id, [{ at: 0, config, state: after, edited: now, resumed }]);
   }
 
   /** Adds a job before its first ping. */
@@ -1558,11 +1592,18 @@ export class Store {
   /** Checks every job against the clock. */
   tick(now: number) {
     this.ticked = Date.now();
+    // Kept with what it changes, as this can fail and be undone.
+    const isFirst = this.meta("process") !== this.#process;
+    if (isFirst) this.meta("process", this.#process);
     const alive = Number(this.meta("alive") ?? now);
+    this.#alive = now;
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
     const isBack = now < alive;
-    if (isBack) this.#correctDeploys(now);
+    if (isBack) {
+      this.#correctDeploys(now);
+      this.#past.clear();
+    }
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
@@ -1578,9 +1619,27 @@ export class Store {
           // What it found didn't count, so it runs again when the work is done.
           if (!isOpen && quiet)
             state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
-        } else
-          state = onTick(job.config, outage ? onOutage(job.config, state, alive, now) : state, now);
-        if (state !== job.state) this.#save(job, job.config, state, now);
+        } else {
+          const skip = (one: JobState) => (isFirst ? onRestart(job.config, one, alive, now) : one);
+          state = outage ? onOutage(job.config, state, alive, now) : skip(state);
+          // Again, as the end of a maintenance can bring another one.
+          const next = skip(onTick(job.config, state, now));
+          // What seems wrong is judged at the next tick, when all that waited for the start is here.
+          if (!isFirst || now === alive || next.bad <= state.bad) state = next;
+        }
+        if (state === job.state) continue;
+        this.#save(job, job.config, state, now);
+        if (!isFirst && !outage && !job.site)
+          this.#past.set(
+            job.id,
+            trim(
+              [
+                ...this.#pastOf(job),
+                { ...this.#pastOf(job).at(-1)!, ping: undefined, at: now, state },
+              ],
+              now,
+            ),
+          );
       } catch (error) {
         // One broken job must not stop the checks of the others.
         console.error(`Can't check the job "${job.name}":`, error);
@@ -1913,6 +1972,8 @@ export class Store {
   }
 
   async close() {
+    if (this.#alive)
+      await this.write(() => this.meta("alive", String(this.#alive))).catch(() => undefined);
     const empty = async () => {
       while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
     };

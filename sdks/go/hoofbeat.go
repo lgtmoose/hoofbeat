@@ -24,7 +24,10 @@ import (
 
 const (
 	timeout   = 2 * time.Second // For one try. Every request gets two.
-	maxErrors = 100             // On their way at once. A loop of errors must not start endless goroutines.
+	lateTries = 15              // What failed twice is tried this often again, after a pause each time.
+	pause     = 2 * time.Second
+	maxWait   = 90 * time.Second // By then it says nothing any more. A machine can sleep between two tries.
+	maxErrors = 100              // On their way at once. A loop of errors must not start endless goroutines.
 	self      = "github.com/lgtmoose/hoofbeat/sdks/go."
 )
 
@@ -89,6 +92,7 @@ var (
 	mu      sync.Mutex
 	current *settings
 	places  = make(chan struct{}, maxErrors) // One for each error on its way.
+	late    = make(chan struct{}, maxErrors) // One for each report that is tried again later.
 	sending = map[chan struct{}]bool{}
 	warned  sync.Once
 	client  = http.Client{
@@ -157,7 +161,7 @@ func ready() *settings {
 }
 
 // try reports what went wrong, and whether another try can help.
-func (s *settings) try(path string, body []byte) (problem string, again bool) {
+func (s *settings) try(path, id string, begin int64, body []byte) (problem string, again bool) {
 	request, err := http.NewRequest("POST", s.origin+path, bytes.NewReader(body))
 	if err != nil {
 		return "a report can't be sent", false
@@ -165,6 +169,9 @@ func (s *settings) try(path string, body []byte) (problem string, again bool) {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+s.key)
 	request.Header.Set("User-Agent", "hoofbeat-go")
+	// An answer can get lost. This tells the server that the next try is the same report.
+	request.Header.Set("Idempotency-Key", id)
+	request.Header.Set("Hoofbeat-Age", fmt.Sprint(float64(time.Now().UnixMilli()-begin)/1000))
 	response, err := client.Do(request)
 	if err != nil {
 		var outer *url.Error // It holds the address, and with it the key.
@@ -182,9 +189,9 @@ func (s *settings) try(path string, body []byte) (problem string, again bool) {
 }
 
 // send works in the background. The channel closes when it is done, 4 seconds after `after` at most.
-// Just before that it calls release.
-func (s *settings) send(path string, body any, after <-chan struct{}, release func()) <-chan struct{} {
-	done := make(chan struct{})
+// Just before that it calls release. What failed is then tried again later, if canWait.
+func (s *settings) send(path string, body any, after <-chan struct{}, canWait bool, release func()) <-chan struct{} {
+	done, begin := make(chan struct{}), time.Now().UnixMilli()
 	data, _ := json.Marshal(body) // It holds only text and numbers, so this can't fail.
 	if s.origin == "" {
 		release()
@@ -198,9 +205,10 @@ func (s *settings) send(path string, body any, after <-chan struct{}, release fu
 		if after != nil {
 			<-after
 		}
-		problem, again := s.try(path, data)
+		id := newID()
+		problem, again := s.try(path, id, begin, data)
 		if again {
-			problem, _ = s.try(path, data)
+			problem, again = s.try(path, id, begin, data)
 		}
 		if problem != "" {
 			warn(strings.ReplaceAll(problem, s.key, "<key>"))
@@ -210,11 +218,37 @@ func (s *settings) send(path string, body any, after <-chan struct{}, release fu
 		mu.Unlock()
 		release()
 		close(done)
+		if again && canWait {
+			s.tryLater(path, id, begin, data)
+		}
 	}()
 	return done
 }
 
-// Flush waits until everything so far is sent, 8 seconds at most. Call it before the program ends.
+// tryLater goes on in the background, as Hoofbeat may only be restarting.
+func (s *settings) tryLater(path, id string, begin int64, data []byte) {
+	if len(late) >= maxErrors/2 && !strings.HasPrefix(path, "/p/") { // The rest is for the ends of runs.
+		return
+	}
+	select {
+	case late <- struct{}{}:
+		defer func() { <-late }()
+	default:
+		return
+	}
+	for i := 0; i < lateTries; i++ {
+		time.Sleep(pause)
+		if time.Now().UnixMilli() > begin+maxWait.Milliseconds() { // Not the time that the process ran.
+			return
+		}
+		if _, again := s.try(path, id, begin, data); !again {
+			return
+		}
+	}
+}
+
+// Flush waits until everything so far is sent or has failed twice, 8 seconds at most. Call it before
+// the program ends.
 func Flush() {
 	mu.Lock()
 	waiting := make([]chan struct{}, 0, len(sending))
@@ -251,7 +285,8 @@ func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) 
 		PingOptions
 	}{s.env, numbers, options}
 	name := url.PathEscape(strings.ToValidUTF8(job, "?")) // The server refuses other bytes.
-	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, func() {})
+	// A start that comes later could come after its end.
+	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, options.State != "run", func() {})
 }
 
 // Ping sends one signal by hand, for a job that Beat can't wrap. It waits, 4 seconds at most.
@@ -344,7 +379,7 @@ func (s *settings) capture(kind, message, stack string, attributes map[string]an
 		"service.version": s.release, "deployment.environment.name": s.env})}
 	scopes := []any{map[string]any{"logRecords": []any{record}}}
 	return s.send("/v1/logs", map[string]any{"resourceLogs": []any{
-		map[string]any{"resource": resource, "scopeLogs": scopes}}}, nil, release)
+		map[string]any{"resource": resource, "scopeLogs": scopes}}}, nil, true, release)
 }
 
 // describe never fails, though an error's own methods may panic.

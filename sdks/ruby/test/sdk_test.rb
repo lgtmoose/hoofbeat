@@ -109,6 +109,24 @@ class SdkTest < Minitest::Test
     end
   end
 
+  def test_what_failed_twice_is_sent_later
+    working = @server.answer
+    @server.answer = BAD_ANSWERS["an error"]
+    capture_io do
+      Hoofbeat.beat("job") { 7 }
+      Hoofbeat.capture(StandardError.new("later"))
+      Hoofbeat.flush
+    end
+    before = @server.states.size
+    assert_equal 2, @server.errors.size
+    @server.answer = working
+    sleep 3
+    assert_equal %w[ok], @server.states.drop(before), "no start comes after its end"
+    assert_equal 3, @server.errors.size
+    sleep 2.5
+    assert_equal [before + 1, 3], [@server.states.size, @server.errors.size], "once"
+  end
+
   def test_an_answer_without_an_end_is_not_read_to_the_end
     @server.answer = lambda { |socket|
       socket.write "HTTP/1.1 202 Accepted\r\n\r\n"

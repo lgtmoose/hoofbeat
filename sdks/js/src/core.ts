@@ -70,6 +70,13 @@ export const platform = {
 };
 
 const TIMEOUT = 2000;
+/** A report that failed twice is tried this often again, with a pause before each try. */
+const LATE_TRIES = 15;
+const PAUSE = 2000;
+/** By then it says nothing any more. A serverless function can sleep between two tries. */
+const MAX_WAIT = 90_000;
+/** The most reports that wait for that. A loop of errors must not fill the memory. */
+const MAX_LATE = 100;
 /** A browser refuses more than 64 KB for all requests that may outlive the page, together. */
 const MAX_KEEPALIVE = 60_000;
 const node = typeof process === "object" ? process : undefined;
@@ -78,6 +85,7 @@ let settings: Options = {};
 let ready = false;
 let warned = false;
 const sending = new Set<Promise<void>>();
+let late = 0;
 /** Bundlers such as Next.js's copy this file into each route, and these belong to all copies. */
 const shared = (name: string, make: () => unknown) =>
   ((globalThis as Record<symbol, unknown>)[Symbol.for(`hoofbeat.${name}`)] ??= make());
@@ -116,19 +124,59 @@ export function init(options: Options = {}): void {
   ready = true;
 }
 
-function send(path: (key: string) => string, body: unknown): Promise<void> {
+/** Goes on in the background, as Hoofbeat may only be restarting. */
+async function tryLater(attempt: () => Promise<void>, stop: number, most: number): Promise<void> {
+  if (late >= most) return;
+  late++;
+  for (let tries = 0, isSent = false; !isSent && tries < LATE_TRIES; tries++) {
+    await new Promise<void>((resolve) => {
+      const timer: unknown = setTimeout(resolve, PAUSE);
+      // The program may end. Browsers and edge runtimes have a number here.
+      (timer as { unref?: () => void }).unref?.();
+    });
+    if (Date.now() > stop) break;
+    isSent = await attempt().then(
+      () => true,
+      () => false,
+    );
+  }
+  late--;
+}
+
+/** Done after two tries. When both failed, more follow in the background if `isLate` is fine. */
+function send(
+  path: (key: string) => string,
+  body: unknown,
+  isLate = true,
+  begin = Date.now(),
+): Promise<void> {
   if (!ready) init();
   if (!target) return Promise.resolve();
   const { origin, key } = target;
-  const attempt = async (mayOutlive: boolean) => {
+  // An answer can get lost. The ID tells the server that the next try is the same report. On a page
+  // without https, a browser has no crypto.randomUUID().
+  const id = `${begin}-${Math.random()}`;
+  let [url, json] = ["", ""];
+  try {
+    url = origin + path(key);
     // Databases count in bigint, which JSON doesn't have.
-    const json = JSON.stringify(body, (_, value: unknown) =>
+    json = JSON.stringify(body, (_, value: unknown) =>
       typeof value === "bigint" ? Number(value) : value,
     );
+  } catch (error) {
+    warn(error);
+    return Promise.resolve();
+  }
+  const attempt = async (mayOutlive: boolean) => {
     const keepalive = mayOutlive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
-    const response = await platform.fetch(origin + path(key), {
+    const response = await platform.fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${key}`,
+        "idempotency-key": id,
+        "hoofbeat-age": String((Date.now() - begin) / 1000),
+      },
       body: json,
       ...(keepalive && { keepalive }),
       signal: AbortSignal.timeout(TIMEOUT),
@@ -141,7 +189,12 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
   };
   const request = attempt(platform.keepalive)
     .catch(() => attempt(false))
-    .catch(warn);
+    .catch((error: unknown) => {
+      warn(error);
+      // Errors leave room for the ends of runs.
+      const most = path("").startsWith("/p/") ? MAX_LATE : MAX_LATE / 2;
+      if (isLate) void tryLater(() => attempt(false), begin + MAX_WAIT, most);
+    });
   sending.add(request);
   return request.finally(() => sending.delete(request));
 }
@@ -187,10 +240,15 @@ export function addStep(text: string): void {
 }
 
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
-export async function ping(job: string, options: PingOptions = {}): Promise<void> {
+export const ping = (job: string, options: PingOptions = {}): Promise<void> =>
+  sendPing(job, options);
+
+/** `time` is when it happened, in milliseconds. */
+async function sendPing(job: string, options: PingOptions, time?: number): Promise<void> {
   if (!ready) init();
+  // A start that comes later could come after its end.
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body);
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run", time);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -213,14 +271,16 @@ export async function runJob<T>(
   try {
     const result = await work();
     const sent = await count(numbers, result);
+    const end = Date.now();
     await started;
-    await ping(job, { state: "ok", run, ...(sent && { numbers: sent }) });
+    await sendPing(job, { state: "ok", run, ...(sent && { numbers: sent }) }, end);
     return result;
   } catch (error) {
+    const end = Date.now();
     await started;
     if (isMoved(error)) throw error;
     await Promise.all([
-      ping(job, { state: "fail", run, message: describe(error).message }),
+      sendPing(job, { state: "fail", run, message: describe(error).message }, end),
       capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),
     ]);
     throw error;

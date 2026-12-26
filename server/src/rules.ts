@@ -65,6 +65,8 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
+  /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
+  isExcused?: true;
   /** When a run was due that was missed just before a maintenance. It is told after it. Several are
    * one. */
   owed?: number;
@@ -210,7 +212,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, owed: _, broke: __, ...state }: JobState,
+  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -266,17 +268,20 @@ export function windowsOf({ maintenance = "", timezone }: JobConfig, now: number
 }
 
 /** Asked every second for every job, and working it out takes long. */
-const windows = new Map<string, Window & { at: number }>();
+const windows = new Map<string, Window & { at: number; end: number }>();
 
 /** The window that is open, or else the next one. */
 export function maintenanceOf(config: JobConfig, now: number): Window | undefined {
   if (!config.maintenance) return undefined;
   const key = `${config.timezone} ${config.maintenance}`;
   let next = windows.get(key);
-  if (!next || now < next.at || now >= next.from) {
+  if (!next || now < next.at || now >= next.end) {
     const all = windowsOf(config, now).toSorted((a, b) => a.from - b.from);
     const open = all.filter(({ from }) => from <= now).toSorted((a, b) => b.until - a.until);
-    next = { ...(open[0] ?? all[0] ?? { from: Infinity, until: Infinity }), at: now };
+    const known = open[0] ?? all[0] ?? { from: Infinity, until: Infinity };
+    // Another one can begin during this one, and go on for longer.
+    const later = all.find(({ from }) => from > now)?.from ?? Infinity;
+    next = { ...known, at: now, end: open[0] ? Math.min(known.until, later) : known.from };
     if (windows.size > 1000) windows.clear();
     windows.set(key, next);
   }
@@ -306,6 +311,7 @@ function enter(config: JobConfig, state: JobState, { from, until }: Window): Job
 export function afresh(state: JobState): JobState {
   const next = { ...state };
   delete next.isAgain;
+  delete next.isExcused;
   delete next.owed;
   return next;
 }
@@ -357,8 +363,10 @@ function good(config: JobConfig, state: JobState, now: number): JobState {
       since: state.status === "ok" ? state.since : now,
     };
   if (next.good < config.recoveries) return next;
-  const reason = `Recovered after ${duration((now - state.since) / 1000)}.`;
-  return { ...next, bad: 0, status: "ok", reason, since: now };
+  // A late report can tell of a time before the alert.
+  const since = Math.max(now, state.since);
+  const reason = `Recovered after ${duration((since - state.since) / 1000)}.`;
+  return { ...next, bad: 0, status: "ok", reason, since };
 }
 
 export interface PingInput {
@@ -479,21 +487,41 @@ function lastWork(config: JobConfig, from: number, to: number): Window | undefin
   return last;
 }
 
+/** Was it due while Hoofbeat was down, or could it still be late then? */
+const isHidden = (config: JobConfig, from: number, to: number, due?: number | null) =>
+  Boolean(due && due < to && due + config.grace * 1000 > from);
+
 /** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
 export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
-  const isHidden = (due?: number | null) =>
-    Boolean(due && due < to && due + config.grace * 1000 > from);
   const runs = before.runs.map((run) => ({ ...run, unsure: true as const }));
   let state: JobState = { ...before, runs };
   const work = lastWork(config, from, to);
   if (work) state = enter(config, state, work);
   if (!work || work.until <= to) state = leave(config, state, to);
   // Also when it was due after a maintenance, and still during the outage.
-  if (isHidden(before.due) || isHidden(state.due)) {
-    state = { ...state, due: nextDue(config, to) };
+  return skipHidden(
+    config,
+    { ...state, due: isHidden(config, from, to, before.due) ? before.due : state.due },
+    from,
+    to,
+  );
+}
+
+/** After a short restart, as a start that was sent during it can be lost. */
+export function onRestart(config: JobConfig, state: JobState, from: number, to: number): JobState {
+  if (state.isExcused) return state;
+  // What was due long before was missed. It takes a job a moment to start.
+  const next = skipHidden({ ...config, grace: Math.min(config.grace, 10) }, state, from, to);
+  return next.due === state.due ? next : { ...next, isExcused: true };
+}
+
+function skipHidden(config: JobConfig, before: JobState, from: number, to: number): JobState {
+  const state = { ...before };
+  if (isHidden(config, from, to, state.due)) {
+    state.due = nextDue(config, to);
     delete state.isAgain;
   }
-  if (isHidden(state.owed)) delete state.owed;
+  if (isHidden(config, from, to, state.owed)) delete state.owed;
   return state;
 }
 

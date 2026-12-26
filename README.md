@@ -217,7 +217,7 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 | `ok`      | The last run finished                                                                                              |
 
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
-- If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
+- If Hoofbeat itself was down, or only restarted, it skips the runs it could not have seen: those that were due meanwhile, or up to 10 seconds before.
 
 ### Planned maintenance
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Alerts } from "./alerts.ts";
 import { api } from "./api.ts";
@@ -12,6 +13,10 @@ import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
 const MAX_FORM = 100 * 1024;
+/** Our SDKs try a report for a minute and a half at most. */
+const KEPT_MS = 180_000;
+/** A report that is younger is not late: its time of arrival counts. Our SDKs wait longer. */
+const LATE_MS = 1500;
 /** Bigger bodies are handled one at a time, because parsing can take 60 times the memory. */
 const SMALL = 16 * 1024;
 /** The most that waits in memory, in bytes as sent. Small bodies may go over it. */
@@ -102,10 +107,12 @@ export function serve(
     });
   }
 
-  async function record(owner: number, batch: ingest.Batch) {
+  /** `made` is when the report was made. Only a late one counts from then. */
+  async function record(owner: number, batch: ingest.Batch, made = clock(), isLate = false) {
     const now = clock();
+    const at = isLate ? Math.max(now - KEPT_MS, made) : now;
     await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner, ping, now);
+      for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
       store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
@@ -118,7 +125,11 @@ export function serve(
 
   function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
-    return withBody(request, async (body) => storePing(owner, request, url, match, body));
+    // Before its body, which can take as long as the job.
+    const arrival = clock();
+    return withBody(request, (body) =>
+      once(request, owner, body, () => storePing(owner, request, url, match, body, arrival)),
+    );
   }
 
   async function storePing(
@@ -127,6 +138,7 @@ export function serve(
     url: URL,
     match: Record<string, string>,
     body: Buffer,
+    arrival: number,
   ) {
     const query = url.searchParams;
     // Healthchecks has the state in the path, which is the only one that can end in it.
@@ -149,7 +161,14 @@ export function serve(
       throw new BadInput("The job name is not valid.");
     }
     const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
-    return record(owner, { pings: [parsed], events: [], ignored: [] });
+    // How old it was when it was sent, and how long our proxy held it, as it does during a restart.
+    const { "hoofbeat-age": age = 0, "hoofbeat-received": received = arrival } = request.headers;
+    const made = Number(received) - 1000 * Number(age);
+    const batch = { pings: [parsed], events: [], ignored: [] };
+    // Less is just a slow network. Then the time of arrival counts, and also when its body has come
+    // bit by bit, as the job printed it.
+    const isLate = clock() - made >= LATE_MS && (age || clock() - arrival < LATE_MS);
+    return record(owner, batch, made, Boolean(isLate));
   }
 
   async function envelope(request: IncomingMessage, url: URL) {
@@ -208,11 +227,13 @@ export function serve(
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
-    return withBody(request, async (body) => {
-      const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
-      await record(owner, { pings: [], events, ignored: [] });
-      return { partialSuccess: {} };
-    });
+    return withBody(request, (body) =>
+      once(request, owner, body, async () => {
+        const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
+        await record(owner, { pings: [], events, ignored: [] });
+        return { partialSuccess: {} };
+      }),
+    );
   }
 
   /** A page of another site must not use a token, wherever it got one. */
@@ -239,6 +260,33 @@ export function serve(
     return read(request, MAX_FORM, (body) =>
       answer({ headers: request.headers, body, access, name: person?.name }),
     );
+  }
+
+  /**
+   * What was taken in lately. Our SDKs send the same ID with each try, as an answer can get lost.
+   * Only for a body that is complete, or a connection that hangs would block the next try.
+   */
+  const taken = new Map<string, { at: number; done: Promise<unknown> }>();
+  function once(
+    request: IncomingMessage,
+    owner: number,
+    body: Buffer,
+    work: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const id = request.headers["idempotency-key"];
+    if (!id) return work();
+    const all = [owner, request.method, request.url, id].join("\n");
+    const key = createHash("sha256").update(`${all}\n`).update(body).digest("base64");
+    const at = performance.now();
+    for (const [old, one] of taken)
+      if (taken.size >= 100_000 || one.at < at - KEPT_MS) taken.delete(old);
+      else break;
+    const before = taken.get(key);
+    if (before) return before.done.catch(() => once(request, owner, body, work));
+    const done = work();
+    taken.set(key, { at, done });
+    done.catch(() => taken.delete(key));
+    return done;
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<unknown> {
