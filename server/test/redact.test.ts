@@ -223,13 +223,17 @@ test("a secret in a pair is removed, whatever it is", () => {
   });
 });
 
-test("a name to keep keeps only what is right behind it in a pair", () => {
-  const kept = redactor("salt", { keep: ["session"] });
-  assert.deepEqual(kept.clean(["session", "abc"]), ["session", "abc"]);
-  assert.deepEqual(kept.clean(["session", [{ password: "Hunter2" }]]), [
-    "session",
-    [{ password: "[password removed]" }],
-  ]);
+test("a pair is read as before when its name says less", () => {
+  for (const pair of [
+    ["auth", 401],
+    ["session", ["a"]],
+    ["shipping", 4],
+  ])
+    assert.deepEqual(clean(pair), pair);
+  assert.deepEqual(clean(["X-Api-Key", { value: 1 }]), ["X-Api-Key", "[X-Api-Key removed]"]);
+  const kept = redactor("salt", { keep: ["set-cookie"] });
+  const header = ["set-cookie", ["session_id=abcdef"]];
+  assert.deepEqual(kept.clean(header), header);
 });
 
 test("a password with an @ in an address is removed, and nothing after it", () => {
@@ -241,10 +245,7 @@ test("a password with an @ in an address is removed, and nothing after it", () =
     text("https://ci:Hunter2@one.example?email=joe@mail"),
     "https://ci:[password removed]@one.example?email=joe@mail",
   );
-  assert.equal(
-    text("postgres://app@server:Hunter2@db/x"),
-    "postgres://app@server:[password removed]@db/x",
-  );
+  assert.match(text('{"repo":"ssh://git@github.com:22","by":"a@b"}'), /:22","by":"a@b"\}$/);
   const two = '["https://a:Hunter2@one.example","mailto:@two"]';
   assert.equal(text(two), two.replace("Hunter2", "[password removed]"));
 });
