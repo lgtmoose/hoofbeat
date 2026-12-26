@@ -355,6 +355,14 @@ test("an error that is too large is cut fairly, and is grouped as before", async
     assert.ok(Buffer.byteLength(data as string) >= 50_000);
   }
   assert.match(events[1]?.["data"] as string, /語… \(cut\) …語/);
+  const frames = Array.from({ length: 300 }, (_, lineno) => {
+    return { function: "f", filename: "a.py", lineno, vars: { text: "x".repeat(1000) } };
+  });
+  const data = { exception: { values: [{ type: "E", stacktrace: { frames } }] } };
+  await store.write(() => store.addEvents(1, [{ time: 1, kind: "error", type: "E", data }]));
+  await store.flush();
+  const [sample] = await store.samples(2, 1);
+  assert.match(sample?.stack ?? "", /^at f \(a.py:299\)\n[^]*\n… \(\d+ cut\) …\n[^]*a.py:0\)$/);
 });
 
 test("huge events are cut and moved a few at a time", async (t) => {

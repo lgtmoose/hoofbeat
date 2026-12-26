@@ -300,8 +300,12 @@ function fit(data: unknown): unknown {
       left -= one.extra + Math.min(share, one.size);
     }
     const parts = all.filter((one) => kept.has(one)).map((one) => [one.name, fitting.get(one)]);
-    if (isList) return parts.map(([, part]) => part);
     const gone = all.length - parts.length;
+    if (isList) {
+      const items = parts.map(([, part]) => part);
+      const at = all.findIndex((one) => !kept.has(one));
+      return gone ? items.toSpliced(at, 0, `… (${gone} cut) …`) : items;
+    }
     return Object.fromEntries(gone ? [...parts, ["… (cut)", `${gone} more`]] : parts);
   };
   return cut(data, MAX_DATA);
@@ -523,6 +527,7 @@ export class Store {
   #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
   #cleaner?: DuckDBConnection | undefined;
+  #measuring?: Promise<unknown> | undefined;
   #cleaning?: Promise<void>;
   #isClosing = false;
   #held = { size: Infinity, at: 0 };
@@ -1067,7 +1072,7 @@ export class Store {
       // Again and again: one that arrives before the query has started does nothing.
       const timer = setInterval(() => this.#reader.interrupt(), this.searchMs);
       try {
-        const found = await this.#reader.runAndReadAll(sql, values);
+        const found = await this.#patiently(() => this.#reader.runAndReadAll(sql, values));
         return found.getRowObjectsJson() as unknown as Found[];
       } catch (error) {
         if (!String(error).includes("INTERRUPT")) throw error;
@@ -1549,18 +1554,12 @@ export class Store {
       .then(
         () => (this.flushError = undefined),
         (error: unknown) => {
-          if (this.#isShort(error)) return;
           this.flushError = String(error);
           console.error("Events are waiting in SQLite; DuckDB refused them:", error);
         },
       )
       .then(() => (this.#flushing = undefined));
     return this.#flushing;
-  }
-
-  /** Does #shrink() take all the memory? Then events wait in SQLite until it is done. */
-  #isShort(error: unknown) {
-    return this.#cleaner !== undefined && String(error).includes("Out of Memory");
   }
 
   async #flush() {
@@ -1637,7 +1636,8 @@ export class Store {
     const { blocks, bsize } = statfsSync(this.folder);
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
-    this.#cleaning = this.#shrink(limit, now);
+    // Events wait in SQLite meanwhile, as measuring takes the memory.
+    this.#cleaning = this.#alone(() => this.#shrink(limit, now));
     await this.#cleaning.then(
       () => (this.roomError = undefined),
       (error: unknown) => {
@@ -1663,8 +1663,7 @@ export class Store {
         const all = await used();
         return all > limit ? all : 0;
       };
-      let all = 0;
-      await this.#alone(async () => void (all = await over()));
+      const all = await over();
       if (!all) return;
       // A search that is still running can keep all that the last round deleted. Then wait a little.
       if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
@@ -1704,27 +1703,25 @@ export class Store {
       };
       // Older versions stored events of up to 1 MB. If many of those don't fit in the memory, the
       // number of events has to do.
-      const { project, last } = await choose(`20 + ${texts}`).catch((error: unknown) => {
+      const chosen = choose(`20 + ${texts}`).catch((error: unknown) => {
         console.error("Text could not be measured, so the number of events decides:", error);
         return choose("1");
       });
+      this.#measuring = chosen;
+      const { project, last } = await chosen.finally(() => (this.#measuring = undefined));
       if (!project) return;
-      await this.#alone(async () => {
-        // More has arrived since.
-        if (!(all = await over())) return;
-        await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
-          console.error("Nobody can be told that events are deleted early:", error),
-        );
-        const which = `project = ${project} AND seq < ${(last + 1) * 50}`;
-        const until = `SELECT epoch_ms(max(time))::DOUBLE AS until FROM events WHERE ${which}`;
-        const [row] = (await own.runAndReadAll(until)).getRowObjectsJson();
-        await this.#remove(own, which);
-        const cut = Math.max(this.cutUntil(project), Number(row?.["until"] ?? 0));
-        await this.write(() => this.meta(`cut ${project}`, String(cut)));
-        await own.run("CHECKPOINT");
-        const size = await used();
-        this.#held = { size: size < all ? Infinity : size, at: Date.now() };
-      });
+      await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
+        console.error("Nobody can be told that events are deleted early:", error),
+      );
+      const which = `project = ${project} AND seq < ${(last + 1) * 50}`;
+      const until = `SELECT epoch_ms(max(time))::DOUBLE AS until FROM events WHERE ${which}`;
+      const [row] = (await own.runAndReadAll(until)).getRowObjectsJson();
+      const cut = Math.max(this.cutUntil(project), Number(row?.["until"] ?? 0));
+      await this.write(() => this.meta(`cut ${project}`, String(cut)));
+      await this.#remove(own, which);
+      await own.run("CHECKPOINT");
+      const size = await used();
+      this.#held = { size: size < all ? Infinity : size, at: Date.now() };
     } finally {
       this.#cleaner = undefined;
       own.closeSync();
@@ -1782,7 +1779,6 @@ export class Store {
     try {
       await insert(events.map(({ json }) => json));
     } catch (error) {
-      if (this.#isShort(error)) throw error;
       const half = events.length >> 1;
       if (half) {
         await this.#insert(events.slice(0, half));
@@ -1799,8 +1795,21 @@ export class Store {
     this.#last = events.at(-1)?.seq ?? this.#last;
   }
 
+  /** #shrink() can take all the memory while it measures. What fails for that is done after it. */
+  async #patiently<T>(work: () => Promise<T>): Promise<T> {
+    const measuring = this.#measuring;
+    try {
+      return await work();
+    } catch (error) {
+      if (!measuring || !String(error).includes("Out of Memory")) throw error;
+      await measuring.catch(() => undefined);
+      return work();
+    }
+  }
+
   async query(sql: string, values: (string | number)[] = []) {
-    return (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    const read = () => this.#duck.runAndReadAll(sql, values);
+    return (await this.#patiently(read)).getRowObjectsJson();
   }
 
   /** Copies everything to `target`, in place of what is there, while Hoofbeat keeps working. */
