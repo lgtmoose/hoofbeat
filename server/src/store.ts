@@ -1092,7 +1092,7 @@ export class Store {
       work &&
       work.from <= now &&
       config.maintenance !== job.config.maintenance &&
-      Number(state.due) >= work.until;
+      Number(state.due ?? state.planned) >= work.until;
     const isMoved =
       isCut || config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const isFresh = isMoved && state.due === job.state.due;

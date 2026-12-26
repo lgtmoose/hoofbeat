@@ -282,17 +282,17 @@ export function isQuiet(config: JobConfig, at: number): boolean {
   return window !== undefined && window.from <= at;
 }
 
-/** What would be due during a maintenance is due after it. */
-function dueAfterWork(config: JobConfig, due: number | null): number | null {
+/** What would be due during a maintenance that has begun is due after it. */
+function dueAfterWork(config: JobConfig, due: number | null, now: number): number | null {
   const window = due === null ? undefined : maintenanceOf(config, due);
-  if (due === null || !window || window.from > due) return due;
+  if (due === null || !window || window.from > Math.min(due, now)) return due;
   return intervalSeconds(config.schedule ?? "") ? window.until : nextDue(config, window.until - 1);
 }
 
 /** Moves it at once, so an outage or another setting finds it there. An interval begins again
  * after the first maintenance since the last ping. After each, a dead job would never be late. */
 function skip(config: JobConfig, state: JobState, { from, until }: Window): JobState {
-  let due = dueAfterWork(config, state.due);
+  let due = dueAfterWork(config, state.due, from);
   let { moved } = state;
   const interval = intervalSeconds(config.schedule ?? "");
   // This one was missed before the work began. A minute is for clocks and slow starts.
@@ -451,7 +451,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         ? `Last heard from ${clock(config, state.lastPing)}.`
         : "";
     const reason = `Expected a run ${clock(config, state.due)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
-    const due = dueAfterWork(config, nextDue(config, state.due));
+    const due = dueAfterWork(config, nextDue(config, state.due), now);
     state = { ...bad(config, state, "late", reason.trim(), now, state.due), due };
   }
   return state;
@@ -466,7 +466,7 @@ export function onOutage(config: JobConfig, before: JobState, from: number, to: 
   const missed = known.due !== null && known.due < to && known.due + config.grace * 1000 > from;
   const state = missed ? restart(config, known, to) : known;
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
-  return { ...state, due: dueAfterWork(config, state.due), runs };
+  return { ...state, due: dueAfterWork(config, state.due, to), runs };
 }
 
 export function duration(seconds: number): string {

@@ -317,6 +317,16 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   const entered = { ...DEFAULTS, limit: 3600, maintenance: weekly };
   assert.equal(onTick(entered, began, at("2026-01-04T04:01Z")).status, "new");
 
+  // Each night has its own slot, and a maintenance that is still to come moves nothing.
+  const nightly = { ...DEFAULTS, schedule: "30 2 * * *", maintenance: NIGHTLY };
+  let slot = newJob(nightly, at("2026-01-04T01:00Z"));
+  for (const second of ["00", "01", "02"])
+    slot = onTick(nightly, slot, at(`2026-01-04T02:00:${second}Z`));
+  assert.equal(slot.due, at("2026-01-05T02:30Z"));
+  const hourly = { ...DEFAULTS, schedule: "0 * * * *", failures: 2, maintenance: weekly };
+  slot = onTick(hourly, newJob(hourly, at("2026-01-04T00:30Z")), at("2026-01-04T01:06Z"));
+  assert.deepEqual([slot.bad, slot.due], [1, at("2026-01-04T02:00Z")]);
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -415,8 +425,10 @@ test("another schedule and a clock that was ahead don't undo a maintenance", asy
   await api("POST", "/jobs/1/resume");
   await until("2026-01-04T03:12Z");
   assert.equal(state()?.due, at("2026-01-04T04:10Z"));
-  // The work is done, but the job doesn't come back.
+  // The work is done while it is paused, but the job doesn't come back.
+  await api("POST", "/jobs/1/pause");
   await api("PUT", "/jobs", { name: "export", maintenance: null });
+  await api("POST", "/jobs/1/resume");
   await until("2026-01-04T03:22Z");
   assert.equal(state()?.status, "new");
   await until("2026-01-04T03:25Z");
