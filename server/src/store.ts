@@ -902,7 +902,7 @@ export class Store {
     const rows = await this.query(
       `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message, data
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
-         AND level IN ('ok', 'fail') ORDER BY seq DESC LIMIT $4`,
+         AND level IN ('ok', 'fail') ORDER BY time DESC, seq DESC LIMIT $4`,
       [job.project, job.name, job.env, limit],
     );
     return rows.map(({ data, ...row }) => {
@@ -1058,7 +1058,7 @@ export class Store {
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
     // A late one can be older than the settings.
-    const isOld = ping.arrived && Number(found?.state.lastPing) > now;
+    const isOld = ping.arrived && Number(found?.state.configured) > now;
     const config = { ...(found?.config ?? DEFAULTS), ...(!isOld && ping.config) };
     let before = found?.state ?? newJob(config, now);
     if (
@@ -1069,6 +1069,7 @@ export class Store {
     const open = ping.state === "run" ? undefined : matchRun(before, ping, now);
     if (open && ping.state !== "log") ping.duration ??= Math.max(0, now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
+    if (ping.config && !isOld) state.configured = now;
     const job = found ?? this.#createJob(project, ping, config, before, now);
     this.#save(job, config, state, now);
     const run = ping.run ?? open?.id;

@@ -557,4 +557,5 @@ test("a late success closes only an alert about its own run", () => {
   const heard = (time: number) =>
     onPing(cron, missed, { state: "ok", arrived: two + 15_000 }, two + time).status;
   assert.deepEqual([missed.status, heard(-70_000), heard(5000)], ["late", "late", "ok"]);
+  assert.equal(heard(-2000), "ok", "a clock can be a little fast");
 });

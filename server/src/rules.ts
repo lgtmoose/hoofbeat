@@ -68,6 +68,10 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
+  /** The slot that nothing started for when the job became late. */
+  missed?: number;
+  /** When settings came with a ping. */
+  configured?: number;
   /** When the last bad result was noticed. */
   noticed?: number;
   /** The last run that took too long. */
@@ -219,7 +223,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, owed: _, broke: _2, noticed: _3, ...state }: JobState,
+  { until, planned, isAgain, owed: _, broke: _2, noticed: _3, missed: _4, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -398,7 +402,11 @@ export const LATE_MS = 1500;
 export const matchRun = ({ runs }: JobState, { run, arrived }: PingInput, now: number) =>
   run === undefined
     ? runs.findLast(({ at }) => !arrived || at <= now)
-    : runs.find((open) => open.id === run && !(arrived && (open.again ?? open.at - LATE_MS) > now));
+    : runs.find(
+        (open) =>
+          open.id === run &&
+          !(arrived && (open.again ? open.again - 500 : open.at - LATE_MS) > now),
+      );
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
@@ -480,7 +488,8 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
       return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
     // The alert came after this run, and is about another one, or none.
     const isAwaited =
-      intervalSeconds(config.schedule ?? "") || (open?.at ?? now) >= (before.broke ?? state.since);
+      intervalSeconds(config.schedule ?? "") ||
+      Number(dueAfterPing(config, open?.at ?? now)) > (before.missed ?? 0);
     const isOwn = ping.run === undefined ? !open : ping.run === before.over;
     if (arrived && isBroken(state.status) && now < (before.noticed ?? state.since))
       if (state.status === "late" ? !isAwaited : !isOwn) return state;
@@ -512,7 +521,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         : "";
     const reason = `Expected a run ${clock(config, slot)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
     const due = state.owed ? state.due : nextDue(config, slot);
-    state = { ...bad(config, state, "late", reason.trim(), now, slot), due };
+    state = { ...bad(config, state, "late", reason.trim(), now, slot), due, missed: slot };
     delete state.owed;
   }
   return state;
