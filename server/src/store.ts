@@ -1530,38 +1530,38 @@ export class Store {
   }
 
   /**
-   * Deletes events early when they take more than `most` bytes, or a third of the disk: the oldest
-   * of the project that has the most, so that a flood in one costs the others nothing. What else is
-   * on the disk doesn't matter, or a backup would cost events.
+   * Deletes events early when they take more than `most` bytes, or a quarter of the disk: the oldest
+   * of the project that takes the most, so that a flood in one costs the others nothing. What else
+   * is on the disk doesn't matter, or a backup would cost events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
     const { blocks, bsize } = statfsSync(this.folder);
-    const limit = most ?? (blocks * bsize) / 3;
-    if (!limit) return; // Some file systems don't say how large they are.
-    const look = async () => {
-      const [found] = await this.query(
-        `SELECT (used_blocks * block_size)::DOUBLE AS used, (SELECT count(*) FROM events)::DOUBLE AS events,
-           (SELECT estimated_size FROM duckdb_tables() WHERE table_name = 'events')::DOUBLE AS stored
-         FROM pragma_database_size()`,
-      );
-      const { used = 0, events = 0, stored = 0 } = found as Record<string, number>;
-      // Deleted rows keep their space until most of those around them are deleted too.
-      const share = 1 - (0.95 * limit * stored) / (used * events);
-      return used > limit && used * events > limit * stored ? share * events : 0;
-    };
-    if (!(await look())) return;
+    const limit = most ?? (blocks * bsize) / 4;
+    const size = "SELECT (used_blocks * block_size)::DOUBLE AS used FROM pragma_database_size()";
+    const used = Number((await this.query(size))[0]?.["used"]);
+    // Some file systems don't say how large they are.
+    if (!limit || used <= limit) return;
+    // At most half of a project: another one may take the most after that.
+    const [cut] = await this.query(
+      `WITH sizes AS (
+         SELECT project, epoch_ms(time) // 60000 AS minute,
+           sum(20 + coalesce(strlen(data::VARCHAR), 0) + coalesce(strlen(message), 0)) AS size
+         FROM events GROUP BY ALL
+       ), sums AS (
+         SELECT project, minute, sum(size) OVER (PARTITION BY project ORDER BY minute) AS until,
+           sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
+       )
+       SELECT project, (minute + 1)::DOUBLE * 60000 AS time FROM sums
+       WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / used})
+       ORDER BY own DESC, project, minute LIMIT 1`,
+    );
+    if (!cut) return;
+    const where = `project = ${Number(cut["project"])} AND time < epoch_ms(${Number(cut["time"])})`;
     await this.#alone(async () => {
-      const [largest] = await this.query(
-        "SELECT project, count(*)::DOUBLE AS n FROM events GROUP BY project ORDER BY n DESC LIMIT 1",
-      );
-      const where = `project = ${Number(largest?.["project"])}`;
-      // Half at most: another project may be the largest after that.
-      const share = Math.min(0.5, (await look()) / Number(largest?.["n"]));
-      if (!(share > 0)) return;
-      await this.#duck.run(
-        `DELETE FROM events WHERE ${where}
-           AND time <= (SELECT approx_quantile(time, ${share}) FROM events WHERE ${where})`,
-      );
+      // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
+      // not that of what they held before.
+      await this.#duck.run(`UPDATE events SET data = NULL, message = NULL WHERE ${where}`);
+      await this.#duck.run(`DELETE FROM events WHERE ${where}`);
       await this.#duck.run("CHECKPOINT");
       await this.write(() => this.#tellFull(now));
     });

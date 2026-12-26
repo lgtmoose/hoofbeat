@@ -977,34 +977,36 @@ test("what still waits to be written when Hoofbeat stops is written", async () =
 
 test("too many events cost the largest project its oldest, and it is said once a day", async (t) => {
   const { store } = await start(t);
-  // Eight of DuckDB's groups of rows. A fifth is of another project, between the others.
+  // One of 50 is large, and of another project. The first of those are larger still.
   await store.query(
-    `INSERT INTO events (seq, project, kind, time, message)
-     SELECT range, if(range % 5 = 0, 2, 1), 'log', epoch_ms(range), md5(range::VARCHAR) || sha256(range::VARCHAR)
-     FROM range(983040)`,
+    `INSERT INTO events (seq, project, kind, time, message, data)
+     SELECT range, if(range % 50 = 0, 2, 1), 'log', epoch_ms(range * 100), md5(range::VARCHAR),
+       if(range % 50 = 0, to_json(array_to_string(list_transform(
+         range(if(range < 50000, 150, 50)), lambda x: sha256((range * 1000 + x)::VARCHAR)), '')), NULL)
+     FROM range(250000)`,
   );
   await store.query("CHECKPOINT");
   const look = async (sql: string) =>
     Number((await store.query(`SELECT (${sql})::DOUBLE AS n`))[0]?.["n"]);
-  const first = () => look("SELECT min(epoch_ms(time)) FROM events WHERE project = 1");
+  const first = () => look("SELECT min(seq) FROM events WHERE project = 2");
   const used = () => look("SELECT used_blocks * block_size FROM pragma_database_size()");
   const all = await used();
   const now = Date.now();
   await store.makeRoom(now);
   await store.makeRoom(now, all);
-  assert.equal(await first(), 1, "it takes no more than it may");
+  assert.equal(await first(), 0, "it takes no more than it may");
 
-  await store.makeRoom(now, all * 0.9);
+  for (let round = 0; round < 3; round++) await store.makeRoom(now, all * 0.9);
   const some = await first();
-  assert.ok(some > 100_000 && some < 250_000, `${some} is the oldest`);
+  assert.ok((await used()) <= all * 0.9, "the space is given back");
+  assert.ok(some > 10_000 && some < 40_000, `${some} is the oldest: it goes by size`);
   await store.makeRoom(now, all * 0.9);
-  assert.equal(await first(), some, "what waits to be reclaimed isn't deleted for again");
+  assert.equal(await first(), some, "no more than needed");
 
-  for (let round = 0; round < 3; round++) await store.makeRoom(now, all / 2);
-  const oldest = await first();
-  assert.ok(oldest > 500_000 && oldest < 800_000, `${oldest} is the oldest`);
-  assert.ok((await used()) < all * 0.75);
-  assert.equal(await look("SELECT count(*) FROM events WHERE project = 2"), 196_608);
+  for (let round = 0; round < 3; round++) await store.makeRoom(now, all * 0.7);
+  assert.ok((await used()) <= all * 0.7);
+  assert.ok((await first()) < 200_000);
+  assert.equal(await look("SELECT count(*) FROM events WHERE project = 1"), 245_000);
   const told = store.issues("open").filter(({ title }) => title.includes("Hoofbeat's disk"));
   assert.deepEqual(
     told.map(({ count }) => count),
