@@ -461,6 +461,8 @@ export class Store {
   #by: string | undefined;
   #refused = new Map<string, number>();
   #queue: Write[] = [];
+  /** How long the disk took for the last commit. A slow one gets more at once. */
+  #synced = 0;
   #flushing: Promise<void> | undefined;
 
   private constructor(
@@ -523,7 +525,7 @@ export class Store {
   }
 
   #commit() {
-    const end = performance.now() + TURN_MS;
+    const end = performance.now() + Math.max(TURN_MS, this.#synced);
     const most = this.#queue.length;
     const queue: Write[] = [];
     const done: (() => void)[] = [];
@@ -544,7 +546,9 @@ export class Store {
         }
         this.#db.exec("RELEASE one");
       }
+      const start = performance.now();
       this.#db.exec("COMMIT");
+      this.#synced = performance.now() - start;
       for (const settle of done) settle();
     } catch (error) {
       if (this.#db.isTransaction) this.#db.exec("ROLLBACK");
@@ -1596,7 +1600,7 @@ export class Store {
   }
 
   async close() {
-    await this.write(() => undefined); // Those that wait go first.
+    await this.write(() => undefined).catch(() => undefined); // Those that wait go first.
     await this.#turn;
     await this.flush();
     this.#reader.closeSync();

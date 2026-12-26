@@ -19,10 +19,16 @@ const main = new URL("../server/src/main.ts", import.meta.url).pathname;
 const node = [process.execPath, main];
 const own = Math.min(cores, availableParallelism());
 const pinned = process.platform === "linux" ? ["taskset", "-c", `0-${own - 1}`, ...node] : node;
+// Without your own channels, or they would get its alerts.
+const clean = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !name.startsWith("HOOFBEAT_")),
+);
 const server = spawn(pinned[0], pinned.slice(1), {
-  env: { ...process.env, PORT, HOOFBEAT_DATA: folder, HOOFBEAT_TOKEN: TOKEN },
+  env: { ...clean, PORT, HOOFBEAT_DATA: folder, HOOFBEAT_TOKEN: TOKEN },
   stdio: ["ignore", "pipe", "inherit"],
 });
+let hasStopped = false;
+const stopped = new Promise((done) => server.once("exit", done)).then(() => (hasStopped = true));
 let printed = "";
 server.stdout.on("data", (part) => (printed += part));
 
@@ -88,7 +94,7 @@ async function step(key, rate) {
   let isOver = false;
   // As a job does with curl: one ping on a connection of its own, while the rest goes on.
   const jobs = (async () => {
-    while (!isOver) {
+    while (!isOver && !hasStopped) {
       const start = performance.now();
       const { status } = await send(`/p/${key}/with-curl`, undefined, {}, false);
       if (status !== 202) tally.lost++;
@@ -122,6 +128,8 @@ async function step(key, rate) {
         else tally[status ? "refused" : "lost"]++;
       });
     }
+
+    if (hasStopped) throw new Error("The server stopped. Did it run out of memory?");
     peak = Math.max(peak, memory());
     await wait(5);
   }
@@ -148,7 +156,7 @@ async function step(key, rate) {
 try {
   let key;
   while (!key) {
-    if (server.exitCode !== null) throw new Error("The server stopped.");
+    if (hasStopped) throw new Error("The server stopped.");
     await wait(100);
     key = /HOOFBEAT_DSN=http:\/\/([^@]+)@/.exec(printed)?.[1];
   }
@@ -171,6 +179,6 @@ try {
   if (counted !== sent) process.exitCode = 1;
 } finally {
   server.kill();
-  await new Promise((done) => (server.exitCode === null ? server.once("exit", done) : done()));
+  await stopped;
   rmSync(folder, { recursive: true });
 }

@@ -485,7 +485,7 @@ Run one process per data folder, on a local disk, not a network folder, and put 
 
 ### How much it can take
 
-Measured with [`scripts/load.mjs`](scripts/load.mjs) on cores of a 2.1 GHz Intel Xeon. It sends errors of 4 kB as Sentry's SDKs do, each in a request of its own, and one ping for every nine errors:
+Measured with [`scripts/load.mjs`](scripts/load.mjs) on cores of a 2.1 GHz Intel Xeon with a fast local disk. Runs differ by a fifth or so. It sends errors of 4 kB as Sentry's SDKs do, each in a request of its own, and one ping for every nine errors:
 
 | Events a second    | Cores | Half are answered within | 99% within | Most memory |
 | ------------------ | ----- | ------------------------ | ---------- | ----------- |
@@ -498,7 +498,7 @@ Measured with [`scripts/load.mjs`](scripts/load.mjs) on cores of a 2.1 GHz Intel
 
 The most it stored was about 1,100 a second on one core and 1,600 on two. More cores don't help. Past that, senders wait longer: nothing that it answered was lost, every error was counted, and a job's ping on a new connection took 0.4 seconds, 3.6 at worst. An event took about 2 kB of disk.
 
-In 9 minutes at 1,000 a second on two cores, memory went up and down between 450 and 650 MB, with one peak of 1 GB. So give it 2 GB, and a second core if you send that much. Not measured: days at a stretch, other kinds of events, other processors, and searches meanwhile.
+In 9 minutes at 1,000 a second on two cores, memory went up and down between 450 and 650 MB, with one peak of 1 GB. So give it 2 GB, and a second core if you send that much. Not measured: days at a stretch, other kinds of events, other processors, slower disks, and searches meanwhile.
 
 ### Back up and restore
 
