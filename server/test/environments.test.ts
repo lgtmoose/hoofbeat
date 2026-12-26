@@ -70,6 +70,8 @@ test("deleting an environment takes all of it, and nothing else", async (t) => {
   for (const env of ["production", "staging"]) await send(1, env);
   await send(2, "staging");
   const before = await count(1, "production");
+  const all = async () => (await store.query("SELECT count(*)::INT AS n FROM events"))[0]?.["n"];
+  const [events, own] = [Number(await all()), (await count(1, "staging"))[3]];
   assert.ok(before.every((n) => n > 0));
   assert.deepEqual((await api("GET", "/projects")).body.projects[0].environments, [
     "production",
@@ -87,6 +89,7 @@ test("deleting an environment takes all of it, and nothing else", async (t) => {
 
   assert.equal((await api("DELETE", "/projects/1/environments", { name: "staging" })).status, 200);
   assert.deepEqual(await count(1, "staging"), [0, 0, 0, 0]);
+  assert.equal(await all(), events - (own ?? 0), "none is left without its environment");
   assert.deepEqual(await count(1, "production"), before);
   assert.deepEqual(await count(2, "staging"), before);
   assert.equal(store.activity(1)[0]?.what, "deleted the environment staging of the project shop");

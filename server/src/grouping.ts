@@ -122,7 +122,10 @@ function framesOf(event: Event): Frame[] {
   return frames
     .slice(-MAX_LINES)
     .reverse()
-    .map((input: Fields | null): Frame => {
+    .map((input: Fields | string | null): Frame => {
+      // It says how many were cut here.
+      if (typeof input === "string")
+        return { function: short(input), file: "", line: undefined, own: false };
       const file = short(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"]);
       const name = short(input?.["function"]);
       const own = input?.["in_app"] ?? !isLibrary(file, name);
@@ -140,7 +143,9 @@ export function stackOf(event: Event): string {
   const raw = (event.data as Fields | undefined)?.["attributes"]?.["exception.stacktrace"];
   if (typeof raw === "string") return raw;
   return framesOf(event)
-    .map((frame) => `at ${frame.function || "?"} (${frame.file}:${frame.line ?? "?"})`)
+    .map(({ function: name, file, line }) =>
+      name.startsWith("…") ? name : `at ${name || "?"} (${file}:${line ?? "?"})`,
+    )
     .join("\n");
 }
 

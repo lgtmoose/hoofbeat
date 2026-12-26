@@ -33,6 +33,8 @@ const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default
 });
 
 const keepDays = atLeast(1, "HOOFBEAT_KEEP_DAYS", 90);
+const isLimited = setting("HOOFBEAT_MAX_GB");
+const most = isLimited ? atLeast(0.1, "HOOFBEAT_MAX_GB", 0) * 1e9 : undefined;
 
 const token = await store.write(() => {
   const saved = given ?? store.meta("token");
@@ -85,6 +87,15 @@ const prune = () =>
     .catch((error: unknown) => console.error("Old data can't be deleted:", error));
 prune();
 const cleaner = setInterval(prune, 3_600_000);
+let isMaking = false;
+const maker = setInterval(() => {
+  if (isMaking) return;
+  isMaking = true;
+  void store
+    .makeRoom(Date.now(), most)
+    .catch((error: unknown) => console.error("No room can be made on the disk:", error))
+    .finally(() => (isMaking = false));
+}, 10_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
 if (!alerts.channels.length)
@@ -94,7 +105,9 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {
     clearInterval(timer);
     clearInterval(cleaner);
+    clearInterval(maker);
     checker.isStopped = true;
+    store.stop();
     server.close(() => void store.close().then(() => process.exit(0)));
     server.closeIdleConnections();
   });
