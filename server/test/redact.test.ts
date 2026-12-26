@@ -175,6 +175,8 @@ test("a hostile text or depth doesn't hold up the server", () => {
     "password",
     "password ",
     "x://a:",
+    "x://a:b@",
+    "x://a@b:",
     "eyJa",
     "-eyJa",
     "token: [",
@@ -194,6 +196,60 @@ test("a hostile text or depth doesn't hold up the server", () => {
   let deep: unknown = "end";
   for (let i = 0; i < 100_000; i++) deep = [deep];
   assert.match(JSON.stringify(clean(deep)), /too deep/);
+});
+
+test("a password or card code in a pair is removed, also as a number or in a list", () => {
+  for (const [name, value] of [
+    ["password", "Hunter2"],
+    ["password", ["Hunter2"]],
+    ["cvv", 123],
+  ] as const)
+    assert.deepEqual(clean({ form: [[name, value]] }), { form: [[name, `[${name} removed]`]] });
+  for (const pair of [
+    ["size", 42],
+    ["colour", ["red", "blue"]],
+    ["[auth]", "wrong tenant"],
+    ["session", { user: 5 }],
+    ["auth", 401],
+    ["invalid_token", 401],
+    ["invalid_password", 401],
+    ["pass", 12],
+  ])
+    assert.deepEqual(clean([pair, pair]), [pair, pair]);
+  assert.deepEqual(clean(["X-Api-Key", { value: 1 }]), ["X-Api-Key", "[X-Api-Key removed]"]);
+});
+
+test("a pair follows the names to remove and to keep", () => {
+  const own = redactor("salt", { remove: ["room"], keep: ["cvv", "set-cookie"] });
+  assert.deepEqual(own.clean(["room", 12]), ["room", "[room removed]"]);
+  for (const pair of [
+    ["cvv", 123],
+    ["set-cookie", ["session_id=abcdef"]],
+  ])
+    assert.deepEqual(own.clean(pair), pair);
+});
+
+test("a password with an @ in an address is removed, and nothing after it", () => {
+  assert.equal(
+    text("postgres://app:p@ss@w0rd@db.internal/x failed"),
+    "postgres://app:[password removed]@db.internal/x failed",
+  );
+  assert.equal(
+    text("https://ci:Hunter2@one.example?email=joe@mail"),
+    "https://ci:[password removed]@one.example?email=joe@mail",
+  );
+  assert.match(text('{"repo":"ssh://git@github.com:22","by":"a@b"}'), /:22","by":"a@b"\}$/);
+  assert.equal(
+    text("[https://ci:Hunter2@one.example][joe@mail]"),
+    "[https://ci:[password removed]@one.example][joe@mail]",
+  );
+  for (const next of ["。joe@mail", ":joe@mail", "?email=joe@mail"])
+    assert.equal(
+      text(`https://ci:Hunter2@one.example${next}`),
+      `https://ci:[password removed]@one.example${next}`,
+    );
+  const two = '["https://a:Hunter2@one.example","mailto:@two"]';
+  assert.equal(text(two), two.replace("Hunter2", "[password removed]"));
 });
 
 test("a list with a very long name doesn't hold up the server", () => {

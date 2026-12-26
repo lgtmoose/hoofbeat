@@ -50,8 +50,8 @@ const PATTERNS: [string, RegExp][] = [
   // curl -u user:password, <password>...</password>
   ["password", /(\s(?:-u|--user)[ =]["']?[^\s:"']{1,100}:)[^\s"']+/g],
   ["secret", new RegExp(`(<[\\w:-]{0,40}${NAME}>)[^<\\r\\n]+`, "gi")],
-  // The password in https://user:password@host
-  ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?=@)/g],
+  // The password in https://user:password@host, also with a few plain @ in it
+  ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?:@[\w!$%*+.^~-]{1,100}){0,3}(?=@)/g],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
   // "token": "..."
@@ -200,11 +200,15 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       const named = (item: unknown, pattern: RegExp) =>
         typeof item === "string" && pattern.test(item) ? judge(item) : name;
       // Headers and query strings also arrive as ["name", "value"].
-      if (value.length === 2 && value.every((item) => typeof item === "string"))
-        return [
-          text(value[0] as string),
-          clean(value[1], named(value[0], /^[\w.-]+$/), depth + 1),
-        ] as T;
+      const [first, second] = value as unknown[];
+      if (value.length === 2 && typeof first === "string") {
+        const own = named(first, /^[\w.-]+$/);
+        // Also ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
+        const isSure = own.isGone || /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(first);
+        const isPlain = typeof second === "number" || Array.isArray(second);
+        if (typeof second === "string" || (isSure && isPlain))
+          return [text(first), clean(second, own, depth + 1)] as T;
+      }
       // So do command lines, "--password" and then its value, and Node's raw headers.
       const before = /^(?:[\w.]*-[\w.-]*|cookie|authorization)$/i;
       return value.map((item, index) =>
