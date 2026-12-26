@@ -327,12 +327,11 @@ export class Alerts {
     );
     // Who was told that it broke is also told how it ends, whatever was changed since.
     const hearing = this.channels.filter(({ name }) => !deaf.some((one) => one["name"] === name));
+    const isBreak = event === "updated" && this.#broke(alert, first, last);
+    const opened = "SELECT 1 FROM deliveries WHERE alert = ? AND channel = ? AND event = 'opened'";
     for (const { name } of only ?? hearing) {
       // One that only hears of it now, such as when its own job joins.
-      const isFirst =
-        event === "updated" &&
-        !this.#store.rows("SELECT 1 FROM deliveries WHERE alert = ? AND channel = ?", alert, name)
-          .length;
+      const isFirst = isBreak && !this.#store.rows(opened, alert, name).length;
       this.#store.run(
         `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note, narrow)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, (SELECT jobs IS NOT NULL FROM channels WHERE name = ?2))`,

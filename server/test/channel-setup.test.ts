@@ -436,6 +436,18 @@ test("a channel whose job joins an alert later hears that it opened", async (t) 
     ],
   );
   assert.deepEqual(await tell(), []);
+
+  // One that comes when something only recovers is told of that, and of the next break as its first.
+  const events = () =>
+    store.rows("SELECT event FROM deliveries WHERE channel = '#late'").map((row) => row["event"]);
+  await slack("#late");
+  await ping("a", "ok");
+  assert.deepEqual(events(), ["updated"]);
+  time.now -= 15 * 60_000; // so that it still joins
+  await ping("c", "fail");
+  await ping("c", "ok");
+  await ping("payouts", "ok");
+  assert.deepEqual(events(), ["updated", "opened", "updated", "recovered"]);
 });
 
 test("the same settings again change nothing", async (t) => {
