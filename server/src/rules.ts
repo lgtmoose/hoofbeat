@@ -16,7 +16,7 @@ export interface JobConfig {
   recoveries: number;
   /** What the numbers of a finished run must be: "rows > 0, queue < 500". */
   rules?: string | undefined;
-  /** When nothing is judged: "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes". */
+  /** When nothing that goes wrong counts: "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes". */
   maintenance?: string | undefined;
 }
 
@@ -60,10 +60,6 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
-  /** Is the pause a planned maintenance? */
-  isPlanned?: true;
-  /** When somebody resumed it last. A maintenance that had begun by then is done. */
-  resumed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
 }
@@ -188,7 +184,7 @@ const plannedOf = ({ due, planned = null }: JobState) => due ?? planned;
 /** Stops the checks, and closes the job's open alert. Runs stay open, or their end looks like a start. */
 export function pause(
   config: JobConfig,
-  { until: _, isPlanned: __, ...state }: JobState,
+  { until: _, ...state }: JobState,
   by: string,
   now: number,
   until?: number,
@@ -206,7 +202,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isPlanned: _, broke: __, ...state }: JobState,
+  { until, planned, broke: _, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -229,7 +225,7 @@ export const wake = (config: JobConfig, state: JobState, now: number, atOnce = f
     ? resume(config, state, now, atOnce)
     : state;
 
-/** From when until when nothing is judged. */
+/** A planned maintenance. */
 export interface Window {
   from: number;
   until: number;
@@ -275,12 +271,25 @@ export function maintenanceOf(config: JobConfig, now: number): Window | undefine
   return next.from < Infinity ? next : undefined;
 }
 
-/** Pauses a job when its maintenance begins. The pause ends by itself. */
-export function maintain(config: JobConfig, state: JobState, now: number): JobState {
-  if (state.status === "paused") return state;
-  const window = maintenanceOf(config, now);
-  if (!window || window.from > now || window.from <= (state.resumed ?? 0)) return state;
-  return { ...pause(config, state, "planned maintenance", now, window.until), isPlanned: true };
+/** Nothing that goes wrong at such a time counts. */
+export function isQuiet(config: JobConfig, at: number): boolean {
+  const window = maintenanceOf(config, at);
+  return window !== undefined && window.from <= at;
+}
+
+/** Until when the run that is due may start. The time stands still during maintenance. */
+function deadline(config: JobConfig, due: number, now: number): number {
+  let end = due + config.grace * 1000;
+  let at = due;
+  let window = maintenanceOf(config, at);
+  while (window && window.from < end && at <= now) {
+    // An interval starts again after it, but only once, or a dead job would never be late.
+    if (at === due) end += (intervalSeconds(config.schedule ?? "") ?? 0) * 1000;
+    end += window.until - Math.max(window.from, at);
+    at = window.until;
+    window = maintenanceOf(config, at);
+  }
+  return end;
 }
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
@@ -293,6 +302,7 @@ function bad(
   now: number,
   at = now,
 ) {
+  if (isQuiet(config, now)) return state;
   // A run that hangs can be noticed after a later one that didn't start.
   const known = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
   const broke = Math.min(known, at);
@@ -360,7 +370,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     const id = ping.run ?? "";
     const same = before.runs.find((run) => run.id === id);
     if (same && id) return state;
-    if (same && !same.unsure) {
+    if (same && !same.unsure && !isQuiet(config, same.at)) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
     }
@@ -392,15 +402,25 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
 /** Called every second: finds runs that took too long and runs that never started. */
 export function onTick(config: JobConfig, before: JobState, now: number): JobState {
-  if (before.status === "paused") return before;
+  if (before.status === "paused" || isQuiet(config, now)) return before;
   let state = before;
   for (const run of before.runs) {
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
+    if (!run.unsure && !isQuiet(config, run.at))
+      state = bad(config, state, "failing", reason, now, run.at);
   }
-  if (state.due !== null && now > state.due + config.grace * 1000) {
+  // An interval has no slots to skip.
+  const slot =
+    state.due !== null && !intervalSeconds(config.schedule ?? "") ? state.due : undefined;
+  if (slot !== undefined && slot < now && isQuiet(config, slot))
+    return { ...state, due: nextDue(config, (maintenanceOf(config, slot)?.until ?? now) - 1) };
+  if (
+    state.due !== null &&
+    now > state.due + config.grace * 1000 &&
+    now > deadline(config, state.due, now)
+  ) {
     const heard =
       state.lastPing && state.lastPing !== state.lastGood
         ? `Last heard from ${clock(config, state.lastPing)}.`

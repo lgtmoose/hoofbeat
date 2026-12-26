@@ -22,8 +22,10 @@ import {
   maintenanceOf,
   MAX_RULE_TEXT,
   RECENT,
+  type JobConfig,
   type Recent,
   type Status,
+  type Window,
 } from "./rules.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
@@ -176,6 +178,9 @@ const STATUSES: IssueStatus[] = ["open", "fixed", "ignored"];
 const statusIn = (params: URLSearchParams) =>
   STATUSES.find((name) => name === params.get("status")) ?? "open";
 const times = (count: number) => (count === 1 ? "once" : `${count.toLocaleString("en")} times`);
+
+const planned = (config: JobConfig, { from, until }: Window) =>
+  `Planned maintenance from ${clockOf(config, from).slice(3)} until ${clockOf(config, until).slice(3)}.`;
 
 const PUBLIC: Record<Status, string> = {
   ok: "Working",
@@ -509,6 +514,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <dt>${name}</dt>
         <dd>${value}</dd>
       </div>`;
+    const plan = maintenanceOf(config, clock());
     const running = state.status === "paused" ? [] : state.runs;
     const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
       <section class="card ${!isBad && "answered"}">
@@ -531,6 +537,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${usual && fact("Usually takes", usual)}
         ${runs.length > 0 && fact("Bad runs", `${failed} of the last ${runs.length}`)}
       </dl>
+      ${plan && html`<p>${planned(config, plan)}</p>`}
       ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
       ${job.site ? responseTime(charted) : numberCharts(job, runs)}
       <h2>Last ${runs.length} runs</h2>
@@ -1119,25 +1126,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const known = now - Math.max(job.created, today - (STATUS_DAYS - 1) * DAY);
       const down = days.reduce((sum, day) => sum + day.down, 0);
       const plan = maintenanceOf(job.config, now);
-      const { isPlanned, until = 0 } = job.state;
-      const isSoon = plan && plan.from > now && plan.from < now + 7 * DAY;
+      const isOpen = plan && plan.from <= now;
       const share = known > 0 ? Math.floor((1 - down / known) * 10_000) / 100 : 100;
       const span = Math.max(1, Math.min(STATUS_DAYS, Math.ceil(known / DAY)));
       return html`<section>
         <div class="row">
           <h2>${job.public}</h2>
           <span class="${LOOK[job.state.status]}"
-            >${isPlanned ? "Maintenance" : PUBLIC[job.state.status]}</span
+            >${isOpen ? "Maintenance" : PUBLIC[job.state.status]}</span
           >
         </div>
-        ${
-          (isPlanned || isSoon) &&
-          html`<p>
-            Planned maintenance
-            ${!isPlanned && plan && `from ${clockOf(job.config, plan.from).slice(3)}`} until
-            ${clockOf(job.config, isPlanned ? until : (plan?.until ?? 0)).slice(3)}.
-          </p>`
-        }
+        ${plan && plan.from < now + 7 * DAY && html`<p>${planned(job.config, plan)}</p>`}
         ${strip(
           `${job.public}, last ${STATUS_DAYS} days`,
           days.map(({ start, down: time, known: seen }) => ({

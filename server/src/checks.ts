@@ -14,7 +14,7 @@ import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
 import type { Send } from "./channels.ts";
 import { VERSION } from "./health.ts";
-import { duration } from "./rules.ts";
+import { duration, isQuiet } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
 export type Rule = "equals" | "contains" | "exists";
@@ -806,6 +806,8 @@ export class Checker {
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
     store.ping(project, ping, now);
+    // Planned work may change what follows, and it is seen again after it.
+    if (isQuiet(job.config, now)) return;
     if (tools) this.#compare(job, site.url, tools, now);
     const ends = certificates.map(({ host, expires }) => ({
       host,

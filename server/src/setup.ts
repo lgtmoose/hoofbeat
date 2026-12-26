@@ -84,7 +84,7 @@ const SHARED = {
   recoveries: whole(1, 1000, "Good runs in a row to recover", DEFAULTS.recoveries),
   maintenance: text(
     1000,
-    'When planned work pauses it, in its timezone: "0 2 * * 0 for 2 hours" every Sunday, "2026-01-31T22:00 for 90 minutes" once. A semicolon goes between two',
+    'Planned work, during which nothing that goes wrong counts, in its timezone: "0 2 * * 0 for 2 hours" every Sunday, "2026-01-31T22:00 for 90 minutes" once. A semicolon goes between two',
   ),
 };
 const RULES = text(
@@ -500,8 +500,7 @@ export const resumeJob = (store: Store, kind: Kind, id: number, who: Who) =>
   store.write(() => {
     const job = jobOf(store, kind, id);
     if (job.state.status !== "paused") return job;
-    const state = resume(job.config, job.state, who.now, !!job.site);
-    store.update(job, job.config, { ...state, resumed: who.now }, who.now);
+    store.update(job, job.config, resume(job.config, job.state, who.now, !!job.site), who.now);
     record(store, job, "resumed", who);
     return jobOf(store, kind, id);
   });

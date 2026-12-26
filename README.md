@@ -227,9 +227,15 @@ Say when planned work will stop a job or a check, and nobody is alerted about it
 0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes
 ```
 
-The first part is every Sunday at 2:00, as cron with five fields, and the second is once. Each takes from 1 minute to a week. When it begins, the job is paused, which also closes its open alert, and it resumes by itself at the end. Then it is judged again as after any pause: runs that were missed don't count, and a check runs at once. If you are done earlier, resume it on its page.
+The first part is every Sunday at 2:00, as cron with five fields, and the second is once. Each takes from 1 minute to a week. During that time, nothing that goes wrong counts:
 
-The status page shows the maintenance from a week before, for jobs that have a public name. If you make the setting shorter while a maintenance goes on, it still ends when it said, or when you resume the job. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
+- a run that reports a failure or breaks a rule then
+- a run that should start then, and one that started then and never finishes
+- a check that finds a problem then, also with a certificate, a domain name or the tools of an MCP server
+
+Everything else stays as it was. A good run counts, and a job that was failing before it still is, with its open alert and reminders. The time in which a late run may still start stands still, and one with an interval gets a whole interval more. A run that started before it and never finishes counts, also if the planned work stopped it.
+
+If you are done earlier, change the setting, which counts at once. The status page names the next maintenance from a week before, for jobs that have a public name. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
 
 Not covered: maintenance for a whole environment or project at once, and errors that apps send themselves, which still alert.
 

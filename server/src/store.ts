@@ -18,14 +18,12 @@ import {
   OUTAGE_MS,
   broken,
   isBroken,
-  maintain,
   matchRun,
   newJob,
   nextDue,
   onOutage,
   onPing,
   onTick,
-  resume,
   wake,
   type JobConfig,
   type JobState,
@@ -1049,7 +1047,6 @@ export class Store {
       config.schedule + config.timezone !== found.config.schedule + found.config.timezone
     )
       before = { ...before, due: nextDue(config, now) };
-    before = maintain(config, wake(config, before, now), now);
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
     if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
@@ -1420,11 +1417,7 @@ export class Store {
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
-        const isCheck = Boolean(job.site);
-        const { isPlanned } = job.state;
-        // The clock may have been ahead in a maintenance. If one goes on now, it begins again.
-        const ended = isBack && isPlanned ? resume(job.config, job.state, now, isCheck) : job.state;
-        let state = maintain(job.config, wake(job.config, ended, now, isCheck), now);
+        let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;
