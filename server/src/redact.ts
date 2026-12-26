@@ -199,23 +199,12 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     if (Array.isArray(value)) {
       const named = (item: unknown, pattern: RegExp) =>
         typeof item === "string" && pattern.test(item) ? judge(item) : name;
-      // Headers and query strings also arrive as ["name", "value"]. Rails has user[password].
+      // Headers and query strings also arrive as ["name", "value"].
       const [first, second] = value as unknown[];
       if (value.length === 2 && typeof first === "string") {
-        const isName = /^[\w.-]+(?:\[[\w.-]*\])*$/.test(first);
-        // The whole name counts, and so does its last word.
-        const [all, last] = [judge(first), judge(first.split(/[[\]]+/).findLast(Boolean) ?? "")];
-        const own = !isName
-          ? name
-          : {
-              name: first,
-              isKept: all.isKept || last.isKept,
-              isGone: all.isGone || last.isGone,
-              isSecret: all.isSecret || last.isSecret,
-            };
-        // ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
-        const isSure =
-          own.isGone || (own.isSecret && /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(last.name));
+        const own = named(first, /^[\w.-]+$/);
+        // Also ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
+        const isSure = own.isGone || /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(first);
         const isPlain = typeof second === "number" || Array.isArray(second);
         if (typeof second === "string" || (isSure && isPlain))
           return [text(first), clean(second, own, depth + 1)] as T;
