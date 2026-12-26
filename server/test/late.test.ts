@@ -71,4 +71,7 @@ test("a late end stays with the attempt that was running then", () => {
   const [known] = hear([first], { state: "run", run: "x" }, 70_000).moments.slice(-1);
   const end = hear([{ ...known!, at: 0 }], { state: "ok", run: "x" }, 71_500, 69_000);
   assert.equal(end.mine.timed.duration, 0);
+  // An end without an ID isn't the end of a run that started later.
+  const { state } = hear([{ ...known!, at: 0 }], { state: "ok" }, 71_500, 65_000).moments.at(-1)!;
+  assert.deepEqual(state.runs, known!.state.runs);
 });

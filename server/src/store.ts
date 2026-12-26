@@ -903,8 +903,10 @@ export class Store {
     const rows = await this.query(
       `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message, data
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
-         AND level IN ('ok', 'fail') ORDER BY time DESC, seq DESC LIMIT $4`,
-      [job.project, job.name, job.env, limit],
+         AND level IN ('ok', 'fail')
+       -- Not first when the clock was ahead for a while.
+       ORDER BY epoch_ms(time) > $5, time DESC, seq DESC LIMIT $4`,
+      [job.project, job.name, job.env, limit, Date.now() + 600_000],
     );
     return rows.map(({ data, ...row }) => {
       const {
@@ -1063,7 +1065,7 @@ export class Store {
     const short = {
       ...ping,
       output: undefined,
-      ...(message && { message: message.slice(0, 400) }),
+      ...(message && { message: message.trimStart().slice(0, 400) }),
     };
     const first = firstMoment({ ...DEFAULTS, ...ping.config }, at);
     const { mine, moments } = hear(found ? this.#pastOf(found) : [first], short, now, at);

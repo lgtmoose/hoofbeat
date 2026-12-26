@@ -32,7 +32,11 @@ const SLOW_MS = 3000;
 function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = false) {
   const config = { ...old, ...sent.config };
   const isMoved = config.schedule + config.timezone !== old.schedule + old.timezone;
-  const before = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
+  const all = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
+  // Runs that started after a late report are not its own, unless their start was slow to arrive.
+  const isLater = (run: { id: string; at: number }) =>
+    isLate && run.at > at && !(run.id === sent.run && run.at - at < SLOW_MS);
+  const before = { ...all, runs: all.runs.filter((run) => !isLater(run)) };
   const open = sent.state === "run" ? undefined : matchRun(before, sent.run);
   const ping = { ...sent };
   if (open && ping.state !== "log") ping.duration ??= Math.max(0, at - open.at) / 1000;
@@ -42,6 +46,10 @@ function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = 
     next = { ...before, runs: next.runs };
   else if (isLate && next.due && before.due)
     next = { ...next, due: Math.max(next.due, before.due) };
+  const later = all.runs.filter(
+    (run) => isLater(run) && !next.runs.some(({ id }) => id === run.id),
+  );
+  if (later.length) next = { ...next, runs: [...next.runs, ...later] };
   return { at, config, before, open, timed: ping, ping: sent, isLate, state: next };
 }
 
