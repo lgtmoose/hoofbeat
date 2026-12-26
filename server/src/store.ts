@@ -1608,8 +1608,8 @@ export class Store {
         let json = String(event);
         // Version 0.3 can have left larger ones here.
         if (json.length > 2 * MAX_DATA) {
-          const old = JSON.parse(json) as { data?: unknown };
-          json = JSON.stringify({ ...old, data: fit(old.data) });
+          const old = JSON.parse(json) as Event & { project: number };
+          json = eventJson({ ...old, data: fit(old.data) });
         }
         batch.push({ seq: Number(seq), json: `{"seq":${Number(seq)},${json.slice(1)}` });
         size += String(event).length;
@@ -1764,9 +1764,11 @@ export class Store {
     let next = await this.#unsized(own);
     if (next === undefined) return true;
     // Others can also have taken the memory for a moment.
-    if (performance.now() - this.#triedAt < (this.#tries > 2 ? 600_000 : 5000))
+    const failed = () => {
       if (this.#tries < 3) return false;
-      else throw new Error("The events of version 0.3 are too large to be deleted early.");
+      throw new Error("The events of version 0.3 are too large to be deleted early.");
+    };
+    if (performance.now() - this.#triedAt < (this.#tries > 2 ? 600_000 : 5000)) return failed();
     try {
       for (; next !== undefined; next = await this.#unsized(own, next + 200_000)) {
         const these = `bytes IS NULL AND seq >= ${next} AND seq < ${next + 200_000}`;
@@ -1780,7 +1782,7 @@ export class Store {
       if (!String(error).includes("Out of Memory")) throw error;
       this.#tries++;
       this.#triedAt = performance.now();
-      return false;
+      return failed();
     }
   }
 
