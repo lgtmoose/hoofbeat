@@ -685,13 +685,16 @@ export class Checker {
     try {
       const site = job.site as Site;
       const secrets = this.#store.secrets(job.id);
+      let began = Date.now();
       let result = await attempt(site, this.#options, secrets);
       // One lost packet must not wake anybody. But an order must not be placed twice.
-      if (result.problem && (SAFE.includes(site.method ?? "GET") || !result.hasSent))
+      if (result.problem && (SAFE.includes(site.method ?? "GET") || !result.hasSent)) {
+        began = Date.now();
         result = await attempt(site, this.#options, secrets);
+      }
       if (result.seconds > SLOW) this.#slow.add(job.id);
       else this.#slow.delete(job.id);
-      if (!this.isStopped) await this.#store.write(() => this.#record(job, secrets, result));
+      if (!this.isStopped) await this.#store.write(() => this.#record(job, secrets, result, began));
     } catch (error) {
       console.error(`Can't store the result of the check "${job.name}":`, error);
       // It is still due. Without this, it would ask the site again every second.
@@ -792,7 +795,7 @@ export class Checker {
     this.#store.run(sql, JSON.stringify(tools), job.id);
   }
 
-  #record({ id, created, site: asked }: Job, sent: Secrets, result: Result) {
+  #record({ id, created, site: asked }: Job, sent: Secrets, result: Result, began: number) {
     const { problem, output, seconds, certificates, tools } = result;
     const now = Date.now();
     const store = this.#store;
@@ -806,7 +809,6 @@ export class Checker {
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
     // One that began during a maintenance counts as done then.
-    const began = now - (seconds ?? 0) * 1000;
     store.ping(project, ping, isQuiet(job.config, began) ? began : now);
     // Planned work may change what follows, and it is seen again after it.
     if (isQuiet(job.config, now) || isQuiet(job.config, began)) return;

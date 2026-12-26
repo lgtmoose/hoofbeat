@@ -1087,11 +1087,12 @@ export class Store {
   /** Changes a job by hand. */
   update(job: Job, config: JobConfig, state: JobState, now: number) {
     const work = maintenanceOf(job.config, now);
+    const left = maintenanceOf(config, now);
     // It was moved behind a maintenance that may end earlier now.
     const isCut =
       work &&
       work.from <= now &&
-      config.maintenance !== job.config.maintenance &&
+      !(left && left.from <= now && left.until >= work.until) &&
       Number(state.due ?? state.planned) >= work.until;
     const isMoved =
       isCut || config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;

@@ -52,6 +52,8 @@ test("maintenance is read in the time zone of the job, once or repeating", () =>
     "0 2 * * 0",
     "0 2 * * for 2 hours",
     "0 2 30 2 * for 2 hours",
+    "Sat Jan 31 2026 22:00 for 2 hours",
+    "Jan 31 2026 22:00 UTC for 2 hours",
     "2026-02-30T22:00 for 2 hours",
     "0 2 * * 0 for 0 hours",
     "0 2 * * 0 for 169 hours",
@@ -327,6 +329,15 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   slot = onTick(hourly, newJob(hourly, at("2026-01-04T00:30Z")), at("2026-01-04T01:06Z"));
   assert.deepEqual([slot.bad, slot.due], [1, at("2026-01-04T02:00Z")]);
 
+  // One miss before two that follow each other is one.
+  const twice = play(
+    { schedule: "*/5 * * * *", failures: 2, maintenance: `${NIGHTLY}; 0 4 * * * for 2 hours` },
+    [["2026-01-04T01:50Z", "ok"]],
+    "2026-01-04T07:00Z",
+    "2026-01-04T01:50Z",
+  );
+  assert.deepEqual(twice.seen, ["04T01:50 ok", "04T06:05 late"]);
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -425,6 +436,11 @@ test("another schedule and a clock that was ahead don't undo a maintenance", asy
   await api("POST", "/jobs/1/resume");
   await until("2026-01-04T03:12Z");
   assert.equal(state()?.due, at("2026-01-04T04:10Z"));
+  // More for later doesn't cut this one short.
+  const more = "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes";
+  const moved = state()?.moved;
+  await api("PUT", "/jobs", { name: "export", maintenance: more });
+  assert.deepEqual([state()?.due, state()?.moved], [at("2026-01-04T04:10Z"), moved]);
   // The work is done while it is paused, but the job doesn't come back.
   await api("POST", "/jobs/1/pause");
   await api("PUT", "/jobs", { name: "export", maintenance: null });

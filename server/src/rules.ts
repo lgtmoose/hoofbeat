@@ -243,7 +243,9 @@ export function windowsOf({ maintenance = "", timezone }: JobConfig, now: number
   const parts = maintenance.split(/[;\n]/).flatMap((part) => part.trim() || []);
   return parts.flatMap((part) => {
     const [, start = "", count, unit = ""] =
-      /^(\d{4}-\d\d-\d\dT\d\d:\d\d|(?:\S+\s+){4}\S+) for (\d+) (minute|hour)s?$/.exec(part) ?? [];
+      /^(\d{4}-\d\d-\d\dT\d\d:\d\d|(?:[^\s:]+\s+){4}[^\s:]+) for (\d+) (minute|hour)s?$/.exec(
+        part,
+      ) ?? [];
     const length = Number(count) * UNITS[unit as "hour"] * 1000;
     const isRight = length > 0 && length <= MAX_WINDOW;
     const from = isRight
@@ -251,7 +253,7 @@ export function windowsOf({ maintenance = "", timezone }: JobConfig, now: number
       : undefined;
     if (from) return { from, until: from + length };
     // One that happens once may be over.
-    if (isRight && start.includes("T")) return [];
+    if (isRight && start.includes(":")) return [];
     throw new Error(
       `"${part.slice(0, 60)}" is not a time for maintenance. Write when it starts and how long it takes, a week at most, with a semicolon between two: "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes"`,
     );
@@ -284,9 +286,14 @@ export function isQuiet(config: JobConfig, at: number): boolean {
 
 /** What would be due during a maintenance that has begun is due after it. */
 function dueAfterWork(config: JobConfig, due: number | null, now: number): number | null {
-  const window = due === null ? undefined : maintenanceOf(config, due);
-  if (due === null || !window || window.from > Math.min(due, now)) return due;
-  return intervalSeconds(config.schedule ?? "") ? window.until : nextDue(config, window.until - 1);
+  const isInterval = intervalSeconds(config.schedule ?? "");
+  let window = due === null ? undefined : maintenanceOf(config, due);
+  // Another may follow directly.
+  while (due !== null && window && window.from <= Math.min(due, now)) {
+    due = isInterval ? window.until : nextDue(config, window.until - 1);
+    window = due === null ? undefined : maintenanceOf(config, due);
+  }
+  return due;
 }
 
 /** Moves it at once, so an outage or another setting finds it there. An interval begins again
