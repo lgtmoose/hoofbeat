@@ -105,7 +105,7 @@ export function serve(
     });
   }
 
-  /** `age` is how long ago the run ended, in milliseconds, if its report is late. */
+  /** `age` is how long ago the report was made, in milliseconds, if it is late. */
   async function record(owner: number, batch: ingest.Batch, age = 0) {
     const now = clock();
     await store.write(() => {
@@ -156,11 +156,12 @@ export function serve(
       throw new BadInput("The job name is not valid.");
     }
     const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
-    const waited = 1000 * Number(request.headers["hoofbeat-age"]);
-    // Less is just a slow network. Then the time of arrival counts, as for a start.
-    const isLate = parsed.ping.state !== "run" && waited >= 3000;
+    // How old it was when it was sent, and how long our proxy held it, as it does during a restart.
+    const { "hoofbeat-age": age = 0, "hoofbeat-received": received = clock() } = request.headers;
+    const waited = 1000 * Number(age) + clock() - Number(received);
     const batch = { pings: [parsed], events: [], ignored: [] };
-    return record(owner, batch, isLate ? Math.min(KEPT_MS, waited) : 0);
+    // Less is just a slow network. Then the time of arrival counts.
+    return record(owner, batch, waited >= 3000 ? Math.min(KEPT_MS, waited) : 0);
   }
 
   async function envelope(request: IncomingMessage, url: URL) {

@@ -65,6 +65,8 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
+  /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
+  isExcused?: true;
   /** When a run was due that was missed just before a maintenance. It is told after it. Several are
    * one. */
   owed?: number;
@@ -306,6 +308,7 @@ function enter(config: JobConfig, state: JobState, { from, until }: Window): Job
 export function afresh(state: JobState): JobState {
   const next = { ...state };
   delete next.isAgain;
+  delete next.isExcused;
   delete next.owed;
   return next;
 }
@@ -375,7 +378,7 @@ export interface PingInput {
   isCheck?: true;
   /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
-  /** When a late end arrived. `now` is then when the run really ended. */
+  /** When a late report arrived. `now` is then when it was made. */
   arrived?: number;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
@@ -408,7 +411,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (ping.state === "log" || repeated) return state;
   const isNewer = (at?: number) => Boolean(ping.arrived && at && at > now && at <= ping.arrived);
   // It says how an older run went, or nobody can tell which run it means.
-  if (isNewer(before.last?.[0]?.time) || (!ping.run && before.runs.some((run) => isNewer(run.at))))
+  if (
+    ping.state !== "run" &&
+    (isNewer(before.last?.[0]?.time) || (!ping.run && before.runs.some((run) => isNewer(run.at))))
+  )
     return ping.run ? { ...before, runs: before.runs.filter((run) => run !== open) } : before;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
@@ -511,13 +517,15 @@ export function onOutage(config: JobConfig, before: JobState, from: number, to: 
   );
 }
 
-/** Also after a short restart, as a start that was sent during it can be lost. */
-export function skipHidden(
-  config: JobConfig,
-  before: JobState,
-  from: number,
-  to: number,
-): JobState {
+/** After a short restart, as a start that was sent during it can be lost. */
+export function onRestart(config: JobConfig, state: JobState, from: number, to: number): JobState {
+  if (state.isExcused) return state;
+  // What was due long before was missed. A job can start up to a minute late.
+  const next = skipHidden({ ...config, grace: Math.min(config.grace, 60) }, state, from, to);
+  return next.due === state.due ? next : { ...next, isExcused: true };
+}
+
+function skipHidden(config: JobConfig, before: JobState, from: number, to: number): JobState {
   const state = { ...before };
   if (isHidden(config, from, to, state.due)) {
     state.due = nextDue(config, to);

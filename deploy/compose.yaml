@@ -36,6 +36,7 @@ configs:
   caddyfile:
     content: |
       ${DOMAIN} {
+        request_header Hoofbeat-Received {time.now.unix_ms}
         reverse_proxy hoofbeat:4417 {
           # A request that arrives during a restart waits, instead of failing.
           lb_try_duration 30s

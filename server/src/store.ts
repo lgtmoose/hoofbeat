@@ -24,7 +24,7 @@ import {
   newJob,
   nextDue,
   onOutage,
-  skipHidden,
+  onRestart,
   onPing,
   onTick,
   wake,
@@ -1450,9 +1450,7 @@ export class Store {
           if (!isOpen && quiet)
             state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
         } else {
-          // What was due long before a restart was missed. A job can start up to a minute late.
-          const near = { ...job.config, grace: Math.min(job.config.grace, 60) };
-          const skip = (one: JobState) => (isFirst ? skipHidden(near, one, alive, now) : one);
+          const skip = (one: JobState) => (isFirst ? onRestart(job.config, one, alive, now) : one);
           state = outage ? onOutage(job.config, state, alive, now) : skip(state);
           // Again, as the end of a maintenance can bring another one.
           state = skip(onTick(job.config, state, now));

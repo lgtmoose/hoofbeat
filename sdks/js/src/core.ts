@@ -144,13 +144,17 @@ async function tryLater(attempt: () => Promise<void>, stop: number): Promise<voi
 }
 
 /** Done after two tries. When both failed, more follow in the background if `isLate` is fine. */
-function send(path: (key: string) => string, body: unknown, isLate = true): Promise<void> {
+function send(
+  path: (key: string) => string,
+  body: unknown,
+  isLate = true,
+  begin = Date.now(),
+): Promise<void> {
   if (!ready) init();
   if (!target) return Promise.resolve();
   const { origin, key } = target;
   // An answer can get lost. The ID tells the server that the next try is the same report. On a page
   // without https, a browser has no crypto.randomUUID().
-  const begin = Date.now();
   const id = `${begin}-${Math.random()}`;
   let [url, json] = ["", ""];
   try {
@@ -234,11 +238,15 @@ export function addStep(text: string): void {
 }
 
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
-export async function ping(job: string, options: PingOptions = {}): Promise<void> {
+export const ping = (job: string, options: PingOptions = {}): Promise<void> =>
+  sendPing(job, options);
+
+/** `time` is when it happened, in milliseconds. */
+async function sendPing(job: string, options: PingOptions, time?: number): Promise<void> {
   if (!ready) init();
   // A start that comes later could come after its end.
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run");
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run", time);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -260,15 +268,17 @@ export async function runJob<T>(
   const started = ping(job, { ...options, state: "run", run });
   try {
     const result = await work();
+    const end = Date.now();
     const sent = await count(numbers, result);
     await started;
-    await ping(job, { state: "ok", run, ...(sent && { numbers: sent }) });
+    await sendPing(job, { state: "ok", run, ...(sent && { numbers: sent }) }, end);
     return result;
   } catch (error) {
+    const end = Date.now();
     await started;
     if (isMoved(error)) throw error;
     await Promise.all([
-      ping(job, { state: "fail", run, message: describe(error).message }),
+      sendPing(job, { state: "fail", run, message: describe(error).message }, end),
       capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),
     ]);
     throw error;

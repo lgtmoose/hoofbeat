@@ -660,7 +660,11 @@ test("a start that was sent during a restart isn't missed", async () => {
   store = await Store.open(path);
   await tick(1_802_000, 3_700_000);
   assert.equal(store.jobs().find((job) => job.name === "b")?.state.status, "late");
-  await tick(86_400_000, 86_400_000 + 180_000);
+  // Nor is a dead job excused again when each night has a restart.
+  await tick(86_400_000, 86_400_000);
+  await store.close();
+  store = await Store.open(path);
+  await tick(86_420_000, 86_580_000);
   assert.equal(status(), "late");
   await store.close();
 });
