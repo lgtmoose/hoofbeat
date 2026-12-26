@@ -510,6 +510,15 @@ test("one error with very many frames takes no longer than others", async (t) =>
   assert.ok(performance.now() - started < 3000, String(performance.now() - started));
 });
 
+test("a map with an odd folder doesn't hold up the server", async (t) => {
+  const { upload } = await start(t);
+  const started = performance.now();
+  const sources = Array.from({ length: 50_000 }, () => "a");
+  const sourceRoot = `${"?".repeat(498)}\n`;
+  await upload("1.0", "x.js", { ...ONE.map, sources, sourceRoot });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+});
+
 test("reads the same places as Node does", async (t) => {
   const { store, project, upload } = await start(t);
   for (const { map, code } of [ONE, TWO]) {

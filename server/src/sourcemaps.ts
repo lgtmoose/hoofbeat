@@ -54,7 +54,7 @@ const clean = (source: string) =>
   source
     .replace(/^[\w-]+:\/\/[^/]*\//, "")
     .replace(/^(?:\.{0,2}\/)+/, "")
-    .replace(/^\[project\]\/|\?.*$/g, "")
+    .replace(/^\[project\]\/|\?[\s\S]*$/g, "")
     // Without this, it looks like one of Node's own files.
     .replace(/^internal\//, "./$&")
     .slice(0, 300);

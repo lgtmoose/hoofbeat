@@ -179,7 +179,9 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     return done as T;
   }
 
-  function cleanOne<T>(value: T, name: string, depth: number): T {
+  function cleanOne<T>(value: T, whole: string, depth: number): T {
+    // Every item of a list is looked up by the name of the list, so a long name takes long.
+    const name = whole.length > 200 ? `${whole.slice(0, 100)} ${whole.slice(-100)}` : whole;
     const short = plain(name);
     if (value === null || value === undefined || value === "" || kept.has(short)) return value;
     if (removed.has(short) || (isSecret(name) && typeof value !== "boolean"))
