@@ -529,6 +529,7 @@ export class Store {
   #cleaner?: DuckDBConnection | undefined;
   #cleaning?: Promise<void>;
   #isClosing = false;
+  #isSmall = false;
   #held = { size: Infinity, at: 0 };
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
@@ -1687,6 +1688,8 @@ export class Store {
       if (!all) return;
       // A search that is still running can keep all that the last round deleted. Then wait a little.
       if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
+      if (!(await this.#canWriteAgain(own)))
+        throw new Error("The events of version 0.3 are too large to be deleted early.");
       const one = async (sql: string) =>
         Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
       const [count = 1, average] = await one("SELECT count(*)::DOUBLE, avg(bytes) FROM events");
@@ -1733,6 +1736,23 @@ export class Store {
       seq = await this.#removeNext(own, seq, where, values);
   }
 
+  /**
+   * To empty some events, DuckDB writes the ones around them again, 2,048 at once. Version 0.3 stored
+   * events of up to 1 MB, without their size, and many of those don't fit in the memory. Then only
+   * whole blocks can be deleted, when all in them have expired.
+   */
+  async #canWriteAgain(own: DuckDBConnection): Promise<boolean> {
+    const old = "SELECT sum(strlen(data)) FROM events WHERE coalesce(bytes, 200000) > 199_999";
+    this.#isSmall ||= await own.run(old).then(
+      () => true,
+      (error: unknown) => {
+        if (!String(error).includes("Out of Memory")) throw error;
+        return false;
+      },
+    );
+    return this.#isSmall;
+  }
+
   /** Deletes some that start at `seq` or later. Returns where to go on. */
   async #removeNext(own: DuckDBConnection, seq: number, where: string, values: string[] = []) {
     if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
@@ -1745,20 +1765,11 @@ export class Store {
     const these = `${where} AND seq >= ${from} AND seq < ${from + 200_000}`;
     // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
     // not that of what they held before.
-    // That writes the 122,880 rows around them again, 2,048 at once. Version 0.3 stored events of up
-    // to 1 MB, without their size: when those there don't fit in the memory, their space has to wait.
-    const near = `coalesce(bytes, 200000) > 199_999 AND seq >= ${from - 123_000} AND seq < ${from + 323_000}`;
-    const fits = await own.run(`SELECT sum(strlen(data)) FROM events WHERE ${near}`).then(
-      () => true,
-      (error: unknown) => {
-        if (!String(error).includes("Out of Memory")) throw error;
-        return false;
-      },
-    );
+    const canEmpty = await this.#canWriteAgain(own);
     await own.run("BEGIN");
     const texts = TEXTS.filter((name) => name !== "env"); // `where` can ask for it.
     const empty = texts.map((name) => `${name} = NULL`).join(", ");
-    if (fits) await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
+    if (canEmpty) await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
     await own.run(`DELETE FROM events WHERE ${these}`, values);
     await own.run("COMMIT");
     return from + 200_000;
