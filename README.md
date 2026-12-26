@@ -219,6 +219,29 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
 
+### Planned maintenance
+
+Say when planned work will stop a job or a check, and nobody is alerted about it then. Set `maintenance` on its page, [in the file](#jobs-and-checks-in-a-file) or over the [API](#api), in the time zone of the job:
+
+```
+0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes
+```
+
+The first part is every Sunday at 2:00, as cron with five fields, and the second is once. Each takes from 1 minute to a week. During that time, nothing that goes wrong counts:
+
+- a run that reports a failure or breaks a rule then
+- a run that should start then
+- a run that was open then and never finishes
+- a check that finds a problem then, also with a certificate, a domain name or the tools of an MCP server. It runs again when the maintenance ends, unless its method may change something, such as a `POST`
+
+Everything else stays as it was. A good run counts, and a job that was failing before it still is, with its open alert and reminders. A run that was due more than a minute before it and didn't start counts too, and you hear about it afterwards, unless the job has run again by then. Several that were still within their grace time count as one.
+
+When it ends, a cron job is expected at its next time, and a job with an interval within a whole interval. The interval begins again once: if another maintenance also stops the job before it could ping, it is late. A cron job whose times are all during a maintenance is never expected. If you are done earlier, change the setting: that ends it at once, and isn't that one time.
+
+The status page names the next maintenance from a week before, for jobs that have a public name. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
+
+Not covered: maintenance for a whole environment or project at once, and errors that apps send themselves, which still alert.
+
 ## Numbers of a run
 
 A job can say what it did when it finishes: how many rows it imported, or how long the queue still is. Its page has a chart of the last 60 runs for the duration and for each number, and a list with every value.

@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { watch, type Activity } from "./activity.ts";
-import type { Secrets, Site } from "./checks.ts";
+import { canRepeat, type Secrets, type Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
@@ -16,8 +16,10 @@ import { SourceMaps } from "./sourcemaps.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
+  afresh,
   broken,
   isBroken,
+  maintenanceOf,
   matchRun,
   newJob,
   nextDue,
@@ -62,8 +64,6 @@ export interface Ping extends PingInput {
   /** What the job printed: text, or JSON. */
   output?: unknown;
   config?: Partial<JobConfig>;
-  /** Hoofbeat itself sends this, as the result of a website check. */
-  isCheck?: true;
 }
 
 /** One row of the `events` table. */
@@ -1046,7 +1046,7 @@ export class Store {
       found &&
       config.schedule + config.timezone !== found.config.schedule + found.config.timezone
     )
-      before = { ...before, due: nextDue(config, now) };
+      before = afresh({ ...before, due: nextDue(config, now) });
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
     if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
@@ -1089,7 +1089,7 @@ export class Store {
     const moved =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const due = nextDue(config, now);
-    const next = state.status === "paused" ? { ...state, planned: due } : { ...state, due };
+    const next = afresh({ ...state, ...(state.status === "paused" ? { planned: due } : { due }) });
     this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
   }
 
@@ -1420,8 +1420,16 @@ export class Store {
         let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
-        if (job.site) state = isFar ? { ...state, due: now } : state;
-        else
+        if (job.site) {
+          if (isFar) state = { ...state, due: now };
+          const { quiet, ...rest } = state;
+          const window = maintenanceOf(job.config, now);
+          const isOpen = window && window.from <= now;
+          if (isOpen && !quiet) state = { ...state, quiet: window.until };
+          // What it found didn't count, so it runs again when the work is done.
+          if (!isOpen && quiet)
+            state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
+        } else
           state = onTick(job.config, outage ? onOutage(job.config, state, alive, now) : state, now);
         if (state !== job.state) this.#save(job, job.config, state, now);
       } catch (error) {

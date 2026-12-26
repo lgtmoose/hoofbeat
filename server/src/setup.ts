@@ -6,7 +6,7 @@ import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
-import { DEFAULTS, MAX_RULE_TEXT, pause, resume, type JobConfig } from "./rules.ts";
+import { DEFAULTS, MAX_RULE_TEXT, pause, resume, windowsOf, type JobConfig } from "./rules.ts";
 import { sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
 
 export type Fields = Record<string, unknown>;
@@ -82,6 +82,10 @@ const SHARED = {
   timezone: text(100, "Of the schedule, such as Europe/Amsterdam", DEFAULTS.timezone),
   failures: whole(1, 1000, "Bad runs in a row before an alert", DEFAULTS.failures),
   recoveries: whole(1, 1000, "Good runs in a row to recover", DEFAULTS.recoveries),
+  maintenance: text(
+    1000,
+    'Planned work, during which nothing that goes wrong counts, in its timezone: "0 2 * * 0 for 2 hours" every Sunday, "2026-01-31T22:00 for 90 minutes" once. A semicolon goes between two',
+  ),
 };
 const RULES = text(
   MAX_RULE_TEXT,
@@ -429,6 +433,11 @@ export function save(
     }
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
     if (warning) throw new BadInput(warning);
+    try {
+      windowsOf(config, who.now);
+    } catch (error) {
+      throw new BadInput((error as Error).message);
+    }
     const shown = settings["public"] as string | null | undefined;
     const before = settingsOf(old ?? {}, known?.secrets);
     const next = { config, site, public: shown === undefined ? (old?.public ?? null) : shown };
@@ -447,9 +456,15 @@ export function save(
       !isDeepStrictEqual([old.config, old.site, known?.secrets], [config, site, secrets])
     ) {
       if (site && old.site?.url !== site.url) store.closeWarnings(old.id, now);
-      if (site) store.setSite(old.id, site, secrets);
-      // A check runs again at once, unless it is paused.
-      const due = site && old.state.status !== "paused" ? now : old.state.due;
+      // This forgets the tools of an MCP server, which are still those to compare with otherwise.
+      if (site && !isDeepStrictEqual([old.site, known?.secrets], [site, secrets]))
+        store.setSite(old.id, site, secrets);
+      // A check runs again at once, unless it is paused, or only planned work changed.
+      const isSame = isDeepStrictEqual(
+        [{ ...old.config, maintenance: "" }, old.site, known?.secrets],
+        [{ ...config, maintenance: "" }, site, secrets],
+      );
+      const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
       store.update(old, config, { ...old.state, due }, now);
     }
     const { id: number } = saved as Job;

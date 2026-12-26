@@ -14,7 +14,7 @@ import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
 import type { Send } from "./channels.ts";
 import { VERSION } from "./health.ts";
-import { duration } from "./rules.ts";
+import { duration, isQuiet } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
 export type Rule = "equals" | "contains" | "exists";
@@ -325,6 +325,8 @@ const digest = (value: unknown) => {
 
 /** Methods that change nothing, so they can be tried again and sent on to another site. */
 const SAFE = ["GET", "HEAD", "OPTIONS"];
+/** An order must not be placed twice. */
+export const canRepeat = ({ method = "GET" }: Site) => SAFE.includes(method);
 
 /** What a failed answer said. JSON as its fields, because their names tell what is secret. */
 function startOf(page: string): unknown {
@@ -685,13 +687,16 @@ export class Checker {
     try {
       const site = job.site as Site;
       const secrets = this.#store.secrets(job.id);
+      let began = Date.now();
       let result = await attempt(site, this.#options, secrets);
-      // One lost packet must not wake anybody. But an order must not be placed twice.
-      if (result.problem && (SAFE.includes(site.method ?? "GET") || !result.hasSent))
+      // One lost packet must not wake anybody.
+      if (result.problem && (canRepeat(site) || !result.hasSent)) {
+        began = Date.now();
         result = await attempt(site, this.#options, secrets);
+      }
       if (result.seconds > SLOW) this.#slow.add(job.id);
       else this.#slow.delete(job.id);
-      if (!this.isStopped) await this.#store.write(() => this.#record(job, secrets, result));
+      if (!this.isStopped) await this.#store.write(() => this.#record(job, secrets, result, began));
     } catch (error) {
       console.error(`Can't store the result of the check "${job.name}":`, error);
       // It is still due. Without this, it would ask the site again every second.
@@ -792,8 +797,8 @@ export class Checker {
     this.#store.run(sql, JSON.stringify(tools), job.id);
   }
 
-  #record({ id, created, site: asked }: Job, sent: Secrets, result: Result) {
-    const { problem, output, seconds, certificates, tools } = result;
+  #record({ id, created, site: asked, config }: Job, sent: Secrets, result: Result, began: number) {
+    const { problem, output, seconds, certificates, tools, hasSent } = result;
     const now = Date.now();
     const store = this.#store;
     const job = store.job(id);
@@ -804,8 +809,16 @@ export class Checker {
       return;
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
-    const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
-    store.ping(project, ping, now);
+    // Under the setting that it began with too: the work may have been cut short since.
+    const wasQuiet = isQuiet(config, began) || isQuiet(job.config, began);
+    const isOver = wasQuiet && !isQuiet(job.config, now);
+    // It is still due, so it runs again at once.
+    if (isOver && (canRepeat(site) || !hasSent)) return;
+    const told = { output, duration: seconds, isCheck: true as const };
+    const isExcused = isOver && Boolean(problem);
+    store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);
+    // Planned work may change what follows, and it is seen again after it.
+    if (wasQuiet || isQuiet(job.config, now)) return;
     if (tools) this.#compare(job, site.url, tools, now);
     const ends = certificates.map(({ host, expires }) => ({
       host,
