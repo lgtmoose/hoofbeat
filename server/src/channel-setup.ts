@@ -138,7 +138,7 @@ export function channelSetup(
       const why = (error as Error).message;
       broken.set(name, why);
       console.error(`The channel ${name} can't send alerts:`, why);
-      channel = { name, send: () => Promise.reject(new Error(why)) };
+      channel = { name, isBroken: true, send: () => Promise.reject(new Error(why)) };
     }
     replace(name, channel);
   }

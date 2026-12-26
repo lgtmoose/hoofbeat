@@ -76,6 +76,8 @@ export interface Message {
 
 export interface Channel {
   name: string;
+  /** It is stored, but the settings of this server don't let it send anything. */
+  isBroken?: true;
   /** For a service that keeps an incident open until it is told that the problem is over: what to
    * remember as the thread before a message is sent. */
   reserve?: (message: Message, thread: string | undefined, opened: number) => string;
@@ -328,10 +330,10 @@ export class Alerts {
     // Who was told that it broke is also told how it ends, whatever was changed since.
     const hearing = this.channels.filter(({ name }) => !deaf.some((one) => one["name"] === name));
     const isBreak = event === "updated" && this.#broke(alert, first, last);
-    const opened = "SELECT 1 FROM deliveries WHERE alert = ? AND channel = ? AND event = 'opened'";
+    const earlier = "SELECT 1 FROM deliveries WHERE alert = ? AND channel = ?";
     for (const { name } of only ?? hearing) {
       // One that only hears of it now, such as when its own job joins.
-      const isFirst = isBreak && !this.#store.rows(opened, alert, name).length;
+      const isFirst = isBreak && !this.#store.rows(earlier, alert, name).length;
       this.#store.run(
         `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note, narrow)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, (SELECT jobs IS NOT NULL FROM channels WHERE name = ?2))`,
@@ -351,13 +353,15 @@ export class Alerts {
   unheard(): { name: string; env: string }[] {
     const stored = this.#store.rows("SELECT name FROM channels").map((row) => row["name"]);
     if (this.channels.some(({ name }) => !stored.includes(name)) || !stored.length) return [];
+    const isUsed = "channels.name IN (SELECT value FROM json_each(?1))";
     const found = this.#store.rows(
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
-         SELECT 1 FROM channels WHERE ${HEARS}
+         SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS}
            AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
        UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
-         SELECT 1 FROM channels WHERE ${HEARS} AND jobs IS NULL)
+         SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,
+      JSON.stringify(this.channels.filter((one) => !one.isBroken).map(({ name }) => name)),
     ) as { name: string; env: string }[];
     return found.filter(({ env }) => !this.isQuiet(env));
   }

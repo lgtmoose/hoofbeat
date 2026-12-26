@@ -9,6 +9,7 @@ import { Alerts, webhook, type Channel } from "../src/alerts.ts";
 import { channelSetup } from "../src/channel-setup.ts";
 import type { Send } from "../src/channels.ts";
 import { safeFetch } from "../src/checks.ts";
+import { problems } from "../src/health.ts";
 import { serve } from "../src/http.ts";
 import type { User } from "../src/people.ts";
 import { Store } from "../src/store.ts";
@@ -344,6 +345,11 @@ test("mail goes to one address, and stored channels are there after a restart", 
   });
   sent.splice(0);
   assert.equal((await ping("a", "fail")).length, 1);
+  // Not only once a message is refused.
+  assert.match((await problems(store, later)).found.join(), /A channel can't send alerts/);
+  assert.deepEqual(later.unheard(), []);
+  later.channels = later.channels.filter(({ name }) => name === "Kim");
+  assert.equal(later.unheard()[0]?.name, "a");
 
   // A copy of the data alerts nobody.
   const copy = make();
@@ -437,7 +443,7 @@ test("a channel whose job joins an alert later hears that it opened", async (t) 
   );
   assert.deepEqual(await tell(), []);
 
-  // One that comes when something only recovers is told of that, and of the next break as its first.
+  // One that comes when something only recovers got its first message then.
   const events = () =>
     store.rows("SELECT event FROM deliveries WHERE channel = '#late'").map((row) => row["event"]);
   await slack("#late");
@@ -447,7 +453,7 @@ test("a channel whose job joins an alert later hears that it opened", async (t) 
   await ping("c", "fail");
   await ping("c", "ok");
   await ping("payouts", "ok");
-  assert.deepEqual(events(), ["updated", "opened", "updated", "recovered"]);
+  assert.deepEqual(events(), ["updated", "updated", "updated", "recovered"]);
 });
 
 test("the same settings again change nothing", async (t) => {
