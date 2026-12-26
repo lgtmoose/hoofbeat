@@ -202,8 +202,43 @@ test("a dead job is late in spite of a maintenance every night", () => {
     ).seen.slice(1);
   assert.deepEqual(interval(1, "2026-01-04T01:00Z"), ["04T05:05 late"]);
   assert.deepEqual(interval(3, "2026-01-04T01:30Z"), ["04T07:05 late"]);
-  assert.deepEqual(interval(23, "2026-01-04T01:00Z"), ["05T04:00 late"]);
+  assert.deepEqual(interval(23, "2026-01-04T01:00Z"), ["05T04:05 late"]);
   assert.deepEqual(interval(24, "2026-01-04T01:00Z", { grace: 6 * 3600 }), ["05T10:00 late"]);
+  const nights = play(
+    { schedule: "every 24 hours", failures: 3, maintenance: NIGHTLY },
+    [["2026-01-04T01:00Z", "ok"]],
+    "2026-01-07T05:00Z",
+  );
+  assert.deepEqual(nights.seen, ["04T01:00 ok", "07T04:05 late"]);
+  // One that was moved into the next maintenance is due after that.
+  const maintenance = "0 2 * * * for 2 hours; 0 5 * * * for 1 hour";
+  assert.deepEqual(
+    play(
+      { schedule: "every 90 minutes", maintenance },
+      [["2026-01-04T01:00Z", "ok"]],
+      "2026-01-04T07:00Z",
+    ).seen,
+    ["04T01:00 ok", "04T06:05 late"],
+  );
+  // Three that overlap are one.
+  const three = "30 4 * * * for 2 hours; 0 6 * * * for 2 hours; 30 7 * * * for 4 hours";
+  assert.deepEqual(
+    play(
+      { schedule: "every 90 minutes", maintenance: three },
+      [["2026-01-04T03:00Z", "ok"]],
+      "2026-01-04T14:00Z",
+      "2026-01-04T03:00Z",
+    ).seen,
+    ["04T03:00 ok", "04T13:05 late"],
+  );
+  // Only the slot before it was missed, and not those during it.
+  const often = play(
+    { schedule: "*/5 * * * *", failures: 3, maintenance: NIGHTLY },
+    [["2026-01-04T01:50Z", "ok"]],
+    "2026-01-04T05:00Z",
+    "2026-01-04T01:50Z",
+  );
+  assert.deepEqual(often.seen, ["04T01:50 ok", "04T04:10 late"]);
   // Each miss still takes an interval.
   assert.deepEqual(interval(1, "2026-01-04T01:00Z", { failures: 3 }), ["04T07:05 late"]);
 });

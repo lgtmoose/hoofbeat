@@ -61,7 +61,7 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
-  /** Where a maintenance has moved `due` to. It stays there until something else changes it. */
+  /** The end of the maintenance after which the interval began again. The next ping clears it. */
   moved?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
@@ -280,19 +280,25 @@ export function isQuiet(config: JobConfig, at: number): boolean {
   return window !== undefined && window.from <= at;
 }
 
-/** What is due during a maintenance is moved behind it at once, so an outage or another setting
- * finds it there. An interval begins again after it, but once, or a dead job would never be late. */
+/** What would be due during a maintenance is due after it. */
+function dueAfterWork(config: JobConfig, due: number | null): number | null {
+  const window = due === null ? undefined : maintenanceOf(config, due);
+  if (due === null || !window || window.from > due) return due;
+  return intervalSeconds(config.schedule ?? "") ? window.until : nextDue(config, window.until - 1);
+}
+
+/** Moves it at once, so an outage or another setting finds it there. An interval begins again
+ * after the first maintenance since the last ping. After each, a dead job would never be late. */
 function skip(config: JobConfig, state: JobState, { from, until }: Window): JobState {
-  if (state.due === null) return state;
+  let due = dueAfterWork(config, state.due);
+  let { moved } = state;
   const interval = intervalSeconds(config.schedule ?? "");
-  if (!interval)
-    return state.due >= from && state.due < until
-      ? { ...state, due: nextDue(config, until - 1) }
-      : state;
-  // It has moved before, and that one was over before this one began.
-  if (state.due === state.moved && from > state.due - interval * 1000) return state;
-  const due = until + interval * 1000;
-  return due > state.due ? { ...state, due, moved: due } : state;
+  if (due !== null && interval && from <= (moved ?? from)) {
+    moved = until;
+    due = Math.max(due, until + interval * 1000);
+  }
+  if (due === state.due && moved === state.moved) return state;
+  return { ...state, due, ...(moved && { moved }) };
 }
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
@@ -367,7 +373,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (ping.state === "log" || repeated) return state;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
-  if (startsSlot) state = { ...state, due: dueAfterPing(config, now) };
+  if (startsSlot) {
+    state = { ...state, due: dueAfterPing(config, now) };
+    delete state.moved;
+  }
 
   if (ping.state === "run") {
     const id = ping.run ?? "";
@@ -422,7 +431,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         ? `Last heard from ${clock(config, state.lastPing)}.`
         : "";
     const reason = `Expected a run ${clock(config, state.due)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
-    const due = nextDue(config, state.due);
+    const due = dueAfterWork(config, nextDue(config, state.due));
     state = { ...bad(config, state, "late", reason.trim(), now, state.due), due };
   }
   return state;
