@@ -268,8 +268,8 @@ export async function runJob<T>(
   const started = ping(job, { ...options, state: "run", run });
   try {
     const result = await work();
-    const end = Date.now();
     const sent = await count(numbers, result);
+    const end = Date.now();
     await started;
     await sendPing(job, { state: "ok", run, ...(sent && { numbers: sent }) }, end);
     return result;

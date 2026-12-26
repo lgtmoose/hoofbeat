@@ -68,6 +68,8 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
+  /** When the last bad result was noticed. */
+  noticed?: number;
   /** The last run that took too long. */
   over?: string;
   /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
@@ -217,7 +219,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, owed: _, broke: __, ...state }: JobState,
+  { until, planned, isAgain, owed: _, broke: _2, noticed: _3, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -348,7 +350,7 @@ function bad(
   // A run that hangs can be noticed after a later one that didn't start.
   const known = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
   const broke = Math.min(known, at);
-  const next = { ...state, bad: state.bad + 1, good: 0, broke };
+  const next = { ...state, bad: state.bad + 1, good: 0, broke, noticed: now };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
@@ -407,7 +409,8 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     const { due: planned, ...next } = onPing(config, running, ping, now);
     return { ...next, status, reason, since, due: null, planned };
   }
-  let state: JobState = { ...before, lastPing: now };
+  const lastPing = Math.max(now, (ping.arrived && before.lastPing) || 0);
+  let state: JobState = { ...before, lastPing };
   // A check has its own way in Store.tick().
   if (!ping.isCheck && !isQuiet(config, now)) state = leave(config, state, now);
   const open = matchRun(before, ping, now);
@@ -476,9 +479,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     if (broke)
       return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
     // The alert came after this run, and is about another one, or none.
-    const isAwaited = startsSlot || Number(open?.at) >= (before.broke ?? state.since);
+    const isAwaited =
+      intervalSeconds(config.schedule ?? "") || (open?.at ?? now) >= (before.broke ?? state.since);
     const isOwn = ping.run === undefined ? !open : ping.run === before.over;
-    if (arrived && isBroken(state.status) && now < state.since)
+    if (arrived && isBroken(state.status) && now < (before.noticed ?? state.since))
       if (state.status === "late" ? !isAwaited : !isOwn) return state;
     return good(config, state, now);
   }

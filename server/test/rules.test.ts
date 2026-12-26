@@ -545,4 +545,16 @@ test("a late success closes only an alert about its own run", () => {
   const late = (run: string) =>
     onPing(config, state, { state: "ok", run, arrived: 65_000 }, 55_000).status;
   assert.deepEqual([state.status, late("a"), late("b")], ["failing", "failing", "ok"]);
+  // Also when it was failing before that.
+  state = onPing(config, state, { state: "run", run: "c" }, 70_000);
+  state = onTick(config, state, 131_000);
+  const end = { state: "ok", run: "d", arrived: 140_000 } as const;
+  assert.equal(onPing(config, state, end, 125_000).status, "failing");
+  // Nothing from before a slot was meant for it.
+  const cron = { ...DEFAULTS, schedule: "0 2 * * *", grace: 10 };
+  const two = at("2026-01-05T02:00:00Z");
+  const missed = onTick(cron, newJob(cron, two - HOUR), two + 11_000);
+  const heard = (time: number) =>
+    onPing(cron, missed, { state: "ok", arrived: two + 15_000 }, two + time).status;
+  assert.deepEqual([missed.status, heard(-70_000), heard(5000)], ["late", "late", "ok"]);
 });

@@ -327,6 +327,8 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   await send("run", "x", 8);
   assert.deepEqual(store.jobs()[0]?.state.runs, []);
   // The proxy lets the newer start through first. It has newer settings, too.
+  await plain("ok", 0);
+  t.mock.timers.tick(5000);
   await plain("run&schedule=every+6+hours", 2);
   await plain("run&schedule=every+1+hour", 9);
   assert.deepEqual(
