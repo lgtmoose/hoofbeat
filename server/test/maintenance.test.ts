@@ -406,6 +406,14 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   const sent = onPing(slow, newJob(slow, 0), excused, at("2026-01-04T05:00Z"));
   assert.deepEqual([sent.status, sent.due], ["new", at("2026-01-04T08:00Z")]);
 
+  // The end of the last run, or a line of a log, doesn't.
+  const finish = onPing(
+    early,
+    { ...met, met: at("2026-01-04T00:05Z") },
+    { state: "ok" },
+    at("2026-01-04T04:59:30Z"),
+  );
+  assert.equal(restart(early, finish, at("2026-01-04T04:59:40Z")).due, at("2026-01-04T05:00Z"));
   // Two that overlap were entered after a slot that the first covers.
   const covered = { ...early, schedule: "30 2 * * *", grace: 7200 };
   const overlap = "2026-01-04T02:00 for 2 hours; 2026-01-04T03:00 for 2 hours";
@@ -413,7 +421,7 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   slot = onTick(later, newJob(covered, at("2026-01-04T01:00Z")), at("2026-01-04T03:30Z"));
   assert.deepEqual([slot.owed, slot.due], [undefined, at("2026-01-05T02:30Z")]);
   // The clock was ahead when it pinged last.
-  const ahead = { ...newJob(slow, 0), lastPing: at("2026-01-25T00:00Z") };
+  const ahead = { ...newJob(slow, 0), met: at("2026-01-25T00:00Z") };
   assert.equal(restart(slow, ahead, at("2026-01-04T05:00Z")).due, at("2026-01-04T08:00Z"));
 
   const missed = (minute: string) =>
@@ -586,6 +594,34 @@ test("one that ends early still starts an interval again only once", async (t) =
   await put("2026-01-05T02:00 for 2 hours");
   await until("2026-01-05T04:06Z");
   assert.equal(store.jobs()[0]?.state.status, "late");
+});
+
+test("a dead job is late after the second maintenance, also when that ends early", async (t) => {
+  const { store, api, until, time } = await start(t);
+  const put = (maintenance: string | null) =>
+    api("PUT", "/jobs", { name: "export", schedule: "every 24 hours", maintenance });
+  await put("0 2 * * * for 2 hours");
+  await store.write(() =>
+    store.ping(1, { job: "export", env: "production", state: "ok" }, time.now),
+  );
+  await until("2026-01-05T03:00Z");
+  assert.equal(store.jobs()[0]?.state.due, at("2026-01-05T04:00Z"));
+  await put(null);
+  await until("2026-01-05T03:06Z");
+  assert.equal(store.jobs()[0]?.state.status, "late");
+});
+
+test("a check that failed during a maintenance runs again when that ends early", async (t) => {
+  const { store, api, until, time } = await start(t);
+  const check = { name: "home", url: "https://home.example/", schedule: "every 1 day" };
+  const [made, { error }] = await api("PUT", "/checks", { ...check, maintenance: NIGHTLY });
+  assert.equal(made, 201, error);
+  await until("2026-01-04T02:30Z");
+  const ping = { job: "home", env: "production", state: "fail" } as const;
+  await store.write(() => store.ping(1, { ...ping, isCheck: true, isRepeatable: true }, time.now));
+  assert.equal(store.jobs()[0]?.state.due, at("2026-01-04T04:00Z"));
+  await api("PUT", "/checks", { name: "home", maintenance: null });
+  assert.equal(store.jobs()[0]?.state.due, time.now);
 });
 
 test("a maintenance that grew, was entered late or was missed can end early", async (t) => {

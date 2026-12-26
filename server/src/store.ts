@@ -1093,21 +1093,22 @@ export class Store {
   update(job: Job, config: JobConfig, state: JobState, now: number) {
     const work = maintenanceOf(job.config, now);
     const left = maintenanceOf(config, now);
-    // It was moved behind a maintenance that may end earlier now.
     const isCut =
-      work &&
-      work.from <= now &&
-      !(left && left.from <= now && left.until >= work.until) &&
-      // The next slot of a cron job is the same whenever it is asked for.
-      (!intervalSeconds(job.config.schedule ?? "") ||
-        [state.moved, state.due ?? state.planned].includes(work.until));
+      work && work.from <= now && !(left && left.from <= now && left.until >= work.until);
     const isOther =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
-    const isFresh = (isCut || isOther) && state.due === job.state.due;
-    const next = isFresh ? restart(config, state, now) : { ...state };
-    if (isOther) delete next.owed;
-    // Its interval has begun again after this one, which happens once.
-    else if (isCut) next.moved = now;
+    // The next slot of a cron job is the same whenever it is asked for.
+    const isCron = !job.site && !intervalSeconds(job.config.schedule ?? "");
+    let next = { ...state };
+    if (state.due !== job.state.due) {
+      // Whoever changes it has said when it is due.
+    } else if (isOther) {
+      next = restart(config, state, now);
+      delete next.owed;
+    } else if (isCut && (isCron || state.moved === work.until))
+      // An interval begins again, which happens once.
+      next = { ...restart(config, state, now), moved: now };
+    else if (isCut && state.due === work.until) next.due = now;
     // What began during the old maintenance stays excused.
     next.runs = next.runs.map((run) =>
       isQuiet(job.config, run.at) ? { ...run, unsure: true as const } : run,

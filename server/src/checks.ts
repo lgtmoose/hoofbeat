@@ -809,14 +809,15 @@ export class Checker {
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     const isRepeatable = SAFE.includes(site.method ?? "GET") || !hasSent;
     // The work may have been cut short since. It is seen again when it runs next.
-    const isExcused = Boolean(problem) && isQuiet(config, began) && !isQuiet(job.config, began);
+    const isCut = isQuiet(config, began) && !isQuiet(job.config, began);
+    const isExcused = isCut && Boolean(problem);
     if (isExcused && isRepeatable) return;
     const told = { output, duration: seconds, isCheck: true as const, isRepeatable, isExcused };
     const ping = { job: name, env, ...how, ...told };
     // One that began during a maintenance counts as done then.
     store.ping(project, ping, isQuiet(job.config, began) ? began : now);
     // Planned work may change what follows, and it is seen again after it.
-    if (isQuiet(job.config, now) || isQuiet(job.config, began)) return;
+    if (isCut || isQuiet(job.config, now) || isQuiet(job.config, began)) return;
     if (tools) this.#compare(job, site.url, tools, now);
     const ends = certificates.map(({ host, expires }) => ({
       host,

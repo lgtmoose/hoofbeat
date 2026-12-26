@@ -460,7 +460,10 @@ export function save(
       if (site && !isDeepStrictEqual([old.site, known?.secrets], [site, secrets]))
         store.setSite(old.id, site, secrets);
       // A check runs again at once, unless it is paused, or only planned work changed.
-      const isSame = isDeepStrictEqual(changed, ["maintenance"]);
+      const isSame = isDeepStrictEqual(
+        [{ ...old.config, maintenance: "" }, old.site, known?.secrets],
+        [{ ...config, maintenance: "" }, site, secrets],
+      );
       const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
       store.update(old, config, { ...old.state, due }, now);
     }

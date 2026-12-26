@@ -61,6 +61,8 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
+  /** When a ping last said that a run started. */
+  met?: number;
   /** The end of the maintenance after which the interval began again. The next ping clears it. */
   moved?: number;
   /** When a run was due that was missed just before a maintenance. It is told after it. */
@@ -334,8 +336,8 @@ function worksOf(config: JobConfig, from: number, to: number): Window[] {
 
 /** Expects the next run as if the job were heard from now. */
 export function restart(config: JobConfig, before: JobState, now: number): JobState {
-  // The last ping may have come just before its slot.
-  const met = dueAfterPing(config, Math.min(before.lastPing ?? now, now));
+  // The last run may have started just before its slot.
+  const met = dueAfterPing(config, Math.min(before.met ?? now, now));
   const due = nextDue(config, now) && Math.max(Number(nextDue(config, now)), Number(met));
   const state = before.status === "paused" ? { ...before, planned: due } : { ...before, due };
   delete state.moved;
@@ -426,7 +428,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
   if (startsSlot) {
-    state = { ...state, due: dueAfterPing(config, now) };
+    state = { ...state, due: dueAfterPing(config, now), met: now };
     delete state.moved;
     delete state.owed;
     // One each night may always be during the work, and would never tell anything.
