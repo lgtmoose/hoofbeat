@@ -526,10 +526,11 @@ export class Store {
   #searches = 0;
   #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
-  #cleaner?: DuckDBConnection | undefined;
+  #cleaners = new Set<DuckDBConnection>();
   #cleaning?: Promise<void>;
   #isClosing = false;
   #isSmall = false;
+  #triedAt = -Infinity;
   #held = { size: Infinity, at: 0 };
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
@@ -816,22 +817,30 @@ export class Store {
   }
 
   async #removeAll(where: string, values: string[] = []) {
+    await this.#apart((own) => this.#remove(own, where, values));
+  }
+
+  /** On a connection of its own, so that no page waits for it, and nobody sees emptied events. */
+  async #apart(work: (own: DuckDBConnection) => Promise<void>) {
     const own = await this.#instance.connect();
-    await this.#remove(own, where, values).finally(() => own.closeSync());
+    this.#cleaners.add(own);
+    try {
+      await work(own);
+    } finally {
+      this.#cleaners.delete(own);
+      own.closeSync();
+    }
   }
 
   /** Others get their turn after each step, as this can go on for long. */
   async #removeInSteps(where: () => string) {
-    const own = await this.#instance.connect();
-    try {
+    await this.#apart(async (own) => {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
         if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
-    } finally {
-      own.closeSync();
-    }
+    });
   }
 
   /** Returns the issue of each error. */
@@ -1657,7 +1666,7 @@ export class Store {
     const { blocks, bsize } = statfsSync(this.folder);
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
-    this.#cleaning = this.#alone(() => this.#shrink(limit, now));
+    this.#cleaning = this.#alone(() => this.#apart((own) => this.#shrink(own, limit, now)));
     await this.#cleaning.then(
       () => (this.roomError = undefined),
       (error: unknown) => {
@@ -1667,37 +1676,33 @@ export class Store {
     );
   }
 
-  async #shrink(limit: number, now: number) {
-    // A connection of its own, so that no page waits for it.
-    const own = await this.#instance.connect();
-    this.#cleaner = own;
-    try {
-      const used = async () => {
-        const sql = "SELECT used_blocks * block_size AS n FROM pragma_database_size()";
-        return Number((await own.runAndReadAll(sql)).getRowObjectsJson()[0]?.["n"]);
-      };
-      if ((await used()) <= limit) return;
-      // A search may have kept what was deleted a minute ago, or something else has deleted more.
-      const over = async () => {
-        await own.run("CHECKPOINT");
-        const all = await used();
-        return all > limit ? all : 0;
-      };
-      // Once a disk is full, this stops DuckDB until there is room again. So it has to come before.
-      const all = await over();
-      if (!all) return;
-      // A search that is still running can keep all that the last round deleted. Then wait a little.
-      if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
-      if (!(await this.#canWriteAgain(own)))
-        throw new Error("The events of version 0.3 are too large to be deleted early.");
-      const one = async (sql: string) =>
-        Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
-      const [count = 1, average] = await one("SELECT count(*)::DOUBLE, avg(bytes) FROM events");
-      // Of the project with the most text, the oldest go. At most half of it, as another one may hold
-      // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
-      // second can be faster than that. Events of older versions have no size, so they count
-      // with the average.
-      const [project = 0, last = 0] = await one(`WITH sizes AS (
+  async #shrink(own: DuckDBConnection, limit: number, now: number) {
+    const used = async () => {
+      const sql = "SELECT used_blocks * block_size AS n FROM pragma_database_size()";
+      return Number((await own.runAndReadAll(sql)).getRowObjectsJson()[0]?.["n"]);
+    };
+    if ((await used()) <= limit) return;
+    // A search may have kept what was deleted a minute ago, or something else has deleted more.
+    const over = async () => {
+      await own.run("CHECKPOINT");
+      const all = await used();
+      return all > limit ? all : 0;
+    };
+    // Once a disk is full, this stops DuckDB until there is room again. So it has to come before.
+    const all = await over();
+    if (!all) return;
+    // A search that is still running can keep all that the last round deleted. Then wait a little.
+    if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
+    if (!(await this.#canWriteAgain(own)))
+      throw new Error("The events of version 0.3 are too large to be deleted early.");
+    const one = async (sql: string) =>
+      Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
+    const [count = 1, average] = await one("SELECT count(*)::DOUBLE, avg(bytes) FROM events");
+    // Of the project with the most text, the oldest go. At most half of it, as another one may hold
+    // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
+    // second can be faster than that. Events of older versions have no size, so they count
+    // with the average.
+    const [project = 0, last = 0] = await one(`WITH sizes AS (
           SELECT project, seq // ${Math.max(50, Math.ceil(count / 1e6))} AS place, max(seq) AS last,
             sum(coalesce(bytes, ${average || all / count})::DOUBLE) AS size
           FROM events GROUP BY ALL
@@ -1707,30 +1712,23 @@ export class Store {
         ) SELECT project, last::DOUBLE FROM sums
         WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}::DOUBLE, 1e9)
         ORDER BY own DESC, project, place LIMIT 1`);
-      if (!project) return;
-      const which = `project = ${project} AND seq <= ${last}`;
-      const [until = 0] = await one(
-        `SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`,
-      );
-      const cut = Math.max(this.cutUntil(project), until);
-      // A full disk can refuse this, and then the deletion is needed most.
-      await this.write(() => {
-        this.meta(`cut ${project}`, String(cut));
-        this.#tellFull(now);
-      }).catch((error: unknown) =>
-        console.error("Nobody can be told that events are deleted early:", error),
-      );
-      await this.#remove(own, which);
-      await own.run("CHECKPOINT");
-      const size = await used();
-      this.#held = { size: size < all ? Infinity : size, at: Date.now() };
-    } finally {
-      this.#cleaner = undefined;
-      own.closeSync();
-    }
+    if (!project) return;
+    const which = `project = ${project} AND seq <= ${last}`;
+    const [until = 0] = await one(`SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`);
+    const cut = Math.max(this.cutUntil(project), until);
+    // A full disk can refuse this, and then the deletion is needed most.
+    await this.write(() => {
+      this.meta(`cut ${project}`, String(cut));
+      this.#tellFull(now);
+    }).catch((error: unknown) =>
+      console.error("Nobody can be told that events are deleted early:", error),
+    );
+    await this.#remove(own, which);
+    await own.run("CHECKPOINT");
+    const size = await used();
+    this.#held = { size: size < all ? Infinity : size, at: Date.now() };
   }
 
-  /** Only on a connection of its own, or others would see the emptied events. */
   async #remove(own: DuckDBConnection, where: string, values: string[] = []) {
     for (let seq: number | undefined = 0; seq !== undefined;)
       seq = await this.#removeNext(own, seq, where, values);
@@ -1743,7 +1741,10 @@ export class Store {
    */
   async #canWriteAgain(own: DuckDBConnection): Promise<boolean> {
     const old = "SELECT sum(strlen(data)) FROM events WHERE coalesce(bytes, 200000) > 199_999";
-    this.#isSmall ||= await own.run(old).then(
+    // It takes much memory, which others need too.
+    if (this.#isSmall || performance.now() - this.#triedAt < 600_000) return this.#isSmall;
+    this.#triedAt = performance.now();
+    this.#isSmall = await own.run(old).then(
       () => true,
       (error: unknown) => {
         if (!String(error).includes("Out of Memory")) throw error;
@@ -1872,12 +1873,14 @@ export class Store {
     };
     this.stop();
     // Again and again, as it does nothing between two queries.
-    const stop = setInterval(() => this.#cleaner?.interrupt(), 20);
+    const stop = setInterval(() => {
+      for (const own of this.#cleaners) own.interrupt();
+    }, 20);
     await this.#cleaning?.catch(() => undefined);
+    await this.#line;
     clearInterval(stop);
     await this.#turn;
     await empty();
-    await this.#line;
     await this.flush();
     await empty(); // What came in meanwhile.
     this.#reader.closeSync();
