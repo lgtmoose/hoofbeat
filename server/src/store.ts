@@ -821,6 +821,7 @@ export class Store {
     try {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
+        if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
         void this.flush();
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
@@ -1893,6 +1894,7 @@ export class Store {
     clearInterval(stop);
     await this.#turn;
     await empty();
+    while (this.#flushing) await this.#flushing; // Also a deletion.
     await this.flush();
     await empty(); // What came in meanwhile.
     this.#reader.closeSync();
