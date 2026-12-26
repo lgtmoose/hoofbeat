@@ -369,6 +369,22 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   away = pause(rare, newJob(rare, at("2026-01-04T00:00Z")), "Sam", at("2026-01-05T00:00Z"));
   assert.equal(resume(rare, away, at("2026-01-25T00:00Z")).due, at("2026-02-05T04:00Z"));
 
+  // Only the first maintenance in a pause starts an interval again, and a line of a log none.
+  const often = { ...DEFAULTS, schedule: "every 7 days", maintenance: NIGHTLY };
+  away = pause(often, newJob(often, at("2026-01-04T01:00Z")), "Sam", at("2026-01-04T01:30Z"));
+  assert.equal(resume(often, away, at("2026-01-09T12:00Z")).due, at("2026-01-11T04:00Z"));
+  away = pause(half, newJob(half, at("2026-01-04T01:00Z")), "Sam", at("2026-01-04T01:30Z"));
+  away = onPing(half, away, { state: "log" }, at("2026-01-04T05:00Z"));
+  assert.equal(resume(half, away, at("2026-01-04T06:00Z")).due, at("2026-01-04T16:00Z"));
+  // One miss just before a later maintenance is one.
+  const once = play(
+    { schedule: "every 21 hours", grace: 7200, failures: 2, maintenance: NIGHTLY },
+    [["2026-01-04T01:00Z", "ok"]],
+    "2026-01-06T12:00Z",
+    "2026-01-04T01:00Z",
+  );
+  assert.deepEqual(once.seen, ["04T01:00 ok", "06T00:00 late"]);
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },

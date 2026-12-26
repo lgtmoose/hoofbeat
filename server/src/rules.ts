@@ -219,12 +219,16 @@ export function resume(
   const isInterval = intervalSeconds(config.schedule ?? "");
   const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
   const stays = planned && planned >= end;
-  // A ping after it says that the job came back.
-  const work = stays && lastWork(config, Math.max(state.since, state.lastPing ?? 0), end);
-  const kept = { ...state, due: stays ? planned : next, ...(stays && moved && { moved }) };
+  let resumed: JobState = {
+    ...state,
+    due: stays ? planned : next,
+    ...(stays && moved && { moved }),
+  };
+  // An interval began when the job was heard last, maybe during the pause.
+  const heard = Math.max(state.since, Number(planned) - (isInterval ?? 0) * 1000);
+  if (stays) for (const work of worksOf(config, heard, end)) resumed = skip(config, resumed, work);
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
-  const resumed = work ? skip(config, kept, work) : kept;
   const due = atOnce ? now : resumed.due;
   return { ...resumed, status, reason, since, bad, good, runs, due };
 }
@@ -308,7 +312,8 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
   const interval = intervalSeconds(config.schedule ?? "");
   // This one was missed before the work began. The minute is for clocks and slow starts.
   const isMissed = state.due < from - (interval ? 60_000 : 0);
-  let due = dueAfterWork(config, Math.max(state.due, from), from);
+  const next = isMissed ? (nextDue(config, state.due) ?? from) : state.due;
+  let due = dueAfterWork(config, Math.max(next, from), from);
   if (state.due >= until) due = state.due;
   let { moved } = state;
   if (interval ? from <= (moved ?? from) : due !== state.due) moved = until;
@@ -318,15 +323,13 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
   return { ...state, due, ...(moved && { moved }), ...owed };
 }
 
-/** The last maintenance that began between two times. */
-function lastWork(config: JobConfig, from: number, to: number): Window | undefined {
-  let last: Window | undefined;
-  // Most come back within a week, and there may be many.
-  for (const start of [Math.max(from, to - MAX_WINDOW), from]) {
-    let next = last ? undefined : maintenanceOf(config, start);
-    for (; next && next.from < to; next = maintenanceOf(config, next.until)) last = next;
-  }
-  return last;
+/** Each maintenance between two times. So many that this isn't all of them says enough. */
+function worksOf(config: JobConfig, from: number, to: number): Window[] {
+  const found: Window[] = [];
+  let next = maintenanceOf(config, from);
+  for (; next && next.from < to && found.length < 1000; next = maintenanceOf(config, next.until))
+    found.push(next);
+  return found;
 }
 
 /** Expects the next run as if the job were heard from now. */
@@ -488,7 +491,9 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
 
 /** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
 export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
-  const last = lastWork(config, from, to);
+  // The last one, because a ping between two may have been lost.
+  const week = worksOf(config, Math.max(from, to - MAX_WINDOW), to);
+  const last = (week.length ? week : worksOf(config, from, to)).at(-1);
   const known = last ? skip(config, before, last) : before;
   const isHidden = (due?: number | null) =>
     Boolean(due && due < to && due + config.grace * 1000 > from);
