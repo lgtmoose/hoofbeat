@@ -505,7 +505,7 @@ The most it stored was about 1,100 a second on one core and 1,600 on two. More c
 
 In 9 minutes at 1,000 a second on two cores, memory went up and down between 450 and 650 MB, with one peak of 1 GB. So give it 2 GB, and a second core if you send that much. Not measured: days at a stretch, other kinds of events, other processors, slower disks, and searches meanwhile.
 
-With 90 million events in 9.8 GB (30 days of logs, runs and errors) on 4 cores, it started in 0.4 seconds and used up to 780 MB. Most pages took 30 ms, a job's page 0.15 seconds, or up to 3.5 while a project was deleted. What it does by itself:
+A large database was made for a test, not sent: 90 million events over 30 days in 9.8 GB. Of these, 96% were log lines of about 50 characters, 2% job runs and 2% errors of 5 kB. That is about 100 bytes an event: as many errors alone would take about 180 GB. With it, Hoofbeat on 4 cores started in 0.4 seconds and used up to 780 MB. Most pages took 30 ms, a job's page 0.15 seconds, or up to 3.5 while a project was deleted. What it does by itself:
 
 | Work                                     | Time       | Longest wait of a ping |
 | ---------------------------------------- | ---------- | ---------------------- |
