@@ -1024,6 +1024,7 @@ test("too many events cost the largest project its oldest, and it is said once a
   for (let round = 0; round < 3; round++) await store.makeRoom(now, all * 0.9);
   const some = await first();
   assert.ok((await used()) <= all * 0.9, "the space is given back");
+  assert.ok(store.cutUntil(2) > 0 && !store.cutUntil(1), "the pages of errors can say it");
   assert.ok(some > 10_000 && some < 40_000, `${some} is the oldest: it goes by size`);
   await store.makeRoom(now, all * 0.9);
   assert.equal(await first(), some, "no more than needed");

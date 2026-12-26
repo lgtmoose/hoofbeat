@@ -244,7 +244,7 @@ interface Stored {
 
 /**
  * Makes an event small enough: each part gets the same room, and what small ones leave goes to the
- * large ones. A text and a long list lose their middle, and an object its largest parts.
+ * large ones. A text and a long list lose their middle, and an object its largest parts, but not the error.
  */
 function fit(data: unknown): unknown {
   if (Buffer.byteLength(JSON.stringify(data) ?? "") <= MAX_DATA) return data;
@@ -259,6 +259,7 @@ function fit(data: unknown): unknown {
     sizes.set(value, size);
     return size;
   };
+  const isError = (name: string) => Number(name.startsWith("exception"));
   const cut = (value: unknown, room: number): unknown => {
     const size = sizeOf(value);
     if (size <= room) return value;
@@ -282,12 +283,12 @@ function fit(data: unknown): unknown {
     // The newest frame or step is the last one, and the oldest says where it began.
     const wanted = isList
       ? all.map((_, index) => all.at(index % 2 ? (index - 1) / 2 : -1 - index / 2)!)
-      : bySize;
+      : bySize.toSorted((a, b) => isError(b.name) - isError(a.name));
     const kept = new Set<unknown>();
     let left = room;
     for (const one of wanted) {
       // Rather some parts less than a little of each.
-      left -= one.extra + Math.min(500, one.size);
+      left -= one.extra + Math.min(isList ? 500 : 100, one.size);
       if (left < 0) break;
       kept.add(one);
     }
@@ -299,7 +300,9 @@ function fit(data: unknown): unknown {
       left -= one.extra + Math.min(share, one.size);
     }
     const parts = all.filter((one) => kept.has(one)).map((one) => [one.name, fitting.get(one)]);
-    return isList ? parts.map(([, part]) => part) : Object.fromEntries(parts);
+    if (isList) return parts.map(([, part]) => part);
+    const gone = all.length - parts.length;
+    return Object.fromEntries(gone ? [...parts, ["… (cut)", `${gone} more`]] : parts);
   };
   return cut(data, MAX_DATA);
 }
@@ -669,6 +672,11 @@ export class Store {
     return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
+  /** The newest event of a project that was deleted early, or 0. */
+  cutUntil(project: number): number {
+    return Number(this.meta(`cut ${project}`) ?? 0);
+  }
+
   /** The name of a project, when there is more than one to tell apart. */
   projectName(id: number): string | undefined {
     const names = this.rows("SELECT id, name FROM projects");
@@ -749,6 +757,7 @@ export class Store {
       this.run("DELETE FROM keys WHERE project = ?", id);
       this.run("DELETE FROM map_files WHERE project = ?", id);
       this.run("DELETE FROM projects WHERE id = ?", id);
+      this.run("DELETE FROM meta WHERE name = ?", `cut ${id}`);
       this.maps.dropUnused();
     });
     await this.flush();
@@ -1540,12 +1549,18 @@ export class Store {
       .then(
         () => (this.flushError = undefined),
         (error: unknown) => {
+          if (this.#isShort(error)) return;
           this.flushError = String(error);
           console.error("Events are waiting in SQLite; DuckDB refused them:", error);
         },
       )
       .then(() => (this.#flushing = undefined));
     return this.#flushing;
+  }
+
+  /** Does #shrink() take all the memory? Then events wait in SQLite until it is done. */
+  #isShort(error: unknown) {
+    return this.#cleaner !== undefined && String(error).includes("Out of Memory");
   }
 
   async #flush() {
@@ -1700,7 +1715,12 @@ export class Store {
         await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
           console.error("Nobody can be told that events are deleted early:", error),
         );
-        await this.#remove(own, `project = ${project} AND seq < ${(last + 1) * 50}`);
+        const which = `project = ${project} AND seq < ${(last + 1) * 50}`;
+        const until = `SELECT epoch_ms(max(time))::DOUBLE AS until FROM events WHERE ${which}`;
+        const [row] = (await own.runAndReadAll(until)).getRowObjectsJson();
+        await this.#remove(own, which);
+        const cut = Math.max(this.cutUntil(project), Number(row?.["until"] ?? 0));
+        await this.write(() => this.meta(`cut ${project}`, String(cut)));
         await own.run("CHECKPOINT");
         const size = await used();
         this.#held = { size: size < all ? Infinity : size, at: Date.now() };
@@ -1762,8 +1782,7 @@ export class Store {
     try {
       await insert(events.map(({ json }) => json));
     } catch (error) {
-      // It is #shrink() that takes the memory. They wait in SQLite until it is done.
-      if (this.#cleaner && String(error).includes("Out of Memory")) throw error;
+      if (this.#isShort(error)) throw error;
       const half = events.length >> 1;
       if (half) {
         await this.#insert(events.slice(0, half));

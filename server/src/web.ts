@@ -802,11 +802,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
     const since = Math.floor(now / DAY) * DAY - 29 * DAY;
-    const [samples, [kept], counts] = await Promise.all([
+    const [samples, counts] = await Promise.all([
       store.samples(issue.id, 10),
-      store.query("SELECT epoch_ms(min(time))::DOUBLE AS oldest FROM events WHERE project = $1", [
-        issue.project,
-      ]),
       store.query(
         `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
          FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
@@ -820,8 +817,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const date = new Date(since + index * DAY).toISOString().slice(0, 10);
       return { look: n ? "fail" : "none", height: n / most, words: `${date}: ${times(n)}` };
     });
-    const oldest = Number(kept?.["oldest"] ?? 0);
-    const isPart = oldest > Math.max(issue.first, since);
+    const until = store.cutUntil(issue.project);
+    const isPart = until >= Math.max(issue.first, since);
     const releases = JSON.parse(issue.releases) as string[];
     const [newest] = samples;
     const body = html`<p>
@@ -843,7 +840,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </p>
       <h2>Last 30 days</h2>
       ${strip("Errors for each of the last 30 days", days)}
-      ${isPart && html`<p class="muted">Older errors were deleted, so days before ${new Date(oldest).toISOString().slice(0, 10)} can be missing.</p>`}
+      ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
       <h2>Latest</h2>
       ${
         newest &&
