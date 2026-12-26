@@ -140,7 +140,8 @@ def _post_later(url: str, key: str, body: Any, name: str, begin: float) -> None:
     """Goes on in the background, as Hoofbeat may only be restarting."""
     stop = begin + MAX_WAIT  # By then its place is free again, also when an answer never ends.
     _late[:] = [one for one in _late if one > time.time()]
-    if len(_late) >= MAX_ERRORS:
+    # Errors leave room for the ends of runs.
+    if len(_late) >= (MAX_ERRORS if "/p/" in url else MAX_ERRORS // 2):
         return
     _late.append(stop)
     for _ in range(LATE_TRIES):

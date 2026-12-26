@@ -125,8 +125,8 @@ export function init(options: Options = {}): void {
 }
 
 /** Goes on in the background, as Hoofbeat may only be restarting. */
-async function tryLater(attempt: () => Promise<void>, stop: number): Promise<void> {
-  if (late >= MAX_LATE) return;
+async function tryLater(attempt: () => Promise<void>, stop: number, most: number): Promise<void> {
+  if (late >= most) return;
   late++;
   for (let tries = 0, isSent = false; !isSent && tries < LATE_TRIES; tries++) {
     await new Promise<void>((resolve) => {
@@ -191,7 +191,9 @@ function send(
     .catch(() => attempt(false))
     .catch((error: unknown) => {
       warn(error);
-      if (isLate) void tryLater(() => attempt(false), begin + MAX_WAIT);
+      // Errors leave room for the ends of runs.
+      const most = path("").startsWith("/p/") ? MAX_LATE : MAX_LATE / 2;
+      if (isLate) void tryLater(() => attempt(false), begin + MAX_WAIT, most);
     });
   sending.add(request);
   return request.finally(() => sending.delete(request));

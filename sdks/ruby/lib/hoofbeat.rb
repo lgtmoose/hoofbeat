@@ -269,7 +269,9 @@ module Hoofbeat
 
     # Goes on in the background, as Hoofbeat may only be restarting. Nothing waits for it.
     def deliver_later(target, path, json, id)
-      return if Thread.list.count { |thread| thread[:hoofbeat_late] } >= MAX_LATE
+      # Errors leave room for the ends of runs.
+      most = path.start_with?("/p/") ? MAX_LATE : MAX_LATE / 2
+      return if Thread.list.count { |thread| thread[:hoofbeat_late] } >= most
 
       thread = Thread.new do
         LATE_TRIES.times do

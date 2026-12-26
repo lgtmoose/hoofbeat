@@ -227,6 +227,9 @@ func (s *settings) send(path string, body any, after <-chan struct{}, canWait bo
 
 // tryLater goes on in the background, as Hoofbeat may only be restarting.
 func (s *settings) tryLater(path, id string, begin int64, data []byte) {
+	if len(late) >= maxErrors/2 && !strings.HasPrefix(path, "/p/") { // The rest is for the ends of runs.
+		return
+	}
 	select {
 	case late <- struct{}{}:
 		defer func() { <-late }()
