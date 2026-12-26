@@ -805,9 +805,11 @@ export class Checker {
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
-    store.ping(project, ping, now);
+    // One that began during a maintenance counts as done then.
+    const began = now - (seconds ?? 0) * 1000;
+    store.ping(project, ping, isQuiet(job.config, began) ? began : now);
     // Planned work may change what follows, and it is seen again after it.
-    if (isQuiet(job.config, now)) return;
+    if (isQuiet(job.config, now) || isQuiet(job.config, began)) return;
     if (tools) this.#compare(job, site.url, tools, now);
     const ends = certificates.map(({ host, expires }) => ({
       host,

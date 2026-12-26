@@ -1419,6 +1419,7 @@ export class Store {
       try {
         let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
+        if (isFar && state.due === state.moved) state = { ...state, due: nextDue(job.config, now) };
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;
         else

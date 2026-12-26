@@ -26,7 +26,8 @@ export type PingState = "run" | "ok" | "fail" | "log";
 interface OpenRun {
   id: string;
   at: number;
-  /** Hoofbeat was down during this run, so its finish may have been lost. */
+  /** Hoofbeat was down during this run, so its finish may have been lost. Or it started during a
+   * maintenance, which may have stopped it. */
   unsure?: true;
 }
 
@@ -60,6 +61,8 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
+  /** Where a maintenance has moved `due` to. It stays there until something else changes it. */
+  moved?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
 }
@@ -277,19 +280,18 @@ export function isQuiet(config: JobConfig, at: number): boolean {
   return window !== undefined && window.from <= at;
 }
 
-/** Until when the run that is due may start. The time stands still during maintenance. */
-function deadline(config: JobConfig, due: number, now: number): number {
-  let end = due + config.grace * 1000;
-  let at = due;
-  let window = maintenanceOf(config, at);
-  while (window && window.from < end && at <= now) {
-    // An interval starts again after it, but only once, or a dead job would never be late.
-    if (at === due) end += (intervalSeconds(config.schedule ?? "") ?? 0) * 1000;
-    end += window.until - Math.max(window.from, at);
-    at = window.until;
-    window = maintenanceOf(config, at);
-  }
-  return end;
+/** What is due during a maintenance is moved behind it at once, so an outage or another setting
+ * finds it there. An interval begins again after it, but once, or a dead job would never be late. */
+function skip(config: JobConfig, state: JobState, { from, until }: Window): JobState {
+  if (state.due === null) return state;
+  const interval = intervalSeconds(config.schedule ?? "");
+  if (!interval)
+    return state.due >= from && state.due < until
+      ? { ...state, due: nextDue(config, until - 1) }
+      : state;
+  if (state.due === state.moved) return state;
+  const due = Math.max(state.due, until + interval * 1000);
+  return { ...state, due, moved: due };
 }
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
@@ -370,11 +372,12 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     const id = ping.run ?? "";
     const same = before.runs.find((run) => run.id === id);
     if (same && id) return state;
-    if (same && !same.unsure && !isQuiet(config, same.at)) {
+    if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
     }
-    state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
+    const started = { id, at: now, ...(isQuiet(config, now) && { unsure: true as const }) };
+    state.runs = [...before.runs.filter((run) => run !== same), started];
     state.runs = state.runs.slice(-MAX_OPEN_RUNS);
     return state;
   }
@@ -402,25 +405,17 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
 /** Called every second: finds runs that took too long and runs that never started. */
 export function onTick(config: JobConfig, before: JobState, now: number): JobState {
-  if (before.status === "paused" || isQuiet(config, now)) return before;
+  if (before.status === "paused") return before;
+  const window = maintenanceOf(config, now);
+  if (window && window.from <= now) return skip(config, before, window);
   let state = before;
   for (const run of before.runs) {
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!run.unsure && !isQuiet(config, run.at))
-      state = bad(config, state, "failing", reason, now, run.at);
+    if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
   }
-  // An interval has no slots to skip.
-  const slot =
-    state.due !== null && !intervalSeconds(config.schedule ?? "") ? state.due : undefined;
-  if (slot !== undefined && slot < now && isQuiet(config, slot))
-    return { ...state, due: nextDue(config, (maintenanceOf(config, slot)?.until ?? now) - 1) };
-  if (
-    state.due !== null &&
-    now > state.due + config.grace * 1000 &&
-    now > deadline(config, state.due, now)
-  ) {
+  if (state.due !== null && now > state.due + config.grace * 1000) {
     const heard =
       state.lastPing && state.lastPing !== state.lastGood
         ? `Last heard from ${clock(config, state.lastPing)}.`
