@@ -1040,7 +1040,10 @@ test("too many events cost the largest project its oldest, and it is said once a
   for (let round = 0; round < 3; round++) await store.makeRoom(now, all * 0.7);
   assert.ok((await used()) <= all * 0.7);
   assert.ok((await first()) < 200_000);
-  assert.equal(await look("SELECT count(*) FROM events WHERE project = 1"), 245_000);
+  assert.equal(
+    await look("SELECT count(*) FROM events WHERE project = 1 AND kind = 'log'"),
+    245_000,
+  );
   const told = store.issues("open").filter(({ title }) => title.includes("Hoofbeat's disk"));
   assert.deepEqual(
     told.map(({ count }) => count),

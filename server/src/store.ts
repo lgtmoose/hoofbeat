@@ -540,6 +540,7 @@ export class Store {
   #last = 0;
   /** How many wait for the flush to end. */
   #waiting = 0;
+  #line: Promise<unknown> = Promise.resolve();
   /** What a request does is noted under `by`, which is set once that is known. */
   readonly asker = new AsyncLocalStorage<{ by?: string }>();
   #by: string | undefined;
@@ -749,13 +750,18 @@ export class Store {
   }
 
   /** Does something while no events are moved to DuckDB. New ones wait in SQLite. */
-  async #alone(work: () => Promise<void>): Promise<void> {
+  #alone(work: () => Promise<void>): Promise<void> {
     this.#waiting++;
-    while (this.#flushing) await this.#flushing;
-    this.#waiting--;
-    const done = work();
-    this.#flushing = done.catch(() => undefined).then(() => (this.#flushing = undefined));
-    return done;
+    const turn = this.#line.then(async () => {
+      await this.flush(); // Some get in between, also when many are in the line.
+      while (this.#flushing) await this.#flushing;
+      this.#waiting--;
+      const done = work();
+      this.#flushing = done.catch(() => undefined).then(() => (this.#flushing = undefined));
+      await done;
+    });
+    this.#line = turn.catch(() => undefined);
+    return turn;
   }
 
   /** Deletes a project and everything that it ever sent. */
@@ -815,14 +821,13 @@ export class Store {
     await this.#remove(own, where, values).finally(() => own.closeSync());
   }
 
-  /** New events get their turn after each step, as this can go on for long. */
+  /** Others get their turn after each step, as this can go on for long. */
   async #removeInSteps(where: () => string) {
     const own = await this.#instance.connect();
     try {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
         if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
-        void this.flush();
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
     } finally {
@@ -1688,7 +1693,7 @@ export class Store {
       const part = Math.min(1, 5e9 / all);
       // At most half of a project, as another one may hold the most after that, and 1 GB. It goes on
       // 10 seconds later. A flood of several megabytes a second can be faster than that.
-      const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
+      const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}`;
       const texts = TEXTS.map((name) => `coalesce(strlen(${name}), 0)`).join(" + ");
       const find = async (size: string, from: string, rest: string) => {
         const sql = `WITH sizes AS (
@@ -1701,13 +1706,14 @@ export class Store {
         const [row] = (await own.runAndReadAll(sql)).getRowObjectsJson();
         return row && Object.values(row).map(Number);
       };
-      const choose = async (size: string) => {
+      const choose = async (size: string, cap: number) => {
+        const amounts = `${most}, ${cap * part})`;
         const [project = 0, about = 0, amount = 0] =
           (await find(
             size,
             `TABLESAMPLE system(${part * 100}%)`,
-            `SELECT project, place::DOUBLE, (${most} / ${part})::DOUBLE FROM sums
-             WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
+            `SELECT project, place::DOUBLE, (${amounts} / ${part})::DOUBLE FROM sums
+             WHERE until >= ${amounts} ORDER BY own DESC, project, place LIMIT 1`,
           )) ?? [];
         // Much that the sample left out can be older than the first in it.
         const [last = 0] =
@@ -1720,7 +1726,7 @@ export class Store {
       };
       // Older versions stored events of up to 1 MB. If many of those don't fit in the memory, the
       // number of events has to do, after two more tries.
-      const chosen = choose(`20 + ${texts}`).then(
+      const chosen = choose(`20 + ${texts}`, 1e9).then(
         (found) => {
           this.#unmeasured = 0;
           return found;
@@ -1729,7 +1735,7 @@ export class Store {
           if (!noMemory(error)) throw error;
           console.error("Text could not be measured:", error);
           // A search can have taken the memory for a moment.
-          return ++this.#unmeasured > 2 ? choose("1") : { project: 0, last: 0 };
+          return ++this.#unmeasured > 2 ? choose("1", 1000) : { project: 0, last: 0 };
         },
       );
       this.#measuring = chosen;
@@ -1894,7 +1900,7 @@ export class Store {
     clearInterval(stop);
     await this.#turn;
     await empty();
-    while (this.#flushing) await this.#flushing; // Also a deletion.
+    await this.#line;
     await this.flush();
     await empty(); // What came in meanwhile.
     this.#reader.closeSync();
