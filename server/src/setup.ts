@@ -329,9 +329,21 @@ export function jobOf(store: Store, kind: Kind, id: number): Job {
   return job;
 }
 
-/** The Events page shows who changed what. */
-function record(store: Store, { project, name, env, site }: Job, did: string, who: Who, data = {}) {
-  const message = `${who.by} ${did} the ${site ? "check" : "job"} ${name}`;
+/** The Events page shows who changed what, and the Activity page also how. */
+function record(
+  store: Store,
+  { project, name, env, site }: Job,
+  did: string,
+  who: Who,
+  data = {},
+  changed: string[] = [],
+) {
+  const what = `${did} the ${site ? "check" : "job"} ${name}`;
+  const message = `${who.by} ${what}`;
+  const of = store.projectName(project);
+  store.note(
+    `${what} (${of ? `${of}, ` : ""}${env})${changed.length ? `: ${changed.join(", ")}` : ""}`,
+  );
   const event = { time: who.now, kind: "log" as const, level: "info", service: "hoofbeat" };
   store.addEvents(project, [{ ...event, env, message, data }]);
 }
@@ -446,12 +458,13 @@ export function save(
     const job = jobOf(store, kind, number);
     // Not what was sent as headers or a body, only what everybody may see of them.
     const { headers, body, ...safe } = settings;
-    record(store, job, old ? "changed" : "added", who, {
+    const sent = {
       ...safe,
       ...(file !== undefined && { source: file }),
       ...(headers !== undefined && { headers: (site?.headers ?? []).join(", ") }),
       ...(body !== undefined && { body: site?.body ?? false }),
-    });
+    };
+    record(store, job, old ? "changed" : "added", who, sent, old && changed);
     if (!dryRun) return { job, created: !old, changed };
     dry = { job, created: false, changed };
     throw new Error("A dry run takes everything back.");

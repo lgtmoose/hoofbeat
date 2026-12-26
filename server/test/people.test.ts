@@ -690,6 +690,7 @@ test("every route says the role that it needs, and holds everybody to it", async
     "DELETE /jobs/{id}",
     "DELETE /projects/{id}",
     "DELETE /projects/{id}/keys/{key}",
+    "GET /activity",
     "GET /channels",
     "POST /channels/{id}/test",
     "POST /projects",

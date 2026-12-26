@@ -74,7 +74,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
   function session(request: IncomingMessage): User | undefined {
     const now = clock();
     const [found] = store.rows(
-      `SELECT sessions.id AS session, person AS id, used, coalesce(people.name, who) AS name,
+      `SELECT sessions.id AS session, person AS id, used, coalesce(people.name, who) AS name, email,
          CASE WHEN person IS NULL THEN 'admin' ELSE role END AS role
        FROM sessions LEFT JOIN people ON people.id = person
        WHERE hash = ? AND sessions.created > ? AND used > ?`,
@@ -83,12 +83,16 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
       now - SESSION.idle,
     );
     if (!found) return undefined;
-    const { id, used, ...user } = found as unknown as User & { session: number; used: number };
+    const { id, email, used, ...user } = found as unknown as User & {
+      session: number;
+      used: number;
+    };
     if (used < now - USED) void people.touch(store, "sessions", user.session, now);
-    return { ...user, ...(id && { id }) };
+    return { ...user, ...(id && { id }), ...(email && { email }) };
   }
 
   function login(next: string, problem?: string, status = 401): Page {
+    if (problem && [401, 403, 410].includes(status)) store.refused(`was not signed in: ${problem}`);
     // Until somebody was added, the other ways lead nowhere.
     const to = html`<input type="hidden" name="next" value="${next}" />`;
     const isTeam = people.people(store).length > 0;
@@ -158,7 +162,10 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
       if (found) await people.sendLink(store, mail, found, base.origin, clock(), next);
     };
     setImmediate(() => {
-      send().catch((error: unknown) => console.error("No sign-in link:", people.mailError(error)));
+      send().catch((error: unknown) => {
+        console.error("No sign-in link:", people.mailError(error));
+        if (error instanceof BadInput) store.refused(`got no sign-in link: ${error.message}`);
+      });
     });
     const body = html`<p>
         If somebody with this address was added to Hoofbeat, a mail with a link is on its way. It

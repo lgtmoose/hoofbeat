@@ -411,12 +411,13 @@ Hoofbeat looks up the person at every request, so a new role or a removal counts
 - **The link in an alert** still lets anybody who has it answer that alert, without signing in.
 - **A session** ends after 30 days, or after 14 days without a visit. The Account page shows where you are signed in, and ends any of it at once. With the admin token, it shows all sessions of that token. If you update from a version without this list, everybody signs in once more.
 - **Ending somebody's access:** the People page shows how many sessions, passkeys and tokens each person has. "End all of these" ends them and their links at once, and keeps the person, who can still sign in by mail or with GitHub. Remove the person to stop that too.
+- **The Activity page** shows admins who signed in and how, and who added, changed or removed people, their passkeys, tokens and sessions, channels, projects, keys, jobs and checks, also over the API and by agents. `GET /api/v1/activity` has the same. It never shows secrets. Somebody who was refused, such as with a wrong token, is noted once an hour for each reason, but not somebody whose role doesn't allow what they asked for. Whoever uses the admin token can type any name, so the page says that they used it. It is no proof against somebody who can change the database.
 
 Signing in needs room on the disk. When it is full, open sessions go on working.
 
 Tested with a stand-in for GitHub and for a mail server, and with passkeys of a simulated device in Chromium, not with the real ones yet.
 
-Not covered: a limit on wrong tokens, which is why the admin token has to be long and random, codes from an app, single sign-on (SAML or OpenID Connect), a log of who signed in or changed people, and access to only some projects. Addresses with letters outside of ASCII can't be used. After you restore a backup, look at the People page: whoever was removed since then is back, with their tokens, and so are passkeys and sessions that were ended.
+Not covered: a limit on wrong tokens, which is why the admin token has to be long and random, codes from an app, single sign-on (SAML or OpenID Connect), and access to only some projects. Addresses with letters outside of ASCII can't be used. After you restore a backup, look at the People page: whoever was removed since then is back, with their tokens, and so are passkeys and sessions that were ended.
 
 ## Projects and keys
 
@@ -440,7 +441,7 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 ## Old data
 
-Runs, errors, logs and closed alerts are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file doesn't shrink.
+Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file doesn't shrink.
 
 ## Watch the watcher
 
