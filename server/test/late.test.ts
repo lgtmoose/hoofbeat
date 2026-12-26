@@ -39,11 +39,31 @@ test("a late report has the same result as one in time", () => {
 });
 
 test("a report from before Hoofbeat started doesn't overrule what is newer", () => {
-  const known = play({}, [[50, "fail", "b"]], 60_000);
-  assert.equal(known.status, "failing");
-  const failed = hear([firstMoment(DEFAULTS, 1)], { state: "fail", run: "b" }, 50_000).moments.at(
-    -1,
-  )!;
-  const { moments } = hear([{ ...failed, at: 0 }], { state: "ok", run: "a" }, 70_000, 40_000);
-  assert.equal(moments.at(-1)?.state.status, "failing");
+  const nightly = { ...DEFAULTS, schedule: "0 2 * * *" };
+  const first = firstMoment(nightly, 1);
+  const failed = hear([first], { state: "fail", run: "b" }, 50_000).moments.at(-1)!;
+  let past: Moment[] = [{ ...failed, at: 0 }];
+  for (const [run, made] of [
+    ["a", 40_000],
+    ["c", 45_000],
+  ] as const)
+    // prettier-ignore
+    past = hear(past, { state: "ok", run }, 70_000, made).moments;
+  assert.equal(past.at(-1)?.state.status, "failing");
+  // Its new schedule counts at once.
+  const often = { state: "run", run: "d", config: { schedule: "every 5 minutes" } } as const;
+  past = hear(past, often, 80_000, 60_000).moments;
+  assert.equal(past.at(-1)?.state.due, 360_000);
+});
+
+test("a late end stays with the attempt that was running then", () => {
+  const first = firstMoment(DEFAULTS, 1);
+  let past = hear([first], { state: "run", run: "today" }, 10_000).moments;
+  past = hear(past, { state: "run", run: "today" }, 70_000).moments;
+  const { mine } = hear(past, { state: "fail", run: "today" }, 71_500, 69_000);
+  assert.equal(mine.timed.duration, 59);
+  // Without one, the start was only slow to arrive.
+  past = hear([first], { state: "run", run: "today" }, 70_000).moments;
+  past = hear(past, { state: "ok", run: "today" }, 71_500, 69_000).moments;
+  assert.deepEqual(past.at(-1)?.state.runs, []);
 });

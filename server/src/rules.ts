@@ -212,7 +212,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, owed: _, broke: __, ...state }: JobState,
+  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {

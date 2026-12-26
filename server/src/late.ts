@@ -61,24 +61,23 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now) {
     const mine = step(past.at(-1)!, ping, at);
     return { mine, moments: trim([...past, mine], now) };
   }
+  const placeOf = (time: number) =>
+    Math.max(
+      0,
+      past.findLastIndex((one) => one.at <= time),
+    );
   // A start that was slow to arrive has that time, but no end comes before its start.
   const start = past.findLast((one) => one.ping?.state === "run" && one.ping.run === ping.run);
-  if (ping.run && ping.state !== "run" && start && start.at > at && start.at - at < SLOW_MS)
-    at = start.at;
-  const index = Math.max(
-    0,
-    past.findLastIndex((one) => one.at <= at),
-  );
-  const base = past[index]!;
-  const mine = step(base, ping, at);
-  if (!base.at) {
-    // What happened before Hoofbeat started can be newer, and what was due then was excused.
-    const { state } = mine;
-    if (ping.state !== "run" && Number(base.state.last?.[0]?.time) > at)
-      mine.state = { ...base.state, runs: state.runs };
-    else if (state.due && base.state.due)
-      mine.state = { ...state, due: Math.max(state.due, base.state.due) };
-  }
+  const isOpen = past[placeOf(at)]!.state.runs.some(({ id }) => id === ping.run);
+  if (ping.run && ping.state !== "run" && !isOpen)
+    if (start && start.at > at && start.at - at < SLOW_MS) at = start.at;
+  const index = placeOf(at);
+  const mine = step(past[index]!, ping, at);
+  const { before, state } = mine;
+  // What came before the first one that is known can be newer, and what was due then was excused.
+  if (ping.state !== "run" && Number(before.last?.[0]?.time) > at)
+    mine.state = { ...before, runs: state.runs };
+  else if (state.due && before.due) mine.state = { ...state, due: Math.max(state.due, before.due) };
   const moments: Moment[] = [...past.slice(0, index + 1), mine];
   const tickUntil = (end: number) => {
     let last = moments.at(-1)!;
