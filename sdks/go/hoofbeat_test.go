@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,10 +308,11 @@ func TestWarnings(t *testing.T) {
 	equal(t, strings.Contains(output, "5ec2e7"), false)
 }
 
-func runJob(t *testing.T, most time.Duration) {
+var outcomes = []error{nil, errors.New("mine")}
+
+func runJob(t *testing.T, most time.Duration, outcomes ...error) {
 	t.Helper()
-	failure := errors.New("mine")
-	for _, want := range []error{nil, failure} {
+	for _, want := range outcomes {
 		begin := time.Now()
 		got := hoofbeat.Beat(context.Background(), "job", hoofbeat.JobOptions{}, func(context.Context) error { return want })
 		if got != want {
@@ -323,7 +325,7 @@ func runJob(t *testing.T, most time.Duration) {
 }
 
 func TestTrouble(t *testing.T) {
-	once, twice := []string{"run", "ok", "run", "fail"}, []string{"run", "run", "ok", "ok", "run", "run", "fail", "fail"}
+	once, twice := []string{"run", "ok", "fail"}, []string{"run", "run", "ok", "ok", "fail", "fail"}
 	for _, test := range []struct {
 		mode string
 		most time.Duration
@@ -342,21 +344,38 @@ func TestTrouble(t *testing.T) {
 		{"drip-body", 8500 * time.Millisecond, once},
 	} {
 		t.Run(test.mode, func(t *testing.T) {
-			r := start(t)
-			r.set(test.mode)
-			runJob(t, test.most)
-			equal(t, r.states(), test.want)
+			tries := len(test.want) / 3
+			for i, outcome := range outcomes {
+				r := start(t) // Its own, as the end of a run is also tried again later.
+				r.set(test.mode)
+				runJob(t, test.most, outcome)
+				equal(t, r.states(), append(test.want[:tries:tries], test.want[(i+1)*tries:(i+2)*tries]...))
+			}
 		})
 	}
+}
+
+func TestWhatFailedTwiceIsSentLater(t *testing.T) {
+	r := start(t)
+	r.set("500")
+	runJob(t, time.Second, outcomes...)
+	r.set("202")
+	time.Sleep(3 * time.Second)
+	states := r.states()
+	sort.Strings(states)
+	equal(t, states, []string{"fail", "ok"}) // No start comes after its end.
+	equal(t, len(r.errors()), 1)
+	time.Sleep(2500 * time.Millisecond)
+	equal(t, len(r.states()), 2)
 }
 
 func TestNoServer(t *testing.T) {
 	r := start(t)
 	r.Close()
-	runJob(t, time.Second)
+	runJob(t, time.Second, outcomes...)
 	for _, dsn := range []string{"nonsense", "ftp://key@example.com/1", "http://example.com/1", "http://[/1"} {
 		hoofbeat.Init(hoofbeat.Options{DSN: dsn})
-		runJob(t, time.Second)
+		runJob(t, time.Second, outcomes...)
 	}
 }
 
@@ -425,7 +444,13 @@ func TestABurstStaysUnderTheLimit(t *testing.T) {
 		hoofbeat.Capture(errors.New("later"), nil)
 	}
 	hoofbeat.Flush()
-	equal(t, len(r.errors()), 100)
+	later := 0
+	for _, sent := range r.errors() { // The others are tried again too.
+		if sent["exception.message"] == "later" {
+			later++
+		}
+	}
+	equal(t, later, 100)
 }
 
 func TestALongMessage(t *testing.T) {

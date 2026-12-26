@@ -8,17 +8,21 @@ require "timeout"
 require "uri"
 
 # Hoofbeat's SDK: beat watches a job, capture reports an error. It must never break the program it
-# watches, so nothing here raises, and every request gives up after 2 seconds.
+# watches, so nothing here raises, and every try gives up after 2 seconds.
 module Hoofbeat
   TIMEOUT = 2
   # Two tries for a request, twice when it follows another, and a little more.
   LIMIT = 9
   # More errors than this at once wait for each other.
   MAX_SENDING = 20
+  # What failed twice is tried this often again, after a pause each time, and this many at once.
+  LATE_TRIES = 15
+  PAUSE = 2
+  MAX_LATE = 100
   MAX_ANSWER = 10_000
   # What a method of a strange error or value may raise. Not what stops the program.
   FAILURES = [StandardError, ScriptError, SystemStackError].freeze
-  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :MAX_ANSWER, :FAILURES
+  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :LATE_TRIES, :PAUSE, :MAX_LATE, :MAX_ANSWER, :FAILURES
 
   # Errors that were reported, so one that nothing rescues after that is not reported again.
   @reported = ObjectSpace::WeakMap.new
@@ -49,7 +53,8 @@ module Hoofbeat
       pid = Process.pid
       begin
         # Not waited for: the job starts at once.
-        started = signal(job, **options, state: "run", run: run)
+        over = []
+        started = signal(job, **options, state: "run", run: run, over: over)
         result = yield
         found = count(numbers, result)
         result
@@ -58,6 +63,8 @@ module Hoofbeat
       ensure
         # Also reached by `return` and `break` in the block, which are not failures, and by a child
         # that the job forked, which doesn't speak for the job.
+        # A start that still isn't sent is given up, or it could come after the end.
+        over&.push(true)
         ended(job, run, error, options[:env], started, found) if Process.pid == pid
       end
     end
@@ -147,14 +154,14 @@ module Hoofbeat
       flush
     end
 
-    def signal(job, after: nil, **options)
+    def signal(job, after: nil, over: [], **options)
       init unless @settings
       body = { env: @settings[:env], **options.compact }.to_h do |name, value|
         # JSON has no NaN. As text, the server says that it isn't a number, and still counts the run.
         plain = value.transform_values { |v| v.is_a?(Numeric) && v.finite? ? v : text(v) } if name == :numbers && value.is_a?(Hash)
         [name, plain || (value.is_a?(Numeric) ? value : text(value))]
       end
-      post(body, after) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
+      post(body, after, over) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
     end
 
     def report(error, attributes, env = nil)
@@ -235,7 +242,7 @@ module Hoofbeat
     end
 
     # Sends in a thread, once the thread `after` is done, so the end of a run never comes first.
-    def post(body, after = nil)
+    def post(body, after = nil, over = [])
       target = @target or return
       json = JSON.generate(body)
       path = yield(target.user)
@@ -244,8 +251,9 @@ module Hoofbeat
         deliver(target, path, json, alone)
       end
       thread = Thread.new do
-        work.call(false)
+        again = work.call(false)
         Thread.current[:sent] = true
+        deliver_later(target, path, json, over) if again
       end
       thread[:hoofbeat] = work
       thread
@@ -255,7 +263,23 @@ module Hoofbeat
       warn_once(e.message)
     end
 
-    def deliver(target, path, json, alone)
+    # Goes on in the background, as Hoofbeat may only be restarting. Nothing waits for it.
+    def deliver_later(target, path, json, over)
+      return if Thread.list.count { |thread| thread[:hoofbeat_late] } >= MAX_LATE
+
+      thread = Thread.new do
+        LATE_TRIES.times do
+          sleep PAUSE
+          break if over.any? || !deliver(target, path, json, false, 1)
+        end
+      end
+      thread[:hoofbeat_late] = true
+    rescue ThreadError
+      nil # The program is ending, or has too many threads.
+    end
+
+    # Returns whether it can help to try again later.
+    def deliver(target, path, json, alone, most = 2)
       tries ||= 0
       # Timeout needs a thread of its own.
       limit = alone ? nil : TIMEOUT
@@ -265,12 +289,14 @@ module Hoofbeat
       raise "the server answered #{status}" if status >= 500
 
       # A redirect is never followed: it can turn a POST into a GET, which would mean "ok".
-      return if status.between?(200, 299) && !answer.include?('"warnings"')
+      return false if status.between?(200, 299) && !answer.include?('"warnings"')
 
       warn_once("the server answered #{status} #{answer}".strip)
+      false
     rescue Exception => e
-      retry if (tries += 1) < 2
-      warn_once(e.message)
+      retry if (tries += 1) < most
+      warn_once(e.message) if most > 1
+      true
     end
 
     def attempt(target, path, json, alone)

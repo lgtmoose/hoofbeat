@@ -70,6 +70,11 @@ export const platform = {
 };
 
 const TIMEOUT = 2000;
+/** A report that failed twice is tried this often again, with a pause before each try. */
+const LATE_TRIES = 15;
+const PAUSE = 2000;
+/** The most reports that wait for that. A loop of errors must not fill the memory. */
+const MAX_LATE = 100;
 /** A browser refuses more than 64 KB for all requests that may outlive the page, together. */
 const MAX_KEEPALIVE = 60_000;
 const node = typeof process === "object" ? process : undefined;
@@ -78,6 +83,7 @@ let settings: Options = {};
 let ready = false;
 let warned = false;
 const sending = new Set<Promise<void>>();
+let late = 0;
 /** Bundlers such as Next.js's copy this file into each route, and these belong to all copies. */
 const shared = (name: string, make: () => unknown) =>
   ((globalThis as Record<symbol, unknown>)[Symbol.for(`hoofbeat.${name}`)] ??= make());
@@ -116,7 +122,27 @@ export function init(options: Options = {}): void {
   ready = true;
 }
 
-function send(path: (key: string) => string, body: unknown): Promise<void> {
+/** Goes on in the background, as Hoofbeat may only be restarting. */
+async function tryLater(attempt: () => Promise<void>, isOver: () => boolean): Promise<void> {
+  if (late >= MAX_LATE) return;
+  late++;
+  for (let tries = 0, isSent = false; !isSent && tries < LATE_TRIES; tries++) {
+    await new Promise<void>((resolve) => {
+      const timer: unknown = setTimeout(resolve, PAUSE);
+      // The program may end. Browsers and edge runtimes have a number here.
+      (timer as { unref?: () => void }).unref?.();
+    });
+    if (isOver()) break;
+    isSent = await attempt().then(
+      () => true,
+      () => false,
+    );
+  }
+  late--;
+}
+
+/** Done after two tries. When both failed, more follow in the background until `isOver`. */
+function send(path: (key: string) => string, body: unknown, isOver = () => false): Promise<void> {
   if (!ready) init();
   if (!target) return Promise.resolve();
   const { origin, key } = target;
@@ -141,7 +167,10 @@ function send(path: (key: string) => string, body: unknown): Promise<void> {
   };
   const request = attempt(platform.keepalive)
     .catch(() => attempt(false))
-    .catch(warn);
+    .catch((error: unknown) => {
+      warn(error);
+      void tryLater(() => attempt(false), isOver);
+    });
   sending.add(request);
   return request.finally(() => sending.delete(request));
 }
@@ -188,9 +217,13 @@ export function addStep(text: string): void {
 
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
 export async function ping(job: string, options: PingOptions = {}): Promise<void> {
+  await signal(job, options);
+}
+
+async function signal(job: string, options: PingOptions, isOver?: () => boolean): Promise<void> {
   if (!ready) init();
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body);
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, isOver);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -209,16 +242,20 @@ export async function runJob<T>(
   isMoved: (error: unknown) => boolean = () => false,
 ): Promise<T> {
   // Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
-  const started = ping(job, { ...options, state: "run", run });
+  // A start that still isn't sent by then is given up, or it could come after the end.
+  let isOver = false;
+  const started = signal(job, { ...options, state: "run", run }, () => isOver);
   try {
     const result = await work();
     const sent = await count(numbers, result);
     await started;
+    isOver = true;
     await ping(job, { state: "ok", run, ...(sent && { numbers: sent }) });
     return result;
   } catch (error) {
     await started;
     if (isMoved(error)) throw error;
+    isOver = true;
     await Promise.all([
       ping(job, { state: "fail", run, message: describe(error).message }),
       capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),

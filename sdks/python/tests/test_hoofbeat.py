@@ -410,6 +410,21 @@ class Trouble(Case):
         self.server.mode = "500"
         self.run_job(2, ["run", "run", "ok", "ok"])
 
+    def test_what_failed_twice_is_sent_later(self):
+        self.server.mode = "500"
+        self.run_job(2, ["run", "run", "ok", "ok"])
+        capture(ValueError("later"))
+        flush()
+        self.server.requests.clear()
+        self.server.mode = "ok"
+        time.sleep(3)
+        self.assertEqual(
+            sorted(self.server.states()), ["fail", "ok"], "no start comes after its end"
+        )
+        self.assertEqual(len(self.server.errors()), 2)
+        time.sleep(2.5)
+        self.assertEqual(len(self.server.requests), 4, "once")
+
     def test_a_refusal_is_not_tried_again(self):
         self.server.mode = "401"
         self.run_job(2, ["run", "ok"])
@@ -451,6 +466,7 @@ class Trouble(Case):
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
             self.run_job(2, ["run", "ok"])
 
+    @mock.patch.object(hoofbeat, "LATE_TRIES", 0)  # They would take the places of other tests.
     def test_errors_never_pile_up(self):
         self.server.mode = "hang"
         begin = time.monotonic()
@@ -490,6 +506,7 @@ class Trouble(Case):
             [{"env": "test", "state": "ok", **more} for more in ({}, {}, {"count": 0})],
         )
 
+    @mock.patch.object(hoofbeat, "LATE_TRIES", 0)
     def test_a_burst_of_errors_stays_under_the_limit(self):
         self.server.mode = "hang"
         together = threading.Barrier(150)

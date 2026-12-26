@@ -25,7 +25,7 @@ Each [release](https://github.com/lgtmoose/hoofbeat/releases) also has the packa
 
 `const { beat } = require("hoofbeat");` works too.
 
-- **Your job always runs.** If Hoofbeat is down or not set up, `beat()` runs the job and only prints one warning. A request gets two tries of 2 seconds each.
+- **Your job always runs.** If Hoofbeat is down or not set up, `beat()` runs the job and only prints one warning. A request gets two tries of 2 seconds each. When both fail, it goes on in the background: 15 tries more, 2 seconds apart, as long as the program runs, and for at most 100 reports at once. That outlasts a restart of Hoofbeat. If a run ends before its start could be sent, only its end arrives, without how long it took.
 - **Errors that nothing catches** are reported from the first call on, and then the process ends as usual. Call `init()` when the program starts to have this from the beginning, or `init({ uncaught: false })` to turn it off.
 - **Before `process.exit()`,** call `await flush()`.
 - **For a job that can't be wrapped,** send the signals yourself: `await ping("import", { state: "ok" })`.

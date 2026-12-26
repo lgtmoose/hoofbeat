@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, beforeEach, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { beat, capture, init, ping } from "../src/index.ts";
 
 let requests: { url: string; body: any }[] = [];
@@ -65,6 +66,11 @@ test("a server that fails, hangs or is gone never breaks the job", async () => {
   const begin = Date.now();
   assert.equal(await beat("job", () => 2), 2);
   assert.ok(Date.now() - begin < 9000);
+  requests = [];
+  answer = 202;
+  await sleep(5000);
+  const late = requests.map((r) => r.body.state);
+  assert.deepEqual(late, ["ok", "ok"], "ends are sent later, and no start comes after its end");
   init({ dsn: "http://key@localhost:1/1", uncaught: false });
   assert.equal(await beat("job", () => 3), 3);
   init({ dsn: "nonsense", uncaught: false });
