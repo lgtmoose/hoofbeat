@@ -337,14 +337,14 @@ test("huge events are cut and moved a few at a time", async (t) => {
   const { store } = await start(t);
   const event = (length: number) => ({ time: 1, kind: "log" as const, data: "x".repeat(length) });
   await store.write(() =>
-    store.addEvents(1, [event(2_000_000), ...Array.from({ length: 30 }, () => event(900_000))]),
+    store.addEvents(1, [event(2_000_000), ...Array.from({ length: 300 }, () => event(90_000))]),
   );
   await store.flush();
   assert.equal(store.pending(), 0);
   const [row] = await store.query(
     "SELECT count(*)::INTEGER AS n, max(length(data::VARCHAR))::INTEGER AS longest FROM events",
   );
-  assert.deepEqual(row, { n: 31, longest: 900_002 });
+  assert.deepEqual(row, { n: 301, longest: 90_002 });
 });
 
 test("Hoofbeat starts after billions of events, and finishes deleting a project", async () => {

@@ -200,9 +200,10 @@ const TURN_MS = 5;
 const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
   level, type, left(message, 500) AS message, issue`;
 const BATCH = 5000;
-/** The most of a batch that is in memory at once, and of what one event may hold, in characters. */
+/** The most of a batch that is in memory at once, in characters. */
 const BATCH_SIZE = 20_000_000;
-const MAX_DATA = 1_000_000;
+/** What one event may hold. DuckDB takes 2,048 of them into its memory at once, or it stops working. */
+const MAX_DATA = 100_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */
@@ -1588,11 +1589,13 @@ export class Store {
       if (!all) return;
       // Reading 5 GB takes long enough. More is a sample, of whole blocks.
       const part = Math.min(1, Math.max(0.1, 5e9 / all));
-      // At most half of a project, as another one may hold the most after that, and 1 GB.
+      // At most half of a project, as another one may hold the most after that, and 1 GB. It goes on
+      // 10 seconds later. A flood of several megabytes a second can be faster than that.
       const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
+      const sizes = TEXTS.map((name) => `coalesce(strlen(${name}), 0)`);
       const find = async (from: string, rest: string) => {
         const sql = `WITH sizes AS (
-            SELECT project, seq // 50 AS place, sum(20 + strlen(concat(${TEXTS.join(", ")}))) AS size
+            SELECT project, seq // 50 AS place, sum(20 + ${sizes.join(" + ")}) AS size
             FROM events ${from} GROUP BY ALL
           ), sums AS (
             SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
