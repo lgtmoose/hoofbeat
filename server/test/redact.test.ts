@@ -215,6 +215,7 @@ test("a password or card code in a pair is removed, also as a number or in a lis
     ["session", { user: 5 }],
     ["auth", 401],
     ["invalid_token", 401],
+    ["invalid_password", 401],
     ["pass", 12],
   ])
     assert.deepEqual(clean([pair, pair]), [pair, pair]);
@@ -245,6 +246,11 @@ test("a password with an @ in an address is removed, and nothing after it", () =
     text("[https://ci:Hunter2@one.example][joe@mail]"),
     "[https://ci:[password removed]@one.example][joe@mail]",
   );
+  for (const next of ["。joe@mail", ":joe@mail", "?email=joe@mail"])
+    assert.equal(
+      text(`https://ci:Hunter2@one.example${next}`),
+      `https://ci:[password removed]@one.example${next}`,
+    );
   const two = '["https://a:Hunter2@one.example","mailto:@two"]';
   assert.equal(text(two), two.replace("Hunter2", "[password removed]"));
 });

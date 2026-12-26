@@ -51,10 +51,7 @@ const PATTERNS: [string, RegExp][] = [
   ["password", /(\s(?:-u|--user)[ =]["']?[^\s:"']{1,100}:)[^\s"']+/g],
   ["secret", new RegExp(`(<[\\w:-]{0,40}${NAME}>)[^<\\r\\n]+`, "gi")],
   // The password in https://user:password@host, also with a few plain @ in it
-  [
-    "password",
-    /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?:@[^\s/@"',;<>?#&|()[\]{}`\\]{1,100}){0,3}(?=@)/g,
-  ],
+  ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?:@[\w!$%*+.^~-]{1,100}){0,3}(?=@)/g],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
   // "token": "..."
@@ -209,7 +206,7 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
         const own = isName ? judge(first.split(/[[\]]+/).findLast(Boolean) ?? "") : name;
         // ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
         const isSure =
-          own.isGone || (own.isSecret && /passw(?:or)?d|^(?:cv[vc]2?|ssn)$/i.test(own.name));
+          own.isGone || (own.isSecret && /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(own.name));
         const isPlain = typeof second === "number" || Array.isArray(second);
         if (typeof second === "string" || (isSure && isPlain))
           return [text(first), clean(second, own, depth + 1)] as T;
