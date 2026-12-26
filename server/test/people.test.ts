@@ -689,6 +689,7 @@ test("every route says the role that it needs, and holds everybody to it", async
     "DELETE /checks/{id}",
     "DELETE /jobs/{id}",
     "DELETE /projects/{id}",
+    "DELETE /projects/{id}/environments",
     "DELETE /projects/{id}/keys/{key}",
     "GET /activity",
     "GET /channels",

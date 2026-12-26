@@ -27,6 +27,7 @@ import {
   type Job,
   type Run,
   type Store,
+  sameEnv,
 } from "./store.ts";
 
 const DAY = 86_400_000;
@@ -341,6 +342,15 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>`;
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
+    const jobIn = ({ project, name }: Job) => `${project} ${name}`;
+    const live = all.filter(({ env }) => sameEnv(env) === "production");
+    const known = new Set(live.map(jobIn));
+    const missing = jobs.filter(
+      (job) =>
+        !known.has(jobIn(job)) &&
+        !alerts.isQuiet(job.env) &&
+        live.some(({ project }) => project === job.project),
+    );
     const heading = broken.length
       ? `${broken.length} of ${jobs.length} jobs ${broken.length === 1 ? "needs" : "need"} attention`
       : `${jobs.length === 1 ? "Your job is" : `All ${jobs.length} jobs are`} fine`;
@@ -425,6 +435,23 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       <ul>
         ${listed.map(line)}
       </ul>
+      ${
+        missing.length > 0 &&
+        html`<details>
+          <summary>Not in production: ${missing.length}</summary>
+          <p>Is one of these missing there? Nobody is alerted about this.</p>
+          <ul>
+            ${missing.map(
+              (job) =>
+                html`<li>
+                  <p class="short">
+                    <a href="/jobs/${job.id}">${job.name}</a> is in ${job.env} but not in production
+                  </p>
+                </li>`,
+            )}
+          </ul>
+        </details>`
+      }
       ${
         changes.length > 0 &&
         html`<h2>What changed</h2>
@@ -997,7 +1024,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             ${
               isAdmin &&
               html`<details>
-                <summary>Rename it, add a key or delete it</summary>
+                <summary>Rename it, add a key, or delete it or an environment</summary>
                 <form method="post" class="actions">
                   <input type="hidden" name="id" value="${id}" />
                   <label>Name <input name="name" value="${name}" maxlength="60" /></label>
@@ -1011,6 +1038,19 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                   /></label>
                   ${button("delete", "Delete", "danger")}
                 </form>
+                <form method="post" class="fields">
+                  <input type="hidden" name="id" value="${id}" />
+                  <label
+                    >Type an environment to delete it and all of its data
+                    <input name="name" autocomplete="off"
+                  /></label>
+                  ${button("delete-environment", "Delete", "danger")}
+                </form>
+                <small>
+                  Environments: ${store.environments(id).join(", ") || "none"}. One comes back when
+                  something is sent to it again, so first change the apps that do. Resolve its open
+                  PagerDuty incidents by hand.
+                </small>
               </details>`
             }
           </section>`,
@@ -1029,6 +1069,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       }
       if (action === "add-key") await setup.addKey(store, id);
       if (action === "delete-key") await setup.removeKey(store, id, form.get("key") ?? "");
+      if (action === "delete-environment")
+        await setup.removeEnvironment(store, id, form.get("name")?.trim());
       if (action === "delete") {
         if (form.get("name")?.trim() !== setup.projectById(store, id).name)
           return projectsPage(user, "The name you typed is different.");
