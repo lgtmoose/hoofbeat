@@ -959,3 +959,18 @@ test("many writes at once leave time for new connections, and each keeps its own
     order.toSorted((a, b) => a - b),
   );
 });
+
+test("what still waits to be written when Hoofbeat stops is written", async () => {
+  const path = join(folder(), "default");
+  const store = await Store.open(path);
+  for (let index = 0; index < 50; index++)
+    void store.write(() => {
+      const until = performance.now() + 1;
+      while (performance.now() < until);
+      store.meta(`test ${index}`, "x");
+    });
+  await store.close();
+  const again = await Store.open(path);
+  assert.equal(again.meta("test 49"), "x");
+  await again.close();
+});

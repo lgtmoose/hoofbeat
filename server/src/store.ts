@@ -1600,9 +1600,13 @@ export class Store {
   }
 
   async close() {
-    await this.write(() => undefined).catch(() => undefined); // Those that wait go first.
+    const empty = async () => {
+      while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
+    };
     await this.#turn;
+    await empty();
     await this.flush();
+    await empty(); // What came in meanwhile.
     this.#reader.closeSync();
     this.#duck.closeSync();
     this.#instance.closeSync();
