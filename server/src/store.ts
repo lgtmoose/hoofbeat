@@ -458,6 +458,7 @@ export class Store {
   #instance: DuckDBInstance;
   #cleaner?: DuckDBConnection | undefined;
   #cleaning?: Promise<void>;
+  #isClosing = false;
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
   #redactSettings: ReturnType<typeof redactor>;
@@ -1549,8 +1550,8 @@ export class Store {
 
   /**
    * Deletes events early when they take more than `most` bytes, or a quarter of the disk: the oldest
-   * of the project that holds the most text (before compression), so that a flood never empties a small one. What else is
-   * on the disk doesn't matter, or a backup would cost events.
+   * of the project that holds the most text, before compression, so that a flood never empties a
+   * small one. What else is on the disk doesn't matter, or a backup would cost events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
     const { blocks, bsize } = statfsSync(this.folder);
@@ -1589,28 +1590,36 @@ export class Store {
       const part = Math.min(1, Math.max(0.1, 5e9 / all));
       // At most half of a project, as another one may hold the most after that, and 1 GB.
       const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
-      const found = await own.runAndReadAll(
-        `WITH sizes AS (
-           SELECT project, seq // 50 AS place, sum(20 + strlen(concat(${TEXTS.join(", ")}))) AS size
-           FROM events TABLESAMPLE system(${part * 100}%) GROUP BY ALL
-         ), sums AS (
-           SELECT project, place, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
-             sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
-         )
-         SELECT project, (place + 1)::DOUBLE * 50 AS seq FROM sums
-         WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
-      );
-      const [cut] = found.getRowObjectsJson();
-      if (!cut) return;
+      const find = async (from: string, rest: string) => {
+        const sql = `WITH sizes AS (
+            SELECT project, seq // 50 AS place, sum(20 + strlen(concat(${TEXTS.join(", ")}))) AS size
+            FROM events ${from} GROUP BY ALL
+          ), sums AS (
+            SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
+              sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
+          ) ${rest}`;
+        const [row] = (await own.runAndReadAll(sql)).getRowObjectsJson();
+        return row && Object.values(row).map(Number);
+      };
+      const [project, about = 0, amount] =
+        (await find(
+          `TABLESAMPLE system(${part * 100}%)`,
+          `SELECT project, place::DOUBLE, (${most} / ${part})::DOUBLE FROM sums
+           WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
+        )) ?? [];
+      if (project === undefined) return;
+      // Much that the sample left out can be older than the first in it.
+      const [last = 0] =
+        (await find(
+          `WHERE project = ${project} AND seq < ${(about + 1) * 50}`,
+          `SELECT max(place)::DOUBLE FROM sums WHERE until - size < ${amount}`,
+        )) ?? [];
       await this.#alone(async () => {
         if (!(await over())) return;
         await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
           console.error("Nobody can be told that events are deleted early:", error),
         );
-        await this.#remove(
-          own,
-          `project = ${Number(cut["project"])} AND seq < ${Number(cut["seq"])}`,
-        );
+        await this.#remove(own, `project = ${project} AND seq < ${(last + 1) * 50}`);
         await own.run("CHECKPOINT");
       });
     } finally {
@@ -1622,6 +1631,7 @@ export class Store {
   /** Only on a connection of its own, or others would see the emptied events. */
   async #remove(own: DuckDBConnection, where: string, values: string[] = []) {
     for (let seq = 0; ;) {
+      if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
       const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
       const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
       if (typeof next?.["seq"] !== "number") return;
@@ -1729,6 +1739,7 @@ export class Store {
     const empty = async () => {
       while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
     };
+    this.#isClosing = true;
     // Again and again, as it does nothing between two queries.
     const stop = setInterval(() => this.#cleaner?.interrupt(), 20);
     await this.#cleaning?.catch(() => undefined);
