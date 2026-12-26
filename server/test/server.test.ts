@@ -1047,6 +1047,8 @@ test("too many events cost the largest project its oldest, and it is said once a
     await look("SELECT count(*) FROM events WHERE project = 1 AND kind = 'log'"),
     245_000,
   );
+  await store.query("UPDATE events SET bytes = 1000000 WHERE seq % 3 = 0");
+  await store.makeRoom(now, all * 0.6); // It adds up hundreds of gigabytes.
   const told = store.issues("open").filter(({ title }) => title.includes("Hoofbeat's disk"));
   assert.deepEqual(
     told.map(({ count }) => count),

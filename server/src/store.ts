@@ -1688,19 +1688,20 @@ export class Store {
       if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
       const one = async (sql: string) =>
         Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
-      const [count = 0] = await one("SELECT count(*)::DOUBLE FROM events");
+      const [count = 1, average] = await one("SELECT count(*)::DOUBLE, avg(bytes) FROM events");
       // Of the project with the most text, the oldest go. At most half of it, as another one may hold
       // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
-      // second can be faster than that. Events of older versions have no size.
+      // second can be faster than that. Events of older versions have no size, so they count
+      // with the average.
       const [project = 0, last = 0] = await one(`WITH sizes AS (
           SELECT project, seq // ${Math.max(50, Math.ceil(count / 1e6))} AS place, max(seq) AS last,
-            sum(coalesce(bytes, ${all / Math.max(1, count)})) AS size
+            sum(coalesce(bytes, ${average || all / count})::DOUBLE) AS size
           FROM events GROUP BY ALL
         ), sums AS (
           SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
             sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
         ) SELECT project, last::DOUBLE FROM sums
-        WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}, 1e9)
+        WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}::DOUBLE, 1e9)
         ORDER BY own DESC, project, place LIMIT 1`);
       if (!project) return;
       const which = `project = ${project} AND seq <= ${last}`;
