@@ -196,6 +196,17 @@ test("a hostile text or depth doesn't hold up the server", () => {
   assert.match(JSON.stringify(clean(deep)), /too deep/);
 });
 
+test("a list with a very long name doesn't hold up the server", () => {
+  const started = performance.now();
+  const long = "k".repeat(1_000_000);
+  const items = Array.from({ length: 100_000 }, () => 1);
+  assert.deepEqual(clean({ [long]: items }), { [long]: items });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  // It is still a secret.
+  for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
+    assert.doesNotMatch(JSON.stringify(clean({ [name]: ["Hunter2"] })), /Hunter2/);
+});
+
 test("a secret is removed in every common way of printing it", () => {
   const secret = "Hunter2Secret";
   const lines = [
