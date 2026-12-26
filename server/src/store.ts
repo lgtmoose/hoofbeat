@@ -311,6 +311,8 @@ function fit(data: unknown): unknown {
   return cut(data, MAX_DATA);
 }
 
+const noMemory = (error: unknown) => String(error).includes("Out of Memory");
+
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
   JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
@@ -528,6 +530,7 @@ export class Store {
   #instance: DuckDBInstance;
   #cleaner?: DuckDBConnection | undefined;
   #measuring?: Promise<unknown> | undefined;
+  #unmeasured = 0;
   #cleaning?: Promise<void>;
   #isClosing = false;
   #held = { size: Infinity, at: 0 };
@@ -1069,16 +1072,18 @@ export class Store {
       throw new StoreError("Too many searches are waiting. Try again soon.");
     this.#searches++;
     const result = this.#turn.then(async () => {
-      // Again and again: one that arrives before the query has started does nothing.
-      const timer = setInterval(() => this.#reader.interrupt(), this.searchMs);
+      const read = () => {
+        // Again and again: one that arrives before the query has started does nothing.
+        const timer = setInterval(() => this.#reader.interrupt(), this.searchMs);
+        return this.#reader.runAndReadAll(sql, values).finally(() => clearInterval(timer));
+      };
       try {
-        const found = await this.#patiently(() => this.#reader.runAndReadAll(sql, values));
+        const found = await this.#patiently(read);
         return found.getRowObjectsJson() as unknown as Found[];
       } catch (error) {
         if (!String(error).includes("INTERRUPT")) throw error;
         throw new StoreError("This search took too long. Choose a shorter time or fewer events.");
       } finally {
-        clearInterval(timer);
         this.#searches--;
       }
     });
@@ -1702,11 +1707,19 @@ export class Store {
         return { project, last };
       };
       // Older versions stored events of up to 1 MB. If many of those don't fit in the memory, the
-      // number of events has to do.
-      const chosen = choose(`20 + ${texts}`).catch((error: unknown) => {
-        console.error("Text could not be measured, so the number of events decides:", error);
-        return choose("1");
-      });
+      // number of events has to do, after two more tries.
+      const chosen = choose(`20 + ${texts}`).then(
+        (found) => {
+          this.#unmeasured = 0;
+          return found;
+        },
+        (error: unknown) => {
+          if (!noMemory(error)) throw error;
+          console.error("Text could not be measured:", error);
+          // A search can have taken the memory for a moment.
+          return ++this.#unmeasured > 2 ? choose("1") : { project: 0, last: 0 };
+        },
+      );
       this.#measuring = chosen;
       const { project, last } = await chosen.finally(() => (this.#measuring = undefined));
       if (!project) return;
@@ -1801,8 +1814,10 @@ export class Store {
     try {
       return await work();
     } catch (error) {
-      if (!measuring || !String(error).includes("Out of Memory")) throw error;
-      await measuring.catch(() => undefined);
+      // It can also have begun meanwhile.
+      const cause = measuring ?? this.#measuring;
+      if (!cause || !noMemory(error)) throw error;
+      await cause.catch(() => undefined);
       return work();
     }
   }

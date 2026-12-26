@@ -125,7 +125,7 @@ function framesOf(event: Event): Frame[] {
     .map((input: Fields | string | null): Frame => {
       // It says how many were cut here.
       if (typeof input === "string")
-        return { function: input, file: "", line: undefined, own: false };
+        return { function: short(input), file: "", line: undefined, own: false };
       const file = short(input?.["filename"] ?? input?.["module"] ?? input?.["abs_path"]);
       const name = short(input?.["function"]);
       const own = input?.["in_app"] ?? !isLibrary(file, name);
