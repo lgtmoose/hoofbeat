@@ -46,6 +46,7 @@ test("a report from before Hoofbeat started doesn't overrule what is newer", () 
   for (const [run, made] of [
     ["a", 40_000],
     ["c", 45_000],
+    ["e", 35_000],
   ] as const)
     // prettier-ignore
     past = hear(past, { state: "ok", run }, 70_000, made).moments;
@@ -66,4 +67,8 @@ test("a late end stays with the attempt that was running then", () => {
   past = hear([first], { state: "run", run: "today" }, 70_000).moments;
   past = hear(past, { state: "ok", run: "today" }, 71_500, 69_000).moments;
   assert.deepEqual(past.at(-1)?.state.runs, []);
+  // Also when only that start is known.
+  const [known] = hear([first], { state: "run", run: "x" }, 70_000).moments.slice(-1);
+  const end = hear([{ ...known!, at: 0 }], { state: "ok", run: "x" }, 71_500, 69_000);
+  assert.equal(end.mine.timed.duration, 0);
 });

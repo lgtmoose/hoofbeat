@@ -125,7 +125,7 @@ export function serve(
   function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
     return withBody(request, (body) =>
-      once(request, owner, () => storePing(owner, request, url, match, body)),
+      once(request, owner, body, () => storePing(owner, request, url, match, body)),
     );
   }
 
@@ -222,7 +222,7 @@ export function serve(
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
     return withBody(request, (body) =>
-      once(request, owner, async () => {
+      once(request, owner, body, async () => {
         const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
         await record(owner, { pings: [], events, ignored: [] });
         return { partialSuccess: {} };
@@ -264,18 +264,19 @@ export function serve(
   function once(
     request: IncomingMessage,
     owner: number,
+    body: Buffer,
     work: () => Promise<unknown>,
   ): Promise<unknown> {
     const id = request.headers["idempotency-key"];
     if (!id) return work();
     const all = [owner, request.method, request.url, id].join("\n");
-    const key = createHash("sha256").update(all).digest("base64");
+    const key = createHash("sha256").update(`${all}\n`).update(body).digest("base64");
     const at = performance.now();
     for (const [old, one] of taken)
       if (taken.size >= 100_000 || one.at < at - KEPT_MS) taken.delete(old);
       else break;
     const before = taken.get(key);
-    if (before) return before.done.catch(() => once(request, owner, work));
+    if (before) return before.done.catch(() => once(request, owner, body, work));
     const done = work();
     taken.set(key, { at, done });
     done.catch(() => taken.delete(key));

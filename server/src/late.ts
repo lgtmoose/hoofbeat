@@ -18,6 +18,7 @@ export interface Moment {
   config: JobConfig;
   state: JobState;
   ping?: Heard;
+  isLate?: boolean;
 }
 
 type Heard = PingInput & { config?: Partial<JobConfig> };
@@ -28,22 +29,20 @@ const MAX_MOMENTS = 20;
 /** Our SDKs give up a request after 2 seconds. */
 const SLOW_MS = 3000;
 
-function step({ config: old, state }: Moment, sent: Heard, at: number) {
+function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = false) {
   const config = { ...old, ...sent.config };
   const isMoved = config.schedule + config.timezone !== old.schedule + old.timezone;
   const before = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
   const open = sent.state === "run" ? undefined : matchRun(before, sent.run);
   const ping = { ...sent };
-  if (open && ping.state !== "log") ping.duration ??= (at - open.at) / 1000;
-  return {
-    at,
-    config,
-    before,
-    open,
-    timed: ping,
-    ping: sent,
-    state: onPing(config, before, ping, at),
-  };
+  if (open && ping.state !== "log") ping.duration ??= Math.max(0, at - open.at) / 1000;
+  let next = onPing(config, before, ping, at);
+  // What came before the first one that is known can be newer, and what was due then was excused.
+  if (isLate && ping.state !== "run" && Number(before.last?.[0]?.time) > at)
+    next = { ...before, runs: next.runs };
+  else if (isLate && next.due && before.due)
+    next = { ...next, due: Math.max(next.due, before.due) };
+  return { at, config, before, open, timed: ping, ping: sent, isLate, state: next };
 }
 
 /** The state before the first ping of a job. */
@@ -72,12 +71,7 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now) {
   if (ping.run && ping.state !== "run" && !isOpen)
     if (start && start.at > at && start.at - at < SLOW_MS) at = start.at;
   const index = placeOf(at);
-  const mine = step(past[index]!, ping, at);
-  const { before, state } = mine;
-  // What came before the first one that is known can be newer, and what was due then was excused.
-  if (ping.state !== "run" && Number(before.last?.[0]?.time) > at)
-    mine.state = { ...before, runs: state.runs };
-  else if (state.due && before.due) mine.state = { ...state, due: Math.max(state.due, before.due) };
+  const mine = step(past[index]!, ping, at, true);
   const moments: Moment[] = [...past.slice(0, index + 1), mine];
   const tickUntil = (end: number) => {
     let last = moments.at(-1)!;
@@ -89,7 +83,7 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now) {
   for (const later of past.slice(index + 1)) {
     if (!later.ping) continue;
     tickUntil(later.at);
-    moments.push(step(moments.at(-1)!, later.ping, later.at));
+    moments.push(step(moments.at(-1)!, later.ping, later.at, later.isLate));
   }
   tickUntil(now);
   return { mine, moments: trim(moments, now) };

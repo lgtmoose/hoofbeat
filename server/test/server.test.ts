@@ -350,9 +350,10 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
 
 test("a report that is sent again under its ID counts once", async (t) => {
   const { store, key, origin } = await start(t);
-  const send = (id: string, state = "ok") =>
+  const send = (id: string, state = "ok", body = "") =>
     fetch(`${origin}/p/${key}/job?state=${state}`, {
       method: "POST",
+      body,
       headers: { authorization: `Bearer ${key}`, "idempotency-key": id },
     });
   const answers = await Promise.all([send("1"), send("1"), send("2"), send("3", "odd")]);
@@ -370,8 +371,9 @@ test("a report that is sent again under its ID counts once", async (t) => {
   broken.destroy();
   assert.equal((await send("1")).status, 202);
   assert.equal((await send("3")).status, 202, "a refused one was not taken");
+  assert.equal((await send("1", "ok", "more")).status, 202, "this is another report");
   await store.flush();
-  assert.equal((await store.query("SELECT 1 FROM events")).length, 4);
+  assert.equal((await store.query("SELECT 1 FROM events")).length, 5);
 });
 
 test("a run that starts again under its ID keeps an alert open until it ends well", async (t) => {
