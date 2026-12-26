@@ -470,7 +470,7 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file hardly shrinks.
 
-Logs, runs and errors may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that holds the most text, so that a flood in one project doesn't cost the others anything. Issues with their counts, jobs, alerts and the status page's history stay. It looks once a minute, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
+Logs, runs and errors may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that holds the most text, whichever one is flooding. So a small project keeps all its events. Issues with their counts, jobs, alerts and the status page's history stay. It looks once a minute, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
 
 - **A first start with more events than that** deletes the oldest ones a minute later. Set `HOOFBEAT_MAX_GB` before an upgrade from 0.4 or older if you want to keep them.
 - **It doesn't make room for other programs.** When they fill the disk, `/health` says that it is nearly full.

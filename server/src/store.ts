@@ -718,8 +718,10 @@ export class Store {
 
   /** Deletes the events of projects that are gone. Also runs hourly, in case it was interrupted. */
   #dropOrphans() {
-    const ids = this.projects().map(({ id }) => id);
-    return this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
+    return this.#alone(async () => {
+      const ids = this.projects().map(({ id }) => id);
+      await this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
+    });
   }
 
   /** Returns the issue of each error. */
@@ -1525,16 +1527,18 @@ export class Store {
     });
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();
-    await this.#duck.run("DELETE FROM events WHERE time < epoch_ms($1::BIGINT)", [before]);
     await this.#dropOrphans();
-    // Makes the space free for new events. The file itself doesn't shrink.
-    await this.#duck.run("CHECKPOINT");
+    await this.#alone(async () => {
+      await this.#duck.run("DELETE FROM events WHERE time < epoch_ms($1::BIGINT)", [before]);
+      // Makes the space free for new events. The file itself doesn't shrink.
+      await this.#duck.run("CHECKPOINT");
+    });
   }
 
   /**
    * Deletes events early when they take more than `most` bytes, or a quarter of the disk: the oldest
-   * of the project that holds the most text, so that a flood in one costs the others nothing. What
-   * else is on the disk doesn't matter, or a backup would cost events.
+   * of the project that holds the most text, so that a flood never empties a small one. What else is
+   * on the disk doesn't matter, or a backup would cost events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
     const { blocks, bsize } = statfsSync(this.folder);
@@ -1563,12 +1567,12 @@ export class Store {
     });
     const over = 1 - (0.9 * limit) / (await used());
     if (over <= 0.1) return;
-    // At most half of a project, as another one may hold the most after that, and at most what fits
-    // in the memory at once.
+    // At most half of a project, as another one may hold the most after that, and 1 GB: that took some
+    // seconds and no more memory than usual.
     const cut = await ask(
       `WITH sizes AS (
          SELECT project, epoch_ms(time) // 60000 AS minute,
-           sum(20 + coalesce(strlen(data::VARCHAR), 0) + coalesce(strlen(message), 0)) AS size
+           sum(20 + strlen(concat(data, message, type, trace, span))) AS size
          FROM events GROUP BY ALL
        ), sums AS (
          SELECT project, minute, sum(size) OVER (PARTITION BY project ORDER BY minute) AS until,
@@ -1583,11 +1587,12 @@ export class Store {
       // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
       // not that of what they held before.
       await own.run("BEGIN");
-      await own.run(`UPDATE events SET data = NULL, message = NULL WHERE ${where}`);
+      const empty = ["data", "message", "type", "trace", "span"].map((name) => `${name} = NULL`);
+      await own.run(`UPDATE events SET ${empty.join(", ")} WHERE ${where}`);
       await own.run(`DELETE FROM events WHERE ${where}`);
       await own.run("COMMIT");
-      await own.run("CHECKPOINT");
       await this.write(() => this.#tellFull(now));
+      await own.run("CHECKPOINT");
     });
   }
 
