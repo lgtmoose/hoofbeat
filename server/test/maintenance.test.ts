@@ -14,6 +14,7 @@ import {
   onPing,
   onTick,
   pause,
+  restart,
   resume,
   windowsOf,
   type JobConfig,
@@ -385,6 +386,26 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   );
   assert.deepEqual(once.seen, ["04T01:00 ok", "06T00:00 late"]);
 
+  // The work stopped one run, and the next went well during it.
+  const again = play(
+    { limit: 3600, maintenance: NIGHTLY },
+    [
+      ["2026-01-04T01:50Z", "run", "a"],
+      ["2026-01-04T03:00Z", "run", "b"],
+      ["2026-01-04T03:10Z", "ok", "b"],
+    ],
+    "2026-01-04T06:00Z",
+  );
+  assert.deepEqual(again.seen, ["04T03:10 ok"]);
+  // A run that started just before its slot has met it.
+  const early = { ...DEFAULTS, schedule: "0 5 * * *" };
+  const met = onPing(early, newJob(early, 0), { state: "run" }, at("2026-01-04T04:59:40Z"));
+  assert.equal(restart(early, met, at("2026-01-04T04:59:50Z")).due, at("2026-01-05T05:00Z"));
+  // An order that was sent during work that ended early is neither counted nor sent again.
+  const excused = { state: "fail", isCheck: true, isExcused: true } as const;
+  const sent = onPing(slow, newJob(slow, 0), excused, at("2026-01-04T05:00Z"));
+  assert.deepEqual([sent.status, sent.due], ["new", at("2026-01-04T08:00Z")]);
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -573,6 +594,19 @@ test("a maintenance that grew, was entered late or was missed can end early", as
   assert.equal(state()?.due, at("2026-01-04T12:55Z"));
   await put({ maintenance: null });
   assert.equal(state()?.due, at("2026-01-04T07:55Z"));
+});
+
+test("planning work keeps the tools of an MCP server to compare with after it", async (t) => {
+  const { store, api } = await start(t);
+  const check = { name: "agents", url: "https://mcp.example/", kind: "mcp" };
+  const [made, { error }] = await api("PUT", "/checks", check);
+  assert.equal(made, 201, error);
+  const tools = () => store.rows("SELECT tools FROM check_state")[0]?.["tools"];
+  await store.write(() => store.run("UPDATE check_state SET tools = ?", '[["find","1"]]'));
+  await api("PUT", "/checks", { ...check, maintenance: "0 2 * * 0 for 2 hours" });
+  assert.equal(tools(), '[["find","1"]]');
+  await api("PUT", "/checks", { ...check, url: "https://other.example/" });
+  assert.notEqual(tools(), '[["find","1"]]');
 });
 
 test("a ping can't set maintenance, or take it away", async (t) => {

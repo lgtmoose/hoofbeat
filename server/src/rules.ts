@@ -334,7 +334,9 @@ function worksOf(config: JobConfig, from: number, to: number): Window[] {
 
 /** Expects the next run as if the job were heard from now. */
 export function restart(config: JobConfig, before: JobState, now: number): JobState {
-  const due = nextDue(config, now);
+  // The last ping may have come just before its slot.
+  const met = dueAfterPing(config, before.lastPing ?? now);
+  const due = nextDue(config, now) && Math.max(Number(nextDue(config, now)), Number(met));
   const state = before.status === "paused" ? { ...before, planned: due } : { ...before, due };
   delete state.moved;
   // The clock may have been ahead.
@@ -392,6 +394,8 @@ export interface PingInput {
   isCheck?: true;
   /** It may run once more when a maintenance ends. An order must not be placed twice. */
   isRepeatable?: boolean;
+  /** It ran during a maintenance that has ended early, so how it went doesn't count. */
+  isExcused?: boolean;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
 }
@@ -438,12 +442,14 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
     }
-    const started = { id, at: now, ...(isQuiet(config, now) && { unsure: true as const }) };
-    state.runs = [...before.runs.filter((run) => run !== same), started];
+    state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
+    // The planned work may have stopped those before it, and may stop this one.
+    if (isQuiet(config, now)) state.runs = state.runs.map((run) => ({ ...run, unsure: true }));
     state.runs = state.runs.slice(-MAX_OPEN_RUNS);
     return state;
   }
 
+  if (ping.isExcused) return state;
   state.runs = before.runs.filter((run) => run !== open);
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };

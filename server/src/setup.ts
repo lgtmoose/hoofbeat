@@ -456,7 +456,9 @@ export function save(
       !isDeepStrictEqual([old.config, old.site, known?.secrets], [config, site, secrets])
     ) {
       if (site && old.site?.url !== site.url) store.closeWarnings(old.id, now);
-      if (site) store.setSite(old.id, site, secrets);
+      // It forgets the tools of an MCP server, which are still those to compare with otherwise.
+      if (site && !isDeepStrictEqual([old.site, known?.secrets], [site, secrets]))
+        store.setSite(old.id, site, secrets);
       // A check runs again at once, unless it is paused.
       const due = site && old.state.status !== "paused" ? now : old.state.due;
       store.update(old, config, { ...old.state, due }, now);

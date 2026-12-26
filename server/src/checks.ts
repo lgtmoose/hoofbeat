@@ -805,12 +805,13 @@ export class Checker {
     const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     if (job.created !== created || !isSame(job.site, asked) || !isSame(store.secrets(id), sent))
       return;
-    // The work may have been cut short since. It is seen again when it runs next.
-    if (problem && isQuiet(config, began) && !isQuiet(job.config, began)) return;
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     const isRepeatable = SAFE.includes(site.method ?? "GET") || !hasSent;
-    const told = { output, duration: seconds, isCheck: true as const, isRepeatable };
+    // The work may have been cut short since. It is seen again when it runs next.
+    const isExcused = Boolean(problem) && isQuiet(config, began) && !isQuiet(job.config, began);
+    if (isExcused && isRepeatable) return;
+    const told = { output, duration: seconds, isCheck: true as const, isRepeatable, isExcused };
     const ping = { job: name, env, ...how, ...told };
     // One that began during a maintenance counts as done then.
     store.ping(project, ping, isQuiet(job.config, began) ? began : now);
