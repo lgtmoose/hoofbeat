@@ -630,7 +630,19 @@ test("a start that was sent during a restart isn't missed", async () => {
   store = await Store.open(path);
   await tick(20_000, 180_000);
   assert.equal(status(), "ok");
-  // One that is due after the restart is missed as always.
+  // One that was due long before a restart, or after it, is missed as always.
+  await store.write(() =>
+    store.ping(
+      1,
+      { job: "b", env: "production", state: "ok", config: { ...config, grace: 3600 } },
+      begin - 3_600_000,
+    ),
+  );
+  await tick(180_000, 1_800_000);
+  await store.close();
+  store = await Store.open(path);
+  await tick(1_802_000, 3_700_000);
+  assert.equal(store.jobs().find((job) => job.name === "b")?.state.status, "late");
   await tick(86_400_000, 86_400_000 + 180_000);
   assert.equal(status(), "late");
   await store.close();

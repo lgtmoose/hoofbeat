@@ -13,6 +13,8 @@ import { StoreError, type Store } from "./store.ts";
 
 const { BadInput } = ingest;
 const MAX_FORM = 100 * 1024;
+/** Our SDKs try a report for a minute and a half at most. */
+const KEPT_MS = 180_000;
 /** Bigger bodies are handled one at a time, because parsing can take 60 times the memory. */
 const SMALL = 16 * 1024;
 /** The most that waits in memory, in bytes as sent. Small bodies may go over it. */
@@ -120,7 +122,7 @@ export function serve(
   function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
     return withBody(request, (body) =>
-      once(request, () => storePing(owner, request, url, match, body)),
+      once(request, owner, () => storePing(owner, request, url, match, body)),
     );
   }
 
@@ -212,7 +214,7 @@ export function serve(
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
     return withBody(request, (body) =>
-      once(request, async () => {
+      once(request, owner, async () => {
         const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
         await record(owner, { pings: [], events, ignored: [] });
         return { partialSuccess: {} };
@@ -251,16 +253,20 @@ export function serve(
    * Only for a body that is complete, or a connection that hangs would block the next try.
    */
   const taken = new Map<string, { at: number; done: Promise<unknown> }>();
-  function once(request: IncomingMessage, work: () => Promise<unknown>): Promise<unknown> {
-    const { authorization = "", "idempotency-key": id } = request.headers;
+  function once(
+    request: IncomingMessage,
+    owner: number,
+    work: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const id = request.headers["idempotency-key"];
     if (!id) return work();
-    const all = [authorization, request.method, request.url, id].join("\n");
+    const all = [owner, request.method, request.url, id].join("\n");
     const key = createHash("sha256").update(all).digest("base64");
     const before = taken.get(key);
-    if (before) return before.done.catch(() => once(request, work));
+    if (before) return before.done.catch(() => once(request, owner, work));
     const at = performance.now();
     for (const [old, one] of taken)
-      if (taken.size >= 10_000 || one.at < at - 60_000) taken.delete(old);
+      if (taken.size >= 10_000 || one.at < at - KEPT_MS) taken.delete(old);
       else break;
     const done = work();
     taken.set(key, { at, done });

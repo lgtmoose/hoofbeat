@@ -1450,7 +1450,11 @@ export class Store {
             state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
         } else {
           if (outage) state = onOutage(job.config, state, alive, now);
-          else if (isFirst) state = skipHidden(job.config, state, alive, now);
+          // What was due long before a restart was missed. A job can start up to a minute late.
+          else if (isFirst) {
+            const grace = Math.min(job.config.grace, 60);
+            state = skipHidden({ ...job.config, grace }, state, alive, now);
+          }
           state = onTick(job.config, state, now);
         }
         if (state !== job.state) this.#save(job, job.config, state, now);

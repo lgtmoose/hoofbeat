@@ -85,6 +85,8 @@ export const OUTAGE_MS = 60_000;
 const MAX_OPEN_RUNS = 100;
 /** A ping of a run that ended this recently was sent twice, or arrived late. */
 const REPEAT_MS = 30_000;
+/** Our SDKs try to send an end for a minute and a half at most. */
+const REPEATED_END_MS = 100_000;
 const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
 
 /** The most numbers that a run may have, and the most rules of a job. */
@@ -399,8 +401,9 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const repeated =
     ping.run !== undefined &&
     ping.run === done?.id &&
-    now - done.at < REPEAT_MS &&
-    (ping.state === "run" || (!open && ping.state === done.state));
+    (ping.state === "run"
+      ? now - done.at < REPEAT_MS
+      : now - done.at < REPEATED_END_MS && !open && ping.state === done.state);
   if (ping.state === "log" || repeated) return state;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
