@@ -344,7 +344,7 @@ Minified code can only be grouped well with its [source maps](#source-maps), bec
 The Events page searches everything that was sent: errors, logs, job runs and deploys, by text, kind, project, environment, service, level and time. Each event opens to all of its data and to what happened around it: what the same service and the jobs sent, and what was deployed, in the 5 minutes before and after.
 
 - **Text** is found in messages, error types and job names, in any case. The rest of an event's data isn't searched.
-- **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. With 1 million events, a search of 90 days took about 0.1 seconds on 4 cores.
+- **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. On 4 cores, looking for a text in 21 million events took 1.3 seconds, and 90 million were too many.
 - **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
 ## API
@@ -472,7 +472,7 @@ Runs, errors, logs, closed alerts and the activity log are deleted after 90 days
 
 Logs, runs and errors may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
 
-- **A first start with more events than that** deletes the oldest ones right after it. Set `HOOFBEAT_MAX_GB` before an upgrade from 0.4 or older if you want to keep them.
+- **A first start with more events than that** deletes the oldest ones right after it. Set `HOOFBEAT_MAX_GB` before an upgrade from 0.3 or older if you want to keep them.
 - **It doesn't make room for other programs.** When they fill the disk, `/health` says that it is nearly full.
 
 ## Watch the watcher
@@ -504,6 +504,17 @@ Measured with [`scripts/load.mjs`](scripts/load.mjs) on cores of a 2.1 GHz Intel
 The most it stored was about 1,100 a second on one core and 1,600 on two. More cores don't help. Past that, senders wait longer: nothing that it answered was lost, every error was counted, and a job's ping on a new connection took 0.4 seconds, 3.6 at worst. An event took about 2 kB of disk.
 
 In 9 minutes at 1,000 a second on two cores, memory went up and down between 450 and 650 MB, with one peak of 1 GB. So give it 2 GB, and a second core if you send that much. Not measured: days at a stretch, other kinds of events, other processors, slower disks, and searches meanwhile.
+
+A large database was made for a test, not sent: 90 million events over 30 days in 9.8 GB. Of these, 96% were log lines of about 50 characters, 2% job runs and 2% errors of 5 kB. That is about 100 bytes an event: as many errors alone would take about 180 GB. With it, Hoofbeat on 4 cores started in 0.4 seconds and used up to 780 MB. Most pages took 30 ms, a job's page 0.15 seconds, or up to 3.5 while a project was deleted. What it does by itself:
+
+| Work                                     | Time       | Longest wait of a ping |
+| ---------------------------------------- | ---------- | ---------------------- |
+| Delete one day of 30, 2.7 million events | 5 seconds  | 9 ms                   |
+| Make room early, 3 million events        | 43 seconds | 132 ms                 |
+| Delete a project with 17 million events  | 6 minutes  | 76 ms                  |
+| Back up 40 million events, 4.4 GB        | 1 minute   | 0.5 seconds            |
+
+New events wait in a queue on disk meanwhile. Not measured: larger databases, and these on fewer cores or a slower disk.
 
 ### Back up and restore
 
