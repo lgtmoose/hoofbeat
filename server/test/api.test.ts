@@ -383,6 +383,9 @@ test("the description has every route, and every route that it has answers", asy
     "GET /alerts",
     "POST /alerts/{id}/acknowledge",
     "POST /alerts/test",
+    ...["GET", "PUT"].map((method) => `${method} /channels`),
+    "DELETE /channels/{id}",
+    "POST /channels/{id}/test",
     "GET /issues",
     "PUT /issues/{id}",
     "GET /changes",
@@ -404,6 +407,11 @@ test("the description has every route, and every route that it has answers", asy
     "POST /projects": { name: "c" },
     "PUT /projects/{id}": { name: "d" },
     "PUT /issues/{id}": { status: "open" },
+    "PUT /channels": {
+      name: "e",
+      kind: "webhook",
+      settings: { url: "http://127.0.0.1", secret: "s" },
+    },
   };
   // What deletes comes last, and a project after what is in it.
   const deletes = described.filter((name) => name.startsWith("DELETE"));

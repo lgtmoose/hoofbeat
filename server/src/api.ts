@@ -2,6 +2,7 @@
 import type { IncomingMessage } from "node:http";
 import { dirname, join } from "node:path";
 import type { Alerts } from "./alerts.ts";
+import { CHANNEL, type ChannelSetup } from "./channel-setup.ts";
 import { VERSION } from "./health.ts";
 import { BadInput } from "./ingest.ts";
 import * as setup from "./setup.ts";
@@ -49,12 +50,19 @@ interface Route {
 
 /** The role that a route needs. A new one that changes something is never for a reader. */
 const roleFor = (method: string, path: string): Role => {
+  if (path.startsWith("/channels")) return "admin";
   if (method === "GET") return "reader";
   return method === "DELETE" || path.startsWith("/projects") ? "admin" : "member";
 };
 
 /** Answers a request that has a token. `read` gives its body. */
-export function api(store: Store, alerts: Alerts, url: URL, clock: () => number) {
+export function api(
+  store: Store,
+  alerts: Alerts,
+  url: URL,
+  clock: () => number,
+  channels: ChannelSetup,
+) {
   const view = ({ keys, ...project }: Project) => ({
     ...project,
     keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(store, url, project.id, one.key) })),
@@ -172,6 +180,30 @@ export function api(store: Store, alerts: Alerts, url: URL, clock: () => number)
     "POST /alerts/test": {
       summary: "Sends a test to every alert channel",
       run: async () => ({ channels: await alerts.test() }),
+    },
+    "GET /channels": {
+      summary:
+        "Lists the channels that were added here. `others` are set with environment variables, and hear everything",
+      run: () => ({ channels: channels.list(), others: channels.fixed }),
+    },
+    "PUT /channels": {
+      summary:
+        "Adds a channel, or changes the one with this name. What you leave out stays as it is, and null is the default",
+      fields: CHANNEL,
+      needed: ["name"],
+      run: async ({ input, created }) => {
+        const saved = await channels.save(input);
+        if (saved.created) created();
+        return saved.channel;
+      },
+    },
+    "DELETE /channels/{id}": {
+      summary: "Deletes a channel",
+      run: ({ id }) => channels.remove(id),
+    },
+    "POST /channels/{id}/test": {
+      summary: "Sends a test to one channel",
+      run: async ({ id }) => ({ channels: await channels.test(id) }),
     },
     "GET /issues": {
       summary: "Lists issues, which are grouped errors, latest first",

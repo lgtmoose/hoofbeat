@@ -44,7 +44,7 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
       return html`<ul>
         ${sent.map((one) => html`<li>${fate(one)}<br /><small>${EVENTS[one.event]}</small></li>`)}
       </ul>`;
-    // Why is not kept: no channel was set up, the environment was quiet, or its jobs are gone.
+    // Why is not kept: no channel hears about it, the environment was quiet, or its jobs are gone.
     const quiet = html` <strong>${alert.env}</strong> is a quiet environment.`;
     return html`<p>No message was sent.${alerts.isQuiet(alert.env) && quiet}</p>`;
   }
@@ -84,7 +84,7 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
     const body = html`${
         !alerts.channels.length &&
         html`<p role="alert" class="bad">
-          No channel is set up, so nobody is told. The README lists the settings.
+          No channel is set up, so nobody is told. An admin can add one under Channels.
         </p>`
       }
       ${

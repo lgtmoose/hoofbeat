@@ -508,7 +508,7 @@ test("the settings of alert mails also send links, with or without somebody to a
     channelsFrom({ ...env, ...slack }).map(({ name }) => name),
     ["slack"],
   );
-  assert.throws(() => channelsFrom(env), /HOOFBEAT_EMAIL_TO/);
+  assert.deepEqual(channelsFrom(env), [], "for signing in and for the Channels page");
   assert.throws(() => channelsFrom({ HOOFBEAT_SMTP_URL: "smtp://x" }), /HOOFBEAT_EMAIL_FROM/);
   assert.throws(() => waysFrom({ HOOFBEAT_GITHUB_ID: "x" }), /HOOFBEAT_GITHUB_SECRET/);
   assert.deepEqual(waysFrom({}), { mail: undefined, github: undefined });
@@ -677,7 +677,7 @@ test("every route says the role that it needs, and holds everybody to it", async
       const real = path.slice("/api/v1".length).replace("{id}", "99").replace("{key}", "k");
       const call = async (token: string) =>
         (await api(token, method.toUpperCase(), real, method === "get" ? undefined : { no: 1 }))[0];
-      const mayRead = method === "get";
+      const mayRead = needs[name] === "reader";
       const answers = [await call(tokens.reader), await call(reading), await call(tokens.member)];
       const isRefused = answers.map((status) => status === 403);
       assert.deepEqual(isRefused, [!mayRead, !mayRead, needs[name] === "admin"], name);
@@ -685,12 +685,16 @@ test("every route says the role that it needs, and holds everybody to it", async
     }
   const admins = Object.keys(needs).filter((name) => needs[name] === "admin");
   assert.deepEqual(admins.sort(), [
+    "DELETE /channels/{id}",
     "DELETE /checks/{id}",
     "DELETE /jobs/{id}",
     "DELETE /projects/{id}",
     "DELETE /projects/{id}/keys/{key}",
+    "GET /channels",
+    "POST /channels/{id}/test",
     "POST /projects",
     "POST /projects/{id}/keys",
+    "PUT /channels",
     "PUT /projects/{id}",
   ]);
   for (const wrong of ["", "nonsense", agentToken("admin", "setup")])

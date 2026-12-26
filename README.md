@@ -264,7 +264,7 @@ Not covered: checks from more than one place, steps in a browser, and ping (ICMP
 
 ## Alerts
 
-Set up any of these with environment variables. Each one gets every alert, so a second one covers for the first when it's down.
+An admin adds these on the **Channels** page or with `PUT /api/v1/channels`, as many as you like of each kind. Or set one of each with environment variables. Without a choice, each one gets every alert, so a second one covers for the first when it's down.
 
 | Channel         | Variables                                                                                                                                        |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -282,14 +282,18 @@ Set up any of these with environment variables. Each one gets every alert, so a 
 > [!NOTE]
 > The channels from PagerDuty to Pushover were written from each service's public documentation and tested with a local stand-in. None was tried against the real service yet, so send a test first. The addresses of webhooks and the ntfy topic are secrets too.
 
-Then send a test: `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
+Then send a test, with the button on the page or with `curl -X POST -H "Authorization: Bearer <admin token>" http://localhost:4417/api/v1/alerts/test`
 
+- **Who hears about what:** a channel from the page can be for some environments, one project or some jobs, such as `#staging` for staging only. The page names the jobs that no channel hears about. Those from environment variables hear everything, so move one to the page to limit it. An alert that several jobs share goes whole to everybody who hears about one of them. A channel for some jobs hears about an error only in the alert of such a job, and when the certificate or domain name of its check expires soon. Any other error that gets an alert of its own goes only to the channels for all jobs, so keep one of those. Once there are errors that no channel hears about, the page says so. When a project has errors in more than 50 environments, those of new ones count as `other`, and after 5,000 new errors in a day the rest count as `production`, so choose who hears about those too. `HOOFBEAT_QUIET_ENVS` still counts for all.
+- **Settings of a channel are secret:** nobody can read them back, apart from which Slack channel, mail address or chat it is, which doesn't count as secret. They are in the database and its backups as they are, so protect those. To change one, give all of them again. Open problems then start a new thread. Who already heard about a problem also hears how it ends, so a smaller choice counts from the next one.
+- **To replace a channel that refuses messages,** give it new settings, and what waits for it is sent at once. If you remove it, what waited is not sent to any other channel. The Alerts and Errors pages still show it.
+- **Channels from the page don't reach private addresses,** unless `HOOFBEAT_CHECK_PRIVATE=true`.
 - **One problem is one thread:** when it opens, when it changes and when it recovers. Jobs that break within 5 minutes of each other share it.
 - **"I'm on it" or snooze:** every message links to a page with both, and needs no sign-in, so it works from a phone. Your answer goes to every channel. Anyone who has the link can use it.
 - **No answer** means a reminder every 4 hours until someone answers or it recovers. Errors have no reminders, so nothing to snooze.
 - **Refused messages are tried again** for a day, in order. The Alerts page shows what happened to each and why, and the first page names a channel that refuses them. In rare cases a message arrives twice; a webhook's `id` stays the same, so you can drop the repeat.
 - **PagerDuty** keeps one incident for each problem. An answer in Hoofbeat acknowledges it there, and it is resolved when the problem is over. PagerDuty calls nobody again about an acknowledged incident. So when a snooze ends, or another job breaks, Hoofbeat opens a new incident and resolves the old one. Answers given in PagerDuty don't come back to Hoofbeat: its reminders go on, but they call nobody after such an answer. If someone resolves it there while the problem goes on, the next message opens a new one. Deleting a job closes its incident, but deleting a project leaves its open incidents open, so resolve those by hand. Closing an incident is tried until its alert is deleted as old data, after the first day once an hour. If PagerDuty can't be reached until a problem is over or somebody answered, it calls nobody about it later. A test opens an incident and resolves it at once. If that fails three times, the answer says that the incident may still be open.
-- **Before you change the PagerDuty key or the Telegram chat,** resolve open incidents in PagerDuty by hand. Hoofbeat closes them only with the new key, which doesn't reach the old ones. In a new Telegram chat, messages about an open problem don't find the first one.
+- **Before you remove a PagerDuty channel, or change its key or the Telegram chat,** resolve open incidents in PagerDuty by hand. Hoofbeat closes them only with the new key, which doesn't reach the old ones. In a new Telegram chat, messages about an open problem don't find the first one.
 - **Other incident tools** have no channel of their own. Use the signed webhook, with something of yours that passes it on.
 - **Threads:** Slack, email, Google Chat and Telegram keep a problem together. Discord, Teams, ntfy and Pushover get a new message each time.
 - **ntfy and Pushover** are urgent when something breaks that wasn't broken before and in reminders, and normal for the rest, or when the problem was over or answered before the message could be sent. Urgent goes past Pushover's quiet hours.
@@ -400,7 +404,7 @@ Hoofbeat looks up the person at every request, so a new role or a removal counts
 - **The admin token still signs in** as an admin with any name, so you can get back in when no admin is left. Keep it with whoever runs the server.
 - **By a link from an admin:** without mail, the People page shows a link for each person that you add, and "Make a sign-in link" makes another. Give it to them in a way that you trust. It works once, for 24 hours, and a newer one ends it. All open ones end when an admin is removed, gets another role or has their access ended, and with another admin token. With mail, or if a mail can't be sent, the button works too.
 - **With a passkey:** add one on the Account page, and from then on sign in with your finger, your face, the PIN of your device or a security key. It needs HTTPS or `localhost`, a name instead of an IP address, JavaScript, and a browser of 2025 or later. No other way to sign in needs JavaScript. A passkey belongs to the host in `HOOFBEAT_URL`, so if that changes, everybody has to add a new one.
-- **By mail:** set `HOOFBEAT_SMTP_URL` and `HOOFBEAT_EMAIL_FROM`, [as for alerts](#alerts). You can leave out `HOOFBEAT_EMAIL_TO` when another alert channel is set up. The sign-in page then mails a link that works once, for 15 minutes. Opening it shows a button, and only the button signs in, because mail scanners open links too. The link in an invitation works for 7 days. The page doesn't say whether it knows an address. One address gets at most 3 mails in 15 minutes, and all together 100.
+- **By mail:** set `HOOFBEAT_SMTP_URL` and `HOOFBEAT_EMAIL_FROM`, [as for alerts](#alerts). Leave out `HOOFBEAT_EMAIL_TO` if alerts shouldn't go by mail. The sign-in page then mails a link that works once, for 15 minutes. Opening it shows a button, and only the button signs in, because mail scanners open links too. The link in an invitation works for 7 days. The page doesn't say whether it knows an address. One address gets at most 3 mails in 15 minutes, and all together 100.
 - **With GitHub:** [make an OAuth app](https://github.com/settings/developers) with the callback address `https://<your address>/login/github/callback`, and set `HOOFBEAT_GITHUB_ID` and `HOOFBEAT_GITHUB_SECRET`. It lets in only people whom you added, by an email address that GitHub has verified. Nobody is added by signing in.
 - **Links use `HOOFBEAT_URL`,** so set it to the address that people open.
 - **Tokens:** everybody makes their own on the Account page, for the API and for coding agents. A token only reads or has your role, and never more than your role is at that moment. It is shown once, and the page says when it was last used, up to an hour late.
@@ -457,7 +461,7 @@ Run one process per data folder, on a local disk, not a network folder, and put 
 
 Anywhere else, one request makes a copy of everything in `/data/backup` while Hoofbeat runs. Every event that was accepted before is in it. It needs as much free space as the data takes, and replaces the previous copy there. So take each one off the server, to a folder of its own.
 
-To restore one, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. This also works on a new server. The data that was there, if any, stays in a folder called `replaced-` and a number. Run the version that made the backup, or a newer one. A backup holds project keys and the admin token, so keep it as safe as those.
+To restore one, stop Hoofbeat, put the copy in place of the data, and start Hoofbeat again. This also works on a new server. If the old one still runs, start the copy with `HOOFBEAT_PAGE_CHANNELS=false` and without other alert settings, or it alerts people too. The data that was there, if any, stays in a folder called `replaced-` and a number. Run the version that made the backup, or a newer one. A backup holds project keys and the admin token, so keep it as safe as those.
 
 **With `compose.yaml`,** in its folder. On a new server Docker warns that Compose didn't create the volume, and that is fine:
 
@@ -493,18 +497,19 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 
 ## Settings
 
-| Variable                 | Default                 | Meaning                                                   |
-| ------------------------ | ----------------------- | --------------------------------------------------------- |
-| `PORT`                   | `4417`                  | Port to listen on                                         |
-| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys       |
-| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                       |
-| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts         |
-| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off               |
-| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                          |
-| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more |
-| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks ask private addresses          |
-| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in           |
-| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                         |
+| Variable                 | Default                 | Meaning                                                                              |
+| ------------------------ | ----------------------- | ------------------------------------------------------------------------------------ |
+| `PORT`                   | `4417`                  | Port to listen on                                                                    |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                                  |
+| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                                  |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                    |
+| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                          |
+| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                     |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                            |
+| `HOOFBEAT_PAGE_CHANNELS` | `true`                  | `false` turns off the channels from the page, for a copy that must not alert anybody |
+| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks and channels from the page use private addresses          |
+| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in                                      |
+| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                                                    |
 
 ## Licence
 

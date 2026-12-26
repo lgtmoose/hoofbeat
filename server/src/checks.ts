@@ -3,14 +3,16 @@
 // it leads, so no address is connected to before it is known to be public.
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
-import { Resolver } from "node:dns/promises";
+import { lookup as askSystem, Resolver } from "node:dns/promises";
 import { once } from "node:events";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { BlockList, connect, isIP, isIPv4, isIPv6, type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
+import type { Send } from "./channels.ts";
 import { VERSION } from "./health.ts";
 import { duration } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
@@ -134,6 +136,59 @@ export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "re
   const isMissing = !/"code":"(?!ENOTFOUND|ENODATA)/.test(JSON.stringify(await all));
   throw new Failed(isMissing ? `The name ${host} was not found` : `Looking up ${host} failed`);
 }
+
+const AGENT = "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)";
+
+/** As fetch() does it, so it also knows /etc/hosts. */
+const ofSystem: Lookup = async (host) =>
+  (await askSystem(host, { all: true })).map(({ address }) => address);
+
+/** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
+export const safeFetch =
+  (allowPrivate: boolean, lookup: Lookup = ofSystem): Send =>
+  async (address, { headers, body, signal, method }) => {
+    const url = new URL(address);
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const lost = (cause: unknown) => {
+      signal.throwIfAborted();
+      throw new Error("It can't be reached", { cause });
+    };
+    const list = (isIP(host) ? [host] : await lookup(host).catch(lost))
+      .filter((one) => isAllowed(one, allowPrivate))
+      .map((one) => ({ address: one, family: isIP(one) }));
+    if (!list.length) {
+      const reason = "a private address, which HOOFBEAT_CHECK_PRIVATE=true allows";
+      throw new Error(`This leads to ${reason}`, { cause: { code: reason } });
+    }
+    const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+      method,
+      headers: { "user-agent": AGENT, ...headers, "content-length": Buffer.byteLength(body) },
+      signal,
+      agent: false,
+      autoSelectFamily: true,
+      // Usually Node gives up after 250 ms, which is too short for another continent.
+      autoSelectFamilyAttemptTimeout: 2000,
+      lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
+    } as RequestOptions);
+    // Also for what goes wrong after the answer began, which would otherwise stop Hoofbeat.
+    request.on("error", () => undefined).end(body);
+    // Not every end of a request is an error, such as an answer that wants another protocol.
+    const [response] = (await once(request, "response", { signal }).catch(lost)) as [
+      IncomingMessage,
+    ];
+    // Its status is known, so an answer that breaks off is no reason to send it again.
+    const text = await readPage(response).catch(() => "");
+    const { statusCode: status = 500, headers: got } = response;
+    const wait = got["retry-after"];
+    // Response refuses these, which must not make a message that arrived look refused.
+    if (status < 200 || status > 599)
+      throw new Error(`It answered ${status}`, { cause: { code: `status ${status}` } });
+    const isEmpty = !text || [204, 205, 304].includes(status);
+    return new Response(isEmpty ? null : text, {
+      status,
+      headers: wait ? { "retry-after": wait } : {},
+    });
+  };
 
 const WORDS = new Map([
   ["ECONNREFUSED", "The connection was refused"],
@@ -382,7 +437,7 @@ export async function attempt(
     hasSent = true;
     const all: Record<string, string | number> = {
       host: url.host,
-      "user-agent": "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)",
+      "user-agent": AGENT,
       accept: "*/*",
       "accept-encoding": "gzip",
     };
@@ -700,11 +755,12 @@ export class Checker {
   }
 
   /** Tells something about a check that works, as an error. Returns its issue. */
-  #warn({ project, env }: Job, now: number, message: string, fingerprint: string) {
+  #warn({ id, project, env }: Job, now: number, message: string, fingerprint: string) {
     // As it is, the numbers in it could be taken for a card's and removed.
     const data = { format: "check", fingerprint: [digest(fingerprint)] };
     const event: Event = { time: now, kind: "error", env, level: "warning", message, data };
     const [issue] = this.#store.addEvents(project, [event], { isOwn: true });
+    this.#store.run("UPDATE issues SET owner = ? WHERE id = ?", id, issue ?? 0);
     return this.#store.issue(issue ?? 0);
   }
 

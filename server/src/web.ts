@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts, why } from "./alerts.ts";
 import { CHARTED, numberCharts, responseTime } from "./charts.ts";
+import type { ChannelSetup } from "./channel-setup.ts";
 import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
@@ -105,6 +106,7 @@ const DONE = new Map([
   ["saved", "Saved."],
   ["deleted", "Deleted."],
   ["marked", "Marked."],
+  ["sent", "The test was sent."],
 ]);
 
 export function page(layout: Layout): Page {
@@ -119,7 +121,8 @@ export function page(layout: Layout): Page {
     <details class="menu">
       <summary>${user?.name}</summary>
       <nav aria-label="More">
-        ${link("/projects", "Projects and keys")} ${may(user, "admin") && link("/people", "People")}
+        ${link("/projects", "Projects and keys")}
+        ${may(user, "admin") && html`${link("/channels", "Channels")} ${link("/people", "People")}`}
         ${link("/status", "Status page")} ${link("/account", "Account")}
         <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
       </nav>
@@ -191,6 +194,7 @@ export interface WebOptions {
   url: URL;
   clock: () => number;
   ways: Ways;
+  channels: ChannelSetup;
 }
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
@@ -199,7 +203,7 @@ export const alertKey = (token: string, alert: number) =>
 
 /** The role that a page or a form needs. A new form is for members until it is named here. */
 function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
-  if (pathname === "/people") return "admin";
+  if (["/people", "/channels"].includes(pathname)) return "admin";
   // Everybody has tokens and sessions of their own.
   if (!form || pathname === "/account") return "reader";
   return pathname === "/projects" || form.get("action") === "delete" ? "admin" : "member";
@@ -1137,6 +1141,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         "/login/github/callback",
         "/logout",
         "/people",
+        "/channels",
         "/account",
         "/errors",
         "/checks",
@@ -1176,6 +1181,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
     if (pathname === "/") return home(user, searchParams);
     if (pathname === "/people") return team.people(user, form);
+    if (pathname === "/channels") return options.channels.answer(user, searchParams, form);
     if (pathname === "/account") return team.account(user, request, form);
     if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors" && form) {

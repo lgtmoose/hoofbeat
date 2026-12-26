@@ -385,6 +385,14 @@ const MIGRATIONS = [
    ALTER TABLE changes ADD COLUMN noticed INTEGER;
    ALTER TABLE issues ADD COLUMN sure INTEGER;
    CREATE INDEX deploys_time ON deploys (project, env, time);`,
+  // Without envs, jobs or a project, a channel hears about all of them. The owner of an error is
+  // the check that raised it. A narrow delivery went to a channel for some jobs, so others may not
+  // have heard of its errors.
+  `CREATE TABLE channels (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+     settings TEXT NOT NULL, changed INTEGER NOT NULL, envs TEXT, jobs TEXT, project INTEGER);
+   ALTER TABLE issues ADD COLUMN owner INTEGER;
+   ALTER TABLE deliveries ADD COLUMN narrow INTEGER;`,
 ];
 
 /**
@@ -647,7 +655,8 @@ export class Store {
         // That there are too many is news, whichever job it was.
         job = undefined;
         isShared = true;
-      } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env)) env = "other";
+      } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env) && !counts.isOwn)
+        env = "other";
       found = find();
     }
     // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy. Nor
@@ -1052,7 +1061,7 @@ export class Store {
     this.run(
       `UPDATE issues SET told = 0 WHERE status = 'open' AND ${caused}
          AND alert IN (SELECT id FROM alerts WHERE acked IS NULL)
-         AND (SELECT max(done IS NOT NULL AND error IS NULL) FROM deliveries
+         AND (SELECT max(done IS NOT NULL AND error IS NULL AND narrow IS NOT 1) FROM deliveries
            WHERE alert = issues.alert AND event IN ('opened', 'updated')
              AND cause BETWEEN first AND last) = 0`,
       job.id,

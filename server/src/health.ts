@@ -17,6 +17,8 @@ export async function problems(store: Store, alerts: Alerts) {
   if (store.flushError) found.push("Events can't be moved to the event database.");
   if (store.dueChecks(Date.now() - 300_000).jobs.length) found.push("Website checks are behind.");
   if (alerts.overdue()) found.push(UNDELIVERED);
+  if (alerts.channels.some(({ isBroken }) => isBroken))
+    found.push("A channel can't send alerts. The Channels page says why.");
   const disk = await statfs(store.folder);
   if (disk.bavail * disk.bsize < MIN_FREE) found.push("The disk is nearly full.");
   return { stuck, found };

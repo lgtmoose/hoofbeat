@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts, lines, type Message } from "../src/alerts.ts";
+import { Alerts, lines, type Channel, type Message } from "../src/alerts.ts";
 import { describe } from "../src/grouping.ts";
 import { parseEnvelope } from "../src/ingest.ts";
 import { Store, type Event, type Job } from "../src/store.ts";
@@ -575,6 +575,10 @@ test("a flood of invented environments ends in one shared environment", async (t
   for (let index = 0; index < 60; index++) await step(["a"], 1, { env: `env-${index}` });
   assert.equal(alerts.open().length, 51);
   assert.equal(store.issues("open").find(({ env }) => env === "other")?.count, 10);
+  // What a check found goes to who hears about its environment.
+  const own = { time: Date.now(), kind: "error" as const, env: "live", message: "expires" };
+  await store.write(() => store.addEvents(1, [own], { isOwn: true }));
+  assert.equal(store.issues("open").find(({ env }) => env === "live")?.count, 1);
   const ping = (env: string) =>
     store.write(() => store.ping(1, { job: "a", env, state: "ok" }, Date.now()));
   for (let index = 0; index < 50; index++) await ping(`env-${index}`);
@@ -749,6 +753,61 @@ test("an error isn't lost when one channel drops its message and another gives u
   await tell(5 * HOUR);
   await tell(6 * HOUR);
   assert.ok(sent.includes("New error: TypeError: left"), sent.join());
+});
+
+test("an error that only a channel for some jobs told of isn't lost for the others", async (t) => {
+  const { store } = await shared(t);
+  const sent: string[] = [];
+  let isUp = false;
+  const refuse = () => Promise.reject(new Error("no"));
+  const alerts = new Alerts(store, [
+    { name: "own", send: () => Promise.resolve(undefined) },
+    {
+      name: "all",
+      send: ({ title }) => (isUp ? Promise.resolve(void sent.push(title)) : refuse()),
+    },
+  ]);
+  const tell = async (later: number) => {
+    await store.write(() => alerts.group(Date.now() + later));
+    await alerts.deliver(Date.now() + later);
+  };
+  const limited = `INSERT INTO channels (name, kind, settings, changed, jobs)
+    VALUES ('own', 'slack', '{}', 0, '["a", "b"]')`;
+  await store.write(() => store.run(limited));
+
+  // The other channel gives up.
+  await store.write(() => store.addEvents(1, [event("lost", "1", "a")]));
+  await fail(store, "a", "1");
+  await tell(0);
+  await store.write(() => store.run("UPDATE deliveries SET created = 1"));
+  await tell(HOUR);
+  isUp = true;
+  await tell(2 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: lost"), sent.join());
+
+  // The job is deleted while its message waits.
+  isUp = false;
+  await store.write(() => store.addEvents(1, [event("left", "1", "b")]));
+  await fail(store, "b", "1");
+  await tell(3 * HOUR);
+  // What the other channel is later makes no difference.
+  await store.write(() => store.run("DELETE FROM channels"));
+  await store.write(() => store.remove(store.find(1, "b", "production") as Job, Date.now()));
+  isUp = true;
+  await tell(4 * HOUR);
+  await tell(5 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: left"), sent.join());
+
+  // Nobody heard of it, and only then there is a channel for all jobs.
+  const [all] = alerts.channels.splice(1);
+  await store.write(() => store.run(limited.replace('"b"', '"c"')));
+  await store.write(() => store.addEvents(1, [event("late", "1", "c")]));
+  await fail(store, "c", "1");
+  await store.write(() => alerts.group(Date.now() + 6 * HOUR));
+  alerts.channels.push(all as Channel);
+  await store.write(() => store.remove(store.find(1, "c", "production") as Job, Date.now()));
+  await tell(7 * HOUR);
+  assert.ok(sent.includes("New error: TypeError: late"), sent.join());
 });
 
 const event = (message: string, run?: string, job?: string): Event => ({

@@ -3,7 +3,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
-import { Refused, servicesFrom } from "./channels.ts";
+import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
 import type { Store } from "./store.ts";
 
@@ -24,6 +24,13 @@ const MAX_WEBHOOK = 10_000;
 /** The project's name, when there is more than one. */
 const NAMED = `(SELECT name FROM projects
   WHERE id = project AND (SELECT count(*) FROM projects) > 1) AS project`;
+
+/** The names in a channel are trimmed, but those that a ping or an SDK sent aren't. */
+const trimmed = (name: string) => `trim(${name}, char(9, 10, 13, 32))`;
+
+/** Does a row of `channels` hear about a `place`, which has a project and an environment? */
+const HEARS = `coalesce(channels.project, place.project) = place.project
+  AND (envs IS NULL OR lower(${trimmed("place.env")}) IN (SELECT lower(value) FROM json_each(envs)))`;
 
 interface Change {
   job: string;
@@ -69,6 +76,8 @@ export interface Message {
 
 export interface Channel {
   name: string;
+  /** It is stored, but the settings of this server don't let it send anything. */
+  isBroken?: true;
   /** For a service that keeps an incident open until it is told that the problem is over: what to
    * remember as the thread before a message is sent. */
   reserve?: (message: Message, thread: string | undefined, opened: number) => string;
@@ -129,10 +138,13 @@ export class Alerts {
   #options: Required<AlertOptions>;
   #busy = new Set<string>();
   /** Until when a channel that asked for a pause is left alone. */
-  #paused = new Map<string, number>();
+  #paused = new WeakMap<Channel, number>();
   /** What a full disk kept from being stored: which messages were sent, their threads, and when to
    * try again. */
-  #unsaved = new Map<number, { sent: boolean; ref?: string | undefined; next: number }>();
+  #unsaved = new Map<
+    number,
+    { sent: boolean; ref?: string | undefined; next: number; channel: Channel }
+  >();
 
   constructor(store: Store, channels: Channel[], options: AlertOptions = {}) {
     this.#store = store;
@@ -306,19 +318,52 @@ export class Alerts {
     only?: Channel[],
   ) {
     if (!only && this.isQuiet(this.get(alert)?.env ?? "")) return;
-    for (const { name } of only ?? this.channels)
+    const deaf = this.#store.rows(
+      `SELECT name FROM channels, alerts AS place WHERE place.id = ? AND NOT (${HEARS}
+         AND (jobs IS NULL OR EXISTS (
+           SELECT 1 FROM jobs AS one WHERE ${trimmed("name")} IN (SELECT value FROM json_each(channels.jobs))
+             AND id IN (SELECT job FROM changes WHERE alert = place.id
+               UNION SELECT owner FROM issues WHERE alert = place.id))))
+         AND name NOT IN (SELECT channel FROM deliveries WHERE alert = place.id)`,
+      alert,
+    );
+    // Who was told that it broke is also told how it ends, whatever was changed since.
+    const hearing = this.channels.filter(({ name }) => !deaf.some((one) => one["name"] === name));
+    const isBreak = event === "updated" && this.#broke(alert, first, last);
+    const earlier = "SELECT 1 FROM deliveries WHERE alert = ? AND channel = ?";
+    for (const { name } of only ?? hearing) {
+      // One that only hears of it now, such as when its own job joins.
+      const isFirst = isBreak && !this.#store.rows(earlier, alert, name).length;
       this.#store.run(
-        `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO deliveries (alert, channel, event, first, last, created, next, note, narrow)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, (SELECT jobs IS NOT NULL FROM channels WHERE name = ?2))`,
         alert,
         name,
-        event,
+        isFirst ? "opened" : event,
         first,
         last,
         now,
-        now,
         note,
       );
+    }
+  }
+
+  /** Jobs that break without any channel hearing about it, although channels are set up. Errors of
+   * an environment are one of them. */
+  unheard(): { name: string; env: string }[] {
+    const stored = this.#store.rows("SELECT name FROM channels").map((row) => row["name"]);
+    if (this.channels.some(({ name }) => !stored.includes(name)) || !stored.length) return [];
+    const isUsed = "channels.name IN (SELECT value FROM json_each(?1))";
+    const found = this.#store.rows(
+      `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
+         SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS}
+           AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
+       UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
+         SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS} AND jobs IS NULL)
+       ORDER BY name, env`,
+      JSON.stringify(this.channels.filter((one) => !one.isBroken).map(({ name }) => name)),
+    ) as { name: string; env: string }[];
+    return found.filter(({ env }) => !this.isQuiet(env));
   }
 
   get(id: number): Alert | undefined {
@@ -366,7 +411,8 @@ export class Alerts {
             channel.name,
           );
           for (const delivery of due as unknown as Delivery[]) {
-            if ((this.#paused.get(channel.name) ?? 0) > now) break;
+            // It may have been changed or removed since the last one.
+            if (!this.channels.includes(channel) || (this.#paused.get(channel) ?? 0) > now) break;
             if ((this.#unsaved.get(delivery.id)?.next ?? 0) <= now)
               await this.#send(channel, delivery);
           }
@@ -376,6 +422,10 @@ export class Alerts {
       }),
     );
   }
+
+  /** Do they share their threads? Incidents have keys of our own, which survive new settings. */
+  #isSame = (one: Channel, other: Channel) =>
+    one === other || (one.name === other.name && !!one.reserve && !!other.reserve);
 
   async #send(channel: Channel, delivery: Delivery) {
     const store = this.#store;
@@ -392,7 +442,9 @@ export class Alerts {
       alert,
       channel.name,
     )[0]?.["ref"] as string | undefined;
-    let thread = before?.ref ?? stored;
+    // The thread of old settings means nothing to new ones.
+    const isKnown = before && this.#isSame(before.channel, channel);
+    let thread = (isKnown ? before.ref : undefined) ?? stored;
     const message: Message = {
       id: String(id),
       event,
@@ -414,6 +466,8 @@ export class Alerts {
           (event === "updated" && this.#broke(alert, first, last))),
     };
     const remember = () => {
+      // It may have been removed or changed meanwhile.
+      if (!this.channels.some((one) => this.#isSame(one, channel))) return;
       if (thread === "")
         store.run("DELETE FROM threads WHERE alert = ? AND channel = ?", alert, channel.name);
       else if (thread && thread !== stored)
@@ -431,7 +485,7 @@ export class Alerts {
               `UPDATE issues SET told = 0 WHERE alert = ?1 AND status = 'open'
                  AND cause BETWEEN ?2 AND ?3 AND NOT EXISTS (
                    SELECT 1 FROM deliveries WHERE alert = ?1 AND event IN ('opened', 'updated')
-                     AND cause BETWEEN first AND last AND iif(done IS NULL,
+                     AND narrow IS NOT 1 AND cause BETWEEN first AND last AND iif(done IS NULL,
                        channel IN (SELECT value FROM json_each(?4)), error IS NULL))`,
               alert,
               first,
@@ -442,7 +496,7 @@ export class Alerts {
         });
         this.#unsaved.delete(id);
       } catch (error) {
-        this.#unsaved.set(id, { sent, ref: thread, next: Date.now() + 60_000 });
+        this.#unsaved.set(id, { sent, ref: thread, next: Date.now() + 60_000, channel });
         console.error(`Can't store what became of an alert to ${channel.name}:`, error);
       }
     };
@@ -463,6 +517,8 @@ export class Alerts {
       }
       await save(true, "UPDATE deliveries SET done = ?, error = NULL WHERE id = ?", Date.now());
     } catch (error) {
+      // That was the fault of the old settings. The new ones are tried at once.
+      if (!this.channels.includes(channel)) return;
       const now = Date.now();
       const isOld = now - delivery.created > GIVE_UP_MS;
       // The end of an incident is tried until the alert is deleted, but only once an hour.
@@ -472,7 +528,7 @@ export class Alerts {
       if (!delivery.attempts || giveUp)
         console.error(`${channel.name} refused an alert${giveUp ? ", giving up" : ""}:`, error);
       const pause = error instanceof Refused ? (error.wait ?? 0) : 0;
-      if (pause) this.#paused.set(channel.name, now + pause);
+      if (pause) this.#paused.set(channel, now + pause);
       await save(
         false,
         "UPDATE deliveries SET attempts = attempts + 1, next = ?, done = ?, error = ? WHERE id = ?",
@@ -600,7 +656,8 @@ export class Alerts {
         `SELECT channel, min(created) AS since, error,
            (SELECT count(*) FROM deliveries WHERE channel = ?1 AND done IS NULL) AS waiting
          FROM deliveries WHERE channel = ?1 AND error IS NOT NULL AND (done IS NULL OR done > (
-           SELECT coalesce(max(done), 0) FROM deliveries WHERE channel = ?1 AND error IS NULL))`,
+           SELECT coalesce(max(done), 0) FROM deliveries WHERE channel = ?1 AND error IS NULL)
+           AND done > coalesce((SELECT changed FROM channels WHERE name = ?1), 0))`,
         name,
       );
       return row?.["since"] ? [row as never] : [];
@@ -625,8 +682,8 @@ export class Alerts {
     );
   }
 
-  /** Sends a test message to every channel, and says what each answered. */
-  async test(): Promise<Record<string, string>> {
+  /** Sends a test message to every channel, or to one, and says what each answered. */
+  async test(only?: string): Promise<Record<string, string>> {
     const time = Date.now();
     const reason = "This is a test. Alerts from Hoofbeat will arrive here.";
     const job: Change = { job: "test", env: "production", status: "ok", reason, time };
@@ -647,7 +704,9 @@ export class Alerts {
         return [channel.name, String(error)];
       }
     };
-    return Object.fromEntries(await Promise.all(this.channels.map(send)));
+    return Object.fromEntries(
+      await Promise.all(this.channels.filter(({ name }) => (only ?? name) === name).map(send)),
+    );
   }
 }
 
@@ -722,15 +781,13 @@ export function lines(changes: Change[], most = Infinity): string {
   return [...about.map((text) => cut(text, each)), ...more, deployed].join("\n").trimEnd();
 }
 
-async function post(url: string, body: string, headers: Record<string, string>): Promise<Response> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json; charset=utf-8", ...headers },
-    body,
-    // A signed request must not be passed on to wherever the receiver points.
-    redirect: "manual",
-    signal: AbortSignal.timeout(TIMEOUT),
-  });
+async function post(
+  fetch: Send,
+  url: string,
+  body: string,
+  headers: Record<string, string>,
+): Promise<Response> {
+  const response = await ask(fetch, url, body, headers);
   if (!response.ok) throw new Error(`it answered ${response.status}`);
   return response;
 }
@@ -740,10 +797,15 @@ interface Posted {
   channel: string;
 }
 
-export function slack(token: string, channel: string, api = "https://slack.com/api"): Channel {
+export function slack(
+  token: string,
+  channel: string,
+  api = "https://slack.com/api",
+  fetch: Send = globalThis.fetch,
+): Channel {
   const call = async (method: string, body: object) => {
     const headers = { authorization: `Bearer ${token}` };
-    const response = await post(`${api}/${method}`, JSON.stringify(body), headers);
+    const response = await post(fetch, `${api}/${method}`, JSON.stringify(body), headers);
     const answer = (await response.json()) as { ok: boolean; error?: string } & Posted;
     if (!answer.ok) throw new Error(`Slack answered "${answer.error}"`);
     return answer;
@@ -788,7 +850,7 @@ const escapeSlack = (text: string) =>
   text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 /** Signed like LGTMoose's routine webhooks, so an alert can start a coworker routine. */
-export function webhook(url: string, secret: string): Channel {
+export function webhook(url: string, secret: string, fetch: Send = globalThis.fetch): Channel {
   return {
     name: "webhook",
     async send(message) {
@@ -804,7 +866,7 @@ export function webhook(url: string, secret: string): Channel {
       } while (body.length > MAX_WEBHOOK && count--);
       const timestamp = String(Math.floor(Date.now() / 1000));
       const signature = createHmac("sha256", secret).update(`v0:${timestamp}:${body}`);
-      await post(url, body, {
+      await post(fetch, url, body, {
         "x-coworker-timestamp": timestamp,
         "x-coworker-signature": `v0=${signature.digest("hex")}`,
       });
@@ -849,6 +911,7 @@ export function email(smtp: string, from: string, to: string): Channel {
 export function channelsFrom(
   env: Record<string, string | undefined>,
   via?: (url: string) => string,
+  fetch?: Send,
 ): Channel[] {
   const all = <T extends string>(...names: T[]): string[] | undefined => {
     const missing = names.filter((name) => !env[name]);
@@ -858,8 +921,9 @@ export function channelsFrom(
   };
   const channels: Channel[] = [];
   const forSlack = all("HOOFBEAT_SLACK_TOKEN", "HOOFBEAT_SLACK_CHANNEL");
-  if (forSlack) channels.push(slack(forSlack[0] as string, forSlack[1] as string));
-  // Without anyone to alert, mail only signs people in. See people.ts.
+  if (forSlack)
+    channels.push(slack(forSlack[0] as string, forSlack[1] as string, undefined, fetch));
+  // Without anyone to alert, mail is for signing in and for channels that are added on the page.
   const to = env["HOOFBEAT_EMAIL_TO"] ? ["HOOFBEAT_EMAIL_TO"] : [];
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", ...to);
   if (forEmail && to.length) {
@@ -880,9 +944,7 @@ export function channelsFrom(
       throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
-  if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string));
-  channels.push(...servicesFrom(env, via));
-  if (forEmail && !channels.length)
-    throw new Error("Alerts are half set up. Also set HOOFBEAT_EMAIL_TO, or another channel.");
+  if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string, fetch));
+  channels.push(...servicesFrom(env, via, fetch));
   return channels;
 }

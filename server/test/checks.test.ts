@@ -363,6 +363,7 @@ test("a certificate that expires soon is told once, and the site still works", a
     [`New error: The certificate of ${new URL(url).host} expires in 9 days, on ${date}`],
   );
   const job = store.job(id);
+  assert.equal(store.rows("SELECT owner FROM issues")[0]?.["owner"], id);
   assert.ok(job);
   assert.deepEqual(store.outages(job, Date.now()), []);
   // Once it is replaced, nobody has to clean up.

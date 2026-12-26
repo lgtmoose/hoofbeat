@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { Alerts, channelsFrom } from "./alerts.ts";
-import { Checker } from "./checks.ts";
+import { channelSetup } from "./channel-setup.ts";
+import { Checker, safeFetch } from "./checks.ts";
 import { heartbeat, VERSION } from "./health.ts";
 import { serve } from "./http.ts";
 import { waysFrom } from "./people.ts";
@@ -56,12 +57,16 @@ await store.write(() => store.tick(Date.now())).catch(report);
 const allowPrivate = setting("HOOFBEAT_CHECK_PRIVATE") === "true";
 const checker = new Checker(store, { allowPrivate });
 const ways = waysFrom(process.env);
-const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways).listen(port, () => {
-  console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
-  for (const { id, name, keys } of store.projects())
-    for (const { key } of keys)
-      console.log(`HOOFBEAT_DSN=${dsnOf(store, url, id, key)}  (project: ${name})`);
-});
+const channels = channelSetup(store, alerts, process.env, safeFetch(allowPrivate));
+const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways, channels).listen(
+  port,
+  () => {
+    console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
+    for (const { id, name, keys } of store.projects())
+      for (const { key } of keys)
+        console.log(`HOOFBEAT_DSN=${dsnOf(store, url, id, key)}  (project: ${name})`);
+  },
+);
 
 const timer = setInterval(() => {
   Promise.all([
@@ -80,7 +85,8 @@ prune();
 const cleaner = setInterval(prune, 3_600_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
-if (!alerts.channels.length) console.log("No alerts are set up yet. See the README's settings.");
+if (!alerts.channels.length)
+  console.log("No alerts are set up yet. Add a channel on the Channels page.");
 
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {
