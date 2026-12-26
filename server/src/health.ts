@@ -15,6 +15,7 @@ export async function problems(store: Store, alerts: Alerts) {
   if (stuck) found.push("Jobs are not being checked.");
   else if (Date.now() - store.saved > 30_000) found.push("Job checks can't be saved.");
   if (store.flushError) found.push("Events can't be moved to the event database.");
+  if (store.roomError) found.push("Old events can't be deleted, so the disk can fill up.");
   if (store.dueChecks(Date.now() - 300_000).jobs.length) found.push("Website checks are behind.");
   if (alerts.overdue()) found.push(UNDELIVERED);
   if (alerts.channels.some(({ isBroken }) => isBroken))

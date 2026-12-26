@@ -434,6 +434,8 @@ interface Write {
 export class Store {
   /** Set while events can't reach DuckDB. They stay safe in SQLite and are tried again. */
   flushError: string | undefined;
+  /** Set while events take too much of the disk and can't be deleted. */
+  roomError: string | undefined;
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
@@ -1544,46 +1546,65 @@ export class Store {
     const { blocks, bsize } = statfsSync(this.folder);
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
+    this.#cleaning = this.#shrink(limit, now);
+    await this.#cleaning.then(
+      () => (this.roomError = undefined),
+      (error: unknown) => {
+        this.roomError = String(error);
+        throw error;
+      },
+    );
+  }
+
+  async #shrink(limit: number, now: number) {
     // A connection of its own, so that no page waits for it.
     const own = await this.#instance.connect();
     this.#cleaner = own;
-    this.#cleaning = this.#shrink(own, limit, now).finally(() => {
+    try {
+      await this.#shrinkWith(own, limit, now);
+    } finally {
       this.#cleaner = undefined;
       own.closeSync();
-    });
-    await this.#cleaning;
+    }
   }
 
-  async #shrink(own: DuckDBConnection, limit: number, now: number) {
+  async #shrinkWith(own: DuckDBConnection, limit: number, now: number) {
     const ask = async (sql: string) => (await own.runAndReadAll(sql)).getRowObjectsJson()[0];
     const used = async () =>
       Number(
         (await ask("SELECT used_blocks * block_size AS n FROM pragma_database_size()"))?.["n"],
       );
     if ((await used()) <= limit) return;
-    // A search may have kept what was deleted a minute ago.
-    await this.#alone(async () => {
+    // A search may have kept what was deleted a minute ago, and something else may have deleted more.
+    const isFull = async () => {
       await own.run("CHECKPOINT");
-    });
-    const over = 1 - (0.9 * limit) / (await used());
-    if (over <= 0.1) return;
+      return (await used()) > limit;
+    };
+    let isStill = false;
+    await this.#alone(async () => void (isStill = await isFull()));
+    if (!isStill) return;
+    const all = await used();
+    // About 1 GB of it says enough, and is read within seconds.
+    const part = Math.min(1, 1e9 / all);
     // At most half of a project, as another one may hold the most after that, and 1 GB: that took some
     // seconds and no more memory than usual.
     const cut = await ask(
       `WITH sizes AS (
          SELECT project, epoch_ms(time) // 60000 AS minute,
            sum(20 + strlen(concat(data, message, type, trace, span))) AS size
-         FROM events GROUP BY ALL
+         FROM events TABLESAMPLE system(${part * 100}%) GROUP BY ALL
        ), sums AS (
          SELECT project, minute, sum(size) OVER (PARTITION BY project ORDER BY minute) AS until,
            sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
        )
        SELECT project, (minute + 1)::DOUBLE * 60000 AS time FROM sums
-       WHERE until >= least(own / 2, total * ${over}, 1e9) ORDER BY own DESC, project, minute LIMIT 1`,
+       WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})
+       ORDER BY own DESC, project, minute LIMIT 1`,
     );
     if (!cut) return;
     const where = `project = ${Number(cut["project"])} AND time < epoch_ms(${Number(cut["time"])})`;
     await this.#alone(async () => {
+      if (!(await isFull())) return;
       // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
       // not that of what they held before.
       await own.run("BEGIN");
@@ -1684,8 +1705,10 @@ export class Store {
     const empty = async () => {
       while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
     };
-    this.#cleaner?.interrupt();
+    // Again and again, as it does nothing between two queries.
+    const stop = setInterval(() => this.#cleaner?.interrupt(), 20);
     await this.#cleaning?.catch(() => undefined);
+    clearInterval(stop);
     await this.#turn;
     await empty();
     await this.flush();
