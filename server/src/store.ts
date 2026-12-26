@@ -64,6 +64,8 @@ export interface Ping extends PingInput {
   /** What the job printed: text, or JSON. */
   output?: unknown;
   config?: Partial<JobConfig>;
+  /** When it was sent, as far as that is known. */
+  made?: number;
 }
 
 /** One row of the `events` table. */

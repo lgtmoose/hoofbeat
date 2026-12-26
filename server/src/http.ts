@@ -107,12 +107,12 @@ export function serve(
     });
   }
 
-  /** `made` is when the report was made, if it is late. */
-  async function record(owner: number, batch: ingest.Batch, made = Infinity) {
+  /** `made` is when the report was made. Only a late one counts from then. */
+  async function record(owner: number, batch: ingest.Batch, made = clock(), isLate = false) {
     const now = clock();
-    const at = Math.max(now - KEPT_MS, Math.min(now, made));
+    const at = isLate ? Math.max(now - KEPT_MS, made) : now;
     await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner, ping, now, at);
+      for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
       store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
@@ -168,7 +168,7 @@ export function serve(
     // Less is just a slow network. Then the time of arrival counts, and also when its body has come
     // bit by bit, as the job printed it.
     const isLate = clock() - made >= LATE_MS && (age || clock() - arrival < LATE_MS);
-    return record(owner, batch, isLate ? made : undefined);
+    return record(owner, batch, made, Boolean(isLate));
   }
 
   async function envelope(request: IncomingMessage, url: URL) {

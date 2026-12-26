@@ -90,9 +90,15 @@ test("a late end stays with the attempt that was running then", () => {
   past = hear(past, { state: "ok", run: "today" }, 71_500, 69_000).moments;
   assert.deepEqual(past.at(-1)?.state.runs, []);
   // Also without an ID.
-  past = hear([first], { state: "run" }, 70_000).moments;
-  past = hear(past, { state: "ok" }, 71_500, 69_000).moments;
-  assert.deepEqual(past.at(-1)?.state.runs, []);
+  for (const [made, open] of [
+    [68_900, 0],
+    [69_900, 1],
+  ] as const) {
+    // prettier-ignore
+    past = hear([first], { state: "run", made }, 70_000).moments;
+    past = hear(past, { state: "ok" }, 71_500, 69_000).moments;
+    assert.equal(past.at(-1)?.state.runs.length, open);
+  }
   // Also when its clock was set forward meanwhile.
   past = hear([first], { state: "run", run: "x" }, 70_000).moments;
   past = hear(past, { state: "ok", run: "x" }, 80_000, 20_000).moments;

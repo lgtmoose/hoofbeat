@@ -25,7 +25,8 @@ export interface Moment {
   resumed?: number | undefined;
 }
 
-type Heard = PingInput & { config?: Partial<JobConfig> };
+/** `made` is when it was sent, also when it counts from its arrival, as it was hardly late. */
+type Heard = PingInput & { config?: Partial<JobConfig>; made?: number };
 
 /** A late report is put in its place among the others of this time. Our SDKs try for 90 seconds. */
 const KEPT_MS = 120_000;
@@ -44,7 +45,7 @@ function step(
   const all = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
   // Runs that started after a late report are not its own, unless their start was slow to arrive.
   const isLater = (run: { id: string; at: number }) =>
-    isLate && run.at > at && !(run.id === (sent.run ?? "") && run.at - at < SLOW_MS);
+    isLate && run.at > at && !(run.id === sent.run && run.at - at < SLOW_MS);
   const before = { ...all, runs: all.runs.filter((run) => !isLater(run)) };
   const open = sent.state === "run" ? undefined : matchRun(before, sent.run);
   const ping = { ...sent };
@@ -101,9 +102,11 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now, canJu
   const starts = past.filter((one) => one.ping?.state === "run" && one.ping.run === ping.run);
   const start = starts.at(-1);
   const isOpen = past[placeOf(at)]!.state.runs.some(({ id }) => id === (ping.run ?? ""));
-  if (ping.state !== "run" && !isOpen)
-    if (start && start.at > at && ((ping.run && starts.length < 2) || start.at - at < SLOW_MS))
-      at = start.at;
+  if (ping.state !== "run" && !isOpen && start && start.at > at) {
+    const isSlow = starts.length < 2 || start.at - at < SLOW_MS;
+    // Without an ID, it can also be the end of a run before, whose start was lost.
+    if (ping.run ? isSlow : Number(start.ping?.made) <= at) at = start.at;
+  }
   const index = placeOf(at);
   const mine = step(past[index]!, ping, at, true);
   const moments: Moment[] = [...past.slice(0, index + 1), mine];
