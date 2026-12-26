@@ -229,7 +229,7 @@ Say when planned work will stop a job or a check, and nobody is alerted about it
 
 The first part is every Sunday at 2:00, as cron with five fields, and the second is once. Each takes from 1 minute to a week. When it begins, the job is paused, which also closes its open alert, and it resumes by itself at the end. Then it is judged again as after any pause: runs that were missed don't count, and a check runs at once. If you are done earlier, resume it on its page.
 
-The status page shows the maintenance from a week before, for jobs that have a public name. A change of the setting counts from the next maintenance, so one that is going on ends when it said. A ping can't bring this setting, because the key of a project may be public.
+The status page shows the maintenance from a week before, for jobs that have a public name. If you make the setting shorter while a maintenance goes on, it still ends when it said, or when you resume the job. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
 
 Not covered: maintenance for a whole environment or project at once, and errors that apps send themselves, which still alert.
 

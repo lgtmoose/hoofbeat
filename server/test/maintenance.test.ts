@@ -112,7 +112,7 @@ test("a job is quiet during its maintenance, and judged again after it", async (
     store.jobs()[0]?.state.reason ?? "",
     /^Paused by planned maintenance until 4 Jan, 04/,
   );
-  assert.match(await status(), />Maintenance</);
+  assert.match(await status(), />Maintenance<.*maintenance until 4 Jan, 04:00 UTC\./);
   await store.write(() =>
     store.ping(1, { job: "export", env: "production", state: "fail" }, time.now),
   );
@@ -142,11 +142,53 @@ test("whoever is done earlier resumes the job, and it stays that way", async (t)
 
   // Somebody's own pause doesn't end with the maintenance.
   await api("POST", "/jobs/1/pause", { by: "Sam" });
-  assert.match(await status(), />Maintenance</);
+  assert.match(await status(), />Paused</);
   await until("2026-01-04T08:00Z");
   assert.equal(now(), "paused");
   assert.match(await status(), />Paused</);
   assert.match(store.jobs()[0]?.state.reason ?? "", /^Paused by/);
+});
+
+test("a pause of somebody's own neither ends a maintenance early nor brings it back", async (t) => {
+  const { store, api, until, status } = await start(t);
+  const job = { name: "export", public: "Export" };
+  const maintenance = "0 2 * * 0 for 2 hours; 0 3 * * 0 for 5 hours";
+  await api("PUT", "/jobs", { ...job, maintenance });
+  const state = () => store.jobs()[0]?.state;
+  await until("2026-01-04T02:10Z");
+  await api("POST", "/jobs/1/pause", { until: "2026-01-04T02:40:00Z" });
+  await until("2026-01-04T02:50Z");
+  assert.deepEqual([state()?.status, state()?.until], ["paused", at("2026-01-04T04:00Z")]);
+  // It is done with both that go on, whichever paused it.
+  await until("2026-01-04T03:30Z");
+  await api("POST", "/jobs/1/resume");
+  await until("2026-01-04T03:40Z");
+  assert.equal(state()?.status, "new");
+
+  // A longer one goes on, and the page says only what is sure.
+  await until("2026-01-11T02:10Z");
+  await api("PUT", "/jobs", { ...job, maintenance: "0 2 * * 0 for 3 hours" });
+  assert.match(await status(), /Planned maintenance until 11 Jan, 04:00 UTC/);
+  await until("2026-01-11T04:10Z");
+  assert.equal(state()?.until, at("2026-01-11T05:00Z"));
+});
+
+test("a failure in the first moment is quiet, and a clock that was ahead ends no watch", async (t) => {
+  const { store, api, until, sent } = await start(t);
+  await api("PUT", "/jobs", { name: "export", maintenance: "0 2 * * 0 for 2 hours" });
+  const state = () => store.jobs()[0]?.state;
+  await until("2026-01-04T01:59:30Z");
+  const fail = (iso: string) =>
+    store.write(() => store.ping(1, { job: "export", env: "production", state: "fail" }, at(iso)));
+  await fail("2026-01-04T02:00:00.400Z");
+  assert.equal(state()?.status, "paused");
+  await until("2026-01-04T05:00Z");
+  assert.deepEqual([state()?.status, sent], ["new", []]);
+
+  await store.write(() => store.tick(at("2026-01-25T03:00Z")));
+  assert.equal(state()?.status, "paused");
+  await store.write(() => store.tick(at("2026-01-04T05:01Z")));
+  assert.equal(state()?.status, "new");
 });
 
 test("a ping can't set maintenance, or take it away", async (t) => {

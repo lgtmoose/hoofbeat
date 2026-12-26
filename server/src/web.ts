@@ -1119,23 +1119,23 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const known = now - Math.max(job.created, today - (STATUS_DAYS - 1) * DAY);
       const down = days.reduce((sum, day) => sum + day.down, 0);
       const plan = maintenanceOf(job.config, now);
-      const isPaused = job.state.status === "paused";
-      const isOpen = isPaused && plan && plan.from <= now;
-      const isSoon = !isPaused && plan && plan.from > now && plan.from < now + 7 * DAY;
+      const { isPlanned, until = 0 } = job.state;
+      const isSoon = plan && plan.from > now && plan.from < now + 7 * DAY;
       const share = known > 0 ? Math.floor((1 - down / known) * 10_000) / 100 : 100;
       const span = Math.max(1, Math.min(STATUS_DAYS, Math.ceil(known / DAY)));
       return html`<section>
         <div class="row">
           <h2>${job.public}</h2>
           <span class="${LOOK[job.state.status]}"
-            >${isOpen ? "Maintenance" : PUBLIC[job.state.status]}</span
+            >${isPlanned ? "Maintenance" : PUBLIC[job.state.status]}</span
           >
         </div>
         ${
-          (isOpen || isSoon) &&
+          (isPlanned || isSoon) &&
           html`<p>
-            Planned maintenance from ${clockOf(job.config, plan.from).slice(3)} until
-            ${clockOf(job.config, plan.until).slice(3)}.
+            Planned maintenance
+            ${!isPlanned && plan && `from ${clockOf(job.config, plan.from).slice(3)}`} until
+            ${clockOf(job.config, isPlanned ? until : (plan?.until ?? 0)).slice(3)}.
           </p>`
         }
         ${strip(

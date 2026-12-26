@@ -60,8 +60,10 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
-  /** When the maintenance began that paused it last, so somebody can resume it before the end. */
-  window?: number;
+  /** Is the pause a planned maintenance? */
+  isPlanned?: true;
+  /** When somebody resumed it last. A maintenance that had begun by then is done. */
+  resumed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
 }
@@ -186,7 +188,7 @@ const plannedOf = ({ due, planned = null }: JobState) => due ?? planned;
 /** Stops the checks, and closes the job's open alert. Runs stay open, or their end looks like a start. */
 export function pause(
   config: JobConfig,
-  { until: _, ...state }: JobState,
+  { until: _, isPlanned: __, ...state }: JobState,
   by: string,
   now: number,
   until?: number,
@@ -204,7 +206,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, broke: _, ...state }: JobState,
+  { until, planned, isPlanned: _, broke: __, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -277,9 +279,8 @@ export function maintenanceOf(config: JobConfig, now: number): Window | undefine
 export function maintain(config: JobConfig, state: JobState, now: number): JobState {
   if (state.status === "paused") return state;
   const window = maintenanceOf(config, now);
-  if (!window || window.from > now || window.from === state.window) return state;
-  const { from, until } = window;
-  return { ...pause(config, state, "planned maintenance", now, until), window: from };
+  if (!window || window.from > now || window.from <= (state.resumed ?? 0)) return state;
+  return { ...pause(config, state, "planned maintenance", now, window.until), isPlanned: true };
 }
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";

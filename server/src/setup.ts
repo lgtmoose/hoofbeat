@@ -500,7 +500,8 @@ export const resumeJob = (store: Store, kind: Kind, id: number, who: Who) =>
   store.write(() => {
     const job = jobOf(store, kind, id);
     if (job.state.status !== "paused") return job;
-    store.update(job, job.config, resume(job.config, job.state, who.now, !!job.site), who.now);
+    const state = resume(job.config, job.state, who.now, !!job.site);
+    store.update(job, job.config, { ...state, resumed: who.now }, who.now);
     record(store, job, "resumed", who);
     return jobOf(store, kind, id);
   });
