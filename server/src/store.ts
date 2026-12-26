@@ -202,7 +202,7 @@ const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kin
 const BATCH = 5000;
 /** The most of a batch that is in memory at once, in characters. */
 const BATCH_SIZE = 20_000_000;
-/** What one event may hold. DuckDB takes 2,048 of them into its memory at once, or it stops working. */
+/** The bytes of one event. DuckDB takes 2,048 of them into its memory at once, or stops working. */
 const MAX_DATA = 100_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
@@ -240,6 +240,17 @@ interface Counts {
 interface Stored {
   seq: number;
   json: string;
+}
+
+/** Cuts the texts of what is too large, the longest first. */
+function fit(data: unknown, most = 25_000): unknown {
+  const json = JSON.stringify(data) ?? "";
+  const size = Buffer.byteLength(json);
+  if (size <= MAX_DATA) return data;
+  if (most < 50) return { removed: `This held ${size} bytes. The most is ${MAX_DATA}.` };
+  const cut = (_: string, value: unknown) =>
+    typeof value === "string" && value.length > most ? `${value.slice(0, most)}… (cut)` : value;
+  return fit(JSON.parse(json, cut), most / 4);
 }
 
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
@@ -749,7 +760,10 @@ export class Store {
               counts,
             )
           : undefined;
-      this.run("INSERT INTO pending (event) VALUES (?)", eventJson({ project, ...event, issue }));
+      this.run(
+        "INSERT INTO pending (event) VALUES (?)",
+        eventJson({ project, ...event, issue, data: fit(event.data) }),
+      );
       return issue;
     });
   }
@@ -1047,9 +1061,7 @@ export class Store {
     const message = event.message
       ? this.#redact.text(event.message)
       : body && JSON.stringify(body).slice(0, 10_000);
-    const size = JSON.stringify(data)?.length ?? 0;
-    const tooBig = { removed: `This held ${size} characters. The most is ${MAX_DATA}.` };
-    return { ...event, ...(message ? { message } : {}), data: size > MAX_DATA ? tooBig : data };
+    return { ...event, ...(message ? { message } : {}), data };
   }
 
   /** Records a ping and updates its job, creating the job on its first ping. */
@@ -1592,10 +1604,10 @@ export class Store {
       // At most half of a project, as another one may hold the most after that, and 1 GB. It goes on
       // 10 seconds later. A flood of several megabytes a second can be faster than that.
       const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
-      const sizes = TEXTS.map((name) => `coalesce(strlen(${name}), 0)`);
-      const find = async (from: string, rest: string) => {
+      const texts = TEXTS.map((name) => `coalesce(strlen(${name}), 0)`).join(" + ");
+      const find = async (size: string, from: string, rest: string) => {
         const sql = `WITH sizes AS (
-            SELECT project, seq // 50 AS place, sum(20 + ${sizes.join(" + ")}) AS size
+            SELECT project, seq // 50 AS place, sum(${size}) AS size
             FROM events ${from} GROUP BY ALL
           ), sums AS (
             SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
@@ -1604,19 +1616,27 @@ export class Store {
         const [row] = (await own.runAndReadAll(sql)).getRowObjectsJson();
         return row && Object.values(row).map(Number);
       };
-      const [project, about = 0, amount] =
-        (await find(
-          `TABLESAMPLE system(${part * 100}%)`,
-          `SELECT project, place::DOUBLE, (${most} / ${part})::DOUBLE FROM sums
-           WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
-        )) ?? [];
-      if (project === undefined) return;
-      // Much that the sample left out can be older than the first in it.
-      const [last = 0] =
-        (await find(
-          `WHERE project = ${project} AND seq < ${(about + 1) * 50}`,
-          `SELECT max(place)::DOUBLE FROM sums WHERE until - size < ${amount}`,
-        )) ?? [];
+      const choose = async (size: string) => {
+        const [project = 0, about = 0, amount = 0] =
+          (await find(
+            size,
+            `TABLESAMPLE system(${part * 100}%)`,
+            `SELECT project, place::DOUBLE, (${most} / ${part})::DOUBLE FROM sums
+             WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
+          )) ?? [];
+        // Much that the sample left out can be older than the first in it.
+        const [last = 0] =
+          (await find(
+            size,
+            `WHERE project = ${project} AND seq < ${(about + 1) * 50}`,
+            `SELECT max(place)::DOUBLE FROM sums WHERE until - size < ${amount}`,
+          )) ?? [];
+        return { project, last };
+      };
+      // Older versions stored events of up to 1 MB. If many of those don't fit in the memory, the
+      // number of events has to do.
+      const { project, last } = await choose(`20 + ${texts}`).catch(() => choose("1"));
+      if (!project) return;
       await this.#alone(async () => {
         if (!(await over())) return;
         await this.write(() => this.#tellFull(now)).catch((error: unknown) =>

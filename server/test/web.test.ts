@@ -408,6 +408,9 @@ test("an event shows what else happened around it", async (t) => {
   // A run has no service, so everything in its environment counts.
   assert.deepEqual(found(await see("/events/6")), ["just before", "other service", "went out"]);
   assert.match(await see("/errors/1"), /href="\/events\/1#around"/);
+  assert.doesNotMatch(await see("/errors/1"), /Older errors were deleted/);
+  await store.query("UPDATE events SET time = time + INTERVAL 1 HOUR");
+  assert.match(await see("/errors/1"), /Older errors were deleted, so days before 20/);
   assert.match(await see("/jobs/1"), /href="\/events\/6#around"/);
 });
 

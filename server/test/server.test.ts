@@ -333,6 +333,25 @@ test("secrets in a structured log are removed by name", async (t) => {
   assert.equal(event?.["message"], '{"cookie":"[cookie removed]","size":3}');
 });
 
+test("an error that is too large keeps its place, and is grouped as before", async (t) => {
+  const { store } = await start(t);
+  const stack = "Error: big\n    at pay (/app/shop.js:1:2)";
+  const attributes = { "exception.type": "Error", "exception.stacktrace": stack };
+  const send = (steps: string[]) =>
+    store.write(() =>
+      store.addEvents(1, [{ time: 1, kind: "error", type: "Error", data: { attributes, steps } }]),
+    );
+  const [small] = await send([]);
+  const [large] = await send(Array.from({ length: 90 }, () => "語".repeat(1000)));
+  assert.equal(large, small);
+  await store.flush();
+  const [, event] = await store.query("SELECT data::VARCHAR AS data FROM events ORDER BY seq");
+  const data = event?.["data"] as string;
+  assert.match(data, /shop\.js:1:2/);
+  assert.match(data, /語… \(cut\)/);
+  assert.ok(Buffer.byteLength(data) <= 100_000);
+});
+
 test("huge events are cut and moved a few at a time", async (t) => {
   const { store } = await start(t);
   const event = (length: number) => ({ time: 1, kind: "log" as const, data: "x".repeat(length) });
