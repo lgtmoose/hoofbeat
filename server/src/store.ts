@@ -440,6 +440,7 @@ export class Store {
   /** Reports that waited for the start can still come, so no job is judged yet. */
   isWaiting = false;
   #process = randomUUID();
+  #alive = 0;
   /** For reports that arrive late. */
   #past = new Map<number, Moment[]>();
   #salt = "";
@@ -1127,7 +1128,9 @@ export class Store {
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const due = nextDue(config, now);
     const next = afresh({ ...state, ...(state.status === "paused" ? { planned: due } : { due }) });
-    this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
+    const after = moved && state.due === job.state.due ? next : state;
+    this.#save(job, config, after, now);
+    this.#past.set(job.id, [{ at: 0, config, state: after, edited: now }]);
   }
 
   /** Adds a job before its first ping. */
@@ -1450,6 +1453,7 @@ export class Store {
     const isFirst = this.meta("process") !== this.#process;
     if (isFirst) this.meta("process", this.#process);
     const alive = Number(this.meta("alive") ?? now);
+    this.#alive = now;
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
     const isBack = now < alive;
@@ -1485,7 +1489,13 @@ export class Store {
         if (!isFirst && !outage && !job.site)
           this.#past.set(
             job.id,
-            trim([...this.#pastOf(job), { at: now, config: job.config, state }], now),
+            trim(
+              [
+                ...this.#pastOf(job),
+                { ...this.#pastOf(job).at(-1)!, ping: undefined, at: now, state },
+              ],
+              now,
+            ),
           );
       } catch (error) {
         // One broken job must not stop the checks of the others.
@@ -1640,6 +1650,8 @@ export class Store {
   }
 
   async close() {
+    if (this.#alive)
+      await this.write(() => this.meta("alive", String(this.#alive))).catch(() => undefined);
     const empty = async () => {
       while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
     };

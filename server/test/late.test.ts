@@ -107,3 +107,30 @@ test("a late end says nothing about a run whose own end may still come", () => {
   const { state } = hear(known, { state: "ok", run: "a" }, 69_000, 62_000, false).moments.at(-1)!;
   assert.deepEqual([state.status, state.runs.length], ["ok", 1]);
 });
+
+test("a late failure from before somebody resumed the job doesn't break it", () => {
+  const state = { ...firstMoment(DEFAULTS, 1).state, since: 50_000 };
+  const past = [{ at: 0, config: DEFAULTS, state, edited: 50_000 }];
+  const ping = { state: "fail", run: "a", config: { grace: 7 } } as const;
+  const after = (made: number) => hear(past, ping, 60_000, made).moments.at(-1)!;
+  assert.deepEqual(
+    [after(40_000).state.status, after(40_000).config.grace],
+    ["new", DEFAULTS.grace],
+  );
+  assert.deepEqual([after(55_000).state.status, after(55_000).config.grace], ["failing", 7]);
+});
+
+test("what a tick has found isn't taken back for a moment", () => {
+  const minutely = { ...DEFAULTS, schedule: "every 60 seconds", grace: 10 };
+  const past = hear([firstMoment(minutely, 1)], { state: "run", run: "a" }, 5500).moments;
+  const last = past.at(-1)!;
+  const known = {
+    ...last,
+    ping: undefined,
+    at: 75_900,
+    state: onTick(minutely, last.state, 75_900),
+  };
+  assert.equal(known.state.status, "late");
+  const { moments } = hear([...past, known], { state: "log" }, 75_950, 60_000);
+  assert.equal(moments.at(-1)?.state.status, "late");
+});

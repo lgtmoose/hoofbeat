@@ -18,8 +18,10 @@ export interface Moment {
   at: number;
   config: JobConfig;
   state: JobState;
-  ping?: Heard;
+  ping?: Heard | undefined;
   isLate?: boolean;
+  /** When somebody last changed it by hand. */
+  edited?: number;
 }
 
 type Heard = PingInput & { config?: Partial<JobConfig> };
@@ -30,8 +32,8 @@ const MAX_MOMENTS = 20;
 /** Our SDKs give up a request after 2 seconds. */
 const SLOW_MS = 3000;
 
-function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = false) {
-  const config = { ...old, ...sent.config };
+function step({ config: old, state, edited = 0 }: Moment, sent: Heard, at: number, isLate = false) {
+  const config = { ...old, ...(at >= edited && sent.config) };
   const isMoved = config.schedule + config.timezone !== old.schedule + old.timezone;
   const all = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
   // Runs that started after a late report are not its own, unless their start was slow to arrive.
@@ -44,7 +46,8 @@ function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = 
   let next = onPing(config, before, ping, at);
   // What came before the first one that is known can be newer, and what was due then was excused.
   const { status, since, last } = before;
-  const newest = Math.max(last?.[0]?.time ?? 0, isBroken(status) ? since : 0);
+  const resumed = status === "new" ? edited : 0;
+  const newest = Math.max(last?.[0]?.time ?? 0, isBroken(status) ? since : resumed);
   if (isLate && ping.state !== "run" && newest > at) next = { ...before, runs: next.runs };
   else if (isLate && next.due && before.due)
     next = { ...next, due: Math.max(next.due, before.due) };
@@ -52,7 +55,7 @@ function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = 
     (run) => isLater(run) && !next.runs.some(({ id }) => id === run.id),
   );
   if (later.length) next = { ...next, runs: [...next.runs, ...later] };
-  return { at, config, before, open, timed: ping, ping: sent, isLate, state: next };
+  return { at, config, before, open, timed: ping, ping: sent, isLate, edited, state: next };
 }
 
 /** The state before the first ping of a job. */
@@ -85,13 +88,13 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now, canJu
   const index = placeOf(at);
   const mine = step(past[index]!, ping, at, true);
   const moments: Moment[] = [...past.slice(0, index + 1), mine];
+  const tick = (at: number) => {
+    const last = moments.at(-1)!;
+    const state = onTick(last.config, wake(last.config, last.state, at), at);
+    if (canJudge && state !== last.state) moments.push({ ...last, ping: undefined, at, state });
+  };
   const tickUntil = (end: number) => {
-    if (!canJudge) return;
-    let last = moments.at(-1)!;
-    for (let time = last.at + 1000; time <= end; time += 1000) {
-      const state = onTick(last.config, wake(last.config, last.state, time), time);
-      if (state !== last.state) moments.push((last = { at: time, config: last.config, state }));
-    }
+    for (let time = moments.at(-1)!.at + 1000; time <= end; time += 1000) tick(time);
   };
   for (const later of past.slice(index + 1)) {
     if (!later.ping) continue;
@@ -99,6 +102,9 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now, canJu
     moments.push(step(moments.at(-1)!, later.ping, later.at, later.isLate));
   }
   tickUntil(now);
+  // What a real tick has found stays found, unless this ping explains it.
+  const seen = past.findLast((one) => !one.ping)?.at ?? 0;
+  if (seen > moments.at(-1)!.at) tick(seen);
   return { mine, moments: trim(moments, now) };
 }
 
