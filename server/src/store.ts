@@ -1130,7 +1130,8 @@ export class Store {
     const next = afresh({ ...state, ...(state.status === "paused" ? { planned: due } : { due }) });
     const after = moved && state.due === job.state.due ? next : state;
     this.#save(job, config, after, now);
-    this.#past.set(job.id, [{ at: 0, config, state: after, edited: now }]);
+    const resumed = job.state.status === "paused" && after.status !== "paused" ? now : 0;
+    this.#past.set(job.id, [{ at: 0, config, state: after, edited: now, resumed }]);
   }
 
   /** Adds a job before its first ping. */

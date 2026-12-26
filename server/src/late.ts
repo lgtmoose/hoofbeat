@@ -20,8 +20,9 @@ export interface Moment {
   state: JobState;
   ping?: Heard | undefined;
   isLate?: boolean;
-  /** When somebody last changed it by hand. */
+  /** When somebody last changed it by hand, and when it was resumed. */
   edited?: number;
+  resumed?: number;
 }
 
 type Heard = PingInput & { config?: Partial<JobConfig> };
@@ -32,13 +33,18 @@ const MAX_MOMENTS = 20;
 /** Our SDKs give up a request after 2 seconds. */
 const SLOW_MS = 3000;
 
-function step({ config: old, state, edited = 0 }: Moment, sent: Heard, at: number, isLate = false) {
+function step(
+  { config: old, state, edited = 0, resumed = 0 }: Moment,
+  sent: Heard,
+  at: number,
+  isLate = false,
+) {
   const config = { ...old, ...(at >= edited && sent.config) };
   const isMoved = config.schedule + config.timezone !== old.schedule + old.timezone;
   const all = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
   // Runs that started after a late report are not its own, unless their start was slow to arrive.
   const isLater = (run: { id: string; at: number }) =>
-    isLate && run.at > at && !(run.id === sent.run && run.at - at < SLOW_MS);
+    isLate && run.at > at && !(run.id === (sent.run ?? "") && run.at - at < SLOW_MS);
   const before = { ...all, runs: all.runs.filter((run) => !isLater(run)) };
   const open = sent.state === "run" ? undefined : matchRun(before, sent.run);
   const ping = { ...sent };
@@ -46,7 +52,6 @@ function step({ config: old, state, edited = 0 }: Moment, sent: Heard, at: numbe
   let next = onPing(config, before, ping, at);
   // What came before the first one that is known can be newer, and what was due then was excused.
   const { status, since, last } = before;
-  const resumed = status === "new" ? edited : 0;
   const newest = Math.max(last?.[0]?.time ?? 0, isBroken(status) ? since : resumed);
   if (isLate && ping.state !== "run" && newest > at) next = { ...before, runs: next.runs };
   else if (isLate && next.due && before.due)
@@ -55,7 +60,18 @@ function step({ config: old, state, edited = 0 }: Moment, sent: Heard, at: numbe
     (run) => isLater(run) && !next.runs.some(({ id }) => id === run.id),
   );
   if (later.length) next = { ...next, runs: [...next.runs, ...later] };
-  return { at, config, before, open, timed: ping, ping: sent, isLate, edited, state: next };
+  return {
+    at,
+    config,
+    before,
+    open,
+    timed: ping,
+    ping: sent,
+    isLate,
+    edited,
+    resumed,
+    state: next,
+  };
 }
 
 /** The state before the first ping of a job. */
@@ -82,9 +98,10 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now, canJu
   // A start that was slow to arrive has that time, but no end comes before its start.
   const starts = past.filter((one) => one.ping?.state === "run" && one.ping.run === ping.run);
   const start = starts.at(-1);
-  const isOpen = past[placeOf(at)]!.state.runs.some(({ id }) => id === ping.run);
-  if (ping.run && ping.state !== "run" && !isOpen)
-    if (start && start.at > at && (starts.length < 2 || start.at - at < SLOW_MS)) at = start.at;
+  const isOpen = past[placeOf(at)]!.state.runs.some(({ id }) => id === (ping.run ?? ""));
+  if (ping.state !== "run" && !isOpen)
+    if (start && start.at > at && ((ping.run && starts.length < 2) || start.at - at < SLOW_MS))
+      at = start.at;
   const index = placeOf(at);
   const mine = step(past[index]!, ping, at, true);
   const moments: Moment[] = [...past.slice(0, index + 1), mine];

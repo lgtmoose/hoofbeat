@@ -86,6 +86,10 @@ test("a late end stays with the attempt that was running then", () => {
   past = hear([first], { state: "run", run: "today" }, 70_000).moments;
   past = hear(past, { state: "ok", run: "today" }, 71_500, 69_000).moments;
   assert.deepEqual(past.at(-1)?.state.runs, []);
+  // Also without an ID.
+  past = hear([first], { state: "run" }, 70_000).moments;
+  past = hear(past, { state: "ok" }, 71_500, 69_000).moments;
+  assert.deepEqual(past.at(-1)?.state.runs, []);
   // Also when its clock was set forward meanwhile.
   past = hear([first], { state: "run", run: "x" }, 70_000).moments;
   past = hear(past, { state: "ok", run: "x" }, 80_000, 20_000).moments;
@@ -110,12 +114,17 @@ test("a late end says nothing about a run whose own end may still come", () => {
 
 test("a late failure from before somebody resumed the job doesn't break it", () => {
   const state = { ...firstMoment(DEFAULTS, 1).state, since: 50_000 };
-  const past = [{ at: 0, config: DEFAULTS, state, edited: 50_000 }];
+  const past = [{ at: 0, config: DEFAULTS, state, edited: 50_000, resumed: 50_000 }];
   const ping = { state: "fail", run: "a", config: { grace: 7 } } as const;
   const after = (made: number) => hear(past, ping, 60_000, made).moments.at(-1)!;
   assert.deepEqual(
     [after(40_000).state.status, after(40_000).config.grace],
     ["new", DEFAULTS.grace],
+  );
+  past[0]!.resumed = 0; // Only its settings were changed.
+  assert.deepEqual(
+    [after(40_000).state.status, after(40_000).config.grace],
+    ["failing", DEFAULTS.grace],
   );
   assert.deepEqual([after(55_000).state.status, after(55_000).config.grace], ["failing", 7]);
 });
