@@ -630,20 +630,46 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Deletes a project and everything that it ever sent. */
-  async removeProject(id: number) {
-    await this.write(() => {
-      const alerts = "(SELECT id FROM alerts WHERE project = ?)";
-      this.run("DELETE FROM changes WHERE job IN (SELECT id FROM jobs WHERE project = ?)", id);
-      this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, id);
-      this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, id);
-      for (const table of ["alerts", "deploys", "issues", "jobs", "keys", "map_files"])
-        this.run(`DELETE FROM ${table} WHERE project = ?`, id);
-      this.run("DELETE FROM projects WHERE id = ?", id);
-      this.maps.dropUnused();
+  /** Those with a job, an alert, an error or a deploy. */
+  environments(project: number): string[] {
+    const from = ["jobs", "alerts", "issues", "deploys"].map(
+      (table) => `SELECT env FROM ${table} WHERE project = ?1`,
+    );
+    return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
+  }
+
+  /** Deletes a project, or only one of its environments, and everything that it ever sent. */
+  async removeProject(id: number, env?: string) {
+    const place = env === undefined ? [id] : [id, env];
+    const where = `WHERE project = ?${env === undefined ? "" : " AND env = ?"}`;
+    const last = await this.write(() => {
+      const alerts = `(SELECT id FROM alerts ${where})`;
+      this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...place);
+      this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...place);
+      this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...place);
+      for (const table of ["alerts", "deploys", "issues", "jobs"])
+        this.run(`DELETE FROM ${table} ${where}`, ...place);
+      if (env === undefined) {
+        this.run("DELETE FROM keys WHERE project = ?", id);
+        this.run("DELETE FROM map_files WHERE project = ?", id);
+        this.run("DELETE FROM projects WHERE id = ?", id);
+        this.maps.dropUnused();
+      } else
+        this.note(
+          `deleted the environment ${env} of the project ${this.projects().find((one) => one.id === id)?.name}`,
+        );
+      return Number(
+        this.rows("SELECT seq FROM sqlite_sequence WHERE name = 'pending'")[0]?.["seq"],
+      );
     });
     await this.flush();
-    await this.#dropOrphans();
+    if (env === undefined) await this.#dropOrphans();
+    // What it sends from now on stays.
+    else
+      await this.#duck.run(
+        `DELETE FROM events WHERE project = ${id} AND env = $1 AND seq <= ${last}`,
+        [env],
+      );
   }
 
   /** Deletes the events of projects that are gone. Also runs hourly, in case it was interrupted. */

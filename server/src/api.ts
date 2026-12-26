@@ -65,6 +65,7 @@ export function api(
 ) {
   const view = ({ keys, ...project }: Project) => ({
     ...project,
+    environments: store.environments(project.id),
     keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(store, url, project.id, one.key) })),
   });
 
@@ -124,7 +125,7 @@ export function api(
     ...jobRoutes("jobs", "job", "jobs, also those that are website checks"),
     ...jobRoutes("checks", "check", "website checks"),
     "GET /projects": {
-      summary: "Lists projects with their keys",
+      summary: "Lists projects with their environments and keys",
       run: () => ({ projects: store.projects().map(view) }),
     },
     "POST /projects": {
@@ -146,6 +147,12 @@ export function api(
     "DELETE /projects/{id}": {
       summary: "Deletes a project and everything that it ever sent",
       run: ({ id }) => store.removeProject(setup.projectById(store, id).id),
+    },
+    "DELETE /projects/{id}/environments": {
+      summary: "Deletes an environment of a project and everything that it ever sent",
+      fields: { name: { type: "string", maxLength: 200 } },
+      needed: ["name"],
+      run: ({ id, input }) => setup.removeEnvironment(store, id, input["name"]),
     },
     "POST /projects/{id}/keys": {
       summary: "Adds a key to a project. It is the last one in the answer",

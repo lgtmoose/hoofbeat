@@ -356,7 +356,7 @@ curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
 
-Not covered: people, alert channels, and a limit on how often you may ask.
+Not covered: people, and a limit on how often you may ask.
 
 ## Coding agents
 
@@ -428,6 +428,10 @@ To replace the admin token, set `HOOFBEAT_TOKEN` to a new one and restart. That 
 ## Environments
 
 Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses `NODE_ENV`. The same job in two environments is checked separately and gets its own alerts, and the dashboard filters by environment. `development` and `test` are shown but send no alerts, so a laptop wakes nobody.
+
+The dashboard also lists jobs and checks that are in another environment but not in `production`, in case one was forgotten there. It is a hint, not an alert. It looks for that exact name, in projects that have something in `production`, and leaves out the environments that send no alerts.
+
+An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. An environment that only ever sent logs isn't listed. Those logs go when they are [old](#old-data).
 
 ## Status page
 

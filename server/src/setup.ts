@@ -521,6 +521,13 @@ export const saveProject = (store: Store, given: Fields, id?: number) =>
     return projectById(store, id);
   });
 
+export async function removeEnvironment(store: Store, id: number, env: unknown) {
+  const { name } = projectById(store, id);
+  if (!store.environments(id).includes(String(env)))
+    throw new BadInput(`The project ${name} has no environment with this name.`, 404);
+  await store.removeProject(id, String(env));
+}
+
 export const addKey = (store: Store, id: number) =>
   store.write(() => {
     projectById(store, id);

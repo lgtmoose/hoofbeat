@@ -379,6 +379,7 @@ test("the description has every route, and every route that it has answers", asy
     ...["GET", "POST"].map((method) => `${method} /projects`),
     ...["PUT", "DELETE"].map((method) => `${method} /projects/{id}`),
     "POST /projects/{id}/keys",
+    "DELETE /projects/{id}/environments",
     "DELETE /projects/{id}/keys/{key}",
     "GET /activity",
     "GET /alerts",
@@ -407,6 +408,7 @@ test("the description has every route, and every route that it has answers", asy
     "PUT /checks": { name: "b", url: "https://shop.example" },
     "POST /projects": { name: "c" },
     "PUT /projects/{id}": { name: "d" },
+    "DELETE /projects/{id}/environments": { name: "production" },
     "PUT /issues/{id}": { status: "open" },
     "PUT /channels": {
       name: "e",
