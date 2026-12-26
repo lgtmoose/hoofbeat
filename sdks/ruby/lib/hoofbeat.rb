@@ -19,10 +19,13 @@ module Hoofbeat
   LATE_TRIES = 15
   PAUSE = 2
   MAX_LATE = 100
+  # By then it says nothing any more. A machine can sleep between two tries.
+  MAX_WAIT = 90
   MAX_ANSWER = 10_000
   # What a method of a strange error or value may raise. Not what stops the program.
   FAILURES = [StandardError, ScriptError, SystemStackError].freeze
-  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :LATE_TRIES, :PAUSE, :MAX_LATE, :MAX_ANSWER, :FAILURES
+  private_constant :TIMEOUT, :LIMIT, :MAX_SENDING, :LATE_TRIES, :PAUSE, :MAX_LATE, :MAX_WAIT,
+                   :MAX_ANSWER, :FAILURES
 
   # Errors that were reported, so one that nothing rescues after that is not reported again.
   @reported = ObjectSpace::WeakMap.new
@@ -54,8 +57,7 @@ module Hoofbeat
       begun = now
       begin
         # Not waited for: the job starts at once.
-        over = []
-        started = signal(job, **options, state: "run", run: run, over: over)
+        started = signal(job, **options, state: "run", run: run)
         result = yield
         found = count(numbers, result)
         result
@@ -64,8 +66,6 @@ module Hoofbeat
       ensure
         # Also reached by `return` and `break` in the block, which are not failures, and by a child
         # that the job forked, which doesn't speak for the job.
-        # A start that still isn't sent is given up, or it could come after the end.
-        over&.push(true)
         ended(job, run, error, options[:env], started, found, now - begun) if Process.pid == pid
       end
     end
@@ -74,8 +74,7 @@ module Hoofbeat
     # `state` is run, ok, fail or log. Other options: run, message, count, numbers (a hash), and
     # the settings of beat.
     def ping(job, state: "ok", **options)
-      # A start that comes later could come after its end.
-      wait(signal(job, **options, state: state, over: state.to_s == "run" ? [true] : []))
+      wait(signal(job, **options, state: state))
     end
 
     # Reports an error, without waiting for it.
@@ -158,14 +157,15 @@ module Hoofbeat
       flush
     end
 
-    def signal(job, after: nil, over: [], **options)
+    def signal(job, after: nil, **options)
       init unless @settings
       body = { env: @settings[:env], **options.compact }.to_h do |name, value|
         # JSON has no NaN. As text, the server says that it isn't a number, and still counts the run.
         plain = value.transform_values { |v| v.is_a?(Numeric) && v.finite? ? v : text(v) } if name == :numbers && value.is_a?(Hash)
         [name, plain || (value.is_a?(Numeric) ? value : text(value))]
       end
-      post(body, after, over) { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
+      # A start that comes later could come after its end, which says how long the run took anyway.
+      post(body, after, can_wait: body[:state] != "run") { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
     end
 
     def report(error, attributes, env = nil)
@@ -246,7 +246,7 @@ module Hoofbeat
     end
 
     # Sends in a thread, once the thread `after` is done, so the end of a run never comes first.
-    def post(body, after = nil, over = [])
+    def post(body, after = nil, can_wait: true)
       target = @target or return
       json = JSON.generate(body)
       path = yield(target.user)
@@ -258,7 +258,7 @@ module Hoofbeat
       thread = Thread.new do
         again = work.call(false)
         Thread.current[:sent] = true
-        deliver_later(target, path, json, id, over) if again
+        deliver_later(target, path, json, id) if again && can_wait
       end
       thread[:hoofbeat] = work
       thread
@@ -270,13 +270,14 @@ module Hoofbeat
     end
 
     # Goes on in the background, as Hoofbeat may only be restarting. Nothing waits for it.
-    def deliver_later(target, path, json, id, over)
+    def deliver_later(target, path, json, id)
       return if Thread.list.count { |thread| thread[:hoofbeat_late] } >= MAX_LATE
 
       thread = Thread.new do
+        stop = Time.now + MAX_WAIT
         LATE_TRIES.times do
           sleep PAUSE
-          break if over.any? || !deliver(target, path, json, id, false, 1)
+          break if Time.now > stop || !deliver(target, path, json, id, false, 1)
         end
       end
       thread[:hoofbeat_late] = true

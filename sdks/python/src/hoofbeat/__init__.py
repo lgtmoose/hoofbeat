@@ -20,9 +20,10 @@ TRY = 2  # Seconds for one try. Every request gets two.
 REQUEST = 2 * TRY
 END = 2 * REQUEST  # A job's end first waits for its start.
 LATE_TRIES, PAUSE = 15, 2  # What failed twice is tried so often again, after so many seconds each.
+MAX_WAIT = 90  # By then it says nothing any more. A machine can sleep between two tries.
 MAX_ERRORS = 100  # On their way at once. A loop of errors must not start endless threads.
-# Its ID, the request that reports its start, its numbers, whether it is over, and when it began.
-Run = tuple[str, "Future[None]", "dict[str, float]", "list[int]", float]
+# Its ID, the request that reports its start, its numbers, and when it began.
+Run = tuple[str, "Future[None]", "dict[str, float]", float]
 
 
 class _AnyAnswer(urllib.request.HTTPErrorProcessor):
@@ -134,20 +135,21 @@ def _post(url: str, key: str, body: Any, name: str, tries: int = 2) -> bool:
     return again
 
 
-def _post_later(url: str, key: str, body: Any, name: str, over: list[int]) -> None:
+def _post_later(url: str, key: str, body: Any, name: str) -> None:
     """Goes on in the background, as Hoofbeat may only be restarting."""
     try:
         _late.pop()
     except IndexError:
         return
+    stop = time.time() + MAX_WAIT
     for _ in range(LATE_TRIES):
         time.sleep(PAUSE)
-        if over or not _post(url, key, body, name, 1):
+        if time.time() > stop or not _post(url, key, body, name, 1):
             break
     _late.append(1)
 
 
-def _send(path: str, body: Any, after: Future[None] | None = None, over: list[int] = [],
+def _send(path: str, body: Any, after: Future[None] | None = None, can_wait: bool = True,
           release: Callable[[], None] = lambda: None) -> Future[None]:
     """Sends in a thread of its own, because only that can be left behind when a request hangs."""
     settings, done = _ready(), Future()  # type: ignore[var-annotated]
@@ -165,8 +167,8 @@ def _send(path: str, body: Any, after: Future[None] | None = None, over: list[in
             _sending.discard(done)
             release()
             done.set_result(None)
-        if again and is_alone:
-            _post_later(url, settings["key"], body, name, over)
+        if again and is_alone and can_wait:
+            _post_later(url, settings["key"], body, name)
 
     _sending.add(done)
     try:
@@ -182,8 +184,7 @@ def flush() -> None:
     _sending.difference_update(late)  # An answer that never ends: don't wait for it again.
 
 
-def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None,
-          over: list[int] = []) -> Future[None]:
+def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None) -> Future[None]:
     def endless(value: Any) -> bool:  # JSON has no such numbers.
         return isinstance(value, float) and not math.isfinite(value)
 
@@ -194,20 +195,20 @@ def _ping(job: str, fields: dict[str, Any], after: Future[None] | None = None,
         body["numbers"] = {_text(name): _text(value) if endless(value) else value
                            for name, value in body["numbers"].items()}
     path = "/p/{key}/" + quote(_text(job), safe="", errors="replace")
-    return _send(path, {"env": _ready()["env"], **body}, after, over)
+    # A start that comes later could come after its end, which says how long the run took anyway.
+    return _send(path, {"env": _ready()["env"], **body}, after, body.get("state") != "run")
 
 
 def ping(job: str, state: str = "ok", *, run: str | None = None, message: str | None = None,
          count: float | None = None, schedule: str | None = None, timezone: str | None = None,
          grace: float | None = None, limit: float | None = None,
          failures: int | None = None, rules: str | None = None,
-         numbers: Mapping[str, float] | None = None) -> None:
+         numbers: Mapping[str, float] | None = None, duration: float | None = None) -> None:
     """Sends one signal by hand (run, ok, fail or log), and waits for it, 4 seconds at most."""
     fields = dict(state=state, run=run, message=message, count=count, schedule=schedule,
                   timezone=timezone, grace=grace, limit=limit, failures=failures,
-                  rules=rules, numbers=numbers)
-    over = [1] if state == "run" else []  # A start that comes later could come after its end.
-    wait([_ping(job, fields, over=over)], REQUEST)
+                  rules=rules, numbers=numbers, duration=duration)
+    wait([_ping(job, fields)], REQUEST)
 
 
 class beat:
@@ -229,10 +230,10 @@ class beat:
     def __enter__(self) -> dict[str, float]:
         if self._numbers:
             _warn("numbers= only works on a function. Write `with beat(...) as numbers:`")
-        run, numbers, over = str(uuid.uuid4()), dict[str, float](), list[int]()
+        run, numbers = str(uuid.uuid4()), dict[str, float]()
         # Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
-        started = _ping(self._job, {"state": "run", "run": run, **self._options}, over=over)
-        this = (run, started, numbers, over, time.monotonic())
+        started = _ping(self._job, {"state": "run", "run": run, **self._options})
+        this = (run, started, numbers, time.monotonic())
         self._runs.append(this)
         _open.set((*_open.get(), this))
         return numbers
@@ -245,9 +246,8 @@ class beat:
             self._runs.remove(last)
         except (IndexError, ValueError):
             last = self._runs.pop()
-        run, started, numbers, over, begin = last
+        run, started, numbers, begin = last
         ended = {"run": run, "duration": time.monotonic() - begin}  # The report can arrive late.
-        over.append(1)  # A start that still isn't sent is given up, or it could come after the end.
         _open.set(tuple(one for one in _open.get() if one != last))
         # A generator that isn't read to its end is closed, which is no failure. An async function
         # that is closed didn't finish.

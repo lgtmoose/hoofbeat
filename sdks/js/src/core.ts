@@ -75,6 +75,8 @@ const TIMEOUT = 2000;
 /** A report that failed twice is tried this often again, with a pause before each try. */
 const LATE_TRIES = 15;
 const PAUSE = 2000;
+/** By then it says nothing any more. A serverless function can sleep between two tries. */
+const MAX_WAIT = 90_000;
 /** The most reports that wait for that. A loop of errors must not fill the memory. */
 const MAX_LATE = 100;
 /** A browser refuses more than 64 KB for all requests that may outlive the page, together. */
@@ -125,16 +127,17 @@ export function init(options: Options = {}): void {
 }
 
 /** Goes on in the background, as Hoofbeat may only be restarting. */
-async function tryLater(attempt: () => Promise<void>, isOver: () => boolean): Promise<void> {
+async function tryLater(attempt: () => Promise<void>): Promise<void> {
   if (late >= MAX_LATE) return;
   late++;
+  const stop = Date.now() + MAX_WAIT;
   for (let tries = 0, isSent = false; !isSent && tries < LATE_TRIES; tries++) {
     await new Promise<void>((resolve) => {
       const timer: unknown = setTimeout(resolve, PAUSE);
       // The program may end. Browsers and edge runtimes have a number here.
       (timer as { unref?: () => void }).unref?.();
     });
-    if (isOver()) break;
+    if (Date.now() > stop) break;
     isSent = await attempt().then(
       () => true,
       () => false,
@@ -143,8 +146,8 @@ async function tryLater(attempt: () => Promise<void>, isOver: () => boolean): Pr
   late--;
 }
 
-/** Done after two tries. When both failed, more follow in the background until `isOver`. */
-function send(path: (key: string) => string, body: unknown, isOver = () => false): Promise<void> {
+/** Done after two tries. When both failed, more follow in the background if `isLate` is fine. */
+function send(path: (key: string) => string, body: unknown, isLate = true): Promise<void> {
   if (!ready) init();
   if (!target) return Promise.resolve();
   const { origin, key } = target;
@@ -185,7 +188,7 @@ function send(path: (key: string) => string, body: unknown, isOver = () => false
     .catch(() => attempt(false))
     .catch((error: unknown) => {
       warn(error);
-      void tryLater(() => attempt(false), isOver);
+      if (isLate) void tryLater(() => attempt(false));
     });
   sending.add(request);
   return request.finally(() => sending.delete(request));
@@ -233,14 +236,10 @@ export function addStep(text: string): void {
 
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
 export async function ping(job: string, options: PingOptions = {}): Promise<void> {
-  // A start that comes later could come after its end.
-  await signal(job, options, () => options.state === "run");
-}
-
-async function signal(job: string, options: PingOptions, isOver?: () => boolean): Promise<void> {
   if (!ready) init();
+  // A start that comes later could come after its end, which says how long the run took anyway.
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, isOver);
+  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run");
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -263,21 +262,17 @@ export async function runJob<T>(
   // A report can arrive late. But a run whose ID is known can have begun before.
   const time = () => (known ? {} : { duration: (performance.now() - begin) / 1000 });
   // Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
-  // A start that still isn't sent by then is given up, or it could come after the end.
-  let isOver = false;
-  const started = signal(job, { ...options, state: "run", run }, () => isOver);
+  const started = ping(job, { ...options, state: "run", run });
   try {
     const result = await work();
     const took = time();
     const sent = await count(numbers, result);
     await started;
-    isOver = true;
     await ping(job, { state: "ok", run, ...took, ...(sent && { numbers: sent }) });
     return result;
   } catch (error) {
     const took = time();
     await started;
-    isOver = true;
     if (isMoved(error)) throw error;
     await Promise.all([
       ping(job, { state: "fail", run, ...took, message: describe(error).message }),

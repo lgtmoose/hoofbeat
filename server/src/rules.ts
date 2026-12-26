@@ -479,21 +479,39 @@ function lastWork(config: JobConfig, from: number, to: number): Window | undefin
   return last;
 }
 
+/** Was it due while Hoofbeat was down, or could it still be late then? */
+const isHidden = (config: JobConfig, from: number, to: number, due?: number | null) =>
+  Boolean(due && due < to && due + config.grace * 1000 > from);
+
 /** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
 export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
-  const isHidden = (due?: number | null) =>
-    Boolean(due && due < to && due + config.grace * 1000 > from);
   const runs = before.runs.map((run) => ({ ...run, unsure: true as const }));
   let state: JobState = { ...before, runs };
   const work = lastWork(config, from, to);
   if (work) state = enter(config, state, work);
   if (!work || work.until <= to) state = leave(config, state, to);
   // Also when it was due after a maintenance, and still during the outage.
-  if (isHidden(before.due) || isHidden(state.due)) {
-    state = { ...state, due: nextDue(config, to) };
+  return skipHidden(
+    config,
+    { ...state, due: isHidden(config, from, to, before.due) ? before.due : state.due },
+    from,
+    to,
+  );
+}
+
+/** Also after a short restart, as a start that was sent during it can be lost. */
+export function skipHidden(
+  config: JobConfig,
+  before: JobState,
+  from: number,
+  to: number,
+): JobState {
+  const state = { ...before };
+  if (isHidden(config, from, to, state.due)) {
+    state.due = nextDue(config, to);
     delete state.isAgain;
   }
-  if (isHidden(state.owed)) delete state.owed;
+  if (isHidden(config, from, to, state.owed)) delete state.owed;
   return state;
 }
 

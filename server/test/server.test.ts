@@ -3,9 +3,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
@@ -285,6 +286,16 @@ test("an empty schedule takes the job's schedule away, and other settings don't"
   assert.equal(job?.state.due, null, "so it can't be late");
 });
 
+test("a job's own number called duration goes before the one that our SDKs measure", async (t) => {
+  const { store, key, origin } = await start(t);
+  const body = JSON.stringify({ state: "ok", duration: 1000, numbers: { duration: 100 } });
+  const headers = { "content-type": "application/json" };
+  await fetch(`${origin}/p/${key}/job`, { method: "POST", headers, body });
+  await store.flush();
+  const [run] = await store.query("SELECT data ->> 'seconds' AS seconds FROM events");
+  assert.equal(Number(run?.["seconds"]), 100);
+});
+
 test("a report that is sent again under its ID counts once", async (t) => {
   const { store, key, origin } = await start(t);
   const send = (id: string, state = "ok") =>
@@ -297,10 +308,18 @@ test("a report that is sent again under its ID counts once", async (t) => {
     answers.map((answer) => answer.status),
     [202, 202, 202, 400],
   );
+  // As when its connection was lost before its body was complete.
+  const broken = connect(Number(new URL(origin).port), "localhost");
+  broken.write(
+    `POST /p/${key}/job?state=ok HTTP/1.1\r\nhost: a\r\nauthorization: Bearer ${key}\r\nidempotency-key: 4\r\ncontent-length: 5\r\n\r\n`,
+  );
+  await sleep(50);
+  assert.equal((await send("4")).status, 202);
+  broken.destroy();
   assert.equal((await send("1")).status, 202);
   assert.equal((await send("3")).status, 202, "a refused one was not taken");
   await store.flush();
-  assert.equal((await store.query("SELECT 1 FROM events")).length, 3);
+  assert.equal((await store.query("SELECT 1 FROM events")).length, 4);
 });
 
 test("a run that starts again under its ID keeps an alert open until it ends well", async (t) => {
@@ -589,6 +608,31 @@ test("a late job is found by the clock, and an outage of Hoofbeat's is not held 
   });
   assert.equal(store.jobs()[0]?.state.status, "late");
   assert.equal(store.changes().length, 1);
+  await store.close();
+});
+
+test("a start that was sent during a restart isn't missed", async () => {
+  const path = folder();
+  const begin = Date.parse("2026-01-05T01:59:50Z");
+  const config = { schedule: "0 2 * * *", grace: 60 };
+  let store = await Store.open(path);
+  await store.write(() => {
+    store.addProject("test");
+    store.ping(1, { job: "a", env: "production", state: "ok", config }, begin - 3_600_000);
+    store.tick(begin);
+  });
+  const status = () => store.jobs()[0]?.state.status;
+  const tick = (from: number, to: number) =>
+    store.write(() => {
+      for (let now = begin + from; now <= begin + to; now += 1000) store.tick(now);
+    });
+  await store.close();
+  store = await Store.open(path);
+  await tick(20_000, 180_000);
+  assert.equal(status(), "ok");
+  // One that is due after the restart is missed as always.
+  await tick(86_400_000, 86_400_000 + 180_000);
+  assert.equal(status(), "late");
   await store.close();
 });
 

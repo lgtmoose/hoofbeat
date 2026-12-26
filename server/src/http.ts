@@ -119,7 +119,9 @@ export function serve(
 
   function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
-    return withBody(request, async (body) => storePing(owner, request, url, match, body));
+    return withBody(request, (body) =>
+      once(request, () => storePing(owner, request, url, match, body)),
+    );
   }
 
   async function storePing(
@@ -209,11 +211,13 @@ export function serve(
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
-    return withBody(request, async (body) => {
-      const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
-      await record(owner, { pings: [], events, ignored: [] });
-      return { partialSuccess: {} };
-    });
+    return withBody(request, (body) =>
+      once(request, async () => {
+        const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
+        await record(owner, { pings: [], events, ignored: [] });
+        return { partialSuccess: {} };
+      }),
+    );
   }
 
   /** A page of another site must not use a token, wherever it got one. */
@@ -242,7 +246,10 @@ export function serve(
     );
   }
 
-  /** What was taken in lately. Our SDKs send the same ID with each try, as an answer can get lost. */
+  /**
+   * What was taken in lately. Our SDKs send the same ID with each try, as an answer can get lost.
+   * Only for a body that is complete, or a connection that hangs would block the next try.
+   */
   const taken = new Map<string, { at: number; done: Promise<unknown> }>();
   function once(request: IncomingMessage, work: () => Promise<unknown>): Promise<unknown> {
     const { authorization = "", "idempotency-key": id } = request.headers;
@@ -250,7 +257,6 @@ export function serve(
     const all = [authorization, request.method, request.url, id].join("\n");
     const key = createHash("sha256").update(all).digest("base64");
     const before = taken.get(key);
-    // When that one failed, such as when its sender gave up in the middle, this one counts.
     if (before) return before.done.catch(() => once(request, work));
     const at = performance.now();
     for (const [old, one] of taken)
@@ -303,7 +309,7 @@ export function serve(
       response.setHeader("access-control-allow-headers", "*, authorization");
       return {};
     }
-    if (method === "POST" && pathname === "/v1/logs") return once(request, () => logs(request));
+    if (method === "POST" && pathname === "/v1/logs") return logs(request);
     if (method === "POST" && /^\/api\/\d+\/envelope\/?$/.test(pathname))
       return envelope(request, url);
     const deployed = method === "POST" && DEPLOY_PATH.exec(pathname)?.groups;
@@ -316,7 +322,7 @@ export function serve(
     const match = PING_PATHS.map((path) => path.exec(pathname)?.groups).find(Boolean);
     if (match && ["GET", "HEAD", "POST"].includes(method ?? "")) {
       response.statusCode = 202;
-      return once(request, () => ping(request, url, match));
+      return ping(request, url, match);
     }
     throw new BadInput("Not found.", 404);
   }

@@ -350,7 +350,6 @@ export function parsePing(
   const refused: string[] = [];
   const numbers: [string, unknown][] = [
     ["count", input["count"]],
-    ["duration", input["duration"]],
     ...(typeof input["numbers"] === "object"
       ? Object.entries(fields(input["numbers"]))
       : [["numbers", input["numbers"]] as [string, unknown]]),
@@ -358,6 +357,8 @@ export function parsePing(
       const [name = "", value = metric] = metric.split(":", 2);
       return [name, value];
     }),
+    // Our SDKs always send it. A number of the job's own by that name goes first.
+    ["duration", input["duration"]],
   ];
   for (const [name, value] of numbers) {
     if (value === undefined || value === null || value === "") continue;

@@ -24,6 +24,7 @@ import {
   newJob,
   nextDue,
   onOutage,
+  skipHidden,
   onPing,
   onTick,
   wake,
@@ -437,6 +438,7 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
+  #hasTicked = false;
   #salt = "";
   readonly maps = new SourceMaps(this);
   /** When the results of those checks last reached the disk. */
@@ -1424,6 +1426,8 @@ export class Store {
   /** Checks every job against the clock. */
   tick(now: number) {
     this.ticked = Date.now();
+    const isFirst = !this.#hasTicked;
+    this.#hasTicked = true;
     const alive = Number(this.meta("alive") ?? now);
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
@@ -1444,8 +1448,11 @@ export class Store {
           // What it found didn't count, so it runs again when the work is done.
           if (!isOpen && quiet)
             state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
-        } else
-          state = onTick(job.config, outage ? onOutage(job.config, state, alive, now) : state, now);
+        } else {
+          if (outage) state = onOutage(job.config, state, alive, now);
+          else if (isFirst) state = skipHidden(job.config, state, alive, now);
+          state = onTick(job.config, state, now);
+        }
         if (state !== job.state) this.#save(job, job.config, state, now);
       } catch (error) {
         // One broken job must not stop the checks of the others.
