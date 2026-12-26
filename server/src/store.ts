@@ -531,6 +531,7 @@ export class Store {
   #isClosing = false;
   #isSmall = false;
   #triedAt = -Infinity;
+  #tries = 0;
   #held = { size: Infinity, at: 0 };
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
@@ -1693,25 +1694,30 @@ export class Store {
     if (!all) return;
     // A search that is still running can keep all that the last round deleted. Then wait a little.
     if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
-    if (!(await this.#canWriteAgain(own)))
+    if (!(await this.#canWriteAgain(own))) {
+      if (this.#tries < 3) return;
       throw new Error("The events of version 0.3 are too large to be deleted early.");
+    }
     const one = async (sql: string) =>
       Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
     const [count = 1, average] = await one("SELECT count(*)::DOUBLE, avg(bytes) FROM events");
+    // Events of older versions have no size, so they count with the average.
+    const sizes = `sum(coalesce(bytes, ${average || all / count})::DOUBLE) AS size`;
+    const [project = 0, size = 0, total = 0] = await one(
+      `SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE FROM events
+       GROUP BY project ORDER BY size DESC LIMIT 1`,
+    );
     // Of the project with the most text, the oldest go. At most half of it, as another one may hold
     // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
-    // second can be faster than that. Events of older versions have no size, so they count
-    // with the average.
-    const [project = 0, last = 0] = await one(`WITH sizes AS (
-          SELECT project, seq // ${Math.max(50, Math.ceil(count / 1e6))} AS place, max(seq) AS last,
-            sum(coalesce(bytes, ${average || all / count})::DOUBLE) AS size
-          FROM events GROUP BY ALL
-        ), sums AS (
-          SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
-            sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
-        ) SELECT project, last::DOUBLE FROM sums
-        WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}::DOUBLE, 1e9)
-        ORDER BY own DESC, project, place LIMIT 1`);
+    // second can be faster than that.
+    const most = Math.min(size / 2, total * (1 - (0.9 * limit) / all), 1e9);
+    const [last = 0] = await one(
+      `SELECT last FROM (
+         SELECT last, sum(size) OVER (ORDER BY last) AS until FROM (
+           SELECT max(seq)::DOUBLE AS last, ${sizes} FROM events WHERE project = ${project}
+           GROUP BY seq // ${Math.max(50, Math.ceil(count / 1e6))}))
+       WHERE until >= ${most}::DOUBLE ORDER BY last LIMIT 1`,
+    );
     if (!project) return;
     const which = `project = ${project} AND seq <= ${last}`;
     const [until = 0] = await one(`SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`);
@@ -1725,8 +1731,8 @@ export class Store {
     );
     await this.#remove(own, which);
     await own.run("CHECKPOINT");
-    const size = await used();
-    this.#held = { size: size < all ? Infinity : size, at: Date.now() };
+    const left = await used();
+    this.#held = { size: left < all ? Infinity : left, at: Date.now() };
   }
 
   async #remove(own: DuckDBConnection, where: string, values: string[] = []) {
@@ -1741,8 +1747,10 @@ export class Store {
    */
   async #canWriteAgain(own: DuckDBConnection): Promise<boolean> {
     const old = "SELECT sum(strlen(data)) FROM events WHERE coalesce(bytes, 200000) > 199_999";
-    // It takes much memory, which others need too.
-    if (this.#isSmall || performance.now() - this.#triedAt < 600_000) return this.#isSmall;
+    // It takes much memory, which others need too. They can also have taken it for a moment.
+    const isTried = this.#tries > 2 && performance.now() - this.#triedAt < 600_000;
+    if (this.#isSmall || isTried) return this.#isSmall;
+    this.#tries++;
     this.#triedAt = performance.now();
     this.#isSmall = await own.run(old).then(
       () => true,
