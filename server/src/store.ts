@@ -1468,7 +1468,9 @@ export class Store {
           const skip = (one: JobState) => (isFirst ? onRestart(job.config, one, alive, now) : one);
           state = outage ? onOutage(job.config, state, alive, now) : skip(state);
           // Again, as the end of a maintenance can bring another one.
-          state = skip(onTick(job.config, state, now));
+          const next = skip(onTick(job.config, state, now));
+          // What seems wrong is judged at the next tick, when all that waited for the start is here.
+          if (!isFirst || now === alive || next.bad <= state.bad) state = next;
         }
         if (state === job.state) continue;
         this.#save(job, job.config, state, now);

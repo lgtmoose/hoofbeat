@@ -124,8 +124,10 @@ export function serve(
 
   function ping(request: IncomingMessage, url: URL, match: Record<string, string>) {
     const owner = project(match["key"]);
+    // Before its body, which can take as long as the job.
+    const arrival = clock();
     return withBody(request, (body) =>
-      once(request, owner, body, () => storePing(owner, request, url, match, body)),
+      once(request, owner, body, () => storePing(owner, request, url, match, body, arrival)),
     );
   }
 
@@ -135,6 +137,7 @@ export function serve(
     url: URL,
     match: Record<string, string>,
     body: Buffer,
+    arrival: number,
   ) {
     const query = url.searchParams;
     // Healthchecks has the state in the path, which is the only one that can end in it.
@@ -158,8 +161,8 @@ export function serve(
     }
     const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
     // How old it was when it was sent, and how long our proxy held it, as it does during a restart.
-    const { "hoofbeat-age": age = 0, "hoofbeat-received": received = clock() } = request.headers;
-    const waited = 1000 * Number(age) + clock() - Number(received);
+    const { "hoofbeat-age": age = 0, "hoofbeat-received": received = arrival } = request.headers;
+    const waited = 1000 * Number(age) + arrival - Number(received);
     const batch = { pings: [parsed], events: [], ignored: [] };
     // Less is just a slow network. Then the time of arrival counts.
     return record(owner, batch, waited >= LATE_MS ? Math.min(KEPT_MS, waited) : 0);

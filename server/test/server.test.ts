@@ -665,6 +665,27 @@ test("a late job is found by the clock, and an outage of Hoofbeat's is not held 
   await store.close();
 });
 
+test("a run that ended during a restart isn't too long", async () => {
+  const path = folder();
+  const begin = Date.parse("2026-01-05T01:00:00Z");
+  let store = await Store.open(path);
+  const ping = { job: "a", env: "production", run: "x", config: { limit: 60 } };
+  await store.write(() => {
+    store.addProject("test");
+    store.ping(1, { ...ping, state: "run" }, begin);
+    store.tick(begin + 35_000);
+  });
+  await store.close();
+  store = await Store.open(path);
+  const state = () => store.jobs()[0]!.state;
+  await store.write(() => store.tick(begin + 65_000));
+  assert.equal(state().runs.length, 1);
+  await store.write(() => store.ping(1, { ...ping, state: "ok" }, begin + 66_000, begin + 40_000));
+  await store.write(() => store.tick(begin + 70_000));
+  assert.deepEqual([state().status, state().runs], ["ok", []]);
+  await store.close();
+});
+
 test("a start that was sent during a restart isn't missed", async () => {
   const path = folder();
   const begin = Date.parse("2026-01-05T01:59:50Z");
