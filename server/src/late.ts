@@ -1,5 +1,6 @@
 import {
   afresh,
+  isBroken,
   matchRun,
   newJob,
   nextDue,
@@ -42,8 +43,9 @@ function step({ config: old, state }: Moment, sent: Heard, at: number, isLate = 
   if (open && ping.state !== "log") ping.duration ??= Math.max(0, at - open.at) / 1000;
   let next = onPing(config, before, ping, at);
   // What came before the first one that is known can be newer, and what was due then was excused.
-  if (isLate && ping.state !== "run" && Number(before.last?.[0]?.time) > at)
-    next = { ...before, runs: next.runs };
+  const { status, since, last } = before;
+  const newest = Math.max(last?.[0]?.time ?? 0, isBroken(status) ? since : 0);
+  if (isLate && ping.state !== "run" && newest > at) next = { ...before, runs: next.runs };
   else if (isLate && next.due && before.due)
     next = { ...next, due: Math.max(next.due, before.due) };
   const later = all.runs.filter(

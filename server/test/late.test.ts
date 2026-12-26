@@ -57,6 +57,16 @@ test("a report from before Hoofbeat started doesn't overrule what is newer", () 
   assert.equal(past.at(-1)?.state.due, 360_000);
 });
 
+test("a late end doesn't close an alert that is newer, about a run that didn't start", () => {
+  const hourly = { ...DEFAULTS, schedule: "every 60 seconds", grace: 10 };
+  const { state } = hear([firstMoment(hourly, 1)], { state: "run", run: "a" }, 5000).moments[1]!;
+  const known = onTick(hourly, state, 80_000);
+  assert.equal(known.status, "late");
+  const past = [{ at: 0, config: hourly, state: known }];
+  const after = hear(past, { state: "ok", run: "a" }, 81_000, 78_000).moments.at(-1)!.state;
+  assert.deepEqual([after.status, after.runs], ["late", []]);
+});
+
 test("a late end stays with the attempt that was running then", () => {
   const first = firstMoment(DEFAULTS, 1);
   let past = hear([first], { state: "run", run: "today" }, 10_000).moments;

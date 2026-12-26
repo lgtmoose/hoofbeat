@@ -268,17 +268,20 @@ export function windowsOf({ maintenance = "", timezone }: JobConfig, now: number
 }
 
 /** Asked every second for every job, and working it out takes long. */
-const windows = new Map<string, Window & { at: number }>();
+const windows = new Map<string, Window & { at: number; end: number }>();
 
 /** The window that is open, or else the next one. */
 export function maintenanceOf(config: JobConfig, now: number): Window | undefined {
   if (!config.maintenance) return undefined;
   const key = `${config.timezone} ${config.maintenance}`;
   let next = windows.get(key);
-  if (!next || now < next.at || now >= next.from) {
+  if (!next || now < next.at || now >= next.end) {
     const all = windowsOf(config, now).toSorted((a, b) => a.from - b.from);
     const open = all.filter(({ from }) => from <= now).toSorted((a, b) => b.until - a.until);
-    next = { ...(open[0] ?? all[0] ?? { from: Infinity, until: Infinity }), at: now };
+    const known = open[0] ?? all[0] ?? { from: Infinity, until: Infinity };
+    // Another one can begin during this one, and go on for longer.
+    const later = all.find(({ from }) => from > now)?.from ?? Infinity;
+    next = { ...known, at: now, end: open[0] ? Math.min(known.until, later) : known.from };
     if (windows.size > 1000) windows.clear();
     windows.set(key, next);
   }
