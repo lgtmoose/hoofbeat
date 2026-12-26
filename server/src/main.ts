@@ -33,6 +33,7 @@ const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default
 });
 
 const keepDays = atLeast(1, "HOOFBEAT_KEEP_DAYS", 90);
+const maxGb = atLeast(0, "HOOFBEAT_MAX_GB", 0); // 0 is a third of the disk.
 
 const token = await store.write(() => {
   const saved = given ?? store.meta("token");
@@ -90,7 +91,7 @@ const maker = setInterval(() => {
   if (isMaking) return;
   isMaking = true;
   void store
-    .makeRoom(Date.now())
+    .makeRoom(Date.now(), maxGb ? maxGb * 1e9 : undefined)
     .catch((error: unknown) => console.error("No room can be made on the disk:", error))
     .finally(() => (isMaking = false));
 }, 60_000);

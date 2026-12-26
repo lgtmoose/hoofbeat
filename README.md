@@ -470,7 +470,11 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file hardly shrinks.
 
-When logs, runs and errors take more than half of the disk, the oldest of them go early, a tenth or so at a time. The other half is for jobs and issues, a backup next to the data, and the copy that an upgrade makes. Issues with their counts, jobs, alerts and the status page's history stay. Hoofbeat looks once a minute, and tells you with a warning on the Errors page of the first project, once a day at most. It doesn't make room for other programs: when they fill the disk, `/health` says that it is nearly full.
+Logs, runs and errors may take a third of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that has the most, so that a flood in one project doesn't cost the others anything. Issues with their counts, jobs, alerts and the status page's history stay. It looks once a minute, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, and the copy that an upgrade on AWS makes.
+
+- **A first start with more events than that** deletes the oldest ones a minute later. Set `HOOFBEAT_MAX_GB` before an upgrade from 0.4 or older if you want to keep them.
+- **The file can be up to half larger** than the limit, because deleted events keep their space until most of those stored around them are gone too.
+- **It doesn't make room for other programs.** When they fill the disk, `/health` says that it is nearly full.
 
 ## Watch the watcher
 
@@ -550,6 +554,7 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                                  |
 | `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                                  |
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                    |
+| `HOOFBEAT_MAX_GB`        | a third of the disk     | How much logs, runs and errors may take                                              |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                          |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                     |
 | `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                            |

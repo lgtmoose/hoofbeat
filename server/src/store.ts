@@ -1530,27 +1530,37 @@ export class Store {
   }
 
   /**
-   * Deletes the oldest events early when they take more than `most` bytes, half of the disk. The
-   * rest is for jobs and issues, a backup and what an upgrade copies. What else is on the disk
-   * doesn't matter, or a backup would cost events.
+   * Deletes events early when they take more than `most` bytes, or a third of the disk: the oldest
+   * of the project that has the most, so that a flood in one costs the others nothing. What else is
+   * on the disk doesn't matter, or a backup would cost events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
     const { blocks, bsize } = statfsSync(this.folder);
-    const limit = most ?? (blocks * bsize) / 2;
-    // Without what is free inside the file, which itself hardly shrinks.
-    const size = async () => {
-      const sql = "SELECT (used_blocks * block_size)::DOUBLE AS used FROM pragma_database_size()";
-      return Number((await this.query(sql))[0]?.["used"]);
+    const limit = most ?? (blocks * bsize) / 3;
+    if (!limit) return; // Some file systems don't say how large they are.
+    const look = async () => {
+      const [found] = await this.query(
+        `SELECT (used_blocks * block_size)::DOUBLE AS used, (SELECT count(*) FROM events)::DOUBLE AS events,
+           (SELECT estimated_size FROM duckdb_tables() WHERE table_name = 'events')::DOUBLE AS stored
+         FROM pragma_database_size()`,
+      );
+      const { used = 0, events = 0, stored = 0 } = found as Record<string, number>;
+      // Deleted rows keep their space until most of those around them are deleted too.
+      const share = 1 - (0.95 * limit * stored) / (used * events);
+      return used > limit && used * events > limit * stored ? share * events : 0;
     };
-    if ((await size()) <= limit) return;
+    if (!(await look())) return;
     await this.#alone(async () => {
-      // A search may have kept what was deleted a minute ago.
-      await this.#duck.run("CHECKPOINT");
-      const used = await size();
-      if (used <= limit) return;
-      const share = 1 - (0.9 * limit) / used;
+      const [largest] = await this.query(
+        "SELECT project, count(*)::DOUBLE AS n FROM events GROUP BY project ORDER BY n DESC LIMIT 1",
+      );
+      const where = `project = ${Number(largest?.["project"])}`;
+      // Half at most: another project may be the largest after that.
+      const share = Math.min(0.5, (await look()) / Number(largest?.["n"]));
+      if (!(share > 0)) return;
       await this.#duck.run(
-        `DELETE FROM events WHERE time <= (SELECT approx_quantile(time, ${share}) FROM events)`,
+        `DELETE FROM events WHERE ${where}
+           AND time <= (SELECT approx_quantile(time, ${share}) FROM events WHERE ${where})`,
       );
       await this.#duck.run("CHECKPOINT");
       await this.write(() => this.#tellFull(now));
@@ -1563,8 +1573,10 @@ export class Store {
     if (!project || now - Number(this.meta("told full") ?? 0) < 86_400_000) return;
     this.meta("told full", String(now));
     const message =
-      "Events take half of Hoofbeat's disk, so the oldest are deleted early. Give it a bigger disk, send less, or lower HOOFBEAT_KEEP_DAYS.";
-    const data = { format: "check", fingerprint: ["hoofbeat disk"] };
+      "Events take more of Hoofbeat's disk than they may, so the oldest are deleted early. Give it a bigger disk, send less, or set HOOFBEAT_MAX_GB.";
+    // Nobody else can know it, and send an error that this one would be counted under.
+    const print = createHmac("sha256", this.#salt).update("disk").digest("hex");
+    const data = { format: "check", fingerprint: [print] };
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
     this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });
   }
