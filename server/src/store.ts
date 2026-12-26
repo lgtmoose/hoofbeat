@@ -1762,6 +1762,8 @@ export class Store {
     try {
       await insert(events.map(({ json }) => json));
     } catch (error) {
+      // It is #shrink() that takes the memory. They wait in SQLite until it is done.
+      if (this.#cleaner && String(error).includes("Out of Memory")) throw error;
       const half = events.length >> 1;
       if (half) {
         await this.#insert(events.slice(0, half));
