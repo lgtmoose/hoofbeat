@@ -285,6 +285,21 @@ test("an empty schedule takes the job's schedule away, and other settings don't"
   assert.equal(job?.state.due, null, "so it can't be late");
 });
 
+test("a report that is sent again under its ID counts once", async (t) => {
+  const { store, key, origin } = await start(t);
+  const send = (id: string, state = "ok") =>
+    fetch(`${origin}/p/${key}/job?state=${state}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "idempotency-key": id },
+    });
+  const answers = await Promise.all([send("1"), send("1"), send("2"), send("3", "odd")]);
+  assert.deepEqual(answers.map((answer) => answer.status).toSorted(), [202, 202, 202, 400]);
+  assert.equal((await send("1")).status, 202);
+  assert.equal((await send("3")).status, 202, "a refused one was not taken");
+  await store.flush();
+  assert.equal((await store.query("SELECT 1 FROM events")).length, 3);
+});
+
 test("a run that starts again under its ID keeps an alert open until it ends well", async (t) => {
   const { store, key, origin } = await start(t);
   const send = (state: string, run: string) =>

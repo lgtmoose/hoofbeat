@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	timeout   = 2 * time.Second // For one try. Every request gets two.
-	lateTries = 15              // What failed twice is tried this often again, after a pause each time.
+	timeout   = 2 * time.Second  // For one try. Every request gets two.
+	keep      = 30 * time.Second // What failed twice waits in line so long, and is tried again so often.
 	pause     = 2 * time.Second
 	maxErrors = 100 // On their way at once. A loop of errors must not start endless goroutines.
 	self      = "github.com/lgtmoose/hoofbeat/sdks/go."
@@ -59,6 +59,8 @@ type PingOptions struct {
 	Message string             `json:"message,omitempty"`
 	Count   *float64           `json:"count,omitempty"` // How much the job did: Number(3), or Number(0)
 	Numbers map[string]float64 `json:"-"`               // The same, by name
+	// Seconds. When 0, the server takes the time between the start and the end.
+	Duration float64 `json:"duration,omitempty"`
 }
 
 // numbers are those of one run. The job's goroutines may all set them.
@@ -91,8 +93,10 @@ var (
 	mu      sync.Mutex
 	current *settings
 	places  = make(chan struct{}, maxErrors) // One for each error on its way.
-	late    = make(chan struct{}, maxErrors) // One for each report that is tried again later.
 	sending = map[chan struct{}]bool{}
+	late    []*report // What waits for the server to come back, oldest first.
+	looking bool      // Somebody looks at those from time to time.
+	turn    = &sync.Mutex{}
 	warned  sync.Once
 	client  = http.Client{
 		Timeout: timeout,
@@ -102,6 +106,11 @@ var (
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 )
+
+type report struct {
+	since time.Time
+	try   func() (problem string, again bool)
+}
 
 func warn(problem string) {
 	warned.Do(func() {
@@ -120,6 +129,9 @@ func Init(options Options) {
 	s := read(options)
 	mu.Lock()
 	defer mu.Unlock()
+	if current != nil && (current.origin != s.origin || current.key != s.key) {
+		late, turn = nil, &sync.Mutex{} // What waits for another server would keep the rest waiting.
+	}
 	current = s
 }
 
@@ -160,7 +172,7 @@ func ready() *settings {
 }
 
 // try reports what went wrong, and whether another try can help.
-func (s *settings) try(path string, body []byte) (problem string, again bool) {
+func (s *settings) try(path string, body []byte, id string) (problem string, again bool) {
 	request, err := http.NewRequest("POST", s.origin+path, bytes.NewReader(body))
 	if err != nil {
 		return "a report can't be sent", false
@@ -168,6 +180,7 @@ func (s *settings) try(path string, body []byte) (problem string, again bool) {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+s.key)
 	request.Header.Set("User-Agent", "hoofbeat-go")
+	request.Header.Set("Idempotency-Key", id) // An answer can get lost. The server then knows the next try.
 	response, err := client.Do(request)
 	if err != nil {
 		var outer *url.Error // It holds the address, and with it the key.
@@ -185,8 +198,8 @@ func (s *settings) try(path string, body []byte) (problem string, again bool) {
 }
 
 // send works in the background. The channel closes when it is done, 4 seconds after `after` at most.
-// Just before that it calls release. What failed is then tried again later, until over closes.
-func (s *settings) send(path string, body any, after, over <-chan struct{}, release func()) <-chan struct{} {
+// Just before that it calls release. What failed twice waits in line, with everything after it.
+func (s *settings) send(path string, body any, after <-chan struct{}, release func()) <-chan struct{} {
 	done := make(chan struct{})
 	data, _ := json.Marshal(body) // It holds only text and numbers, so this can't fail.
 	if s.origin == "" {
@@ -201,46 +214,97 @@ func (s *settings) send(path string, body any, after, over <-chan struct{}, rele
 		if after != nil {
 			<-after
 		}
-		problem, again := s.try(path, data)
-		if again {
-			problem, again = s.try(path, data)
-		}
-		if problem != "" {
-			warn(strings.ReplaceAll(problem, s.key, "<key>"))
+		id := newID()
+		this := &report{time.Now(), func() (string, bool) { return s.try(path, data, id) }}
+		if isAnyLate() {
+			wait(this)
+			sendLate()
+		} else {
+			problem, again := this.try()
+			if again {
+				problem, again = this.try()
+			}
+			if problem != "" {
+				warn(strings.ReplaceAll(problem, s.key, "<key>"))
+			}
+			if again {
+				this.since = time.Now()
+				wait(this)
+			}
 		}
 		mu.Lock()
 		delete(sending, done)
 		mu.Unlock()
 		release()
 		close(done)
-		if again {
-			s.tryLater(path, data, over)
-		}
 	}()
 	return done
 }
 
-// tryLater goes on in the background, as Hoofbeat may only be restarting.
-func (s *settings) tryLater(path string, data []byte, over <-chan struct{}) {
-	select {
-	case late <- struct{}{}:
-		defer func() { <-late }()
-	default:
+func isAnyLate() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return len(late) > 0
+}
+
+// wait puts a report in line, and makes sure that somebody looks at it.
+func wait(this *report) {
+	mu.Lock()
+	defer mu.Unlock()
+	if len(late) >= maxErrors {
 		return
 	}
-	for i := 0; i < lateTries; i++ {
-		select {
-		case <-over:
-			return
-		case <-time.After(pause):
+	late = append(late, this)
+	if looking {
+		return
+	}
+	looking = true
+	go func() {
+		for {
+			time.Sleep(pause)
+			sendLate()
+			mu.Lock()
+			looking = len(late) > 0
+			isDone := !looking
+			mu.Unlock()
+			if isDone {
+				return
+			}
 		}
-		if _, again := s.try(path, data); !again {
+	}()
+}
+
+// sendLate sends what waits, oldest first, until one fails again.
+func sendLate() {
+	mu.Lock()
+	mine := turn
+	mu.Unlock()
+	if !mine.TryLock() {
+		return // Somebody else does.
+	}
+	defer mine.Unlock()
+	for stop := time.Now().Add(timeout); time.Now().Before(stop); {
+		mu.Lock()
+		if len(late) == 0 {
+			mu.Unlock()
 			return
 		}
+		first := late[0]
+		mu.Unlock()
+		if time.Since(first.since) < keep {
+			if _, again := first.try(); again {
+				return
+			}
+		}
+		mu.Lock()
+		if len(late) > 0 && late[0] == first { // Init can have changed it.
+			late = late[1:]
+		}
+		mu.Unlock()
 	}
 }
 
-// Flush waits until everything so far is sent or has failed twice, 8 seconds at most. Call it before
+// Flush waits until everything so far is sent or waits in line, 8 seconds at most. Call it before
 // the program ends.
 func Flush() {
 	mu.Lock()
@@ -254,7 +318,7 @@ func Flush() {
 	}
 }
 
-func (s *settings) ping(job string, options PingOptions, after, over <-chan struct{}) <-chan struct{} {
+func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) <-chan struct{} {
 	if options.State == "" {
 		options.State = "ok"
 	}
@@ -278,24 +342,24 @@ func (s *settings) ping(job string, options PingOptions, after, over <-chan stru
 		PingOptions
 	}{s.env, numbers, options}
 	name := url.PathEscape(strings.ToValidUTF8(job, "?")) // The server refuses other bytes.
-	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, over, func() {})
+	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, func() {})
 }
 
 // Ping sends one signal by hand, for a job that Beat can't wrap. It waits, 4 seconds at most.
 func Ping(job string, options PingOptions) {
-	<-ready().ping(job, options, nil, nil)
+	<-ready().ping(job, options, nil)
 }
 
 // Beat runs work as the job: it reports the start, the end, how long it took and any error. It
 // returns work's own error. A panic is reported, and then goes on.
 func Beat(ctx context.Context, job string, options JobOptions, work func(context.Context) error) (err error) {
-	s, run := ready(), newID()
+	s, run, begin := ready(), newID(), time.Now()
 	// Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
-	over := make(chan struct{})
-	started := s.ping(job, PingOptions{JobOptions: options, State: "run", Run: run}, nil, over)
+	started := s.ping(job, PingOptions{JobOptions: options, State: "run", Run: run}, nil)
 	fail := func(kind, message, stack string) {
-		close(over) // A start that still isn't sent is given up, or it could come after the end.
-		sent := s.ping(job, PingOptions{State: "fail", Run: run, Message: message}, started, nil)
+		// The server would count the time that an end has to wait for it.
+		took := time.Since(begin).Seconds()
+		sent := s.ping(job, PingOptions{State: "fail", Run: run, Message: message, Duration: took}, started)
 		<-s.capture(kind, message, stack, map[string]any{"hoofbeat.job": job, "hoofbeat.run": run}, func() {})
 		<-sent
 	}
@@ -320,9 +384,9 @@ func Beat(ctx context.Context, job string, options JobOptions, work func(context
 	err = work(context.WithValue(ctx, numbersKey{}, found))
 	returned = true
 	if err == nil {
-		close(over)
+		took := time.Since(begin).Seconds()
 		found.Lock() // A goroutine that the job left behind may still set one.
-		sent := s.ping(job, PingOptions{State: "ok", Run: run, Numbers: found.values}, started, nil)
+		sent := s.ping(job, PingOptions{State: "ok", Run: run, Numbers: found.values, Duration: took}, started)
 		found.Unlock()
 		<-sent
 		return nil
@@ -374,7 +438,7 @@ func (s *settings) capture(kind, message, stack string, attributes map[string]an
 		"service.version": s.release, "deployment.environment.name": s.env})}
 	scopes := []any{map[string]any{"logRecords": []any{record}}}
 	return s.send("/v1/logs", map[string]any{"resourceLogs": []any{
-		map[string]any{"resource": resource, "scopeLogs": scopes}}}, nil, nil, release)
+		map[string]any{"resource": resource, "scopeLogs": scopes}}}, nil, release)
 }
 
 // describe never fails, though an error's own methods may panic.

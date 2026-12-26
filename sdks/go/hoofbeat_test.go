@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +157,8 @@ func TestSuccess(t *testing.T) {
 	equal(t, err, nil)
 	equal(t, r.paths[0], "/p/key/nightly%20report%2F%C3%A9")
 	run := r.bodies[0]["run"]
+	equal(t, r.bodies[1]["duration"].(float64) < 1, true)
+	delete(r.bodies[1], "duration")
 	equal(t, len(run.(string)), 36)
 	equal(t, r.bodies, []body{
 		{"env": "test", "state": "run", "run": run, "schedule": "0 2 * * *", "grace": 0.0},
@@ -185,6 +186,8 @@ func TestNumbers(t *testing.T) {
 	}
 	equal(t, hoofbeat.Beat(context.Background(), "job", options, work(nil)), nil)
 	run := r.bodies[0]["run"]
+	equal(t, r.bodies[1]["duration"].(float64) < 1, true)
+	delete(r.bodies[1], "duration")
 	equal(t, r.bodies, []body{
 		{"env": "test", "state": "run", "run": run, "rules": "rows > 0"},
 		{"env": "test", "state": "ok", "run": run, "numbers": body{"rows": 2.0, "queue": 2.0, "share": "NaN"}},
@@ -325,48 +328,52 @@ func runJob(t *testing.T, most time.Duration, outcomes ...error) {
 }
 
 func TestTrouble(t *testing.T) {
-	once, twice := []string{"run", "ok", "fail"}, []string{"run", "run", "ok", "ok", "fail", "fail"}
+	ends := []string{"ok", "fail"}
 	for _, test := range []struct {
-		mode string
-		most time.Duration
-		want []string
+		mode   string
+		most   time.Duration
+		isLate bool
 	}{
-		{"500", time.Second, twice},
-		{"rubbish", time.Second, twice},
-		{"401", time.Second, once},
-		{"301", time.Second, once},
-		{"302", time.Second, once},
-		{"303", time.Second, once},
-		{"307", time.Second, once},
-		{"308", time.Second, once},
-		{"hang", 8500 * time.Millisecond, twice},
-		{"drip-head", 8500 * time.Millisecond, twice},
-		{"drip-body", 8500 * time.Millisecond, once},
+		{"500", time.Second, true},
+		{"rubbish", time.Second, true},
+		{"401", time.Second, false},
+		{"301", time.Second, false},
+		{"302", time.Second, false},
+		{"303", time.Second, false},
+		{"307", time.Second, false},
+		{"308", time.Second, false},
+		{"hang", 8500 * time.Millisecond, true},
+		{"drip-head", 8500 * time.Millisecond, true},
+		{"drip-body", 8500 * time.Millisecond, false},
 	} {
 		t.Run(test.mode, func(t *testing.T) {
-			tries := len(test.want) / 3
 			for i, outcome := range outcomes {
-				r := start(t) // Its own, as the end of a run is also tried again later.
+				r := start(t)
 				r.set(test.mode)
 				runJob(t, test.most, outcome)
-				equal(t, r.states(), append(test.want[:tries:tries], test.want[(i+1)*tries:(i+2)*tries]...))
+				if test.isLate { // The end waits behind its start, and the error can be before both.
+					equal(t, strings.Count(strings.Join(r.states(), ""), "run") >= 2, true)
+					equal(t, strings.Contains(strings.Join(r.states(), ""), ends[i]), false)
+				} else {
+					equal(t, r.states(), []string{"run", ends[i]})
+				}
 			}
 		})
 	}
 }
 
-func TestWhatFailedTwiceIsSentLater(t *testing.T) {
+func TestWhatFailedTwiceIsSentLaterAndInOrder(t *testing.T) {
 	r := start(t)
 	r.set("500")
 	runJob(t, time.Second, outcomes...)
 	r.set("202")
-	time.Sleep(3 * time.Second)
-	states := r.states()
-	sort.Strings(states)
-	equal(t, states, []string{"fail", "ok"}) // No start comes after its end.
+	time.Sleep(2500 * time.Millisecond)
+	equal(t, r.states(), []string{"run", "ok", "run", "fail"})
+	equal(t, r.bodies[1]["duration"].(float64) < 1, true) // Without its time in line.
 	equal(t, len(r.errors()), 1)
 	time.Sleep(2500 * time.Millisecond)
-	equal(t, len(r.states()), 2)
+	runJob(t, time.Second, nil)
+	equal(t, r.states()[4:], []string{"run", "ok"}) // Each once, and directly again.
 }
 
 func TestNoServer(t *testing.T) {
@@ -440,17 +447,13 @@ func TestABurstStaysUnderTheLimit(t *testing.T) {
 	equal(t, len(r.errors()), 100)
 	hoofbeat.Flush()
 	r.set("202")
+	time.Sleep(3 * time.Second) // Those wait in line.
+	r.set("202")
 	for i := 0; i < 100; i++ { // Every place is free again.
 		hoofbeat.Capture(errors.New("later"), nil)
 	}
 	hoofbeat.Flush()
-	later := 0
-	for _, sent := range r.errors() { // The others are tried again too.
-		if sent["exception.message"] == "later" {
-			later++
-		}
-	}
-	equal(t, later, 100)
+	equal(t, len(r.errors()), 100)
 }
 
 func TestALongMessage(t *testing.T) {

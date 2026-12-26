@@ -61,16 +61,22 @@ test("beat reports a failure with its error, and throws the same error", async (
 test("a server that fails, hangs or is gone never breaks the job", async () => {
   answer = 500;
   assert.equal(await beat("job", () => 1), 1);
-  assert.equal(requests.length, 4, "each ping is tried twice");
+  const states = () => requests.map((r) => r.body.state);
+  assert.deepEqual(states(), ["run", "run", "run"], "tried twice, and the end waits behind it");
+  await capture(new Error("later"));
+  requests = [];
+  answer = 202;
+  await sleep(2500);
+  assert.deepEqual(states(), ["run", "ok", undefined], "in order, once it is back");
+  assert.ok(requests[1]?.body.duration < 1, "without the time that it had to wait");
   answer = 0;
   const begin = Date.now();
   assert.equal(await beat("job", () => 2), 2);
   assert.ok(Date.now() - begin < 9000);
   requests = [];
   answer = 202;
-  await sleep(5000);
-  const late = requests.map((r) => r.body.state);
-  assert.deepEqual(late, ["ok", "ok"], "ends are sent later, and no start comes after its end");
+  await beat("job", () => 3);
+  assert.deepEqual(states(), ["run", "ok", "run", "ok"], "a new report doesn't wait for the pause");
   init({ dsn: "http://key@localhost:1/1", uncaught: false });
   assert.equal(await beat("job", () => 3), 3);
   init({ dsn: "nonsense", uncaught: false });
