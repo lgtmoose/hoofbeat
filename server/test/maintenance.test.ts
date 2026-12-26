@@ -208,6 +208,27 @@ test("a dead job is late in spite of a maintenance every night", () => {
   assert.deepEqual(interval(1, "2026-01-04T01:00Z", { failures: 3 }), ["04T07:05 late"]);
 });
 
+test("a maintenance that takes longer, or another right after it, moves an interval again", () => {
+  const job = { ...DEFAULTS, schedule: "every 10 minutes" };
+  const [short, long] = ["2 hours", "4 hours"].map((time) => ({
+    ...job,
+    maintenance: `0 2 * * * for ${time}`,
+  })) as [JobConfig, JobConfig];
+  const both = { ...job, maintenance: `${NIGHTLY}; 0 4 * * * for 2 hours` };
+  for (const [first, then] of [[short, long] as const, [both, both] as const]) {
+    let state = onPing(
+      first,
+      newJob(first, at("2026-01-04T01:00Z")),
+      { state: "ok" },
+      at("2026-01-04T01:55Z"),
+    );
+    for (let now = at("2026-01-04T01:55Z"); now < at("2026-01-04T06:15Z"); now += MINUTE / 2)
+      state = onTick(now < at("2026-01-04T03:50Z") ? first : then, state, now);
+    assert.deepEqual([state.status, state.due], ["ok", at("2026-01-04T06:10Z")]);
+    assert.equal(onTick(then, state, at("2026-01-04T06:16Z")).status, "late");
+  }
+});
+
 test("an earlier end and an outage of Hoofbeat's find nothing that was missed", () => {
   const start = at("2026-01-04T01:00Z");
   for (const schedule of ["30 2 * * *", "every 10 minutes"]) {

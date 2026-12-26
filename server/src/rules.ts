@@ -289,9 +289,10 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
     return state.due >= from && state.due < until
       ? { ...state, due: nextDue(config, until - 1) }
       : state;
-  if (state.due === state.moved) return state;
-  const due = Math.max(state.due, until + interval * 1000);
-  return { ...state, due, moved: due };
+  // It has moved before, and that one was over before this one began.
+  if (state.due === state.moved && from > state.due - interval * 1000) return state;
+  const due = until + interval * 1000;
+  return due > state.due ? { ...state, due, moved: due } : state;
 }
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
