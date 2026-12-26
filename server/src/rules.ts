@@ -26,6 +26,8 @@ export type PingState = "run" | "ok" | "fail" | "log";
 interface OpenRun {
   id: string;
   at: number;
+  /** When it was said to start once more. A script can use the date as the ID of two runs. */
+  again?: number;
   /** Hoofbeat was down during this run, so its finish may have been lost. Or a maintenance may have
    * stopped it. */
   unsure?: true;
@@ -36,6 +38,7 @@ export interface Recent {
   /** It finished, and broke no rule. */
   ok: boolean;
   seconds: number | null;
+  run?: string;
 }
 /** How many finished runs a job remembers. */
 export const RECENT = 24;
@@ -388,7 +391,7 @@ export interface PingInput {
 export const matchRun = ({ runs }: JobState, { run, arrived }: PingInput, now: number) =>
   run === undefined
     ? runs.findLast(({ at }) => !arrived || at <= now)
-    : runs.find((open) => open.id === run);
+    : runs.find((open) => open.id === run && !(arrived && open.again && open.again > now));
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
@@ -411,10 +414,23 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     now - done.at < REPEAT_MS &&
     (ping.state === "run" || (!open && ping.state === done.state));
   if (ping.state === "log" || repeated) return state;
-  // It says how a run went that ended before the last one.
-  const ended = before.last?.[0]?.time ?? 0;
-  if (ping.state !== "run" && ping.arrived && ended > now && ended <= ping.arrived)
-    return { ...before, runs: before.runs.filter((run) => run !== open) };
+  const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
+  const ended = {
+    time: now,
+    ok: ping.state === "ok" && !broke,
+    seconds: ping.duration ?? null,
+    ...(ping.run && { run: ping.run }),
+  };
+  const recent = before.last ?? [];
+  const { arrived } = ping;
+  const last = [ended, ...recent].slice(0, RECENT);
+  if (arrived) last.sort((a, b) => b.time - a.time);
+  const newer = arrived ? recent.filter(({ time }) => time >= now && time <= arrived) : [];
+  // A late start whose run has ended, or a late end from before the last one: only history.
+  if (ping.state === "run" ? newer.some(({ run }) => run === ping.run) : newer.length)
+    return ping.state === "run"
+      ? before
+      : { ...before, last, runs: before.runs.filter((run) => run !== open) };
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
   if (startsSlot) {
@@ -426,7 +442,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (ping.state === "run") {
     const id = ping.run ?? "";
     const same = before.runs.find((run) => run.id === id);
-    if (same && id) return state;
+    if (same && id) {
+      state.runs = before.runs.map((run) => (run === same ? { ...run, again: now } : run));
+      return state;
+    }
     if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
@@ -439,9 +458,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
   if (ping.isExcused) return state;
   state.runs = before.runs.filter((run) => run !== open);
-  const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
-  const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
-  state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
+  state.last = last;
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
@@ -451,6 +468,9 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
     if (broke)
       return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
+    // The alert came after this run, and is about another one, or none.
+    const isOther = arrived && open && isBroken(state.status) && now < state.since;
+    if (isOther && !(state.status === "late" && startsSlot)) return state;
     return good(config, state, now);
   }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);

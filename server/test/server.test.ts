@@ -321,6 +321,19 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   await plain("ok", 5);
   assert.equal(store.jobs()[1]?.state.status, "ok");
   assert.equal(store.jobs()[1]?.state.runs.length, 1);
+  // A start that arrives after its end opens nothing, also when another run ended meanwhile.
+  await send("ok", "y", 4);
+  await send("ok", "x", 6);
+  await send("run", "x", 8);
+  assert.deepEqual(store.jobs()[0]?.state.runs, []);
+  // The second attempt has the ID of the first, whose end is late.
+  await send("run", "2026-01-01", 0);
+  t.mock.timers.tick(20_000);
+  await send("run", "2026-01-01", 0);
+  await send("fail", "2026-01-01", 10);
+  assert.equal(store.jobs()[0]?.state.runs.length, 1);
+  await send("ok", "2026-01-01", 0);
+  assert.equal(store.jobs()[0]?.state.runs.length, 0);
   // Under 3 seconds, it is only the network that was slow.
   await send("fail", "d", 1);
   assert.equal(store.jobs()[0]?.state.status, "failing");
@@ -673,6 +686,17 @@ test("a start that was sent during a restart isn't missed", async () => {
   store = await Store.open(path);
   await tick(1_802_000, 3_700_000);
   assert.equal(store.jobs().find((job) => job.name === "b")?.state.status, "late");
+  // An end from before that says how the run before went, and not that this one started.
+  await store.write(() => {
+    const ping = { job: "c", env: "production", config };
+    store.ping(1, { ...ping, state: "run", run: "x" }, begin - 60_000);
+    for (let now = begin; now <= begin + 71_000; now += 1000) store.tick(now);
+    assert.equal(store.jobs().find((job) => job.name === "c")?.state.status, "late");
+    store.ping(1, { ...ping, state: "ok", run: "x", arrived: begin + 72_000 }, begin + 69_000);
+  });
+  const { state } = store.jobs().find((job) => job.name === "c")!;
+  assert.equal(state.status, "late");
+  assert.equal(state.runs.length, 0);
   // Nor is a dead job excused again when each night has a restart.
   await tick(86_400_000, 86_400_000);
   await store.close();

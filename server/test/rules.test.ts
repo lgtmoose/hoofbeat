@@ -338,9 +338,9 @@ test("a pause keeps the history of a job, and forgets how it was judged", () => 
     ...newJob(DEFAULTS, now),
     lastGood: 5 * MINUTE,
     last: [
-      { time: last, ok: false, seconds: null },
-      { time: 5 * MINUTE, ok: true, seconds: null },
-      { time: MINUTE, ok: false, seconds: null },
+      { time: last, ok: false, seconds: null, run: "c" },
+      { time: 5 * MINUTE, ok: true, seconds: null, run: "b" },
+      { time: MINUTE, ok: false, seconds: null, run: "a" },
     ],
     lastPing: last,
     done: { id: "c", state: "fail", at: last },
