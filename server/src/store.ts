@@ -244,7 +244,7 @@ interface Stored {
 
 /**
  * Makes an event small enough: each part gets the same room, and what small ones leave goes to the
- * large ones. A text loses its middle, and a list or an object with too many parts its end.
+ * large ones. A text and a long list lose their middle, and an object its largest parts.
  */
 function fit(data: unknown): unknown {
   if (Buffer.byteLength(JSON.stringify(data) ?? "") <= MAX_DATA) return data;
@@ -254,7 +254,8 @@ function fit(data: unknown): unknown {
       return Buffer.byteLength(JSON.stringify(value) ?? "") + 1;
     let size = sizes.get(value) ?? 2;
     if (size === 2)
-      for (const [name, part] of Object.entries(value)) size += sizeOf(name) + sizeOf(part);
+      for (const [name, part] of Object.entries(value))
+        size += (Array.isArray(value) ? 0 : sizeOf(name)) + sizeOf(part);
     sizes.set(value, size);
     return size;
   };
@@ -266,17 +267,32 @@ function fit(data: unknown): unknown {
       return `${value.slice(0, half)}… (cut) …${value.slice(value.length - half)}`;
     }
     if (typeof value !== "object" || value === null) return value;
-    const parts = Object.entries(value).slice(0, Math.floor(room / 50));
-    const order = parts.toSorted(([, a], [, b]) => sizeOf(a) - sizeOf(b));
-    const fitting = new Map<string, unknown>();
+    const isList = Array.isArray(value);
+    const all = Object.entries(value).map(
+      ([name, part]) => [isList ? "" : name.slice(0, 200), part] as const,
+    );
+    const bySize = all.toSorted(([, a], [, b]) => sizeOf(a) - sizeOf(b));
+    // The newest frame or step is the last one, and the oldest says where it began.
+    const wanted = isList
+      ? all.map((_, index) => all.at(index % 2 ? (index - 1) / 2 : -1 - index / 2)!)
+      : bySize;
+    const kept = new Set<unknown>();
     let left = room;
-    for (const [index, [name, part]] of order.entries()) {
-      const share = left / (order.length - index) - sizeOf(name);
-      fitting.set(name, cut(part, share));
-      left -= sizeOf(name) + Math.min(share, sizeOf(part));
+    for (const one of wanted) {
+      // Rather some parts less than a little of each.
+      left -= sizeOf(one[0]) + Math.min(500, sizeOf(one[1]));
+      if (left < 0) break;
+      kept.add(one);
     }
-    const kept = parts.map(([name]) => [name.slice(0, 200), fitting.get(name)] as const);
-    return Array.isArray(value) ? kept.map(([, part]) => part) : Object.fromEntries(kept);
+    left = room;
+    const fitting = new Map<unknown, unknown>();
+    for (const one of bySize.filter((part) => kept.has(part))) {
+      const share = Math.max(0, left / (kept.size - fitting.size) - sizeOf(one[0]));
+      fitting.set(one, cut(one[1], share));
+      left -= sizeOf(one[0]) + Math.min(share, sizeOf(one[1]));
+    }
+    const parts = all.filter((one) => kept.has(one)).map((one) => [one[0], fitting.get(one)]);
+    return isList ? parts.map(([, part]) => part) : Object.fromEntries(parts);
   };
   return cut(data, MAX_DATA);
 }
@@ -499,6 +515,7 @@ export class Store {
   #cleaner?: DuckDBConnection | undefined;
   #cleaning?: Promise<void>;
   #isClosing = false;
+  #held = { size: Infinity, at: 0 };
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
   #redactSettings: ReturnType<typeof redactor>;
@@ -1627,6 +1644,8 @@ export class Store {
       let all = 0;
       await this.#alone(async () => void (all = await over()));
       if (!all) return;
+      // A search that is still running can keep all that the last round deleted. Then wait a little.
+      if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
       // Reading 5 GB takes long enough. More is a sample, of whole blocks.
       const part = Math.min(1, Math.max(0.1, 5e9 / all));
       // At most half of a project, as another one may hold the most after that, and 1 GB. It goes on
@@ -1672,6 +1691,8 @@ export class Store {
         );
         await this.#remove(own, `project = ${project} AND seq < ${(last + 1) * 50}`);
         await own.run("CHECKPOINT");
+        const size = await used();
+        this.#held = { size: size < all ? Infinity : size, at: Date.now() };
       });
     } finally {
       this.#cleaner = undefined;
@@ -1706,14 +1727,15 @@ export class Store {
   #tellFull(now: number) {
     const [project] = this.projects();
     if (!project || Math.abs(now - Number(this.meta("told full") ?? 0)) < 86_400_000) return;
-    this.meta("told full", String(now));
     const message =
       "Events take more of Hoofbeat's disk than they may, so the oldest are deleted early. Give it a bigger disk, send less, or set HOOFBEAT_MAX_GB.";
     // Nobody else can know it, and send an error that this one would be counted under.
     const print = createHmac("sha256", this.#salt).update("disk").digest("hex");
     const data = { format: "check", fingerprint: [print] };
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
-    this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });
+    const [issue] = this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });
+    // One that was marked as fixed a moment ago stays so for an hour. Then this is tried again.
+    if (this.issue(issue ?? 0)?.status !== "fixed") this.meta("told full", String(now));
   }
 
   /** One event that DuckDB refuses must not hold up the rest, so a refused batch is split. */
