@@ -213,12 +213,13 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     }
     // So do settings of containers, as {name, value}.
     const all = Object.entries(value) as [string, unknown][];
-    const label = all.find(
+    const labelled = all.find(
       ([key, item]) =>
         /^(?:name|key)$/i.test(key) &&
         typeof item === "string" &&
         (isSecret(item) || removed.has(plain(item))),
     )?.[1] as string | undefined;
+    const label = labelled === undefined ? undefined : judge(labelled);
     // Two names can look the same after this, such as addresses in one network.
     const seen = new Map<string, number>();
     const entries = all.map(([key, item]) => {
@@ -227,7 +228,7 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       seen.set(cleaned, count);
       return [
         count > 1 ? `${cleaned} (${count})` : cleaned,
-        clean(item, judge(label && /^value$/i.test(key) ? label : key), depth + 1),
+        clean(item, label && /^value$/i.test(key) ? label : judge(key), depth + 1),
       ];
     });
     return Object.fromEntries(entries) as T;
