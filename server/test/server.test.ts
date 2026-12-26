@@ -308,6 +308,9 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   const [job] = store.jobs();
   assert.equal(job?.state.status, "ok");
   assert.equal(job?.state.runs.length, 0);
+  // Under 3 seconds, it is only the network that was slow.
+  await send("fail", "d", 1);
+  assert.equal(store.jobs()[0]?.state.status, "failing");
 });
 
 test("a report that is sent again under its ID counts once", async (t) => {

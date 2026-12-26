@@ -1065,7 +1065,7 @@ export class Store {
     )
       before = afresh({ ...before, due: nextDue(config, now) });
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
-    if (open && open.at <= now && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
+    if (open && ping.state !== "log") ping.duration ??= Math.max(0, now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
     const job = found ?? this.#createJob(project, ping, config, before, now);
     this.#save(job, config, state, now);

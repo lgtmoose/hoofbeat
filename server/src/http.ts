@@ -105,12 +105,12 @@ export function serve(
     });
   }
 
-  /** `age` is how long ago it was sent first, in milliseconds. */
+  /** `age` is how long ago the run ended, in milliseconds, if its report is late. */
   async function record(owner: number, batch: ingest.Batch, age = 0) {
     const now = clock();
     await store.write(() => {
       for (const { ping } of batch.pings)
-        store.ping(owner, { ...ping, isLate: age > 0 }, now - age);
+        store.ping(owner, { ...ping, ...(age && { arrived: now }) }, now - age);
       store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
@@ -156,8 +156,11 @@ export function serve(
       throw new BadInput("The job name is not valid.");
     }
     const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
-    const age = Math.min(KEPT_MS, 1000 * Number(request.headers["hoofbeat-age"]));
-    return record(owner, { pings: [parsed], events: [], ignored: [] }, age > 0 ? age : 0);
+    const waited = 1000 * Number(request.headers["hoofbeat-age"]);
+    // Less is just a slow network. Then the time of arrival counts, as for a start.
+    const isLate = parsed.ping.state !== "run" && waited >= 3000;
+    const batch = { pings: [parsed], events: [], ignored: [] };
+    return record(owner, batch, isLate ? Math.min(KEPT_MS, waited) : 0);
   }
 
   async function envelope(request: IncomingMessage, url: URL) {
@@ -267,7 +270,7 @@ export function serve(
     const key = createHash("sha256").update(all).digest("base64");
     const at = performance.now();
     for (const [old, one] of taken)
-      if (taken.size >= 10_000 || one.at < at - KEPT_MS) taken.delete(old);
+      if (taken.size >= 100_000 || one.at < at - KEPT_MS) taken.delete(old);
       else break;
     const before = taken.get(key);
     if (before) return before.done.catch(() => once(request, owner, work));

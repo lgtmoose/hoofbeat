@@ -357,8 +357,10 @@ function good(config: JobConfig, state: JobState, now: number): JobState {
       since: state.status === "ok" ? state.since : now,
     };
   if (next.good < config.recoveries) return next;
-  const reason = `Recovered after ${duration((now - state.since) / 1000)}.`;
-  return { ...next, bad: 0, status: "ok", reason, since: now };
+  // A late report can tell of a time before the alert.
+  const since = Math.max(now, state.since);
+  const reason = `Recovered after ${duration((since - state.since) / 1000)}.`;
+  return { ...next, bad: 0, status: "ok", reason, since };
 }
 
 export interface PingInput {
@@ -373,8 +375,8 @@ export interface PingInput {
   isCheck?: true;
   /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
-  /** Did it have to wait for Hoofbeat? Then `now` is when it was sent first. */
-  isLate?: boolean;
+  /** When a late end arrived. `now` is then when the run really ended. */
+  arrived?: number;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
 }
@@ -404,7 +406,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     now - done.at < REPEAT_MS &&
     (ping.state === "run" || (!open && ping.state === done.state));
   if (ping.state === "log" || repeated) return state;
-  const isNewer = (at?: number) => Boolean(ping.isLate && at && at > now);
+  const isNewer = (at?: number) => Boolean(ping.arrived && at && at > now && at <= ping.arrived);
   // It says how an older run went, or nobody can tell which run it means.
   if (isNewer(before.last?.[0]?.time) || (!ping.run && before.runs.some((run) => isNewer(run.at))))
     return ping.run ? { ...before, runs: before.runs.filter((run) => run !== open) } : before;
@@ -412,7 +414,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
   if (startsSlot) {
     const due = dueAfterPing(config, now);
-    const isBack = ping.isLate && due !== null && due < Number(state.due);
+    const isBack = ping.arrived && due !== null && due < Number(state.due);
     state = afresh({ ...state, due: isBack ? state.due : due });
   }
 
