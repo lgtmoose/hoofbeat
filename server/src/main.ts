@@ -95,7 +95,7 @@ const maker = setInterval(() => {
     .makeRoom(Date.now(), most)
     .catch((error: unknown) => console.error("No room can be made on the disk:", error))
     .finally(() => (isMaking = false));
-}, 60_000);
+}, 10_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
 if (!alerts.channels.length)

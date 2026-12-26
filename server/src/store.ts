@@ -1537,9 +1537,11 @@ export class Store {
     });
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();
-    await this.#dropOrphans();
     await this.#alone(async () => {
       await this.#duck.run("DELETE FROM events WHERE time < epoch_ms($1::BIGINT)", [before]);
+    });
+    await this.#dropOrphans();
+    await this.#alone(async () => {
       // Makes the space free for new events. The file itself doesn't shrink.
       await this.#duck.run("CHECKPOINT");
     });
@@ -1589,20 +1591,22 @@ export class Store {
       const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
       const found = await own.runAndReadAll(
         `WITH sizes AS (
-           SELECT project, seq // 1000 AS place, sum(20 + strlen(concat(${TEXTS.join(", ")}))) AS size
+           SELECT project, seq // 50 AS place, sum(20 + strlen(concat(${TEXTS.join(", ")}))) AS size
            FROM events TABLESAMPLE system(${part * 100}%) GROUP BY ALL
          ), sums AS (
            SELECT project, place, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
              sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
          )
-         SELECT project, (place + 1)::DOUBLE * 1000 AS seq FROM sums
+         SELECT project, (place + 1)::DOUBLE * 50 AS seq FROM sums
          WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
       );
       const [cut] = found.getRowObjectsJson();
       if (!cut) return;
       await this.#alone(async () => {
         if (!(await over())) return;
-        await this.write(() => this.#tellFull(now));
+        await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
+          console.error("Nobody can be told that events are deleted early:", error),
+        );
         await this.#remove(
           own,
           `project = ${Number(cut["project"])} AND seq < ${Number(cut["seq"])}`,
@@ -1617,12 +1621,14 @@ export class Store {
 
   /** Only on a connection of its own, or others would see the emptied events. */
   async #remove(own: DuckDBConnection, where: string, values: string[] = []) {
-    const sql = `SELECT min(seq)::DOUBLE AS first, max(seq)::DOUBLE AS last FROM events WHERE ${where}`;
-    const [ends] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
-    const last = Number(ends?.["last"]);
-    const step = 200_000; // All at once might not fit in the memory.
-    for (let seq = Number(ends?.["first"]); last && seq <= last; seq += step) {
-      const these = `${where} AND seq >= ${seq} AND seq < ${seq + step}`;
+    for (let seq = 0; ;) {
+      const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
+      const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
+      if (typeof next?.["seq"] !== "number") return;
+      // Millions of rows at once might not fit in the memory. Their texts don't need any.
+      const from = next["seq"];
+      seq = from + 200_000;
+      const these = `${where} AND seq >= ${from} AND seq < ${seq}`;
       // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
       // not that of what they held before.
       await own.run("BEGIN");
@@ -1636,7 +1642,7 @@ export class Store {
   /** As an error of the first project, once a day, so that it reaches the alert channels. */
   #tellFull(now: number) {
     const [project] = this.projects();
-    if (!project || now - Number(this.meta("told full") ?? 0) < 86_400_000) return;
+    if (!project || Math.abs(now - Number(this.meta("told full") ?? 0)) < 86_400_000) return;
     this.meta("told full", String(now));
     const message =
       "Events take more of Hoofbeat's disk than they may, so the oldest are deleted early. Give it a bigger disk, send less, or set HOOFBEAT_MAX_GB.";
