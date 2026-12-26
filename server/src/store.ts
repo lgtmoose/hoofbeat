@@ -1097,7 +1097,9 @@ export class Store {
     const isMoved =
       isCut || config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const isFresh = isMoved && state.due === job.state.due;
-    this.#save(job, config, isFresh ? restart(config, state, now) : state, now);
+    const next = isFresh ? restart(config, state, now) : state;
+    // What was missed before it still counts.
+    this.#save(job, config, isCut && state.owed ? { ...next, owed: state.owed } : next, now);
   }
 
   /** Adds a job before its first ping. */
@@ -1426,7 +1428,8 @@ export class Store {
       try {
         let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
-        if (isBack && Number(state.moved) > now) state = restart(job.config, state, now);
+        const isMoved = Number(state.moved) > now || (isFar && state.moved);
+        if (isBack && isMoved) state = restart(job.config, state, now);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;
         else

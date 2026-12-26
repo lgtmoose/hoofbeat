@@ -338,6 +338,17 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   );
   assert.deepEqual(twice.seen, ["04T01:50 ok", "04T06:05 late"]);
 
+  // The same for an interval, and when the work is cut short.
+  let owed = newJob({ ...config, failures: 2 }, at("2026-01-04T00:55Z"));
+  owed = tick(owed, "2026-01-04T02:00Z");
+  assert.deepEqual([owed.owed, owed.due], [at("2026-01-04T01:55Z"), at("2026-01-04T05:00Z")]);
+  owed = onTick({ ...config, failures: 2 }, owed, at("2026-01-04T04:00Z"));
+  assert.deepEqual([owed.bad, owed.owed, owed.due], [1, undefined, at("2026-01-04T05:00Z")]);
+  // Paused from before it until after it.
+  let away = pause(slow, ran, "Sam", at("2026-01-04T01:45Z"));
+  away = resume(slow, away, at("2026-01-04T04:10Z"));
+  assert.equal(away.due, at("2026-01-04T07:00Z"));
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },

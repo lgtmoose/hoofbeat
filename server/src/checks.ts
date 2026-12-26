@@ -795,7 +795,7 @@ export class Checker {
     this.#store.run(sql, JSON.stringify(tools), job.id);
   }
 
-  #record({ id, created, site: asked }: Job, sent: Secrets, result: Result, began: number) {
+  #record({ id, created, site: asked, config }: Job, sent: Secrets, result: Result, began: number) {
     const { problem, output, seconds, certificates, tools } = result;
     const now = Date.now();
     const store = this.#store;
@@ -805,6 +805,8 @@ export class Checker {
     const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     if (job.created !== created || !isSame(job.site, asked) || !isSame(store.secrets(id), sent))
       return;
+    // The work may have been cut short since. It is seen again when it runs next.
+    if (problem && isQuiet(config, began) && !isQuiet(job.config, began)) return;
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
