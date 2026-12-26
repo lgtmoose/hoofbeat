@@ -57,6 +57,15 @@ test("a report from before Hoofbeat started doesn't overrule what is newer", () 
   assert.equal(past.at(-1)?.state.due, 360_000);
 });
 
+test("a start that came in time is never late afterwards", () => {
+  const minutely = { ...DEFAULTS, schedule: "every 60 seconds", grace: 10 };
+  let past = [firstMoment(minutely, 1)];
+  past = hear(past, { state: "run", run: "a" }, 5000).moments;
+  past = hear(past, { state: "run", run: "b" }, 75_500).moments; // Due at 65, with 10 more.
+  past = hear(past, { state: "ok", run: "a" }, 80_000, 60_200).moments;
+  assert.notEqual(past.at(-1)?.state.status, "late");
+});
+
 test("a late end doesn't close an alert that is newer, about a run that didn't start", () => {
   const hourly = { ...DEFAULTS, schedule: "every 60 seconds", grace: 10 };
   const { state } = hear([firstMoment(hourly, 1)], { state: "run", run: "a" }, 5000).moments[1]!;
@@ -76,6 +85,10 @@ test("a late end stays with the attempt that was running then", () => {
   // Without one, the start was only slow to arrive.
   past = hear([first], { state: "run", run: "today" }, 70_000).moments;
   past = hear(past, { state: "ok", run: "today" }, 71_500, 69_000).moments;
+  assert.deepEqual(past.at(-1)?.state.runs, []);
+  // Also when its clock was set forward meanwhile.
+  past = hear([first], { state: "run", run: "x" }, 70_000).moments;
+  past = hear(past, { state: "ok", run: "x" }, 80_000, 20_000).moments;
   assert.deepEqual(past.at(-1)?.state.runs, []);
   // Also when only that start is known.
   const [known] = hear([first], { state: "run", run: "x" }, 70_000).moments.slice(-1);

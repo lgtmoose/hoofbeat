@@ -76,10 +76,11 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now) {
       past.findLastIndex((one) => one.at <= time),
     );
   // A start that was slow to arrive has that time, but no end comes before its start.
-  const start = past.findLast((one) => one.ping?.state === "run" && one.ping.run === ping.run);
+  const starts = past.filter((one) => one.ping?.state === "run" && one.ping.run === ping.run);
+  const start = starts.at(-1);
   const isOpen = past[placeOf(at)]!.state.runs.some(({ id }) => id === ping.run);
   if (ping.run && ping.state !== "run" && !isOpen)
-    if (start && start.at > at && start.at - at < SLOW_MS) at = start.at;
+    if (start && start.at > at && (starts.length < 2 || start.at - at < SLOW_MS)) at = start.at;
   const index = placeOf(at);
   const mine = step(past[index]!, ping, at, true);
   const moments: Moment[] = [...past.slice(0, index + 1), mine];
@@ -92,7 +93,7 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now) {
   };
   for (const later of past.slice(index + 1)) {
     if (!later.ping) continue;
-    tickUntil(later.at);
+    tickUntil(later.at - 1000); // The next one may not have come before it.
     moments.push(step(moments.at(-1)!, later.ping, later.at, later.isLate));
   }
   tickUntil(now);

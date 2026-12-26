@@ -1445,7 +1445,10 @@ export class Store {
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
     const isBack = now < alive;
-    if (isBack) this.#correctDeploys(now);
+    if (isBack) {
+      this.#correctDeploys(now);
+      this.#past.clear();
+    }
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
