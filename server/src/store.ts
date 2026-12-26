@@ -671,7 +671,10 @@ export class Store {
   removeEnvironment(id: number, env: string) {
     // The events go first. If this is interrupted, the rest is still there, to be deleted again.
     return this.#alone(async () => {
-      const all = await this.query(`SELECT DISTINCT env FROM events WHERE project = ${id}`);
+      // What DuckDB refused was stored without one, and goes when it is old.
+      const all = await this.query(
+        `SELECT DISTINCT env FROM events WHERE project = ${id} AND env IS NOT NULL`,
+      );
       for (const { env: one } of all as { env: string }[])
         if (sameEnv(one) === env)
           await this.#duck.run(`DELETE FROM events WHERE project = ${id} AND env = $1`, [one]);

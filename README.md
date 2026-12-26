@@ -431,7 +431,7 @@ Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses 
 
 The dashboard also lists jobs and checks that are in another environment but not in `production`, in case one was forgotten there. It is a hint, not an alert. Capitals make no difference. It looks in projects that have something in `production`, and leaves out the environments that send no alerts.
 
-An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. If deleting is interrupted, do it again. Its open PagerDuty incidents stay open, so resolve those by hand. An environment that only ever sent logs isn't listed. Those logs go when they are [old](#old-data), and so do the events behind errors that count as [`other`](#alerts).
+An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. If deleting is interrupted, do it again. Its open PagerDuty incidents stay open, so resolve those by hand. An environment that only ever sent logs isn't listed. Those logs go when they are [old](#old-data), and so do the events behind errors that count as [`other`](#alerts) and what the event database refused to store as it was.
 
 ## Status page
 

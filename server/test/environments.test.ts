@@ -107,6 +107,11 @@ test("capitals, events that wait and an interruption leave nothing behind", asyn
   for (const env of ["Staging", "staging", "staging\r", "PRODUCCIÓN", "producción"])
     await send(1, env);
   assert.deepEqual(store.environments(1), ["producción", "staging"]);
+  // DuckDB refuses this time, so the event is stored without its environment.
+  const odd = { time: 9e18, kind: "log" as const, env: "production" };
+  await store.write(() => store.addEvents(1, [odd]));
+  await store.flush();
+
   // Nothing is lost when it doesn't get to its end, so it can be asked again.
   const cut = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
   await assert.rejects(store.removeEnvironment(1, "staging"), /disk is full/);
