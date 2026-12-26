@@ -171,7 +171,13 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
   /** The events of one request share their resource, which may be large. */
   const shared = new WeakMap<object, unknown>();
 
-  function clean<T>(value: T, name = "", depth = 0): T {
+  /** Worked out once for a list, because its name can be long and it can have many items. */
+  const judge = (name: string) => {
+    const short = plain(name);
+    return { name, isKept: kept.has(short), isGone: removed.has(short), isSecret: isSecret(name) };
+  };
+
+  function clean<T>(value: T, name = judge(""), depth = 0): T {
     if (depth !== 1 || typeof value !== "object" || value === null)
       return cleanOne(value, name, depth);
     const done = shared.get(value) ?? cleanOne(value, name, depth);
@@ -179,13 +185,10 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     return done as T;
   }
 
-  function cleanOne<T>(value: T, whole: string, depth: number): T {
-    // Every item of a list is looked up by the name of the list, so a long name takes long.
-    const name = whole.length > 200 ? `${whole.slice(0, 100)} ${whole.slice(-100)}` : whole;
-    const short = plain(name);
-    if (value === null || value === undefined || value === "" || kept.has(short)) return value;
-    if (removed.has(short) || (isSecret(name) && typeof value !== "boolean"))
-      return `[${text(name.slice(0, 50))} removed]` as T;
+  function cleanOne<T>(value: T, name: ReturnType<typeof judge>, depth: number): T {
+    if (value === null || value === undefined || value === "" || name.isKept) return value;
+    if (name.isGone || (name.isSecret && typeof value !== "boolean"))
+      return `[${text(name.name.slice(0, 50))} removed]` as T;
     if (typeof value === "number" && value > 1e12) {
       const printed = text(String(value));
       return (printed === String(value) ? value : printed) as T;
@@ -195,7 +198,7 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     if (depth > MAX_DEPTH) return "[too deep]" as T;
     if (Array.isArray(value)) {
       const named = (item: unknown, pattern: RegExp) =>
-        typeof item === "string" && pattern.test(item) ? item : name;
+        typeof item === "string" && pattern.test(item) ? judge(item) : name;
       // Headers and query strings also arrive as ["name", "value"].
       if (value.length === 2 && value.every((item) => typeof item === "string"))
         return [
@@ -224,7 +227,7 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       seen.set(cleaned, count);
       return [
         count > 1 ? `${cleaned} (${count})` : cleaned,
-        clean(item, label && /^value$/i.test(key) ? label : key, depth + 1),
+        clean(item, judge(label && /^value$/i.test(key) ? label : key), depth + 1),
       ];
     });
     return Object.fromEntries(entries) as T;

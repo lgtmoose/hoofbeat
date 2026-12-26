@@ -203,7 +203,7 @@ test("a list with a very long name doesn't hold up the server", () => {
   assert.deepEqual(clean({ [long]: items }), { [long]: items });
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   // It is still a secret.
-  for (const name of [`${long}_password`, `password_${long}`])
+  for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: ["Hunter2"] })), /Hunter2/);
 });
 
