@@ -175,6 +175,7 @@ test("a hostile text or depth doesn't hold up the server", () => {
     "password",
     "password ",
     "x://a:",
+    "x://a:b@",
     "eyJa",
     "-eyJa",
     "token: [",
@@ -194,6 +195,34 @@ test("a hostile text or depth doesn't hold up the server", () => {
   let deep: unknown = "end";
   for (let i = 0; i < 100_000; i++) deep = [deep];
   assert.match(JSON.stringify(clean(deep)), /too deep/);
+});
+
+test("a secret in a pair is removed, whatever it is", () => {
+  const form = [
+    ["user[password]", "Hunter2"],
+    ["password", ["Hunter2"]],
+    ["cvv", 123],
+    ["size", 42],
+    ["colour", ["red", "blue"]],
+  ];
+  assert.deepEqual(clean({ form }), {
+    form: [
+      ["user[password]", "[user[password] removed]"],
+      ["password", "[password removed]"],
+      ["cvv", "[cvv removed]"],
+      ["size", 42],
+      ["colour", ["red", "blue"]],
+    ],
+  });
+});
+
+test("a password with an @ in an address is removed whole, and nothing after it", () => {
+  assert.equal(
+    text("postgres://app:p@ss@w0rd@db.internal/x failed"),
+    "postgres://app:[password removed]@db.internal/x failed",
+  );
+  const two = '["https://a:Hunter2@one.example","mailto:@two"]';
+  assert.equal(text(two), two.replace("Hunter2", "[password removed]"));
 });
 
 test("a list with a very long name doesn't hold up the server", () => {
