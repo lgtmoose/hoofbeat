@@ -1045,8 +1045,11 @@ export class Store {
     if (
       found &&
       config.schedule + config.timezone !== found.config.schedule + found.config.timezone
-    )
+    ) {
       before = { ...before, due: nextDue(config, now) };
+      delete before.moved;
+      delete before.owed;
+    }
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
     if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
@@ -1093,7 +1096,7 @@ export class Store {
       work &&
       work.from <= now &&
       !(left && left.from <= now && left.until >= work.until) &&
-      Number(state.due ?? state.planned) >= work.until;
+      [state.moved, state.due ?? state.planned].includes(work.until);
     const isOther =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const isFresh = (isCut || isOther) && state.due === job.state.due;

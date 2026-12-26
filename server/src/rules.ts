@@ -321,8 +321,11 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
 /** The last maintenance that began between two times. */
 function lastWork(config: JobConfig, from: number, to: number): Window | undefined {
   let last: Window | undefined;
-  let next = maintenanceOf(config, Math.max(from, to - MAX_WINDOW));
-  for (; next && next.from < to; next = maintenanceOf(config, next.until)) last = next;
+  // Most come back within a week, and there may be many.
+  for (const start of [Math.max(from, to - MAX_WINDOW), from]) {
+    let next = last ? undefined : maintenanceOf(config, start);
+    for (; next && next.from < to; next = maintenanceOf(config, next.until)) last = next;
+  }
   return last;
 }
 

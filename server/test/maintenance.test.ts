@@ -360,6 +360,15 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   const result = { state: "ok", isCheck: true } as const;
   assert.equal(onPing(bare, newJob(bare, 0), result, at("2026-01-04T02:30Z")).due, null);
 
+  // Paused for weeks, with the only one in the first.
+  const rare = {
+    ...DEFAULTS,
+    schedule: "every 30 days",
+    maintenance: "2026-01-06T02:00 for 2 hours",
+  };
+  away = pause(rare, newJob(rare, at("2026-01-04T00:00Z")), "Sam", at("2026-01-05T00:00Z"));
+  assert.equal(resume(rare, away, at("2026-01-25T00:00Z")).due, at("2026-02-05T04:00Z"));
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -484,6 +493,37 @@ test("a miss before a maintenance is told, also when the clock steps back in it"
   await until("2026-01-04T04:01Z");
   assert.equal(state()?.status, "late");
   assert.match(state()?.reason ?? "", /^Expected a run at 4 Jan, 01:58 UTC/);
+});
+
+test("another end changes only a job that this maintenance moved, and another schedule forgets", async (t) => {
+  const { store, api, until, time } = await start(t);
+  const maintenance = "0 2 * * * for 2 hours";
+  await api("PUT", "/jobs", { name: "report", schedule: "every 30 days", maintenance });
+  await until("2026-01-05T02:30Z");
+  const due = at("2026-02-03T04:00Z");
+  assert.equal(store.jobs()[0]?.state.due, due);
+  await api("PUT", "/jobs", { name: "report", maintenance: null });
+  assert.equal(store.jobs()[0]?.state.due, due);
+
+  await api("PUT", "/jobs", {
+    name: "report",
+    schedule: "20 2 * * *",
+    maintenance: "22 2 * * * for 1 hour",
+  });
+  const ping = (state: "run" | "ok", schedule?: string) =>
+    store.write(() =>
+      store.ping(
+        1,
+        { job: "report", env: "production", state, ...(schedule && { config: { schedule } }) },
+        time.now,
+      ),
+    );
+  await until("2026-01-06T02:00Z");
+  await ping("run");
+  await until("2026-01-06T02:40Z");
+  assert.equal(store.jobs()[0]?.state.owed, at("2026-01-06T02:20Z"));
+  await ping("ok", "0 5 * * *");
+  assert.equal(store.jobs()[0]?.state.owed, undefined);
 });
 
 test("a ping can't set maintenance, or take it away", async (t) => {
