@@ -406,6 +406,16 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   const sent = onPing(slow, newJob(slow, 0), excused, at("2026-01-04T05:00Z"));
   assert.deepEqual([sent.status, sent.due], ["new", at("2026-01-04T08:00Z")]);
 
+  // Two that overlap were entered after a slot that the first covers.
+  const covered = { ...early, schedule: "30 2 * * *", grace: 7200 };
+  const overlap = "2026-01-04T02:00 for 2 hours; 2026-01-04T03:00 for 2 hours";
+  const later = { ...covered, maintenance: overlap };
+  slot = onTick(later, newJob(covered, at("2026-01-04T01:00Z")), at("2026-01-04T03:30Z"));
+  assert.deepEqual([slot.owed, slot.due], [undefined, at("2026-01-05T02:30Z")]);
+  // The clock was ahead when it pinged last.
+  const ahead = { ...newJob(slow, 0), lastPing: at("2026-01-25T00:00Z") };
+  assert.equal(restart(slow, ahead, at("2026-01-04T05:00Z")).due, at("2026-01-04T08:00Z"));
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -565,6 +575,19 @@ test("another end changes only a job that this maintenance moved, and another sc
   assert.equal(store.jobs()[0]?.state.owed, undefined);
 });
 
+test("one that ends early still starts an interval again only once", async (t) => {
+  const { store, api, until } = await start(t);
+  const put = (maintenance: string | null) =>
+    api("PUT", "/jobs", { name: "export", schedule: "every 24 hours", maintenance });
+  await put("0 2 * * * for 2 hours");
+  await until("2026-01-04T03:00Z");
+  await put(null);
+  assert.equal(store.jobs()[0]?.state.due, at("2026-01-05T03:00Z"));
+  await put("2026-01-05T02:00 for 2 hours");
+  await until("2026-01-05T04:06Z");
+  assert.equal(store.jobs()[0]?.state.status, "late");
+});
+
 test("a maintenance that grew, was entered late or was missed can end early", async (t) => {
   const { store, api, until, time } = await start(t);
   const put = (body: object) => api("PUT", "/jobs", { name: "export", ...body });
@@ -603,7 +626,9 @@ test("planning work keeps the tools of an MCP server to compare with after it", 
   assert.equal(made, 201, error);
   const tools = () => store.rows("SELECT tools FROM check_state")[0]?.["tools"];
   await store.write(() => store.run("UPDATE check_state SET tools = ?", '[["find","1"]]'));
+  const due = store.jobs()[0]?.state.due;
   await api("PUT", "/checks", { ...check, maintenance: "0 2 * * 0 for 2 hours" });
+  assert.equal(store.jobs()[0]?.state.due, due, "it could send an order again");
   assert.equal(tools(), '[["find","1"]]');
   await api("PUT", "/checks", { ...check, url: "https://other.example/" });
   assert.notEqual(tools(), '[["find","1"]]');

@@ -311,7 +311,7 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
   if (state.due === null) return state;
   const interval = intervalSeconds(config.schedule ?? "");
   // This one was missed before the work began. The minute is for clocks and slow starts.
-  const isMissed = state.due < from - (interval ? 60_000 : 0);
+  const isMissed = state.due < from - (interval ? 60_000 : 0) && !isQuiet(config, state.due);
   const next = isMissed ? (nextDue(config, state.due) ?? from) : state.due;
   let due = dueAfterWork(config, Math.max(next, from), from);
   if (state.due >= until) due = state.due;
@@ -335,7 +335,7 @@ function worksOf(config: JobConfig, from: number, to: number): Window[] {
 /** Expects the next run as if the job were heard from now. */
 export function restart(config: JobConfig, before: JobState, now: number): JobState {
   // The last ping may have come just before its slot.
-  const met = dueAfterPing(config, before.lastPing ?? now);
+  const met = dueAfterPing(config, Math.min(before.lastPing ?? now, now));
   const due = nextDue(config, now) && Math.max(Number(nextDue(config, now)), Number(met));
   const state = before.status === "paused" ? { ...before, planned: due } : { ...before, due };
   delete state.moved;

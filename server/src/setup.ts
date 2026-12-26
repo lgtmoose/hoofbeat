@@ -459,8 +459,9 @@ export function save(
       // It forgets the tools of an MCP server, which are still those to compare with otherwise.
       if (site && !isDeepStrictEqual([old.site, known?.secrets], [site, secrets]))
         store.setSite(old.id, site, secrets);
-      // A check runs again at once, unless it is paused.
-      const due = site && old.state.status !== "paused" ? now : old.state.due;
+      // A check runs again at once, unless it is paused, or only planned work changed.
+      const isSame = isDeepStrictEqual(changed, ["maintenance"]);
+      const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
       store.update(old, config, { ...old.state, due }, now);
     }
     const { id: number } = saved as Job;

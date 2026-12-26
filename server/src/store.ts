@@ -1106,6 +1106,8 @@ export class Store {
     const isFresh = (isCut || isOther) && state.due === job.state.due;
     const next = isFresh ? restart(config, state, now) : { ...state };
     if (isOther) delete next.owed;
+    // Its interval has begun again after this one, which happens once.
+    else if (isCut) next.moved = now;
     // What began during the old maintenance stays excused.
     next.runs = next.runs.map((run) =>
       isQuiet(job.config, run.at) ? { ...run, unsure: true as const } : run,
