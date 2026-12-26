@@ -805,15 +805,28 @@ export class Store {
 
   /** Deletes the events of projects that are gone. Also runs hourly, in case it was interrupted. */
   #dropOrphans() {
-    return this.#alone(async () => {
-      const ids = this.projects().map(({ id }) => id);
-      await this.#removeAll(`project NOT IN (${[0, ...ids].join(", ")})`);
-    });
+    return this.#removeInSteps(
+      () => `project NOT IN (${[0, ...this.projects().map(({ id }) => id)].join(", ")})`,
+    );
   }
 
   async #removeAll(where: string, values: string[] = []) {
     const own = await this.#instance.connect();
     await this.#remove(own, where, values).finally(() => own.closeSync());
+  }
+
+  /** New events get their turn after each step, as this can go on for long. */
+  async #removeInSteps(where: () => string) {
+    const own = await this.#instance.connect();
+    try {
+      for (let seq: number | undefined = 0; seq !== undefined;) {
+        const from: number = seq;
+        void this.flush();
+        await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
+      }
+    } finally {
+      own.closeSync();
+    }
   }
 
   /** Returns the issue of each error. */
@@ -1622,9 +1635,7 @@ export class Store {
     });
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();
-    await this.#alone(async () => {
-      await this.#removeAll(`time < epoch_ms(${before}::BIGINT)`);
-    });
+    await this.#removeInSteps(() => `time < epoch_ms(${before}::BIGINT)`);
     await this.#dropOrphans();
     await this.#alone(async () => {
       // Makes the space free for new events. The file itself doesn't shrink.
@@ -1723,14 +1734,17 @@ export class Store {
       this.#measuring = chosen;
       const { project, last } = await chosen.finally(() => (this.#measuring = undefined));
       if (!project) return;
-      await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
-        console.error("Nobody can be told that events are deleted early:", error),
-      );
       const which = `project = ${project} AND seq < ${(last + 1) * 50}`;
       const until = `SELECT epoch_ms(max(time))::DOUBLE AS until FROM events WHERE ${which}`;
       const [row] = (await own.runAndReadAll(until)).getRowObjectsJson();
       const cut = Math.max(this.cutUntil(project), Number(row?.["until"] ?? 0));
-      await this.write(() => this.meta(`cut ${project}`, String(cut)));
+      // A full disk can refuse this, and then the deletion is needed most.
+      await this.write(() => {
+        this.meta(`cut ${project}`, String(cut));
+        this.#tellFull(now);
+      }).catch((error: unknown) =>
+        console.error("Nobody can be told that events are deleted early:", error),
+      );
       await this.#remove(own, which);
       await own.run("CHECKPOINT");
       const size = await used();
@@ -1743,25 +1757,29 @@ export class Store {
 
   /** Only on a connection of its own, or others would see the emptied events. */
   async #remove(own: DuckDBConnection, where: string, values: string[] = []) {
-    for (let seq = 0; ;) {
-      if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
-      const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
-      const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
-      if (typeof next?.["seq"] !== "number") return;
-      // Millions of rows at once might not fit in the memory. Their texts hardly need any: 2.3 GB
-      // in one go took 85 MB.
-      const from = next["seq"];
-      seq = from + 200_000;
-      const these = `${where} AND seq >= ${from} AND seq < ${seq}`;
-      // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
-      // not that of what they held before.
-      await own.run("BEGIN");
-      const texts = TEXTS.filter((name) => name !== "env"); // `where` can ask for it.
-      const empty = texts.map((name) => `${name} = NULL`).join(", ");
-      await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
-      await own.run(`DELETE FROM events WHERE ${these}`, values);
-      await own.run("COMMIT");
-    }
+    for (let seq: number | undefined = 0; seq !== undefined;)
+      seq = await this.#removeNext(own, seq, where, values);
+  }
+
+  /** Deletes some that start at `seq` or later. Returns where to go on. */
+  async #removeNext(own: DuckDBConnection, seq: number, where: string, values: string[] = []) {
+    if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+    const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
+    const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
+    if (typeof next?.["seq"] !== "number") return undefined;
+    // Millions of rows at once might not fit in the memory. Their texts hardly need any: 2.3 GB
+    // in one go took 85 MB.
+    const from = next["seq"];
+    const these = `${where} AND seq >= ${from} AND seq < ${from + 200_000}`;
+    // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
+    // not that of what they held before.
+    await own.run("BEGIN");
+    const texts = TEXTS.filter((name) => name !== "env"); // `where` can ask for it.
+    const empty = texts.map((name) => `${name} = NULL`).join(", ");
+    await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
+    await own.run(`DELETE FROM events WHERE ${these}`, values);
+    await own.run("COMMIT");
+    return from + 200_000;
   }
 
   /** As an error of the first project, once a day, so that it reaches the alert channels. */
