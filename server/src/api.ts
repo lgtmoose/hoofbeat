@@ -264,7 +264,7 @@ export function api(
         limit: LIMIT,
       },
       run: async ({ input: { kind = "error", limit = 100 } }) => {
-        const sql = `SELECT * EXCLUDE size FROM (
+        const sql = `SELECT * EXCLUDE (size, bytes) FROM (
             SELECT *, sum(length(data::VARCHAR)) OVER (ORDER BY seq DESC) AS size
             FROM (SELECT * FROM events WHERE kind = $1 ORDER BY seq DESC LIMIT $2))
           WHERE size IS NULL OR size < ${MAX_ANSWER} ORDER BY seq DESC`;

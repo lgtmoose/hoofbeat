@@ -424,18 +424,53 @@ test("secrets in a structured log are removed by name", async (t) => {
   assert.equal(event?.["message"], '{"cookie":"[cookie removed]","size":3}');
 });
 
+test("an error that is too large is cut fairly, and is grouped as before", async (t) => {
+  const { store } = await start(t);
+  const stack = `Error: big\n    at pay (/app/shop.js:1:2)\n${"    at x (/app/x.js:1:2)\n".repeat(4000)}THE END`;
+  const send = (more: object) => {
+    const attributes = { "exception.type": "Error", "exception.stacktrace": stack };
+    const data = { ...more, attributes };
+    return store.write(() => store.addEvents(1, [{ time: 1, kind: "error", type: "Error", data }]));
+  };
+  const issues = [
+    await send({}),
+    await send({ steps: Array.from({ length: 90 }, () => "語".repeat(1000)) }),
+    await send({ many: Array.from({ length: 300_000 }, (_, index) => index) }),
+  ];
+  assert.deepEqual(issues, [[1], [1], [1]]);
+  await store.flush();
+  const events = await store.query("SELECT data::VARCHAR AS data FROM events ORDER BY seq");
+  const [sizes] = await store.query("SELECT min(bytes - strlen(data)) AS more FROM events");
+  assert.ok(Number(sizes?.["more"]) >= 20, "each event says how large it is");
+  for (const { data } of events) {
+    assert.match(data as string, /at pay \(\/app\/shop\.js:1:2\).*THE END/);
+    assert.ok(Buffer.byteLength(data as string) <= 101_000);
+    assert.ok(Buffer.byteLength(data as string) >= 50_000);
+  }
+  assert.match(events[1]?.["data"] as string, /語… \(cut\) …語/);
+  const frames = Array.from({ length: 300 }, (_, lineno) => {
+    return { function: "f", filename: "a.py", lineno, vars: { text: "x".repeat(1000) } };
+  });
+  const data = { exception: { values: [{ type: "E", stacktrace: { frames } }] } };
+  await store.write(() => store.addEvents(1, [{ time: 1, kind: "error", type: "E", data }]));
+  await store.flush();
+  const [sample] = await store.samples(2, 1);
+  assert.match(sample?.stack ?? "", /^at f \(a.py:299\)\n[^]*\n… \(\d+ cut\) …\n[^]*a.py:0\)$/);
+});
+
 test("huge events are cut and moved a few at a time", async (t) => {
   const { store } = await start(t);
   const event = (length: number) => ({ time: 1, kind: "log" as const, data: "x".repeat(length) });
   await store.write(() =>
-    store.addEvents(1, [event(2_000_000), ...Array.from({ length: 30 }, () => event(900_000))]),
+    store.addEvents(1, [event(2_000_000), ...Array.from({ length: 300 }, () => event(90_000))]),
   );
   await store.flush();
   assert.equal(store.pending(), 0);
   const [row] = await store.query(
     "SELECT count(*)::INTEGER AS n, max(length(data::VARCHAR))::INTEGER AS longest FROM events",
   );
-  assert.deepEqual(row, { n: 31, longest: 900_002 });
+  assert.equal(row?.["n"], 301);
+  assert.ok(Number(row?.["longest"]) <= 100_000);
 });
 
 test("Hoofbeat starts after billions of events, and finishes deleting a project", async () => {
@@ -1145,4 +1180,49 @@ test("what still waits to be written when Hoofbeat stops is written", async () =
   const again = await Store.open(path);
   assert.equal(again.meta("test 49"), "x");
   await again.close();
+});
+
+test("too many events cost the largest project its oldest, and it is said once a day", async (t) => {
+  const { store } = await start(t);
+  // One of 50 is large, and of another project. The first of those are larger still.
+  await store.query(
+    `INSERT INTO events (seq, project, kind, time, message, data)
+     SELECT range, if(range % 50 = 0, 2, 1), 'log', epoch_ms(range * 100), md5(range::VARCHAR),
+       if(range % 50 = 0, to_json(array_to_string(list_transform(
+         range(if(range < 50000, 150, 50)), lambda x: sha256((range * 1000 + x)::VARCHAR)), '')), NULL)
+     FROM range(250000)`,
+  );
+  await store.query("CHECKPOINT");
+  const look = async (sql: string) =>
+    Number((await store.query(`SELECT (${sql})::DOUBLE AS n`))[0]?.["n"]);
+  const first = () => look("SELECT min(seq) FROM events WHERE project = 2");
+  const used = () => look("SELECT used_blocks * block_size FROM pragma_database_size()");
+  const all = await used();
+  const now = Date.now();
+  await store.makeRoom(now);
+  await store.makeRoom(now, all);
+  assert.equal(await first(), 0, "it takes no more than it may");
+
+  for (let round = 0; round < 3; round++) await store.makeRoom(now, all * 0.9);
+  const some = await first();
+  assert.ok((await used()) <= all * 0.9, "the space is given back");
+  assert.ok(store.cutUntil(2) > 0 && !store.cutUntil(1), "the pages of errors can say it");
+  assert.ok(some > 10_000 && some < 40_000, `${some} is the oldest: it goes by size`);
+  await store.makeRoom(now, all * 0.9);
+  assert.equal(await first(), some, "no more than needed");
+
+  for (let round = 0; round < 3; round++) await store.makeRoom(now, all * 0.7);
+  assert.ok((await used()) <= all * 0.7);
+  assert.ok((await first()) < 200_000);
+  assert.equal(
+    await look("SELECT count(*) FROM events WHERE project = 1 AND kind = 'log'"),
+    245_000,
+  );
+  await store.query("UPDATE events SET bytes = 1000000 WHERE seq % 3 = 0");
+  await store.makeRoom(now, all * 0.6); // It adds up hundreds of gigabytes.
+  const told = store.issues("open").filter(({ title }) => title.includes("Hoofbeat's disk"));
+  assert.deepEqual(
+    told.map(({ count }) => count),
+    [1],
+  );
 });

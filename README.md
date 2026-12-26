@@ -468,7 +468,12 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 ## Old data
 
-Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file doesn't shrink.
+Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file hardly shrinks.
+
+Logs, runs and errors may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
+
+- **A first start with more events than that** deletes the oldest ones right after it. Set `HOOFBEAT_MAX_GB` before an upgrade from 0.4 or older if you want to keep them.
+- **It doesn't make room for other programs.** When they fill the disk, `/health` says that it is nearly full.
 
 ## Watch the watcher
 
@@ -548,6 +553,7 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                                  |
 | `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                                  |
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                    |
+| `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                              |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                          |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                     |
 | `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                            |
