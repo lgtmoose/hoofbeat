@@ -12,6 +12,7 @@ export type Role = (typeof ROLES)[number];
 /** Who asks. Nobody but an account has a name that the request itself can't choose. */
 export interface Caller {
   name?: string;
+  email?: string;
   role: Role;
 }
 /** Who looks at a page. Without an `id`, somebody with the admin token, who typed a name. */
@@ -41,6 +42,10 @@ export interface Own {
   /** Of a passkey. */
   credential?: string;
 }
+
+/** For the activity log. Two people can have the same name, but not the same address. */
+export const nameIn = ({ name, email }: Caller) =>
+  `${name}${email ? ` (${email})` : ", with the admin token"}`;
 
 export const may = (caller: Caller | undefined, role: Role) =>
   caller !== undefined && ROLES.indexOf(caller.role) >= ROLES.indexOf(role);
@@ -186,7 +191,7 @@ export const touch = (store: Store, table: "tokens" | "sessions", id: number, no
 /** Whose token this is, with the role of this moment, or only that of a reader. */
 export function callerOf(store: Store, secret: string, now: number): Required<Caller> | undefined {
   const [found] = store.rows(
-    `SELECT tokens.id, used, access, people.name, role
+    `SELECT tokens.id, used, access, people.name, email, role
      FROM tokens JOIN people ON people.id = person WHERE hash = ?`,
     hash(secret),
   );
@@ -194,7 +199,7 @@ export function callerOf(store: Store, secret: string, now: number): Required<Ca
   if (Number(found["used"]) < now - 60 * MINUTE)
     void touch(store, "tokens", Number(found["id"]), now);
   const role = found["access"] === "role" ? (found["role"] as Role) : "reader";
-  return { name: String(found["name"]), role };
+  return { name: String(found["name"]), email: String(found["email"]), role };
 }
 
 /** How people can sign in, apart from the admin token. */

@@ -5,7 +5,7 @@ import { channelSetup } from "./channel-setup.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { agentToken, mcp } from "./mcp.ts";
-import { callerOf, may, type Caller, type Ways } from "./people.ts";
+import { callerOf, may, nameIn, type Caller, type Ways } from "./people.ts";
 import { same } from "./sign-in.ts";
 import { web, type Page } from "./web.ts";
 import { StoreError, type Store } from "./store.ts";
@@ -226,11 +226,14 @@ export function serve(
     const all = ["read", "write", "setup"] as const;
     const shared = all.find((one) => same(given, agentToken(token, one)));
     const person = shared ? undefined : callerOf(store, given, clock());
-    if (!shared && !person)
+    if (!shared && !person) {
+      store.refused("sent /mcp a wrong token, or none");
       throw new BadInput(
         "Send a token of your own, from the Account page, or an agent token, from the Projects page.",
         401,
       );
+    }
+    store.actAs(`${person ? nameIn(person) : "An agent with a shared token"}, over MCP`);
     const access = shared ?? (may(person, "member") ? "setup" : "read");
     if (request.method !== "POST") throw new BadInput("Only POST is supported.", 405);
     return read(request, MAX_FORM, (body) =>
@@ -260,8 +263,11 @@ export function serve(
       const caller: Caller | undefined = same(given, token)
         ? { role: "admin" }
         : callerOf(store, given, clock());
-      if (!caller)
+      if (!caller) {
+        store.refused("sent the API a wrong token, or none");
         throw new BadInput("Send the admin token, or one of your own from the Account page.", 401);
+      }
+      store.actAs(`${caller.name ? nameIn(caller) : "The admin token"}, over the API`);
       return answerApi(request, url, unpacked, caller);
     }
     if (pathname === "/mcp") return agent(request);
@@ -311,6 +317,6 @@ export function serve(
       if (!request.complete) response.setHeader("connection", "close");
       send({ error: known ? error.message : "Hoofbeat could not handle this request." });
     };
-    route(request, response).then(send).catch(refuse);
+    store.asker.run({}, () => void route(request, response).then(send).catch(refuse));
   });
 }

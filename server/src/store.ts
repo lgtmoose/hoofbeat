@@ -1,10 +1,12 @@
 // Storage for one organisation, in one folder: SQLite holds state, DuckDB holds events.
 // An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { watch, type Activity } from "./activity.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
@@ -393,6 +395,9 @@ const MIGRATIONS = [
      settings TEXT NOT NULL, changed INTEGER NOT NULL, envs TEXT, jobs TEXT, project INTEGER);
    ALTER TABLE issues ADD COLUMN owner INTEGER;
    ALTER TABLE deliveries ADD COLUMN narrow INTEGER;`,
+  `CREATE TABLE activity (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, who TEXT NOT NULL,
+     what TEXT NOT NULL);`,
 ];
 
 /**
@@ -437,8 +442,16 @@ export class Store {
   #redact: ReturnType<typeof redactor>;
   #redactSettings: ReturnType<typeof redactor>;
   #last = 0;
-  #queue: { work: () => unknown; resolve: (value: never) => void; reject: (e: unknown) => void }[] =
-    [];
+  /** What a request does is noted under `by`, which is set once that is known. */
+  readonly asker = new AsyncLocalStorage<{ by?: string }>();
+  #by: string | undefined;
+  #refused = new Map<string, number>();
+  #queue: {
+    work: () => unknown;
+    by: string | undefined;
+    resolve: (value: never) => void;
+    reject: (e: unknown) => void;
+  }[] = [];
   #flushing: Promise<void> | undefined;
 
   private constructor(
@@ -451,6 +464,7 @@ export class Store {
   ) {
     this.folder = folder;
     this.#db = db;
+    watch(db, () => this.#by ?? null);
     this.#instance = instance;
     this.#duck = duck;
     this.#reader = reader;
@@ -493,7 +507,8 @@ export class Store {
   /** Runs `work` in the next group commit. Resolves once it is on disk. */
   write<T>(work: () => T): Promise<T> {
     return new Promise((resolve, reject) => {
-      if (this.#queue.push({ work, resolve, reject }) === 1) setImmediate(() => this.#commit());
+      const by = this.asker.getStore()?.by;
+      if (this.#queue.push({ work, by, resolve, reject }) === 1) setImmediate(() => this.#commit());
     });
   }
 
@@ -503,9 +518,10 @@ export class Store {
     const done: (() => void)[] = [];
     try {
       this.#db.exec("BEGIN IMMEDIATE");
-      for (const { work, resolve, reject } of queue) {
+      for (const { work, by, resolve, reject } of queue) {
         this.#db.exec("SAVEPOINT one");
         try {
+          this.#by = by;
           const value = work() as never;
           done.push(() => resolve(value));
         } catch (error) {
@@ -519,7 +535,38 @@ export class Store {
     } catch (error) {
       if (this.#db.isTransaction) this.#db.exec("ROLLBACK");
       for (const { reject } of queue) reject(error);
+    } finally {
+      this.#by = undefined;
     }
+  }
+
+  /** Whoever asks from here on is `by`. */
+  actAs(by: string) {
+    const asker = this.asker.getStore();
+    if (asker) asker.by = by;
+  }
+
+  /** Notes what somebody did, for admins. What Hoofbeat does by itself isn't noted. */
+  note(what: string, who = this.#by) {
+    if (who)
+      this.run("INSERT INTO activity (time, who, what) VALUES (?, ?, ?)", Date.now(), who, what);
+  }
+
+  /** Notes that somebody unknown was refused. The same is noted once an hour, so nobody can fill the
+   * disk with it. */
+  refused(what: string) {
+    const now = Date.now();
+    if (now - (this.#refused.get(what) ?? 0) < 3_600_000) return;
+    this.#refused.set(what, now);
+    this.write(() => this.note(what, "Somebody")).catch((error: unknown) =>
+      console.error("Can't note who was refused:", error),
+    );
+  }
+
+  /** Newest first. */
+  activity(limit: number, before = Number.MAX_SAFE_INTEGER): Activity[] {
+    const sql = "SELECT * FROM activity WHERE id < ? ORDER BY id DESC LIMIT ?";
+    return this.rows(sql, before, limit) as unknown as Activity[];
   }
 
   meta(name: string, value?: string): string | undefined {
@@ -1383,6 +1430,7 @@ export class Store {
         now - 366 * 86_400_000,
       );
       this.maps.prune(before);
+      this.run("DELETE FROM activity WHERE time < ?", before);
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

@@ -8,6 +8,7 @@ import { check, fromText, refusal } from "./setup.ts";
 import type { Store } from "./store.ts";
 import { html, page, redirect, type Html, type Page } from "./web.ts";
 
+const PAGE = 100;
 const CAN: Record<Role, string> = {
   reader: "sees everything and changes nothing",
   member: "sees everything, changes all but people, projects and keys, and deletes nothing",
@@ -226,7 +227,31 @@ export function peoplePages(
     return redirect("/account");
   }
 
+  function activity(user: User, params: URLSearchParams): Page {
+    const before = Number(params.get("before")) || undefined;
+    const found = store.activity(PAGE + 1, before);
+    const body = html`<p>
+        Who signed in, and who changed people, channels, projects, keys, jobs and checks. Who
+        answered an alert or marked an error is shown there.
+      </p>
+      ${!found.length && html`<p>${before ? "Nothing older." : "Nothing yet."}</p>`}
+      <ul>
+        ${found
+          .slice(0, PAGE)
+          .map(
+            ({ time, who, what }) =>
+              html`<li><strong>${who}</strong> ${what}<br /><small>${ago(time)}</small></li>`,
+          )}
+      </ul>
+      <nav aria-label="Pages">
+        ${before && html`<a href="/activity">Newest</a>`}
+        ${found.length > PAGE && html`<a href="/activity?before=${found[PAGE - 1]?.id}">Older</a>`}
+      </nav>`;
+    return page({ heading: "Activity", body, user, at: "/activity" });
+  }
+
   return {
+    activity,
     people: (user: User, form?: URLSearchParams) => (form ? change(user, form) : list(user)),
     account: (user: User, request: IncomingMessage, form?: URLSearchParams) =>
       form ? changeAccount(user, request, form) : account(user),

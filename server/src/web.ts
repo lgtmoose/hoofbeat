@@ -13,7 +13,7 @@ import { historyPages } from "./history.ts";
 import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
 import { passkeys } from "./passkeys.ts";
-import { may, type Role, type User, type Ways } from "./people.ts";
+import { may, nameIn, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
 import { duration, isBroken, MAX_RULE_TEXT, RECENT, type Recent, type Status } from "./rules.ts";
 import * as setup from "./setup.ts";
@@ -122,7 +122,7 @@ export function page(layout: Layout): Page {
       <summary>${user?.name}</summary>
       <nav aria-label="More">
         ${link("/projects", "Projects and keys")}
-        ${may(user, "admin") && html`${link("/channels", "Channels")} ${link("/people", "People")}`}
+        ${may(user, "admin") && html`${link("/channels", "Channels")} ${link("/people", "People")} ${link("/activity", "Activity")}`}
         ${link("/status", "Status page")} ${link("/account", "Account")}
         <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
       </nav>
@@ -203,7 +203,7 @@ export const alertKey = (token: string, alert: number) =>
 
 /** The role that a page or a form needs. A new form is for members until it is named here. */
 function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
-  if (["/people", "/channels"].includes(pathname)) return "admin";
+  if (["/people", "/channels", "/activity"].includes(pathname)) return "admin";
   // Everybody has tokens and sessions of their own.
   if (!form || pathname === "/account") return "reader";
   return pathname === "/projects" || form.get("action") === "delete" ? "admin" : "member";
@@ -1141,6 +1141,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         "/login/github/callback",
         "/logout",
         "/people",
+        "/activity",
         "/channels",
         "/account",
         "/errors",
@@ -1159,6 +1160,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const user = session(request);
     if (pathname === "/status") return status(user);
     if (pathname.startsWith("/login")) return signingIn(request, url, form);
+    if (user) store.actAs(nameIn(user));
     // A link on another site must not sign anybody out.
     if (pathname === "/logout") return form ? leave(request) : redirect("/");
 
@@ -1181,6 +1183,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
     if (pathname === "/") return home(user, searchParams);
     if (pathname === "/people") return team.people(user, form);
+    if (pathname === "/activity") return team.activity(user, searchParams);
     if (pathname === "/channels") return options.channels.answer(user, searchParams, form);
     if (pathname === "/account") return team.account(user, request, form);
     if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);

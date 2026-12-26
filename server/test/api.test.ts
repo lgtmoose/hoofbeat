@@ -380,6 +380,7 @@ test("the description has every route, and every route that it has answers", asy
     ...["PUT", "DELETE"].map((method) => `${method} /projects/{id}`),
     "POST /projects/{id}/keys",
     "DELETE /projects/{id}/keys/{key}",
+    "GET /activity",
     "GET /alerts",
     "POST /alerts/{id}/acknowledge",
     "POST /alerts/test",

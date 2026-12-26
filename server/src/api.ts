@@ -50,7 +50,7 @@ interface Route {
 
 /** The role that a route needs. A new one that changes something is never for a reader. */
 const roleFor = (method: string, path: string): Role => {
-  if (path.startsWith("/channels")) return "admin";
+  if (/^\/(channels|activity)/.test(path)) return "admin";
   if (method === "GET") return "reader";
   return method === "DELETE" || path.startsWith("/projects") ? "admin" : "member";
 };
@@ -204,6 +204,13 @@ export function api(
     "POST /channels/{id}/test": {
       summary: "Sends a test to one channel",
       run: async ({ id }) => ({ channels: await channels.test(id) }),
+    },
+    "GET /activity": {
+      summary: "Lists who signed in and who changed what, newest first",
+      fields: { limit: LIMIT, before: { type: "integer", minimum: 1, description: "An id" } },
+      run: ({ input: { limit = 100, before } }) => ({
+        activity: store.activity(Number(limit), before as number | undefined),
+      }),
     },
     "GET /issues": {
       summary: "Lists issues, which are grouped errors, latest first",
