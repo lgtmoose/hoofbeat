@@ -14,7 +14,6 @@ import {
   onPing,
   onTick,
   pause,
-  restart,
   resume,
   windowsOf,
   type JobConfig,
@@ -106,361 +105,204 @@ async function start(t: TestContext) {
   return { origin, store, api, until, status, sent, time };
 }
 
-/** Plays pings against the clock, and says when the job became late or failing, and well again. */
-function play(
-  given: Partial<JobConfig>,
-  pings: [string, PingInput["state"], string?][],
-  end: string,
-  start = "2026-01-04T00:00Z",
-) {
-  const config = { ...DEFAULTS, ...given };
-  let state = newJob(config, at(start));
+type Step = PingInput["state"] | "pause" | "resume" | { maintenance?: string } | { down: string };
+/** Plays pings and changes against the clock, and says when the job became late, failing or well. */
+function play(given: Partial<JobConfig>, steps: [string, Step, string?][], end: string) {
+  let config = { ...DEFAULTS, ...given };
+  let now = at(`2026-01-${steps[0]?.[0]}Z`);
+  let state = newJob(config, now);
   const seen: string[] = [];
-  const next = (after: JobState, now: number) => {
+  const next = (after: JobState, time = now) => {
     if (after.status !== state.status)
-      seen.push(`${new Date(now).toISOString().slice(8, 16)} ${after.status}`);
+      seen.push(`${new Date(time).toISOString().slice(8, 16)} ${after.status}`);
     state = after;
   };
-  const left = [...pings];
-  for (let now = at(start); now <= at(end); now += MINUTE / 2) {
-    while (left[0] && at(left[0][0]) <= now) {
-      const [time, kind, run] = left.shift() ?? ["", "ok"];
-      next(onPing(config, state, { state: kind, ...(run && { run }) }, at(time)), at(time));
+  const left = [...steps];
+  let down = 0;
+  for (; now <= at(`2026-01-${end}Z`); now += MINUTE / 2) {
+    while (left[0] && at(`2026-01-${left[0][0]}Z`) <= now) {
+      const [time, step, run] = left.shift() as (typeof steps)[0];
+      if (step === "pause") next(pause(config, state, "Sam", now));
+      else if (step === "resume") next(resume(config, state, now));
+      else if (typeof step === "string")
+        next(
+          onPing(config, state, { state: step, ...(run && { run }) }, at(`2026-01-${time}Z`)),
+          at(`2026-01-${time}Z`),
+        );
+      else if ("down" in step) {
+        const back = at(`2026-01-${step.down}Z`);
+        down = now;
+        now = back;
+      } else config = { ...config, maintenance: step.maintenance };
     }
-    next(onTick(config, state, now), now);
+    if (down) next(onOutage(config, state, down - MINUTE, now));
+    down = 0;
+    next(onTick(config, state, now));
   }
-  return { state, seen };
+  return seen;
 }
 const NIGHTLY = "0 2 * * * for 2 hours";
+const ONCE = "2026-01-04T02:00 for 2 hours";
 
 test("what goes wrong during a maintenance doesn't count", () => {
+  const hourly = { maintenance: NIGHTLY, schedule: "0 * * * *" };
   const during = play(
-    { maintenance: NIGHTLY, schedule: "0 * * * *" },
+    hourly,
     [
-      ["2026-01-04T01:00Z", "ok"],
-      ["2026-01-04T02:00Z", "fail"],
-      ["2026-01-04T03:59:59Z", "fail"],
-      ["2026-01-04T04:00Z", "ok"],
-      ["2026-01-04T05:00Z", "fail"],
+      ["04T01:00", "ok"],
+      ["04T02:00", "fail"],
+      ["04T03:59:59", "fail"],
+      ["04T04:00", "ok"],
+      ["04T05:00", "fail"],
     ],
-    "2026-01-04T05:01Z",
+    "04T05:01",
   );
-  assert.deepEqual(during.seen, ["04T01:00 ok", "04T05:00 failing"]);
+  assert.deepEqual(during, ["04T01:00 ok", "04T05:00 failing"]);
+  // A slot at its very end counts.
+  assert.deepEqual(play(hourly, [["04T01:00", "ok"]], "04T04:30"), [
+    "04T01:00 ok",
+    "04T04:05 late",
+  ]);
 
-  // It started then and never finished, or should have started then.
-  const { seen } = play(
-    { maintenance: NIGHTLY, schedule: "30 2 * * *", limit: 3600 },
-    [["2026-01-04T02:30Z", "run", "a"]],
-    "2026-01-06T00:00Z",
+  // A run that should start then, or never finished: one from before it, and one from during it.
+  const slot = { maintenance: ONCE, schedule: "30 2 * * *", limit: 3600 };
+  assert.deepEqual(play(slot, [["04T01:00", "log"]], "05T02:34"), []);
+  const open = play(
+    { maintenance: NIGHTLY, limit: 3600 },
+    [
+      ["04T01:50", "run", "a"],
+      ["04T03:00", "run", "b"],
+    ],
+    "04T12:00",
   );
-  assert.deepEqual(seen, []);
+  assert.deepEqual(open, []);
 });
 
 test("what was wrong before a maintenance is still wrong after it", () => {
   const monthly = { schedule: "0 1 4 * *", maintenance: NIGHTLY };
-  assert.deepEqual(play(monthly, [["2026-01-04T01:00Z", "fail"]], "2026-01-06T00:00Z").seen, [
-    "04T01:00 failing",
-  ]);
+  assert.deepEqual(play(monthly, [["04T01:00", "fail"]], "06T00:00"), ["04T01:00 failing"]);
   // A good run counts at any time.
-  const well = play(
-    monthly,
-    [
-      ["2026-01-04T01:00Z", "fail"],
-      ["2026-01-04T03:00Z", "ok"],
-    ],
-    "2026-01-06T00:00Z",
-  );
-  assert.deepEqual(well.seen, ["04T01:00 failing", "04T03:00 ok"]);
+  const well: [string, Step][] = [
+    ["04T01:00", "fail"],
+    ["04T03:00", "ok"],
+  ];
+  assert.deepEqual(play(monthly, well, "06T00:00"), ["04T01:00 failing", "04T03:00 ok"]);
   // Bad runs are counted across it.
-  const twice = play(
-    { ...monthly, schedule: "0 5 * * *", failures: 2 },
-    [
-      ["2026-01-04T05:00Z", "fail"],
-      ["2026-01-05T05:00Z", "fail"],
-    ],
-    "2026-01-05T06:00Z",
-  );
-  assert.deepEqual(twice.seen, ["05T05:00 failing"]);
-  // A run that began before it, and never finished.
-  const hangs = play(
-    { limit: 3600, maintenance: NIGHTLY },
-    [["2026-01-04T01:30Z", "run", "a"]],
-    "2026-01-04T06:00Z",
-  );
-  assert.deepEqual(hangs.seen, ["04T04:00 failing"]);
+  const twice: [string, Step][] = [
+    ["04T05:00", "fail"],
+    ["05T05:00", "fail"],
+  ];
+  const daily = { schedule: "0 5 * * *", failures: 2, maintenance: NIGHTLY };
+  assert.deepEqual(play(daily, twice, "05T06:00"), ["05T05:00 failing"]);
+
+  // It was due before it, and the grace ran out during it, or runs out later.
+  const missed = { schedule: "30 1 * * *", grace: 3600, maintenance: NIGHTLY };
+  assert.deepEqual(play(missed, [["04T01:00", "log"]], "04T12:00"), ["04T04:00 late"]);
+  const patient = { ...missed, grace: 5 * 3600 };
+  assert.deepEqual(play(patient, [["04T01:00", "log"]], "04T12:00"), ["04T06:30 late"]);
+  // That is one miss, and those during it are none.
+  const often = { schedule: "*/5 * * * *", failures: 3, maintenance: NIGHTLY };
+  assert.deepEqual(play(often, [["04T01:50", "ok"]], "04T05:00"), ["04T01:50 ok", "04T04:10 late"]);
 });
 
-test("a dead job is late in spite of a maintenance every night", () => {
-  // It was due before the maintenance.
-  const slot = play(
-    { schedule: "30 1 * * *", grace: 3600, maintenance: NIGHTLY },
-    [],
-    "2026-01-04T12:00Z",
-  );
-  assert.deepEqual(slot.seen, ["04T04:00 late"]);
-  // An interval begins again after it, but not every night.
-  const interval = (hours: number, last: string, more: Partial<JobConfig> = {}) =>
+test("an interval begins again after a maintenance, once until the next run", () => {
+  const late = (hours: number, last: string, more: Partial<JobConfig> = {}) =>
     play(
       { schedule: `every ${hours} hours`, maintenance: NIGHTLY, ...more },
       [[last, "ok"]],
-      "2026-01-05T12:00Z",
-    ).seen.slice(1);
-  assert.deepEqual(interval(1, "2026-01-04T01:00Z"), ["04T05:05 late"]);
-  assert.deepEqual(interval(3, "2026-01-04T01:30Z"), ["04T07:05 late"]);
-  assert.deepEqual(interval(23, "2026-01-04T01:00Z"), ["05T04:05 late"]);
-  assert.deepEqual(interval(24, "2026-01-04T01:00Z", { grace: 6 * 3600 }), ["05T10:00 late"]);
-  const nights = play(
-    { schedule: "every 24 hours", failures: 3, maintenance: NIGHTLY },
-    [["2026-01-04T01:00Z", "ok"]],
-    "2026-01-07T05:00Z",
-  );
-  assert.deepEqual(nights.seen, ["04T01:00 ok", "07T04:05 late"]);
-  // One that was moved into the next maintenance is due after that.
-  const maintenance = "0 2 * * * for 2 hours; 0 5 * * * for 1 hour";
-  assert.deepEqual(
-    play(
-      { schedule: "every 90 minutes", maintenance },
-      [["2026-01-04T01:00Z", "ok"]],
-      "2026-01-04T07:00Z",
-    ).seen,
-    ["04T01:00 ok", "04T06:05 late"],
-  );
-  // Three that overlap are one.
-  const three = "30 4 * * * for 2 hours; 0 6 * * * for 2 hours; 30 7 * * * for 4 hours";
-  assert.deepEqual(
-    play(
-      { schedule: "every 90 minutes", maintenance: three },
-      [["2026-01-04T03:00Z", "ok"]],
-      "2026-01-04T14:00Z",
-      "2026-01-04T03:00Z",
-    ).seen,
-    ["04T03:00 ok", "04T13:05 late"],
-  );
-  // Only the slot before it was missed, and not those during it.
-  const often = play(
-    { schedule: "*/5 * * * *", failures: 3, maintenance: NIGHTLY },
-    [["2026-01-04T01:50Z", "ok"]],
-    "2026-01-04T05:00Z",
-    "2026-01-04T01:50Z",
-  );
-  assert.deepEqual(often.seen, ["04T01:50 ok", "04T04:10 late"]);
-  // Each miss still takes an interval.
-  assert.deepEqual(interval(1, "2026-01-04T01:00Z", { failures: 3 }), ["04T07:05 late"]);
-});
-
-test("a maintenance that takes longer, or another right after it, moves an interval again", () => {
-  const job = { ...DEFAULTS, schedule: "every 10 minutes" };
-  const [short, long] = ["2 hours", "4 hours"].map((time) => ({
-    ...job,
-    maintenance: `0 2 * * * for ${time}`,
-  })) as [JobConfig, JobConfig];
-  const both = { ...job, maintenance: `${NIGHTLY}; 0 4 * * * for 2 hours` };
-  for (const [first, then] of [[short, long] as const, [both, both] as const]) {
-    let state = onPing(
-      first,
-      newJob(first, at("2026-01-04T01:00Z")),
-      { state: "ok" },
-      at("2026-01-04T01:55Z"),
-    );
-    for (let now = at("2026-01-04T01:55Z"); now < at("2026-01-04T06:15Z"); now += MINUTE / 2)
-      state = onTick(now < at("2026-01-04T03:50Z") ? first : then, state, now);
-    assert.deepEqual([state.status, state.due], ["ok", at("2026-01-04T06:10Z")]);
-    assert.equal(onTick(then, state, at("2026-01-04T06:16Z")).status, "late");
-  }
-});
-
-test("each fresh time gets a whole interval after a maintenance, and a miss before it counts", () => {
-  const weekly = "0 2 * * 0 for 2 hours";
-  const config = { ...DEFAULTS, schedule: "every 1 hour", maintenance: weekly };
-  const tick = (state: JobState, iso: string) => onTick(config, state, at(iso));
-  let state = onPing(
-    config,
-    newJob(config, at("2026-01-04T01:00Z")),
-    { state: "ok" },
-    at("2026-01-04T01:30Z"),
-  );
-  state = tick(state, "2026-01-04T02:00Z");
-  assert.equal(state.due, at("2026-01-04T05:00Z"));
-  // Paused before it could ping, and resumed a week later.
-  state = pause(config, state, "Sam", at("2026-01-04T04:30Z"));
-  state = resume(config, state, at("2026-01-11T01:30Z"));
-  assert.equal(tick(state, "2026-01-11T02:00Z").due, at("2026-01-11T05:00Z"));
-
-  // Hoofbeat was down for all of it.
-  const slow = { ...config, schedule: "every 3 hours" };
-  const ran = onPing(
-    slow,
-    newJob(slow, at("2026-01-04T01:00Z")),
-    { state: "ok" },
-    at("2026-01-04T01:30Z"),
-  );
-  const back = onOutage(slow, ran, at("2026-01-04T01:55Z"), at("2026-01-04T04:01Z"));
-  assert.equal(back.due, at("2026-01-04T07:00Z"));
-
-  // An outage that hid nothing doesn't give a dead job another interval.
-  const daily = { ...config, schedule: "every 24 hours", maintenance: NIGHTLY };
-  let dead = onPing(
-    daily,
-    newJob(daily, at("2026-01-04T01:00Z")),
-    { state: "ok" },
-    at("2026-01-04T01:00Z"),
-  );
-  dead = tick(onTick(daily, dead, at("2026-01-04T02:00Z")), "2026-01-04T04:00Z");
-  dead = onOutage(daily, dead, at("2026-01-05T00:00Z"), at("2026-01-05T00:02Z"));
-  dead = onTick(daily, dead, at("2026-01-05T02:00Z"));
-  assert.equal(onTick(daily, dead, at("2026-01-05T04:06Z")).status, "late");
-
-  // It was entered after a run began.
-  const began = onPing(
-    DEFAULTS,
-    newJob(DEFAULTS, at("2026-01-04T02:00Z")),
-    { state: "run" },
-    at("2026-01-04T02:05Z"),
-  );
-  const entered = { ...DEFAULTS, limit: 3600, maintenance: weekly };
-  assert.equal(onTick(entered, began, at("2026-01-04T04:01Z")).status, "new");
-
-  // Each night has its own slot, and a maintenance that is still to come moves nothing.
-  const nightly = { ...DEFAULTS, schedule: "30 2 * * *", maintenance: NIGHTLY };
-  let slot = newJob(nightly, at("2026-01-04T01:00Z"));
-  for (const second of ["00", "01", "02"])
-    slot = onTick(nightly, slot, at(`2026-01-04T02:00:${second}Z`));
-  assert.equal(slot.due, at("2026-01-05T02:30Z"));
-  const hourly = { ...DEFAULTS, schedule: "0 * * * *", failures: 2, maintenance: weekly };
-  slot = onTick(hourly, newJob(hourly, at("2026-01-04T00:30Z")), at("2026-01-04T01:06Z"));
-  assert.deepEqual([slot.bad, slot.due], [1, at("2026-01-04T02:00Z")]);
-
-  // One miss before two that follow each other is one.
-  const twice = play(
-    { schedule: "*/5 * * * *", failures: 2, maintenance: `${NIGHTLY}; 0 4 * * * for 2 hours` },
-    [["2026-01-04T01:50Z", "ok"]],
-    "2026-01-04T07:00Z",
-    "2026-01-04T01:50Z",
-  );
-  assert.deepEqual(twice.seen, ["04T01:50 ok", "04T06:05 late"]);
-
-  // The same for an interval, and when the work is cut short.
-  let owed = newJob({ ...config, failures: 2 }, at("2026-01-04T00:55Z"));
-  owed = tick(owed, "2026-01-04T02:00Z");
-  assert.deepEqual([owed.owed, owed.due], [at("2026-01-04T01:55Z"), at("2026-01-04T05:00Z")]);
-  owed = onTick({ ...config, failures: 2 }, owed, at("2026-01-04T04:00Z"));
-  assert.deepEqual([owed.bad, owed.owed, owed.due], [1, undefined, at("2026-01-04T05:00Z")]);
-  // Paused from before it until after it.
-  let away = pause(slow, ran, "Sam", at("2026-01-04T01:45Z"));
-  away = resume(slow, away, at("2026-01-04T04:10Z"));
-  assert.equal(away.due, at("2026-01-04T07:00Z"));
-
-  // It pinged while it was paused, after the maintenance, so it had none since.
-  const half = { ...DEFAULTS, schedule: "every 12 hours", maintenance: NIGHTLY };
-  away = pause(half, newJob(half, at("2026-01-04T00:30Z")), "Sam", at("2026-01-04T01:00Z"));
-  away = onPing(half, away, { state: "ok" }, at("2026-01-04T14:30Z"));
-  away = resume(half, away, at("2026-01-04T15:00Z"));
-  assert.equal(onTick(half, away, at("2026-01-05T02:00Z")).due, at("2026-01-05T16:00Z"));
-  // A check with no schedule has no next time.
-  const bare = { ...DEFAULTS, maintenance: weekly };
-  const result = { state: "ok", isCheck: true, isRepeatable: true } as const;
-  assert.equal(onPing(bare, newJob(bare, 0), result, at("2026-01-04T02:30Z")).due, null);
-
-  // Paused for weeks, with the only one in the first.
-  const rare = {
-    ...DEFAULTS,
-    schedule: "every 30 days",
-    maintenance: "2026-01-06T02:00 for 2 hours",
-  };
-  away = pause(rare, newJob(rare, at("2026-01-04T00:00Z")), "Sam", at("2026-01-05T00:00Z"));
-  assert.equal(resume(rare, away, at("2026-01-25T00:00Z")).due, at("2026-02-05T04:00Z"));
-
-  // Only the first maintenance in a pause starts an interval again, and a line of a log none.
-  const often = { ...DEFAULTS, schedule: "every 7 days", maintenance: NIGHTLY };
-  away = pause(often, newJob(often, at("2026-01-04T01:00Z")), "Sam", at("2026-01-04T01:30Z"));
-  assert.equal(resume(often, away, at("2026-01-09T12:00Z")).due, at("2026-01-11T04:00Z"));
-  away = pause(half, newJob(half, at("2026-01-04T01:00Z")), "Sam", at("2026-01-04T01:30Z"));
-  away = onPing(half, away, { state: "log" }, at("2026-01-04T05:00Z"));
-  assert.equal(resume(half, away, at("2026-01-04T06:00Z")).due, at("2026-01-04T16:00Z"));
-  // One miss just before a later maintenance is one.
-  const once = play(
-    { schedule: "every 21 hours", grace: 7200, failures: 2, maintenance: NIGHTLY },
-    [["2026-01-04T01:00Z", "ok"]],
-    "2026-01-06T12:00Z",
-    "2026-01-04T01:00Z",
-  );
-  assert.deepEqual(once.seen, ["04T01:00 ok", "06T00:00 late"]);
-
-  // The work stopped one run, and the next went well during it.
-  const again = play(
-    { limit: 3600, maintenance: NIGHTLY },
+      "08T12:00",
+    )[1];
+  assert.equal(late(1, "04T01:00"), "04T05:05 late");
+  assert.equal(late(3, "04T01:30"), "04T07:05 late");
+  // It would never be late if that happened every night.
+  assert.equal(late(23, "04T01:00"), "05T04:05 late");
+  assert.equal(late(24, "04T01:00", { failures: 3 }), "07T04:05 late");
+  // One miss before it, and then a whole interval.
+  assert.equal(late(1, "04T00:55", { failures: 2 }), "04T05:05 late");
+  // Some that overlap or follow directly are one.
+  const both = `${NIGHTLY}; 0 4 * * * for 2 hours; 30 5 * * * for 2 hours`;
+  assert.equal(late(1, "04T01:30", { maintenance: both }), "04T08:35 late");
+  // A run ends that.
+  const well = play(
+    { schedule: "every 23 hours", maintenance: NIGHTLY },
     [
-      ["2026-01-04T01:50Z", "run", "a"],
-      ["2026-01-04T03:00Z", "run", "b"],
-      ["2026-01-04T03:10Z", "ok", "b"],
+      ["04T01:00", "ok"],
+      ["05T01:00", "ok"],
     ],
-    "2026-01-04T06:00Z",
+    "06T12:00",
   );
-  assert.deepEqual(again.seen, ["04T03:10 ok"]);
-  // A run that started just before its slot has met it.
-  const early = { ...DEFAULTS, schedule: "0 5 * * *" };
-  const met = onPing(early, newJob(early, 0), { state: "run" }, at("2026-01-04T04:59:40Z"));
-  assert.equal(restart(early, met, at("2026-01-04T04:59:50Z")).due, at("2026-01-05T05:00Z"));
-  // An order that was sent during work that ended early is neither counted nor sent again.
-  const excused = { state: "fail", isCheck: true, isExcused: true } as const;
-  const sent = onPing(slow, newJob(slow, 0), excused, at("2026-01-04T05:00Z"));
-  assert.deepEqual([sent.status, sent.due], ["new", at("2026-01-04T08:00Z")]);
-
-  // The end of the last run, or a line of a log, doesn't.
-  const finish = onPing(
-    early,
-    { ...met, met: at("2026-01-04T00:05Z") },
-    { state: "ok" },
-    at("2026-01-04T04:59:30Z"),
-  );
-  assert.equal(restart(early, finish, at("2026-01-04T04:59:40Z")).due, at("2026-01-04T05:00Z"));
-  // Two that overlap were entered after a slot that the first covers.
-  const covered = { ...early, schedule: "30 2 * * *", grace: 7200 };
-  const overlap = "2026-01-04T02:00 for 2 hours; 2026-01-04T03:00 for 2 hours";
-  const later = { ...covered, maintenance: overlap };
-  slot = onTick(later, newJob(covered, at("2026-01-04T01:00Z")), at("2026-01-04T03:30Z"));
-  assert.deepEqual([slot.owed, slot.due], [undefined, at("2026-01-05T02:30Z")]);
-  // The clock was ahead when it pinged last.
-  const ahead = { ...newJob(slow, 0), met: at("2026-01-25T00:00Z") };
-  assert.equal(restart(slow, ahead, at("2026-01-04T05:00Z")).due, at("2026-01-04T08:00Z"));
-
-  const missed = (minute: string) =>
-    play(
-      { schedule: "every 24 hours", maintenance: weekly },
-      [[`2026-01-03T01:${minute}Z`, "ok"]],
-      "2026-01-04T05:00Z",
-      `2026-01-03T01:${minute}Z`,
-    ).seen.slice(1);
-  assert.deepEqual(missed("57"), ["04T04:00 late"]);
-  assert.deepEqual(missed("59"), []);
+  assert.deepEqual(well, ["04T01:00 ok", "06T04:05 late"]);
 });
 
-test("a check that runs during each maintenance runs again at the end", () => {
-  const config = { ...DEFAULTS, schedule: "every 1 day", maintenance: NIGHTLY };
-  const start = newJob(config, at("2026-01-04T02:30Z"));
-  const ping = { state: "fail", isCheck: true, isRepeatable: true } as const;
-  const during = onPing(config, start, ping, at("2026-01-04T02:30Z"));
-  assert.deepEqual([during.status, during.due], ["new", at("2026-01-04T04:00Z")]);
-  const after = onPing(config, during, ping, at("2026-01-04T04:00Z"));
-  assert.deepEqual([after.status, after.due], ["failing", at("2026-01-05T04:00Z")]);
-  const order = onPing(config, start, { ...ping, isRepeatable: false }, at("2026-01-04T02:30Z"));
-  assert.equal(order.due, at("2026-01-05T02:30Z"));
-});
-
-test("an earlier end and an outage of Hoofbeat's find nothing that was missed", () => {
-  const start = at("2026-01-04T01:00Z");
-  for (const schedule of ["30 2 * * *", "every 10 minutes"]) {
-    const config = { ...DEFAULTS, schedule, limit: 60 };
-    const planned = { ...config, maintenance: "2026-01-04T02:00 for 4 hours" };
-    let state = onPing(planned, newJob(planned, start), { state: "ok" }, at("2026-01-04T01:55Z"));
-    state = onTick(planned, state, at("2026-01-04T02:01Z"));
-    state = onPing(planned, state, { state: "run", run: "a" }, at("2026-01-04T02:30Z"));
-    state = onTick(planned, state, at("2026-01-04T03:29Z"));
-    const [now, down] = [at("2026-01-04T03:30Z"), at("2026-01-04T06:04Z")];
-    assert.equal(onTick(config, state, now).status, "ok", schedule);
-    const back = onOutage(planned, state, at("2026-01-04T05:50Z"), down);
-    assert.equal(onTick(planned, back, down).status, "ok", schedule);
+test("a maintenance ends when its setting says so, however often that changes", () => {
+  const seen = (schedule: string, steps: [string, Step][], end: string) =>
+    play({ schedule, maintenance: ONCE }, [["04T01:55", "ok"], ...steps], end).slice(1);
+  for (const [schedule, expected] of [
+    ["every 10 minutes", ["04T03:45 late"]],
+    ["*/10 * * * *", ["04T03:35 late"]],
+  ] as const) {
+    // It ends early.
+    const early: [string, Step][] = [["04T03:30", { maintenance: "" }]];
+    assert.deepEqual(seen(schedule, early, "04T06:00"), expected);
+    // It takes longer, and then ends early.
+    const longer: [string, Step][] = [
+      ["04T03:00", { maintenance: "2026-01-04T02:00 for 9 hours" }],
+    ];
+    assert.deepEqual(seen(schedule, longer, "04T11:04"), []);
+    assert.deepEqual(seen(schedule, [...longer, ...early], "04T06:00"), expected);
+    // Another one for later changes nothing now.
+    const later: [string, Step][] = [
+      ["04T03:00", { maintenance: `${ONCE}; 2026-01-31T22:00 for 1 hour` }],
+    ];
+    assert.equal(seen(schedule, later, "04T04:04").length, 0);
+    assert.equal(seen(schedule, later, "04T04:20").length, 1);
   }
+  // It is entered late, after a slot that it covers, or a run that it may have stopped.
+  const slot = { schedule: "30 2 * * *", grace: 7200, limit: 3600 };
+  const steps: [string, Step, string?][] = [
+    ["04T01:00", "log"],
+    ["04T03:30", { maintenance: `${ONCE}; 2026-01-04T03:00 for 2 hours` }],
+  ];
+  assert.deepEqual(play(slot, steps, "05T04:00"), []);
+  // A hanging run from the time of a later one is still told.
+  const hangs: [string, Step][] = [
+    ["04T02:30", "run"],
+    ["04T02:40", { maintenance: "0 2 5 * * for 2 hours" }],
+  ];
+  assert.deepEqual(play({ limit: 3600 }, hangs, "04T04:00"), ["04T03:30 failing"]);
+});
+
+test("a pause and an outage of Hoofbeat's know about a maintenance", () => {
+  const slow = { schedule: "every 3 hours", maintenance: ONCE };
+  const seen = (steps: [string, Step][], given: Partial<JobConfig> = slow) =>
+    play(given, [["04T01:30", "ok"], ...steps], "05T12:00").at(-1);
+  assert.equal(seen([]), "04T07:05 late");
+  assert.equal(seen([["04T01:55", { down: "04T04:01" }]]), "04T07:05 late");
+  assert.equal(seen([["04T01:55", { down: "04T03:00" }]]), "04T07:05 late");
+  // It was due after the maintenance, but still in the outage.
+  const quick = { schedule: "every 10 minutes", maintenance: ONCE };
+  assert.equal(
+    seen(
+      [
+        ["04T01:40", "ok"],
+        ["04T01:50", "ok"],
+        ["04T01:55", "ok"],
+        ["04T03:00", { down: "04T05:00" }],
+      ],
+      quick,
+    ),
+    "04T05:15 late",
+  );
+  const paused: [string, Step] = ["04T01:45", "pause"];
+  assert.equal(seen([paused, ["04T04:10", "resume"]]), "04T07:05 late");
+  assert.equal(seen([paused, ["04T03:10", "resume"]]), "04T07:05 late");
+  // It ended early while it was paused, or before.
+  const early: [string, Step] = ["04T03:00", { maintenance: "" }];
+  assert.equal(seen([paused, early, ["04T03:10", "resume"]]), "04T06:05 late");
+  assert.equal(seen([early]), "04T06:05 late");
+  // An outage that hid nothing doesn't give a dead job more time.
+  const daily = { schedule: "every 24 hours", maintenance: NIGHTLY };
+  assert.equal(seen([["05T00:00", { down: "05T00:02" }]], daily), "05T04:05 late");
 });
 
 test("a job is quiet during its maintenance, and the status page says so", async (t) => {
@@ -500,161 +342,6 @@ test("a job is quiet during its maintenance, and the status page says so", async
   assert.equal(now(), "failing");
 });
 
-test("another schedule and a clock that was ahead don't undo a maintenance", async (t) => {
-  const { store, api, until } = await start(t);
-  const job = { name: "export", schedule: "every 1 hour", grace: 60 };
-  await api("PUT", "/jobs", { ...job, maintenance: "0 2 * * 0 for 2 hours" });
-  const state = () => store.jobs()[0]?.state;
-  await until("2026-01-04T01:30Z");
-  await store.write(() =>
-    store.ping(1, { job: "export", env: "production", state: "ok" }, at("2026-01-04T01:30Z")),
-  );
-  await store.write(() => store.tick(at("2026-01-25T03:00Z")));
-  await store.write(() => store.tick(at("2026-01-04T01:30:30Z")));
-  assert.equal(state()?.due, at("2026-01-04T02:30:30Z"));
-  await until("2026-01-04T03:00Z");
-  assert.equal(state()?.due, at("2026-01-04T05:00Z"));
-  await api("PUT", "/jobs", { name: "export", schedule: "every 10 minutes" });
-  await until("2026-01-04T03:10Z");
-  assert.deepEqual([state()?.status, state()?.due], ["ok", at("2026-01-04T04:10Z")]);
-  // A clock that goes back leaves a paused job alone.
-  await api("POST", "/jobs/1/pause");
-  await store.write(() => store.tick(at("2026-01-04T03:05Z")));
-  assert.equal(state()?.due, null);
-  await api("POST", "/jobs/1/resume");
-  await until("2026-01-04T03:12Z");
-  assert.equal(state()?.due, at("2026-01-04T04:10Z"));
-  // More for later doesn't cut this one short.
-  const more = "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes";
-  const moved = state()?.moved;
-  await api("PUT", "/jobs", { name: "export", maintenance: more });
-  assert.deepEqual([state()?.due, state()?.moved], [at("2026-01-04T04:10Z"), moved]);
-  // The work is done while it is paused, but the job doesn't come back.
-  await api("POST", "/jobs/1/pause");
-  await api("PUT", "/jobs", { name: "export", maintenance: null });
-  await api("POST", "/jobs/1/resume");
-  await until("2026-01-04T03:22Z");
-  assert.equal(state()?.status, "new");
-  await until("2026-01-04T03:25Z");
-  assert.equal(state()?.status, "late");
-});
-
-test("a miss before a maintenance is told, also when the clock steps back in it", async (t) => {
-  const { store, api, until } = await start(t);
-  const maintenance = "0 2 * * 0 for 2 hours";
-  await api("PUT", "/jobs", { name: "export", schedule: "58 1 * * *", maintenance });
-  const state = () => store.jobs()[0]?.state;
-  await until("2026-01-04T03:00Z");
-  assert.equal(state()?.owed, at("2026-01-04T01:58Z"));
-  await store.write(() => store.tick(at("2026-01-04T02:59:00Z")));
-  await until("2026-01-04T04:01Z");
-  assert.equal(state()?.status, "late");
-  assert.match(state()?.reason ?? "", /^Expected a run at 4 Jan, 01:58 UTC/);
-});
-
-test("another end changes only a job that this maintenance moved, and another schedule forgets", async (t) => {
-  const { store, api, until, time } = await start(t);
-  const maintenance = "0 2 * * * for 2 hours";
-  await api("PUT", "/jobs", { name: "report", schedule: "every 30 days", maintenance });
-  await until("2026-01-05T02:30Z");
-  const due = at("2026-02-03T04:00Z");
-  assert.equal(store.jobs()[0]?.state.due, due);
-  await api("PUT", "/jobs", { name: "report", maintenance: null });
-  assert.equal(store.jobs()[0]?.state.due, due);
-
-  await api("PUT", "/jobs", {
-    name: "report",
-    schedule: "20 2 * * *",
-    maintenance: "22 2 * * * for 1 hour",
-  });
-  const ping = (state: "run" | "ok", schedule?: string) =>
-    store.write(() =>
-      store.ping(
-        1,
-        { job: "report", env: "production", state, ...(schedule && { config: { schedule } }) },
-        time.now,
-      ),
-    );
-  await until("2026-01-06T02:00Z");
-  await ping("run");
-  await until("2026-01-06T02:40Z");
-  assert.equal(store.jobs()[0]?.state.owed, at("2026-01-06T02:20Z"));
-  await ping("ok", "0 5 * * *");
-  assert.equal(store.jobs()[0]?.state.owed, undefined);
-});
-
-test("one that ends early still starts an interval again only once", async (t) => {
-  const { store, api, until } = await start(t);
-  const put = (maintenance: string | null) =>
-    api("PUT", "/jobs", { name: "export", schedule: "every 24 hours", maintenance });
-  await put("0 2 * * * for 2 hours");
-  await until("2026-01-04T03:00Z");
-  await put(null);
-  assert.equal(store.jobs()[0]?.state.due, at("2026-01-05T03:00Z"));
-  await put("2026-01-05T02:00 for 2 hours");
-  await until("2026-01-05T04:06Z");
-  assert.equal(store.jobs()[0]?.state.status, "late");
-});
-
-test("a dead job is late after the second maintenance, also when that ends early", async (t) => {
-  const { store, api, until, time } = await start(t);
-  const put = (maintenance: string | null) =>
-    api("PUT", "/jobs", { name: "export", schedule: "every 24 hours", maintenance });
-  await put("0 2 * * * for 2 hours");
-  await store.write(() =>
-    store.ping(1, { job: "export", env: "production", state: "ok" }, time.now),
-  );
-  await until("2026-01-05T03:00Z");
-  assert.equal(store.jobs()[0]?.state.due, at("2026-01-05T04:00Z"));
-  await put(null);
-  await until("2026-01-05T03:06Z");
-  assert.equal(store.jobs()[0]?.state.status, "late");
-});
-
-test("a check that failed during a maintenance runs again when that ends early", async (t) => {
-  const { store, api, until, time } = await start(t);
-  const check = { name: "home", url: "https://home.example/", schedule: "every 1 day" };
-  const [made, { error }] = await api("PUT", "/checks", { ...check, maintenance: NIGHTLY });
-  assert.equal(made, 201, error);
-  await until("2026-01-04T02:30Z");
-  const ping = { job: "home", env: "production", state: "fail" } as const;
-  await store.write(() => store.ping(1, { ...ping, isCheck: true, isRepeatable: true }, time.now));
-  assert.equal(store.jobs()[0]?.state.due, at("2026-01-04T04:00Z"));
-  await api("PUT", "/checks", { name: "home", maintenance: null });
-  assert.equal(store.jobs()[0]?.state.due, time.now);
-});
-
-test("a maintenance that grew, was entered late or was missed can end early", async (t) => {
-  const { store, api, until, time } = await start(t);
-  const put = (body: object) => api("PUT", "/jobs", { name: "export", ...body });
-  const state = () => store.jobs()[0]?.state;
-  await put({ schedule: "0 5 * * *", limit: 3600, maintenance: "2026-01-04T02:00 for 4 hours" });
-  await until("2026-01-04T03:00Z");
-  await put({ maintenance: "2026-01-04T02:00 for 6 hours" });
-  await until("2026-01-04T04:00Z");
-  await put({ maintenance: null });
-  assert.equal(state()?.due, at("2026-01-04T05:00Z"));
-
-  await until("2026-01-04T04:10Z");
-  await store.write(() =>
-    store.ping(1, { job: "export", env: "production", state: "run", run: "a" }, time.now),
-  );
-  await put({ maintenance: "2026-01-04T04:00 for 30 minutes" });
-  await until("2026-01-04T04:35Z");
-  await put({ maintenance: "2026-02-04T04:00 for 30 minutes", schedule: "0 9 * * *" });
-  await until("2026-01-04T06:00Z");
-  assert.equal(state()?.status, "new");
-
-  // Hoofbeat was down when it began.
-  await put({ schedule: "55 * * * *", maintenance: "2026-01-04T06:30 for 6 hours" });
-  await until("2026-01-04T06:20Z");
-  time.now = at("2026-01-04T07:05Z");
-  await until("2026-01-04T07:30Z");
-  assert.equal(state()?.due, at("2026-01-04T12:55Z"));
-  await put({ maintenance: null });
-  assert.equal(state()?.due, at("2026-01-04T07:55Z"));
-});
-
 test("planning work keeps the tools of an MCP server to compare with after it", async (t) => {
   const { store, api } = await start(t);
   const check = { name: "agents", url: "https://mcp.example/", kind: "mcp" };
@@ -668,6 +355,56 @@ test("planning work keeps the tools of an MCP server to compare with after it", 
   assert.equal(tools(), '[["find","1"]]');
   await api("PUT", "/checks", { ...check, url: "https://other.example/" });
   assert.notEqual(tools(), '[["find","1"]]');
+});
+
+test("a clock that steps back in a maintenance changes nothing", async (t) => {
+  const { store, api, until } = await start(t);
+  const jobs = { "every 1 hour": "every", "58 1 * * *": "daily" };
+  for (const [schedule, name] of Object.entries(jobs))
+    await api("PUT", "/jobs", { name, schedule, maintenance: "0 2 * * 0 for 2 hours" });
+  const states = () => store.jobs().map(({ name, state }) => `${name} ${state.status}`);
+  await until("2026-01-04T00:59Z");
+  await store.write(() =>
+    store.ping(1, { job: "every", env: "production", state: "ok" }, at("2026-01-04T01:30Z")),
+  );
+  await until("2026-01-04T03:00Z");
+  await store.write(() => store.tick(at("2026-01-04T02:59Z")));
+  await until("2026-01-04T04:01Z");
+  assert.deepEqual(states(), ["daily late", "every ok"]);
+  await until("2026-01-04T05:06Z");
+  assert.deepEqual(states(), ["daily late", "every late"]);
+});
+
+test("a check runs again when its maintenance ends, unless it could place an order twice", async (t) => {
+  const { store, api, until, time } = await start(t);
+  const maintenance = "0 2 * * 0 for 2 hours";
+  const url = "https://home.example/";
+  for (const method of ["GET", "POST"]) {
+    const check = { name: method, url, method, schedule: "every 1 day" };
+    const [made, { error }] = await api("PUT", "/checks", check);
+    assert.equal(made, 201, error);
+  }
+  const due = () => store.jobs().map(({ state }) => state.due);
+  const ping = (more: object) =>
+    store.write(() => {
+      for (const job of ["GET", "POST"])
+        store.ping(1, { job, env: "production", state: "fail", isCheck: true, ...more }, time.now);
+    });
+  await until("2026-01-04T00:30Z");
+  await ping({ isExcused: true });
+  assert.equal(store.jobs()[0]?.state.status, "new");
+  const next = at("2026-01-05T00:30Z");
+  // Planning it runs nothing.
+  for (const name of ["GET", "POST"]) await api("PUT", "/checks", { name, maintenance });
+  await until("2026-01-04T02:30Z");
+  assert.deepEqual(due(), [next, next]);
+  await ping({});
+  assert.deepEqual(
+    store.jobs().map(({ state }) => state.status),
+    ["new", "new"],
+  );
+  await until("2026-01-04T04:00:30Z");
+  assert.deepEqual(due(), [at("2026-01-04T04:00Z"), at("2026-01-05T02:30Z")]);
 });
 
 test("a ping can't set maintenance, or take it away", async (t) => {

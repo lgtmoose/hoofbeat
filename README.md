@@ -230,12 +230,15 @@ Say when planned work will stop a job or a check, and nobody is alerted about it
 The first part is every Sunday at 2:00, as cron with five fields, and the second is once. Each takes from 1 minute to a week. During that time, nothing that goes wrong counts:
 
 - a run that reports a failure or breaks a rule then
-- a run that should start then, and one that started then and never finishes
-- a check that finds a problem then, also with a certificate, a domain name or the tools of an MCP server. It runs again when the maintenance ends, unless it sent something that must not be sent twice, such as a `POST`
+- a run that should start then
+- a run that was open then and never finishes
+- a check that finds a problem then, also with a certificate, a domain name or the tools of an MCP server. It runs again when the maintenance ends, unless its method may change something, such as a `POST`
 
-Everything else stays as it was. A good run counts, and a job that was failing before it still is, with its open alert and reminders. A run counts that was due more than a minute before it and didn't start, or that started before it and never finished, also if the planned work stopped it. You hear about it afterwards, unless the job has started again by then. A job with an interval gets a whole interval after the first maintenance since its last ping. That happens once: if the next maintenance also stops it before it could ping, it is late. A cron job whose times are all during a maintenance is never expected.
+Everything else stays as it was. A good run counts, and a job that was failing before it still is, with its open alert and reminders. A run that was due more than a minute before it and didn't start counts too, and you hear about it afterwards.
 
-If you are done earlier, change the setting, which counts at once. The next run is expected from then on, and none that was due before. The status page names the next maintenance from a week before, for jobs that have a public name. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
+When it ends, a cron job is expected at its next time, and a job with an interval within a whole interval. The interval begins again once: if another maintenance also stops the job before it could ping, it is late. A cron job whose times are all during a maintenance is never expected. If you are done earlier, change the setting: that ends it at once.
+
+The status page names the next maintenance from a week before, for jobs that have a public name. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
 
 Not covered: maintenance for a whole environment or project at once, and errors that apps send themselves, which still alert.
 

@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { watch, type Activity } from "./activity.ts";
-import type { Secrets, Site } from "./checks.ts";
+import { canRepeat, type Secrets, type Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
@@ -16,10 +16,9 @@ import { SourceMaps } from "./sourcemaps.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
+  afresh,
   broken,
-  intervalSeconds,
   isBroken,
-  isQuiet,
   maintenanceOf,
   matchRun,
   newJob,
@@ -27,7 +26,6 @@ import {
   onOutage,
   onPing,
   onTick,
-  restart,
   wake,
   type JobConfig,
   type JobState,
@@ -1047,11 +1045,8 @@ export class Store {
     if (
       found &&
       config.schedule + config.timezone !== found.config.schedule + found.config.timezone
-    ) {
-      before = { ...before, due: nextDue(config, now) };
-      delete before.moved;
-      delete before.owed;
-    }
+    )
+      before = afresh({ ...before, due: nextDue(config, now) });
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
     if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
@@ -1091,29 +1086,11 @@ export class Store {
 
   /** Changes a job by hand. */
   update(job: Job, config: JobConfig, state: JobState, now: number) {
-    const work = maintenanceOf(job.config, now);
-    const left = maintenanceOf(config, now);
-    const isCut =
-      work && work.from <= now && !(left && left.from <= now && left.until >= work.until);
-    const isOther =
+    const moved =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
-    // The next slot of a cron job is the same whenever it is asked for.
-    const isCron = !job.site && !intervalSeconds(job.config.schedule ?? "");
-    let next = { ...state };
-    if (state.due !== job.state.due) {
-      // Whoever changes it has said when it is due.
-    } else if (isOther) {
-      next = restart(config, state, now);
-      delete next.owed;
-    } else if (isCut && (isCron || state.moved === work.until))
-      // An interval begins again, which happens once.
-      next = { ...restart(config, state, now), moved: now };
-    else if (isCut && state.due === work.until) next.due = now;
-    // What began during the old maintenance stays excused.
-    next.runs = next.runs.map((run) =>
-      isQuiet(job.config, run.at) ? { ...run, unsure: true as const } : run,
-    );
-    this.#save(job, config, next, now);
+    const due = nextDue(config, now);
+    const next = afresh({ ...state, ...(state.status === "paused" ? { planned: due } : { due }) });
+    this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
   }
 
   /** Adds a job before its first ping. */
@@ -1442,11 +1419,17 @@ export class Store {
       try {
         let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
-        const isMoved = Number(state.moved) > now || (isFar && state.moved);
-        if (isBack && isMoved) state = restart(job.config, state, now);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
-        if (job.site) state = isFar ? { ...state, due: now } : state;
-        else
+        if (job.site) {
+          if (isFar) state = { ...state, due: now };
+          const { quiet, ...rest } = state;
+          const window = maintenanceOf(job.config, now);
+          const isOpen = window && window.from <= now;
+          if (isOpen && !quiet) state = { ...state, quiet: window.until };
+          // What it found didn't count, so it runs again when the work is done.
+          if (!isOpen && quiet)
+            state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
+        } else
           state = onTick(job.config, outage ? onOutage(job.config, state, alive, now) : state, now);
         if (state !== job.state) this.#save(job, job.config, state, now);
       } catch (error) {

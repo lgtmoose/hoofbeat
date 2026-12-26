@@ -26,8 +26,8 @@ export type PingState = "run" | "ok" | "fail" | "log";
 interface OpenRun {
   id: string;
   at: number;
-  /** Hoofbeat was down during this run, so its finish may have been lost. Or it started during a
-   * maintenance, which may have stopped it. */
+  /** Hoofbeat was down during this run, so its finish may have been lost. Or a maintenance may have
+   * stopped it. */
   unsure?: true;
 }
 
@@ -61,10 +61,10 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
-  /** When a ping last said that a run started. */
-  met?: number;
-  /** The end of the maintenance after which the interval began again. The next ping clears it. */
-  moved?: number;
+  /** A maintenance goes on, and is planned until then. */
+  quiet?: number;
+  /** Its interval began again after a maintenance, and no run has started since. */
+  isAgain?: true;
   /** When a run was due that was missed just before a maintenance. It is told after it. */
   owed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
@@ -209,7 +209,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, moved, owed: _, broke: __, ...state }: JobState,
+  { until, planned, isAgain, owed: _, broke: __, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -221,18 +221,11 @@ export function resume(
   const isInterval = intervalSeconds(config.schedule ?? "");
   const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
   const stays = planned && planned >= end;
-  let resumed: JobState = {
-    ...state,
-    due: stays ? planned : next,
-    ...(stays && moved && { moved }),
-  };
-  // An interval began when the job was heard last, maybe during the pause.
-  const heard = Math.max(state.since, Number(planned) - (isInterval ?? 0) * 1000);
-  if (stays) for (const work of worksOf(config, heard, end)) resumed = skip(config, resumed, work);
+  const due = stays ? planned : next;
+  const kept = { ...state, ...(stays && isAgain && { isAgain }) };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
-  const due = atOnce ? now : resumed.due;
-  return { ...resumed, status, reason, since, bad, good, runs, due };
+  return { ...kept, status, reason, since, bad, good, runs, due: atOnce ? now : due };
 }
 
 /** Resumes a job whose pause is over. */
@@ -295,59 +288,41 @@ export function isQuiet(config: JobConfig, at: number): boolean {
   return window !== undefined && window.from <= at;
 }
 
-/** What would be due during a maintenance that has begun is due after it. */
-function dueAfterWork(config: JobConfig, due: number | null, now: number): number | null {
-  const isInterval = intervalSeconds(config.schedule ?? "");
-  let window = due === null ? undefined : maintenanceOf(config, due);
-  // Another may follow directly.
-  while (due !== null && window && window.from <= Math.min(due, now)) {
-    due = isInterval ? window.until : nextDue(config, window.until - 1);
-    window = due === null ? undefined : maintenanceOf(config, due);
-  }
-  return due;
+/** Notes that a maintenance goes on, also for a paused job. What is due then is asked when it ends. */
+function enter(config: JobConfig, state: JobState, { from, until }: Window): JobState {
+  if (state.quiet !== undefined) return state.quiet === until ? state : { ...state, quiet: until };
+  // The planned work may have stopped the open runs.
+  const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
+  const next = { ...state, runs, quiet: until };
+  // A minute is for clocks and slow starts, but a cron slot was missed.
+  const early = intervalSeconds(config.schedule ?? "") ? 60_000 : 0;
+  const { due } = state;
+  if (due === null || due >= from - early || isQuiet(config, due)) return next;
+  return { ...next, owed: state.owed ?? due, due: nextDue(config, due) };
 }
 
-/** Moves it at once, so an outage or another setting finds it there. An interval begins again
- * after the first maintenance since the last ping. After each, a dead job would never be late. */
-function skip(config: JobConfig, state: JobState, { from, until }: Window): JobState {
-  if (state.due === null) return state;
+/** What was known about the last time a run was due is over. */
+export function afresh(state: JobState): JobState {
+  const next = { ...state };
+  delete next.isAgain;
+  delete next.owed;
+  return next;
+}
+
+/** Says what is due after a maintenance that is over. */
+function leave(config: JobConfig, { quiet, ...state }: JobState, now: number): JobState {
+  if (quiet === undefined) return { ...state };
+  const end = Math.min(quiet, now);
+  const isPaused = state.status === "paused";
+  let due = isPaused ? (state.planned ?? null) : state.due;
   const interval = intervalSeconds(config.schedule ?? "");
-  // This one was missed before the work began. The minute is for clocks and slow starts.
-  const isMissed = state.due < from - (interval ? 60_000 : 0) && !isQuiet(config, state.due);
-  const next = isMissed ? (nextDue(config, state.due) ?? from) : state.due;
-  let due = dueAfterWork(config, Math.max(next, from), from);
-  if (state.due >= until) due = state.due;
-  let { moved } = state;
-  if (interval ? from <= (moved ?? from) : due !== state.due) moved = until;
-  if (interval && moved === until) due = Math.max(due ?? 0, until + interval * 1000);
-  if (due === state.due && moved === state.moved) return state;
-  const owed = isMissed && { owed: state.owed ?? state.due };
-  return { ...state, due, ...(moved && { moved }), ...owed };
+  if (due !== null && interval) {
+    // Only once until the next run, or a dead job would never be late.
+    due = Math.max(due, state.isAgain ? end : end + interval * 1000);
+    state.isAgain = true;
+  } else if (due !== null && due < end) due = nextDue(config, end - 1);
+  return { ...state, ...(isPaused ? { planned: due } : { due }) };
 }
-
-/** Each maintenance between two times. So many that this isn't all of them says enough. */
-function worksOf(config: JobConfig, from: number, to: number): Window[] {
-  const found: Window[] = [];
-  let next = maintenanceOf(config, from);
-  for (; next && next.from < to && found.length < 1000; next = maintenanceOf(config, next.until))
-    found.push(next);
-  return found;
-}
-
-/** Expects the next run as if the job were heard from now. */
-export function restart(config: JobConfig, before: JobState, now: number): JobState {
-  // The last run may have started just before its slot.
-  const met = dueAfterPing(config, Math.min(before.met ?? now, now));
-  const due = nextDue(config, now) && Math.max(Number(nextDue(config, now)), Number(met));
-  const state = before.status === "paused" ? { ...before, planned: due } : { ...before, due };
-  delete state.moved;
-  // The clock may have been ahead.
-  if (Number(state.owed) > now) delete state.owed;
-  return state;
-}
-
-/** Nobody can say why such a run didn't finish. */
-const isExcused = (config: JobConfig, run: OpenRun) => run.unsure || isQuiet(config, run.at);
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 
@@ -394,9 +369,7 @@ export interface PingInput {
   duration?: number;
   /** Hoofbeat itself sends this, as the result of a website check. */
   isCheck?: true;
-  /** It may run once more when a maintenance ends. An order must not be placed twice. */
-  isRepeatable?: boolean;
-  /** It ran during a maintenance that has ended early, so how it went doesn't count. */
+  /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
@@ -416,6 +389,8 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     return { ...next, status, reason, since, due: null, planned };
   }
   let state: JobState = { ...before, lastPing: now };
+  // A check has its own way in Store.tick().
+  if (!ping.isCheck && !isQuiet(config, now)) state = leave(config, state, now);
   const open = matchRun(before, ping.run);
   // The same ID may also be a second run: a script can use the date.
   const { done } = before;
@@ -427,26 +402,18 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (ping.state === "log" || repeated) return state;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
-  if (startsSlot) {
-    state = { ...state, due: dueAfterPing(config, now), met: now };
-    delete state.moved;
-    delete state.owed;
-    // One each night may always be during the work, and would never tell anything.
-    const window = ping.isRepeatable && maintenanceOf(config, now);
-    if (window && window.from <= now && state.due) state.due = Math.min(state.due, window.until);
-  }
+  if (startsSlot) state = afresh({ ...state, due: dueAfterPing(config, now) });
 
   if (ping.state === "run") {
     const id = ping.run ?? "";
     const same = before.runs.find((run) => run.id === id);
     if (same && id) return state;
-    if (same && !isExcused(config, same)) {
+    if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
     }
-    state.runs = [...before.runs.filter((run) => run !== same), { id, at: now }];
-    // The planned work may have stopped those before it, and may stop this one.
-    if (isQuiet(config, now)) state.runs = state.runs.map((run) => ({ ...run, unsure: true }));
+    const started = { id, at: now, ...(isQuiet(config, now) && { unsure: true as const }) };
+    state.runs = [...before.runs.filter((run) => run !== same), started];
     state.runs = state.runs.slice(-MAX_OPEN_RUNS);
     return state;
   }
@@ -475,15 +442,15 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
 /** Called every second: finds runs that took too long and runs that never started. */
 export function onTick(config: JobConfig, before: JobState, now: number): JobState {
-  if (before.status === "paused") return before;
   const window = maintenanceOf(config, now);
-  if (window && window.from <= now) return skip(config, before, window);
-  let state = before;
+  if (window && window.from <= now) return enter(config, before, window);
+  let state = before.quiet === undefined ? before : leave(config, before, now);
+  if (state.status === "paused") return state;
   for (const run of before.runs) {
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!isExcused(config, run)) state = bad(config, state, "failing", reason, now, run.at);
+    if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
   }
   const slot = state.owed ?? state.due;
   if (slot !== null && now > slot + config.grace * 1000) {
@@ -492,26 +459,38 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         ? `Last heard from ${clock(config, state.lastPing)}.`
         : "";
     const reason = `Expected a run ${clock(config, slot)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
-    const due = state.owed ? state.due : dueAfterWork(config, nextDue(config, slot), now);
+    const due = state.owed ? state.due : nextDue(config, slot);
     state = { ...bad(config, state, "late", reason.trim(), now, slot), due };
     delete state.owed;
   }
   return state;
 }
 
+/** The last maintenance that began between two times, or a late one if there were very many. */
+function lastWork(config: JobConfig, from: number, to: number): Window | undefined {
+  let last: Window | undefined;
+  let next = maintenanceOf(config, from);
+  for (let tries = 0; next && next.from < to && tries < 1000; tries++) {
+    last = next;
+    next = maintenanceOf(config, next.until);
+  }
+  return last;
+}
+
 /** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
 export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
-  // The last one, because a ping between two may have been lost.
-  const week = worksOf(config, Math.max(from, to - MAX_WINDOW), to);
-  const last = (week.length ? week : worksOf(config, from, to)).at(-1);
-  const known = last ? skip(config, before, last) : before;
   const isHidden = (due?: number | null) =>
     Boolean(due && due < to && due + config.grace * 1000 > from);
-  const state =
-    isHidden(before.due) || isHidden(known.due) ? restart(config, known, to) : { ...known };
+  const runs = before.runs.map((run) => ({ ...run, unsure: true as const }));
+  let state: JobState = { ...before, runs };
+  const work = lastWork(config, from, to);
+  if (work) state = enter(config, state, work);
+  if (!work || work.until <= to) state = leave(config, state, to);
+  // Also when it was due after a maintenance, and still during the outage.
+  if (isHidden(before.due) || isHidden(state.due))
+    state = { ...afresh(state), due: nextDue(config, to) };
   if (isHidden(state.owed)) delete state.owed;
-  const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
-  return { ...state, due: dueAfterWork(config, state.due, to), runs };
+  return state;
 }
 
 export function duration(seconds: number): string {

@@ -343,7 +343,6 @@ test("a pause keeps the history of a job, and forgets how it was judged", () => 
       { time: MINUTE, ok: false, seconds: null },
     ],
     lastPing: last,
-    met: last,
     done: { id: "c", state: "fail", at: last },
   });
   // The same ping again, just after the pause.
