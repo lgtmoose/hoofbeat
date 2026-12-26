@@ -357,7 +357,7 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   assert.equal(onTick(half, away, at("2026-01-05T02:00Z")).due, at("2026-01-05T16:00Z"));
   // A check with no schedule has no next time.
   const bare = { ...DEFAULTS, maintenance: weekly };
-  const result = { state: "ok", isCheck: true } as const;
+  const result = { state: "ok", isCheck: true, isRepeatable: true } as const;
   assert.equal(onPing(bare, newJob(bare, 0), result, at("2026-01-04T02:30Z")).due, null);
 
   // Paused for weeks, with the only one in the first.
@@ -399,11 +399,13 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
 test("a check that runs during each maintenance runs again at the end", () => {
   const config = { ...DEFAULTS, schedule: "every 1 day", maintenance: NIGHTLY };
   const start = newJob(config, at("2026-01-04T02:30Z"));
-  const ping = { state: "fail", isCheck: true } as const;
+  const ping = { state: "fail", isCheck: true, isRepeatable: true } as const;
   const during = onPing(config, start, ping, at("2026-01-04T02:30Z"));
   assert.deepEqual([during.status, during.due], ["new", at("2026-01-04T04:00Z")]);
   const after = onPing(config, during, ping, at("2026-01-04T04:00Z"));
   assert.deepEqual([after.status, after.due], ["failing", at("2026-01-05T04:00Z")]);
+  const order = onPing(config, start, { ...ping, isRepeatable: false }, at("2026-01-04T02:30Z"));
+  assert.equal(order.due, at("2026-01-05T02:30Z"));
 });
 
 test("an earlier end and an outage of Hoofbeat's find nothing that was missed", () => {
@@ -540,6 +542,37 @@ test("another end changes only a job that this maintenance moved, and another sc
   assert.equal(store.jobs()[0]?.state.owed, at("2026-01-06T02:20Z"));
   await ping("ok", "0 5 * * *");
   assert.equal(store.jobs()[0]?.state.owed, undefined);
+});
+
+test("a maintenance that grew, was entered late or was missed can end early", async (t) => {
+  const { store, api, until, time } = await start(t);
+  const put = (body: object) => api("PUT", "/jobs", { name: "export", ...body });
+  const state = () => store.jobs()[0]?.state;
+  await put({ schedule: "0 5 * * *", limit: 3600, maintenance: "2026-01-04T02:00 for 4 hours" });
+  await until("2026-01-04T03:00Z");
+  await put({ maintenance: "2026-01-04T02:00 for 6 hours" });
+  await until("2026-01-04T04:00Z");
+  await put({ maintenance: null });
+  assert.equal(state()?.due, at("2026-01-04T05:00Z"));
+
+  await until("2026-01-04T04:10Z");
+  await store.write(() =>
+    store.ping(1, { job: "export", env: "production", state: "run", run: "a" }, time.now),
+  );
+  await put({ maintenance: "2026-01-04T04:00 for 30 minutes" });
+  await until("2026-01-04T04:35Z");
+  await put({ maintenance: "2026-02-04T04:00 for 30 minutes", schedule: "0 9 * * *" });
+  await until("2026-01-04T06:00Z");
+  assert.equal(state()?.status, "new");
+
+  // Hoofbeat was down when it began.
+  await put({ schedule: "55 * * * *", maintenance: "2026-01-04T06:30 for 6 hours" });
+  await until("2026-01-04T06:20Z");
+  time.now = at("2026-01-04T07:05Z");
+  await until("2026-01-04T07:30Z");
+  assert.equal(state()?.due, at("2026-01-04T12:55Z"));
+  await put({ maintenance: null });
+  assert.equal(state()?.due, at("2026-01-04T07:55Z"));
 });
 
 test("a ping can't set maintenance, or take it away", async (t) => {

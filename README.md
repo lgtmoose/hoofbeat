@@ -231,7 +231,7 @@ The first part is every Sunday at 2:00, as cron with five fields, and the second
 
 - a run that reports a failure or breaks a rule then
 - a run that should start then, and one that started then and never finishes
-- a check that finds a problem then, also with a certificate, a domain name or the tools of an MCP server. It runs again when the maintenance ends
+- a check that finds a problem then, also with a certificate, a domain name or the tools of an MCP server. It runs again when the maintenance ends, unless it sent something that must not be sent twice, such as a `POST`
 
 Everything else stays as it was. A good run counts, and a job that was failing before it still is, with its open alert and reminders. A run counts that was due more than a minute before it and didn't start, or that started before it and never finished, also if the planned work stopped it. You hear about it afterwards, unless the job has started again by then. A job with an interval gets a whole interval after the first maintenance since its last ping. That happens once: if the next maintenance also stops it before it could ping, it is late. A cron job whose times are all during a maintenance is never expected.
 

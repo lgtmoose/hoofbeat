@@ -390,6 +390,8 @@ export interface PingInput {
   duration?: number;
   /** Hoofbeat itself sends this, as the result of a website check. */
   isCheck?: true;
+  /** It may run once more when a maintenance ends. An order must not be placed twice. */
+  isRepeatable?: boolean;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
 }
@@ -424,7 +426,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     delete state.moved;
     delete state.owed;
     // One each night may always be during the work, and would never tell anything.
-    const window = ping.isCheck && maintenanceOf(config, now);
+    const window = ping.isRepeatable && maintenanceOf(config, now);
     if (window && window.from <= now && state.due) state.due = Math.min(state.due, window.until);
   }
 

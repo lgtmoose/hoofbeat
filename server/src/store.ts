@@ -17,7 +17,9 @@ import {
   DEFAULTS,
   OUTAGE_MS,
   broken,
+  intervalSeconds,
   isBroken,
+  isQuiet,
   maintenanceOf,
   matchRun,
   newJob,
@@ -1096,12 +1098,18 @@ export class Store {
       work &&
       work.from <= now &&
       !(left && left.from <= now && left.until >= work.until) &&
-      [state.moved, state.due ?? state.planned].includes(work.until);
+      // The next slot of a cron job is the same whenever it is asked for.
+      (!intervalSeconds(job.config.schedule ?? "") ||
+        [state.moved, state.due ?? state.planned].includes(work.until));
     const isOther =
       config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
     const isFresh = (isCut || isOther) && state.due === job.state.due;
     const next = isFresh ? restart(config, state, now) : { ...state };
     if (isOther) delete next.owed;
+    // What began during the old maintenance stays excused.
+    next.runs = next.runs.map((run) =>
+      isQuiet(job.config, run.at) ? { ...run, unsure: true as const } : run,
+    );
     this.#save(job, config, next, now);
   }
 

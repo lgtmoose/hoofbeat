@@ -796,7 +796,7 @@ export class Checker {
   }
 
   #record({ id, created, site: asked, config }: Job, sent: Secrets, result: Result, began: number) {
-    const { problem, output, seconds, certificates, tools } = result;
+    const { problem, output, seconds, certificates, tools, hasSent } = result;
     const now = Date.now();
     const store = this.#store;
     const job = store.job(id);
@@ -809,7 +809,9 @@ export class Checker {
     if (problem && isQuiet(config, began) && !isQuiet(job.config, began)) return;
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
-    const ping = { job: name, env, ...how, output, duration: seconds, isCheck: true as const };
+    const isRepeatable = SAFE.includes(site.method ?? "GET") || !hasSent;
+    const told = { output, duration: seconds, isCheck: true as const, isRepeatable };
+    const ping = { job: name, env, ...how, ...told };
     // One that began during a maintenance counts as done then.
     store.ping(project, ping, isQuiet(job.config, began) ? began : now);
     // Planned work may change what follows, and it is seen again after it.
