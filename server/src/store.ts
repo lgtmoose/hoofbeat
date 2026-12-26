@@ -203,8 +203,6 @@ const BATCH = 5000;
 /** The most of a batch that is in memory at once, and of what one event may hold, in characters. */
 const BATCH_SIZE = 20_000_000;
 const MAX_DATA = 1_000_000;
-/** When less than this or a tenth of the disk is free, the oldest events go before their time. */
-const MAX_ROOM = 1024 ** 3;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */
@@ -1532,36 +1530,30 @@ export class Store {
   }
 
   /**
-   * Deletes the oldest events early when the disk fills up, logs first, so that jobs are still
-   * watched. It leaves alone what is too little to be the cause.
+   * Deletes the oldest events early when they take more than `most` bytes, half of the disk. The
+   * rest is for jobs and issues, a backup and what an upgrade copies. What else is on the disk
+   * doesn't matter, or a backup would cost events.
    */
-  async makeRoom(now: number, disk = () => statfsSync(this.folder)): Promise<void> {
-    const { blocks, bsize } = disk();
-    const room = Math.min(MAX_ROOM, (blocks * bsize) / 10);
-    if (disk().bavail * bsize >= room) return;
+  async makeRoom(now: number, most?: number): Promise<void> {
+    const { blocks, bsize } = statfsSync(this.folder);
+    const limit = most ?? (blocks * bsize) / 2;
+    // Without what is free inside the file, which itself hardly shrinks.
+    const size = async () => {
+      const sql = "SELECT (used_blocks * block_size)::DOUBLE AS used FROM pragma_database_size()";
+      return Number((await this.query(sql))[0]?.["used"]);
+    };
+    if ((await size()) <= limit) return;
     await this.#alone(async () => {
-      // DuckDB gives space back only for whole groups of rows, so logs between many other events
-      // may bring nothing. The oldest of everything always does.
-      for (const which of ["kind = 'log'", "true"]) {
-        // What was deleted is free inside the file, which itself hardly shrinks.
-        const [size] = await this.query(
-          `SELECT (used_blocks * block_size)::DOUBLE AS used, (free_blocks * block_size)::DOUBLE AS free,
-             (SELECT count(*) FROM events)::DOUBLE AS events,
-             (SELECT count(*) FROM events WHERE ${which})::DOUBLE AS found FROM pragma_database_size()`,
-        );
-        const { used, free, events, found } = size as Record<string, number>;
-        const missing = room - disk().bavail * bsize - (free ?? 0);
-        if (!used || !events || missing <= 0 || used <= room) return;
-        if (!found) continue;
-        // A little more, or it would be the same again a minute later.
-        const share = (events * (missing + room / 4)) / used / found;
-        const old = `SELECT approx_quantile(time, ${share}) FROM events WHERE ${which}`;
-        await this.#duck.run(
-          `DELETE FROM events WHERE ${which} ${share < 1 ? `AND time <= (${old})` : ""}`,
-        );
-        await this.#duck.run("CHECKPOINT");
-        await this.write(() => this.#tellFull(now));
-      }
+      // A search may have kept what was deleted a minute ago.
+      await this.#duck.run("CHECKPOINT");
+      const used = await size();
+      if (used <= limit) return;
+      const share = 1 - (0.9 * limit) / used;
+      await this.#duck.run(
+        `DELETE FROM events WHERE time <= (SELECT approx_quantile(time, ${share}) FROM events)`,
+      );
+      await this.#duck.run("CHECKPOINT");
+      await this.write(() => this.#tellFull(now));
     });
   }
 
@@ -1571,7 +1563,7 @@ export class Store {
     if (!project || now - Number(this.meta("told full") ?? 0) < 86_400_000) return;
     this.meta("told full", String(now));
     const message =
-      "Hoofbeat's disk is filling up, so it deletes old events early. Give it a bigger disk, or lower HOOFBEAT_KEEP_DAYS.";
+      "Events take half of Hoofbeat's disk, so the oldest are deleted early. Give it a bigger disk, send less, or lower HOOFBEAT_KEEP_DAYS.";
     const data = { format: "check", fingerprint: ["hoofbeat disk"] };
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
     this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });

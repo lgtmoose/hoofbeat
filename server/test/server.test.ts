@@ -1,14 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-  type StatsFs,
-} from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -983,52 +975,34 @@ test("what still waits to be written when Hoofbeat stops is written", async () =
   await again.close();
 });
 
-test("a disk that fills up costs the oldest logs, then the oldest of all, and says so once", async (t) => {
+test("events that take too much of the disk cost the oldest, and it is said once a day", async (t) => {
   const { store } = await start(t);
-  // Four logs for each error, in eight of DuckDB's groups of rows.
+  // Eight of DuckDB's groups of rows. It gives space back only for whole ones.
   await store.query(
     `INSERT INTO events (seq, project, kind, time, message)
-     SELECT range, 1, if(range % 5 = 0, 'error', 'log'), epoch_ms(range),
-       md5(range::VARCHAR) || sha256(range::VARCHAR)
+     SELECT range, 1, 'log', epoch_ms(range), md5(range::VARCHAR) || sha256(range::VARCHAR)
      FROM range(983040)`,
   );
   await store.query("CHECKPOINT");
-  const left = async () => {
-    const rows = await store.query(
-      `SELECT count(*) FILTER (kind = 'log')::INTEGER AS logs, count(*) FILTER (kind = 'error')::INTEGER AS errors,
-         min(epoch_ms(time)) FILTER (kind = 'log')::INTEGER AS log, min(epoch_ms(time)) FILTER (kind = 'error')::INTEGER AS error
-       FROM events WHERE service IS NULL`,
-    );
-    return rows[0] as Record<"logs" | "errors" | "log" | "error", number>;
-  };
-  const mb = 1_000_000;
-  const makeRoom = (free: number, size: number) =>
-    store.makeRoom(
-      Date.now(),
-      () => ({ bsize: 1, bavail: free * mb, blocks: size * mb }) as StatsFs,
-    );
-  const all = await left();
-  await makeRoom(20, 200);
-  await makeRoom(0, 900_000);
-  assert.deepEqual(await left(), all, "enough room, or not enough events to be the cause");
+  const look = async (sql: string) =>
+    Number((await store.query(`SELECT (${sql})::DOUBLE AS n`))[0]?.["n"]);
+  const first = () => look("SELECT min(epoch_ms(time)) FROM events");
+  const used = () => look("SELECT used_blocks * block_size FROM pragma_database_size()");
+  const all = await used();
+  const now = Date.now();
+  await store.makeRoom(now);
+  await store.makeRoom(now, all);
+  assert.equal(await first(), 0, "it takes no more than it may");
 
-  await makeRoom(0, 200);
-  const some = await left();
-  assert.ok(some.logs < all.logs && some.logs > all.logs / 4, `${some.logs} logs`);
-  assert.ok(some.log > 0, "the oldest ones went");
-  assert.equal(some.errors, all.errors);
-  await makeRoom(0, 200);
-  assert.deepEqual(await left(), some, "what is free inside the file counts");
-
-  await store.query("DELETE FROM events WHERE kind = 'log'");
-  await store.query("CHECKPOINT");
-  const [size] = await store.query(
-    "SELECT (free_blocks * block_size)::DOUBLE / 1e6 AS inside FROM pragma_database_size()",
-  );
-  await makeRoom(1 - Number(size?.["inside"]), 50);
-  const few = await left();
-  assert.ok(few.errors < all.errors && few.error > 0, `${few.errors} errors`);
-  const told = store.issues("open").filter(({ title }) => title.includes("disk is filling up"));
+  for (let round = 0; round < 3; round++) await store.makeRoom(now, all / 2);
+  const oldest = await first();
+  assert.ok((await used()) <= all / 2);
+  assert.ok(oldest > 400_000 && oldest < 800_000, `${oldest} is the oldest`);
+  await store.makeRoom(now, all / 2);
+  assert.equal(await first(), oldest, "no more than needed");
+  const told = store
+    .issues("open")
+    .filter(({ title }) => title.includes("half of Hoofbeat's disk"));
   assert.deepEqual(
     told.map(({ count }) => count),
     [1],

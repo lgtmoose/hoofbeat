@@ -470,7 +470,7 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file hardly shrinks.
 
-When less than 1 GB of the disk is free, or a tenth of a disk below 10 GB, Hoofbeat deletes the oldest logs early, so that it goes on watching your jobs. If that doesn't free enough, the oldest of everything goes: logs, runs and single errors. Issues with their counts, jobs and alerts stay. It looks once a minute, and tells you with a warning on the Errors page of the first project, once a day at most. It never goes below 1 GB of events, or that tenth, because then something else fills the disk.
+When logs, runs and errors take more than half of the disk, the oldest of them go early, a tenth or so at a time. The other half is for jobs and issues, a backup next to the data, and the copy that an upgrade makes. Issues with their counts, jobs, alerts and the status page's history stay. Hoofbeat looks once a minute, and tells you with a warning on the Errors page of the first project, once a day at most. It doesn't make room for other programs: when they fill the disk, `/health` says that it is nearly full.
 
 ## Watch the watcher
 
