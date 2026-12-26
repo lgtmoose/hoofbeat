@@ -199,15 +199,15 @@ test("a hostile text or depth doesn't hold up the server", () => {
 });
 
 test("a password or card code in a pair is removed, also as a number or in a list", () => {
-  const removed = [
-    ["user[password]", "Hunter2", "password"],
-    ["user[sid]", "Hunter2", "sid"],
-    ["password", ["Hunter2"], "password"],
-    ["cvv", 123, "cvv"],
-    ["card[cvv]", 123, "cvv"],
-  ] as const;
-  for (const [name, value, word] of removed)
-    assert.deepEqual(clean({ form: [[name, value]] }), { form: [[name, `[${word} removed]`]] });
+  for (const [name, value] of [
+    ["user[password]", "Hunter2"],
+    ["user[sid]", "Hunter2"],
+    ["password[0]", "Hunter2"],
+    ["password", ["Hunter2"]],
+    ["cvv", 123],
+    ["card[cvv]", 123],
+  ] as const)
+    assert.deepEqual(clean({ form: [[name, value]] }), { form: [[name, `[${name} removed]`]] });
   for (const pair of [
     ["size", 42],
     ["colour", ["red", "blue"]],
@@ -223,10 +223,11 @@ test("a password or card code in a pair is removed, also as a number or in a lis
 });
 
 test("a pair follows the names to remove and to keep", () => {
-  const own = redactor("salt", { remove: ["room"], keep: ["csrf", "set-cookie"] });
-  assert.deepEqual(own.clean(["booking[room]", 12]), ["booking[room]", "[room removed]"]);
+  const own = redactor("salt", { remove: ["room"], keep: ["csrf", "set-cookie", "user[token]"] });
+  assert.deepEqual(own.clean(["booking[room]", 12]), ["booking[room]", "[booking[room] removed]"]);
   for (const pair of [
     ["form[csrf]", "abcdef"],
+    ["user[token]", "abcdef"],
     ["set-cookie", ["session_id=abcdef"]],
   ])
     assert.deepEqual(own.clean(pair), pair);

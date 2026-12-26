@@ -203,10 +203,19 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       const [first, second] = value as unknown[];
       if (value.length === 2 && typeof first === "string") {
         const isName = /^[\w.-]+(?:\[[\w.-]*\])*$/.test(first);
-        const own = isName ? judge(first.split(/[[\]]+/).findLast(Boolean) ?? "") : name;
+        // The whole name counts, and so does its last word.
+        const [all, last] = [judge(first), judge(first.split(/[[\]]+/).findLast(Boolean) ?? "")];
+        const own = !isName
+          ? name
+          : {
+              name: first,
+              isKept: all.isKept || last.isKept,
+              isGone: all.isGone || last.isGone,
+              isSecret: all.isSecret || last.isSecret,
+            };
         // ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
         const isSure =
-          own.isGone || (own.isSecret && /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(own.name));
+          own.isGone || (own.isSecret && /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(last.name));
         const isPlain = typeof second === "number" || Array.isArray(second);
         if (typeof second === "string" || (isSure && isPlain))
           return [text(first), clean(second, own, depth + 1)] as T;
