@@ -532,6 +532,7 @@ export class Store {
   #isSmall = false;
   #triedAt = -Infinity;
   #tries = 0;
+  #removing = 0;
   #held = { size: Infinity, at: 0 };
   #statements = new Map<string, StatementSync>();
   #redact: ReturnType<typeof redactor>;
@@ -835,13 +836,14 @@ export class Store {
 
   /** Others get their turn after each step, as this can go on for long. */
   async #removeInSteps(where: () => string) {
+    this.#removing++;
     await this.#apart(async (own) => {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
         if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
-    });
+    }).finally(() => this.#removing--);
   }
 
   /** Returns the issue of each error. */
@@ -1667,6 +1669,7 @@ export class Store {
     const { blocks, bsize } = statfsSync(this.folder);
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
+    if (this.#removing) return; // That may make enough room.
     this.#cleaning = this.#alone(() => this.#apart((own) => this.#shrink(own, limit, now)));
     await this.#cleaning.then(
       () => (this.roomError = undefined),
@@ -1748,7 +1751,8 @@ export class Store {
   async #canWriteAgain(own: DuckDBConnection): Promise<boolean> {
     const old = "SELECT sum(strlen(data)) FROM events WHERE coalesce(bytes, 200000) > 199_999";
     // It takes much memory, which others need too. They can also have taken it for a moment.
-    const isTried = this.#tries > 2 && performance.now() - this.#triedAt < 600_000;
+    const pause = this.#tries > 2 ? 600_000 : 5000;
+    const isTried = performance.now() - this.#triedAt < pause;
     if (this.#isSmall || isTried) return this.#isSmall;
     this.#tries++;
     this.#triedAt = performance.now();
