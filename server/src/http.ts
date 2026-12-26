@@ -107,11 +107,12 @@ export function serve(
     });
   }
 
-  /** `age` is how long ago the report was made, in milliseconds, if it is late. */
-  async function record(owner: number, batch: ingest.Batch, age = 0) {
+  /** `made` is when the report was made, if it is late. */
+  async function record(owner: number, batch: ingest.Batch, made = Infinity) {
     const now = clock();
+    const at = Math.max(now - KEPT_MS, Math.min(now, made));
     await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner, ping, now, now - age);
+      for (const { ping } of batch.pings) store.ping(owner, ping, now, at);
       store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
@@ -162,10 +163,12 @@ export function serve(
     const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
     // How old it was when it was sent, and how long our proxy held it, as it does during a restart.
     const { "hoofbeat-age": age = 0, "hoofbeat-received": received = arrival } = request.headers;
-    const waited = 1000 * Number(age) + arrival - Number(received);
+    const made = Number(received) - 1000 * Number(age);
     const batch = { pings: [parsed], events: [], ignored: [] };
-    // Less is just a slow network. Then the time of arrival counts.
-    return record(owner, batch, waited >= LATE_MS ? Math.min(KEPT_MS, waited) : 0);
+    // Less is just a slow network. Then the time of arrival counts, and also when its body has come
+    // bit by bit, as the job printed it.
+    const isLate = clock() - made >= LATE_MS && (age || clock() - arrival < LATE_MS);
+    return record(owner, batch, isLate ? made : undefined);
   }
 
   async function envelope(request: IncomingMessage, url: URL) {
