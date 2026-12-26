@@ -242,15 +242,43 @@ interface Stored {
   json: string;
 }
 
-/** Cuts the texts of what is too large, the longest first. */
-function fit(data: unknown, most = 25_000): unknown {
-  const json = JSON.stringify(data) ?? "";
-  const size = Buffer.byteLength(json);
-  if (size <= MAX_DATA) return data;
-  if (most < 50) return { removed: `This held ${size} bytes. The most is ${MAX_DATA}.` };
-  const cut = (_: string, value: unknown) =>
-    typeof value === "string" && value.length > most ? `${value.slice(0, most)}… (cut)` : value;
-  return fit(JSON.parse(json, cut), most / 4);
+/**
+ * Makes an event small enough: each part gets the same room, and what small ones leave goes to the
+ * large ones. A text loses its middle, and a list or an object with too many parts its end.
+ */
+function fit(data: unknown): unknown {
+  if (Buffer.byteLength(JSON.stringify(data) ?? "") <= MAX_DATA) return data;
+  const sizes = new Map<unknown, number>();
+  const sizeOf = (value: unknown): number => {
+    if (typeof value !== "object" || value === null)
+      return Buffer.byteLength(JSON.stringify(value) ?? "") + 1;
+    let size = sizes.get(value) ?? 2;
+    if (size === 2)
+      for (const [name, part] of Object.entries(value)) size += sizeOf(name) + sizeOf(part);
+    sizes.set(value, size);
+    return size;
+  };
+  const cut = (value: unknown, room: number): unknown => {
+    const size = sizeOf(value);
+    if (size <= room) return value;
+    if (typeof value === "string") {
+      const half = Math.max(0, Math.floor((value.length * (room - 20)) / size / 2));
+      return `${value.slice(0, half)}… (cut) …${value.slice(value.length - half)}`;
+    }
+    if (typeof value !== "object" || value === null) return value;
+    const parts = Object.entries(value).slice(0, Math.floor(room / 50));
+    const order = parts.toSorted(([, a], [, b]) => sizeOf(a) - sizeOf(b));
+    const fitting = new Map<string, unknown>();
+    let left = room;
+    for (const [index, [name, part]] of order.entries()) {
+      const share = left / (order.length - index) - sizeOf(name);
+      fitting.set(name, cut(part, share));
+      left -= sizeOf(name) + Math.min(share, sizeOf(part));
+    }
+    const kept = parts.map(([name]) => [name.slice(0, 200), fitting.get(name)] as const);
+    return Array.isArray(value) ? kept.map(([, part]) => part) : Object.fromEntries(kept);
+  };
+  return cut(data, MAX_DATA);
 }
 
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */

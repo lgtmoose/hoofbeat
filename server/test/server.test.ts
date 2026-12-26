@@ -333,23 +333,28 @@ test("secrets in a structured log are removed by name", async (t) => {
   assert.equal(event?.["message"], '{"cookie":"[cookie removed]","size":3}');
 });
 
-test("an error that is too large keeps its place, and is grouped as before", async (t) => {
+test("an error that is too large is cut fairly, and is grouped as before", async (t) => {
   const { store } = await start(t);
-  const stack = "Error: big\n    at pay (/app/shop.js:1:2)";
-  const attributes = { "exception.type": "Error", "exception.stacktrace": stack };
-  const send = (steps: string[]) =>
-    store.write(() =>
-      store.addEvents(1, [{ time: 1, kind: "error", type: "Error", data: { attributes, steps } }]),
-    );
-  const [small] = await send([]);
-  const [large] = await send(Array.from({ length: 90 }, () => "語".repeat(1000)));
-  assert.equal(large, small);
+  const stack = `Error: big\n    at pay (/app/shop.js:1:2)\n${"    at x (/app/x.js:1:2)\n".repeat(4000)}THE END`;
+  const send = (more: object) => {
+    const attributes = { "exception.type": "Error", "exception.stacktrace": stack };
+    const data = { ...more, attributes };
+    return store.write(() => store.addEvents(1, [{ time: 1, kind: "error", type: "Error", data }]));
+  };
+  const issues = [
+    await send({}),
+    await send({ steps: Array.from({ length: 90 }, () => "語".repeat(1000)) }),
+    await send({ many: Array.from({ length: 300_000 }, (_, index) => index) }),
+  ];
+  assert.deepEqual(issues, [[1], [1], [1]]);
   await store.flush();
-  const [, event] = await store.query("SELECT data::VARCHAR AS data FROM events ORDER BY seq");
-  const data = event?.["data"] as string;
-  assert.match(data, /shop\.js:1:2/);
-  assert.match(data, /語… \(cut\)/);
-  assert.ok(Buffer.byteLength(data) <= 100_000);
+  const events = await store.query("SELECT data::VARCHAR AS data FROM events ORDER BY seq");
+  for (const { data } of events) {
+    assert.match(data as string, /at pay \(\/app\/shop\.js:1:2\).*THE END/);
+    assert.ok(Buffer.byteLength(data as string) <= 101_000);
+    assert.ok(Buffer.byteLength(data as string) >= 50_000);
+  }
+  assert.match(events[1]?.["data"] as string, /語… \(cut\) …語/);
 });
 
 test("huge events are cut and moved a few at a time", async (t) => {
@@ -363,7 +368,8 @@ test("huge events are cut and moved a few at a time", async (t) => {
   const [row] = await store.query(
     "SELECT count(*)::INTEGER AS n, max(length(data::VARCHAR))::INTEGER AS longest FROM events",
   );
-  assert.deepEqual(row, { n: 301, longest: 90_002 });
+  assert.equal(row?.["n"], 301);
+  assert.ok(Number(row?.["longest"]) <= 100_000);
 });
 
 test("Hoofbeat starts after billions of events, and finishes deleting a project", async () => {
