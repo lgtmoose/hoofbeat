@@ -294,6 +294,29 @@ test("each fresh time gets a whole interval after a maintenance, and a miss befo
   const back = onOutage(slow, ran, at("2026-01-04T01:55Z"), at("2026-01-04T04:01Z"));
   assert.equal(back.due, at("2026-01-04T07:00Z"));
 
+  // An outage that hid nothing doesn't give a dead job another interval.
+  const daily = { ...config, schedule: "every 24 hours", maintenance: NIGHTLY };
+  let dead = onPing(
+    daily,
+    newJob(daily, at("2026-01-04T01:00Z")),
+    { state: "ok" },
+    at("2026-01-04T01:00Z"),
+  );
+  dead = tick(onTick(daily, dead, at("2026-01-04T02:00Z")), "2026-01-04T04:00Z");
+  dead = onOutage(daily, dead, at("2026-01-05T00:00Z"), at("2026-01-05T00:02Z"));
+  dead = onTick(daily, dead, at("2026-01-05T02:00Z"));
+  assert.equal(onTick(daily, dead, at("2026-01-05T04:06Z")).status, "late");
+
+  // It was entered after a run began.
+  const began = onPing(
+    DEFAULTS,
+    newJob(DEFAULTS, at("2026-01-04T02:00Z")),
+    { state: "run" },
+    at("2026-01-04T02:05Z"),
+  );
+  const entered = { ...DEFAULTS, limit: 3600, maintenance: weekly };
+  assert.equal(onTick(entered, began, at("2026-01-04T04:01Z")).status, "new");
+
   const missed = (minute: string) =>
     play(
       { schedule: "every 24 hours", maintenance: weekly },
@@ -383,9 +406,20 @@ test("another schedule and a clock that was ahead don't undo a maintenance", asy
   await until("2026-01-04T03:00Z");
   assert.equal(state()?.due, at("2026-01-04T05:00Z"));
   await api("PUT", "/jobs", { name: "export", schedule: "every 10 minutes" });
-  await until("2026-01-04T04:10Z");
+  await until("2026-01-04T03:10Z");
   assert.deepEqual([state()?.status, state()?.due], ["ok", at("2026-01-04T04:10Z")]);
-  await until("2026-01-04T04:15Z");
+  // A clock that goes back leaves a paused job alone.
+  await api("POST", "/jobs/1/pause");
+  await store.write(() => store.tick(at("2026-01-04T03:05Z")));
+  assert.equal(state()?.due, null);
+  await api("POST", "/jobs/1/resume");
+  await until("2026-01-04T03:12Z");
+  assert.equal(state()?.due, at("2026-01-04T04:10Z"));
+  // The work is done, but the job doesn't come back.
+  await api("PUT", "/jobs", { name: "export", maintenance: null });
+  await until("2026-01-04T03:22Z");
+  assert.equal(state()?.status, "new");
+  await until("2026-01-04T03:25Z");
   assert.equal(state()?.status, "late");
 });
 

@@ -18,12 +18,14 @@ import {
   OUTAGE_MS,
   broken,
   isBroken,
+  maintenanceOf,
   matchRun,
   newJob,
   nextDue,
   onOutage,
   onPing,
   onTick,
+  restart,
   wake,
   type JobConfig,
   type JobState,
@@ -1084,12 +1086,17 @@ export class Store {
 
   /** Changes a job by hand. */
   update(job: Job, config: JobConfig, state: JobState, now: number) {
-    const moved =
-      config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
-    const due = nextDue(config, now);
-    const next = state.status === "paused" ? { ...state, planned: due } : { ...state, due };
-    delete next.moved;
-    this.#save(job, config, moved && state.due === job.state.due ? next : state, now);
+    const work = maintenanceOf(job.config, now);
+    // It was moved behind a maintenance that may end earlier now.
+    const isCut =
+      work &&
+      work.from <= now &&
+      config.maintenance !== job.config.maintenance &&
+      Number(state.due) >= work.until;
+    const isMoved =
+      isCut || config.schedule !== job.config.schedule || config.timezone !== job.config.timezone;
+    const isFresh = isMoved && state.due === job.state.due;
+    this.#save(job, config, isFresh ? restart(config, state, now) : state, now);
   }
 
   /** Adds a job before its first ping. */
@@ -1418,10 +1425,7 @@ export class Store {
       try {
         let state = wake(job.config, job.state, now, Boolean(job.site));
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
-        if (isBack && Number(state.moved) > now) {
-          state = { ...state, due: nextDue(job.config, now) };
-          delete state.moved;
-        }
+        if (isBack && Number(state.moved) > now) state = restart(job.config, state, now);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;
         else

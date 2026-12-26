@@ -305,6 +305,17 @@ function skip(config: JobConfig, state: JobState, { from, until }: Window): JobS
   return { ...state, due, ...(moved && { moved }) };
 }
 
+/** Expects the next run as if the job were heard from now. */
+export function restart(config: JobConfig, before: JobState, now: number): JobState {
+  const due = nextDue(config, now);
+  const state = before.status === "paused" ? { ...before, planned: due } : { ...before, due };
+  delete state.moved;
+  return state;
+}
+
+/** Nobody can say why such a run didn't finish. */
+const isExcused = (config: JobConfig, run: OpenRun) => run.unsure || isQuiet(config, run.at);
+
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 
 function bad(
@@ -391,7 +402,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     const id = ping.run ?? "";
     const same = before.runs.find((run) => run.id === id);
     if (same && id) return state;
-    if (same && !same.unsure) {
+    if (same && !isExcused(config, same)) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
     }
@@ -432,7 +443,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
     if (now <= run.at + config.limit * 1000) continue;
     state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
-    if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
+    if (!isExcused(config, run)) state = bad(config, state, "failing", reason, now, run.at);
   }
   if (state.due !== null && now > state.due + config.grace * 1000) {
     const heard =
@@ -448,21 +459,14 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
 
 /** Hoofbeat was down: skip what it could not have seen, instead of alerting on every job. */
 export function onOutage(config: JobConfig, before: JobState, from: number, to: number): JobState {
-  // A ping may have been lost, so an interval may begin again after the last maintenance, and also
-  // after the next.
   let last: Window | undefined;
   let next = maintenanceOf(config, Math.max(from, to - MAX_WINDOW));
   for (; next && next.from < to; next = maintenanceOf(config, next.until)) last = next;
-  let state = { ...before };
-  delete state.moved;
-  if (last) state = { ...skip(config, state, last) };
-  delete state.moved;
-  const missed = state.due !== null && state.due < to && state.due + config.grace * 1000 > from;
-  return {
-    ...state,
-    due: missed ? dueAfterWork(config, nextDue(config, to)) : state.due,
-    runs: state.runs.map((run) => ({ ...run, unsure: true })),
-  };
+  const known = last ? skip(config, before, last) : before;
+  const missed = known.due !== null && known.due < to && known.due + config.grace * 1000 > from;
+  const state = missed ? restart(config, known, to) : known;
+  const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
+  return { ...state, due: dueAfterWork(config, state.due), runs };
 }
 
 export function duration(seconds: number): string {

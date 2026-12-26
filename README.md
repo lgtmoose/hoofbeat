@@ -235,7 +235,7 @@ The first part is every Sunday at 2:00, as cron with five fields, and the second
 
 Everything else stays as it was. A good run counts, and a job that was failing before it still is, with its open alert and reminders. A run counts that was due more than a minute before it and didn't start, or that started before it and never finished, also if the planned work stopped it. You hear about it afterwards, unless the job has started again by then. A job with an interval gets a whole interval after the first maintenance since its last ping. That happens once: if the next maintenance also stops it before it could ping, it is late. A cron job whose times are all during a maintenance is never expected.
 
-If you are done earlier, change the setting, which counts at once. What was due until the end that was planned isn't expected any more. The status page names the next maintenance from a week before, for jobs that have a public name. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
+If you are done earlier, change the setting, which counts at once. The next run is expected from then on, and none that was due before. The status page names the next maintenance from a week before, for jobs that have a public name. A ping can't bring this setting, because the key of a project may be public. But a ping that brings another time zone moves it, as it does the schedule.
 
 Not covered: maintenance for a whole environment or project at once, and errors that apps send themselves, which still alert.
 
