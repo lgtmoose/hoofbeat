@@ -5,7 +5,6 @@ import { api } from "./api.ts";
 import { channelSetup } from "./channel-setup.ts";
 import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
-import { LATE_MS } from "./rules.ts";
 import { agentToken, mcp } from "./mcp.ts";
 import { callerOf, may, nameIn, type Caller, type Ways } from "./people.ts";
 import { same } from "./sign-in.ts";
@@ -16,6 +15,8 @@ const { BadInput } = ingest;
 const MAX_FORM = 100 * 1024;
 /** Our SDKs try a report for a minute and a half at most. */
 const KEPT_MS = 180_000;
+/** A report that is younger is not late: its time of arrival counts. Our SDKs wait longer. */
+const LATE_MS = 1500;
 /** Bigger bodies are handled one at a time, because parsing can take 60 times the memory. */
 const SMALL = 16 * 1024;
 /** The most that waits in memory, in bytes as sent. Small bodies may go over it. */
@@ -110,8 +111,7 @@ export function serve(
   async function record(owner: number, batch: ingest.Batch, age = 0) {
     const now = clock();
     await store.write(() => {
-      for (const { ping } of batch.pings)
-        store.ping(owner, { ...ping, ...(age && { arrived: now }) }, now - age);
+      for (const { ping } of batch.pings) store.ping(owner, ping, now, now - age);
       store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);

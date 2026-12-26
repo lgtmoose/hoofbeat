@@ -11,6 +11,7 @@ import { canRepeat, type Secrets, type Site } from "./checks.ts";
 import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
+import { firstMoment, hear, trim, type Moment } from "./late.ts";
 import { redactor, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import {
@@ -20,12 +21,10 @@ import {
   broken,
   isBroken,
   maintenanceOf,
-  matchRun,
   newJob,
   nextDue,
   onOutage,
   onRestart,
-  onPing,
   onTick,
   wake,
   type JobConfig,
@@ -439,6 +438,8 @@ export class Store {
   /** When the jobs were last checked. */
   ticked = Date.now();
   #process = randomUUID();
+  /** For reports that arrive late. */
+  #past = new Map<number, Moment[]>();
   #salt = "";
   readonly maps = new SourceMaps(this);
   /** When the results of those checks last reached the disk. */
@@ -1039,7 +1040,8 @@ export class Store {
   }
 
   /** Records a ping and updates its job, creating the job on its first ping. */
-  ping(project: number, sent: Ping, now: number): Job {
+  /** `at` is when the ping was made, if it had to wait for Hoofbeat. */
+  ping(project: number, sent: Ping, now: number, at = now): Job {
     // The message also ends up in the job's reason, and from there in alerts.
     // JSON is cleaned by the names of its fields first.
     const { output } = sent;
@@ -1057,25 +1059,22 @@ export class Store {
     // The key may be public, and only Hoofbeat knows how its own checks went.
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
-    // A late one can be older than the settings.
-    const isOld = ping.arrived && Number(found?.state.configured) > now;
-    const config = { ...(found?.config ?? DEFAULTS), ...(!isOld && ping.config) };
-    let before = found?.state ?? newJob(config, now);
-    if (
-      found &&
-      config.schedule + config.timezone !== found.config.schedule + found.config.timezone
-    )
-      before = afresh({ ...before, due: nextDue(config, now) });
-    const open = ping.state === "run" ? undefined : matchRun(before, ping, now);
-    if (open && ping.state !== "log") ping.duration ??= Math.max(0, now - open.at) / 1000;
-    const state = onPing(config, before, ping, now);
-    if (ping.config && !isOld) state.configured = now;
-    const job = found ?? this.#createJob(project, ping, config, before, now);
+    // The first 300 characters of a message are enough for the reason.
+    const short = {
+      ...ping,
+      output: undefined,
+      ...(message && { message: message.slice(0, 400) }),
+    };
+    const first = firstMoment({ ...DEFAULTS, ...ping.config }, at);
+    const { mine, moments } = hear(found ? this.#pastOf(found) : [first], short, now, at);
+    const { config, state } = moments.at(-1)!;
+    const job = found ?? this.#createJob(project, ping, config, first.state, now);
     this.#save(job, config, state, now);
-    const run = ping.run ?? open?.id;
+    if (!ping.isCheck) this.#past.set(job.id, moments);
+    const run = ping.run ?? mine.open?.id;
     this.addEvents(project, [
       {
-        time: now,
+        time: at,
         kind: "ping",
         env: ping.env,
         level: ping.state,
@@ -1084,12 +1083,20 @@ export class Store {
         data: {
           ...ping.metrics,
           run: run && this.#redact.text(run),
-          seconds: ping.duration ?? null,
-          broke: broken(config, before, ping),
+          seconds: mine.timed.duration ?? null,
+          broke: broken(mine.config, mine.before, mine.timed),
         },
       },
     ]);
     return { ...job, config, state };
+  }
+
+  /** How a job was in the last minutes. Forgotten when something else has changed it. */
+  #pastOf({ id, config, state }: Job): Moment[] {
+    const past = this.#past.get(id);
+    const last = past?.at(-1);
+    const isSame = JSON.stringify([last?.config, last?.state]) === JSON.stringify([config, state]);
+    return past && isSame ? past : [{ at: 0, config, state }];
   }
 
   find(...place: [project: number, name: string, env: string]): Job | undefined {
@@ -1458,7 +1465,13 @@ export class Store {
           // Again, as the end of a maintenance can bring another one.
           state = skip(onTick(job.config, state, now));
         }
-        if (state !== job.state) this.#save(job, job.config, state, now);
+        if (state === job.state) continue;
+        this.#save(job, job.config, state, now);
+        if (!isFirst && !outage && !job.site)
+          this.#past.set(
+            job.id,
+            trim([...this.#pastOf(job), { at: now, config: job.config, state }], now),
+          );
       } catch (error) {
         // One broken job must not stop the checks of the others.
         console.error(`Can't check the job "${job.name}":`, error);

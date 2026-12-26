@@ -337,9 +337,9 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   );
   // The second attempt has the ID of the first, whose end is late.
   await send("run", "2026-01-01", 0);
-  t.mock.timers.tick(20_000);
+  t.mock.timers.tick(45_000);
   await send("run", "2026-01-01", 0);
-  await send("fail", "2026-01-01", 10);
+  await send("fail", "2026-01-01", 35);
   assert.equal(store.jobs()[0]?.state.runs.length, 1);
   await send("ok", "2026-01-01", 0);
   assert.equal(store.jobs()[0]?.state.runs.length, 0);
@@ -701,16 +701,17 @@ test("a start that was sent during a restart isn't missed", async () => {
     store.ping(1, { ...ping, state: "run", run: "x" }, begin - 60_000);
     for (let now = begin; now <= begin + 71_000; now += 1000) store.tick(now);
     assert.equal(store.jobs().find((job) => job.name === "c")?.state.status, "late");
-    store.ping(1, { ...ping, state: "ok", run: "x", arrived: begin + 72_000 }, begin + 69_000);
+    store.ping(1, { ...ping, state: "ok", run: "x" }, begin + 72_000, begin + 69_000);
   });
   const { state } = store.jobs().find((job) => job.name === "c")!;
   assert.equal(state.status, "late");
   assert.equal(state.runs.length, 0);
   // Unless it is the run that was waited for, and only its reports were held up.
   await store.write(() => {
-    const ping = { job: "c", env: "production", run: "y", arrived: begin + 72_000 };
-    store.ping(1, { ...ping, state: "run" }, begin + 60_000);
-    store.ping(1, { ...ping, state: "ok" }, begin + 69_500);
+    const ping = { job: "c", env: "production", run: "y" };
+    const now = begin + 72_000;
+    store.ping(1, { ...ping, state: "run" }, now, begin + 60_000);
+    store.ping(1, { ...ping, state: "ok" }, now, begin + 69_500);
   });
   assert.equal(store.jobs().find((job) => job.name === "c")?.state.status, "ok");
   // Nor is a dead job excused again when each night has a restart.

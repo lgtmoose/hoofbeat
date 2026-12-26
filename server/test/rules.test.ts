@@ -338,9 +338,9 @@ test("a pause keeps the history of a job, and forgets how it was judged", () => 
     ...newJob(DEFAULTS, now),
     lastGood: 5 * MINUTE,
     last: [
-      { time: last, ok: false, seconds: null, run: "c" },
-      { time: 5 * MINUTE, ok: true, seconds: null, run: "b" },
-      { time: MINUTE, ok: false, seconds: null, run: "a" },
+      { time: last, ok: false, seconds: null },
+      { time: 5 * MINUTE, ok: true, seconds: null },
+      { time: MINUTE, ok: false, seconds: null },
     ],
     lastPing: last,
     done: { id: "c", state: "fail", at: last },
@@ -536,26 +536,4 @@ test("a job remembers its latest finished runs, also while it is paused", () => 
   for (let at = 7; at < 99; at++) send({}, at);
   assert.equal(state.last?.length, 24);
   assert.equal(state.last?.[0]?.time, 98);
-});
-
-test("a late success closes only an alert about its own run", () => {
-  const config = { ...DEFAULTS, limit: 60 };
-  let state = onPing(config, newJob(config, 0), { state: "run", run: "b" }, 0);
-  state = onTick(config, state, 61_000);
-  const late = (run: string) =>
-    onPing(config, state, { state: "ok", run, arrived: 65_000 }, 55_000).status;
-  assert.deepEqual([state.status, late("a"), late("b")], ["failing", "failing", "ok"]);
-  // Also when it was failing before that.
-  state = onPing(config, state, { state: "run", run: "c" }, 70_000);
-  state = onTick(config, state, 131_000);
-  const end = { state: "ok", run: "d", arrived: 140_000 } as const;
-  assert.equal(onPing(config, state, end, 125_000).status, "failing");
-  // Nothing from before a slot was meant for it.
-  const cron = { ...DEFAULTS, schedule: "0 2 * * *", grace: 10 };
-  const two = at("2026-01-05T02:00:00Z");
-  const missed = onTick(cron, newJob(cron, two - HOUR), two + 11_000);
-  const heard = (time: number) =>
-    onPing(cron, missed, { state: "ok", arrived: two + 15_000 }, two + time).status;
-  assert.deepEqual([missed.status, heard(-70_000), heard(5000)], ["late", "late", "ok"]);
-  assert.equal(heard(-2000), "ok", "a clock can be a little fast");
 });

@@ -26,8 +26,6 @@ export type PingState = "run" | "ok" | "fail" | "log";
 interface OpenRun {
   id: string;
   at: number;
-  /** When it was said to start once more. A script can use the date as the ID of two runs. */
-  again?: number;
   /** Hoofbeat was down during this run, so its finish may have been lost. Or a maintenance may have
    * stopped it. */
   unsure?: true;
@@ -38,7 +36,6 @@ export interface Recent {
   /** It finished, and broke no rule. */
   ok: boolean;
   seconds: number | null;
-  run?: string;
 }
 /** How many finished runs a job remembers. */
 export const RECENT = 24;
@@ -68,14 +65,6 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
-  /** The slot that nothing started for when the job became late. */
-  missed?: number;
-  /** When settings came with a ping. */
-  configured?: number;
-  /** When the last bad result was noticed. */
-  noticed?: number;
-  /** The last run that took too long. */
-  over?: string;
   /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
   isExcused?: true;
   /** When a run was due that was missed just before a maintenance. It is told after it. Several are
@@ -223,7 +212,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, owed: _, broke: _2, noticed: _3, missed: _4, ...state }: JobState,
+  { until, planned, isAgain, owed: _, broke: __, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -354,7 +343,7 @@ function bad(
   // A run that hangs can be noticed after a later one that didn't start.
   const known = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
   const broke = Math.min(known, at);
-  const next = { ...state, bad: state.bad + 1, good: 0, broke, noticed: now };
+  const next = { ...state, bad: state.bad + 1, good: 0, broke };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
@@ -389,24 +378,13 @@ export interface PingInput {
   isCheck?: true;
   /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
-  /** When a late report arrived. `now` is then when it was made. */
-  arrived?: number;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
 }
 
-/** A report that is younger is not late: its time of arrival counts. Our SDKs wait longer. */
-export const LATE_MS = 1500;
-
-/** The open run that a ping finishes. An end without a run ID belongs to the latest one before it. */
-export const matchRun = ({ runs }: JobState, { run, arrived }: PingInput, now: number) =>
-  run === undefined
-    ? runs.findLast(({ at }) => !arrived || at <= now)
-    : runs.find(
-        (open) =>
-          open.id === run &&
-          !(arrived && (open.again ? open.again - 500 : open.at - LATE_MS) > now),
-      );
+/** The open run that a ping finishes. A finish with no run ID belongs to the latest one. */
+export const matchRun = (state: JobState, run: string | undefined) =>
+  run === undefined ? state.runs.at(-1) : state.runs.find((open) => open.id === run);
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
@@ -417,11 +395,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     const { due: planned, ...next } = onPing(config, running, ping, now);
     return { ...next, status, reason, since, due: null, planned };
   }
-  const lastPing = Math.max(now, (ping.arrived && before.lastPing) || 0);
-  let state: JobState = { ...before, lastPing };
+  let state: JobState = { ...before, lastPing: now };
   // A check has its own way in Store.tick().
   if (!ping.isCheck && !isQuiet(config, now)) state = leave(config, state, now);
-  const open = matchRun(before, ping, now);
+  const open = matchRun(before, ping.run);
   // The same ID may also be a second run: a script can use the date.
   const { done } = before;
   const repeated =
@@ -430,40 +407,14 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     now - done.at < REPEAT_MS &&
     (ping.state === "run" || (!open && ping.state === done.state));
   if (ping.state === "log" || repeated) return state;
-  const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
-  const ended = {
-    time: now,
-    ok: ping.state === "ok" && !broke,
-    seconds: ping.duration ?? null,
-    ...(ping.run && { run: ping.run }),
-  };
-  const recent = before.last ?? [];
-  const { arrived } = ping;
-  const last = [ended, ...recent].slice(0, RECENT);
-  if (arrived) last.sort((a, b) => b.time - a.time);
-  const newer = arrived ? recent.filter(({ time }) => time >= now && time <= arrived) : [];
-  // A late start whose run has ended, or a late end from before the last one: only history.
-  if (ping.state === "run" ? newer.some(({ run }) => run === ping.run) : newer.length)
-    return ping.state === "run"
-      ? before
-      : { ...before, last, runs: before.runs.filter((run) => run !== open) };
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
-  if (startsSlot) {
-    const due = dueAfterPing(config, now);
-    const isBack = ping.arrived && due !== null && due < Number(state.due);
-    state = afresh({ ...state, due: isBack ? state.due : due });
-  }
+  if (startsSlot) state = afresh({ ...state, due: dueAfterPing(config, now) });
 
   if (ping.state === "run") {
     const id = ping.run ?? "";
     const same = before.runs.find((run) => run.id === id);
-    if (same && id) {
-      state.runs = before.runs.map((run) => (run === same ? { ...run, again: now } : run));
-      return state;
-    }
-    // Two that waited in the proxy can change places.
-    if (same && arrived && same.at > now) return before;
+    if (same && id) return state;
     if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
@@ -476,7 +427,9 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
 
   if (ping.isExcused) return state;
   state.runs = before.runs.filter((run) => run !== open);
-  state.last = last;
+  const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
+  const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
+  state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
@@ -486,13 +439,6 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
     if (broke)
       return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
-    // The alert came after this run, and is about another one, or none.
-    const isAwaited =
-      intervalSeconds(config.schedule ?? "") ||
-      Number(dueAfterPing(config, open?.at ?? now)) > (before.missed ?? 0);
-    const isOwn = ping.run === undefined ? !open : ping.run === before.over;
-    if (arrived && isBroken(state.status) && now < (before.noticed ?? state.since))
-      if (state.status === "late" ? !isAwaited : !isOwn) return state;
     return good(config, state, now);
   }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
@@ -509,7 +455,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
   if (state.status === "paused") return state;
   for (const run of before.runs) {
     if (now <= run.at + config.limit * 1000) continue;
-    state = { ...state, runs: state.runs.filter((other) => other !== run), over: run.id };
+    state = { ...state, runs: state.runs.filter((other) => other !== run) };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
     if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
   }
@@ -521,7 +467,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
         : "";
     const reason = `Expected a run ${clock(config, slot)} (${config.schedule}), and none started within ${duration(config.grace)}. ${heard}`;
     const due = state.owed ? state.due : nextDue(config, slot);
-    state = { ...bad(config, state, "late", reason.trim(), now, slot), due, missed: slot };
+    state = { ...bad(config, state, "late", reason.trim(), now, slot), due };
     delete state.owed;
   }
   return state;

@@ -1,0 +1,103 @@
+import {
+  afresh,
+  matchRun,
+  newJob,
+  nextDue,
+  onPing,
+  onTick,
+  wake,
+  type JobConfig,
+  type JobState,
+  type PingInput,
+} from "./rules.ts";
+
+/** How a job was after a ping, or after the clock changed it. */
+export interface Moment {
+  /** 0 is for what was known before Hoofbeat started. */
+  at: number;
+  config: JobConfig;
+  state: JobState;
+  ping?: Heard;
+}
+
+type Heard = PingInput & { config?: Partial<JobConfig> };
+
+/** A late report is put in its place among the others of this time. Our SDKs try for 90 seconds. */
+const KEPT_MS = 120_000;
+const MAX_MOMENTS = 20;
+/** Our SDKs give up a request after 2 seconds. */
+const SLOW_MS = 3000;
+
+function step({ config: old, state }: Moment, sent: Heard, at: number) {
+  const config = { ...old, ...sent.config };
+  const isMoved = config.schedule + config.timezone !== old.schedule + old.timezone;
+  const before = isMoved ? afresh({ ...state, due: nextDue(config, at) }) : state;
+  const open = sent.state === "run" ? undefined : matchRun(before, sent.run);
+  const ping = { ...sent };
+  if (open && ping.state !== "log") ping.duration ??= (at - open.at) / 1000;
+  return {
+    at,
+    config,
+    before,
+    open,
+    timed: ping,
+    ping: sent,
+    state: onPing(config, before, ping, at),
+  };
+}
+
+/** The state before the first ping of a job. */
+export function firstMoment(config: JobConfig, at: number): Moment {
+  return { at, config, state: newJob(config, at) };
+}
+
+/**
+ * Adds a ping that was made at `made` and arrived at `now`. When others came first, everything after
+ * it is worked out again, so the result is the same as if it had been on time.
+ */
+export function hear(past: Moment[], ping: Heard, now: number, made = now) {
+  let at = made;
+  if (at >= now) {
+    const mine = step(past.at(-1)!, ping, at);
+    return { mine, moments: trim([...past, mine], now) };
+  }
+  // A start that was slow to arrive has that time, but no end comes before its start.
+  const start = past.findLast((one) => one.ping?.state === "run" && one.ping.run === ping.run);
+  if (ping.run && ping.state !== "run" && start && start.at > at && start.at - at < SLOW_MS)
+    at = start.at;
+  const index = Math.max(
+    0,
+    past.findLastIndex((one) => one.at <= at),
+  );
+  const base = past[index]!;
+  const mine = step(base, ping, at);
+  if (!base.at) {
+    // What happened before Hoofbeat started can be newer, and what was due then was excused.
+    const { state } = mine;
+    if (ping.state !== "run" && Number(base.state.last?.[0]?.time) > at)
+      mine.state = { ...base.state, runs: state.runs };
+    else if (state.due && base.state.due)
+      mine.state = { ...state, due: Math.max(state.due, base.state.due) };
+  }
+  const moments: Moment[] = [...past.slice(0, index + 1), mine];
+  const tickUntil = (end: number) => {
+    let last = moments.at(-1)!;
+    for (let time = last.at + 1000; time <= end; time += 1000) {
+      const state = onTick(last.config, wake(last.config, last.state, time), time);
+      if (state !== last.state) moments.push((last = { at: time, config: last.config, state }));
+    }
+  };
+  for (const later of past.slice(index + 1)) {
+    if (!later.ping) continue;
+    tickUntil(later.at);
+    moments.push(step(moments.at(-1)!, later.ping, later.at));
+  }
+  tickUntil(now);
+  return { mine, moments: trim(moments, now) };
+}
+
+/** The first one that is kept says how the job was before the others. */
+export function trim(moments: Moment[], now: number): Moment[] {
+  const first = moments.findLastIndex(({ at }) => at < now - KEPT_MS);
+  return moments.slice(Math.max(0, first, moments.length - MAX_MOMENTS));
+}
