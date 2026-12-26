@@ -317,9 +317,10 @@ function leave(config: JobConfig, { quiet, ...state }: JobState, now: number): J
   let due = isPaused ? (state.planned ?? null) : state.due;
   const interval = intervalSeconds(config.schedule ?? "");
   if (due !== null && interval) {
-    // Only once until the next run, or a dead job would never be late.
+    // Only once until the next run, or a dead job would never be late. One that ended early was
+    // perhaps moved.
     due = Math.max(due, state.isAgain ? end : end + interval * 1000);
-    state.isAgain = true;
+    if (now >= quiet) state.isAgain = true;
   } else if (due !== null && due < end) due = nextDue(config, end - 1);
   return { ...state, ...(isPaused ? { planned: due } : { due }) };
 }
@@ -487,8 +488,10 @@ export function onOutage(config: JobConfig, before: JobState, from: number, to: 
   if (work) state = enter(config, state, work);
   if (!work || work.until <= to) state = leave(config, state, to);
   // Also when it was due after a maintenance, and still during the outage.
-  if (isHidden(before.due) || isHidden(state.due))
-    state = { ...afresh(state), due: nextDue(config, to) };
+  if (isHidden(before.due) || isHidden(state.due)) {
+    state = { ...state, due: nextDue(config, to) };
+    delete state.isAgain;
+  }
   if (isHidden(state.owed)) delete state.owed;
   return state;
 }

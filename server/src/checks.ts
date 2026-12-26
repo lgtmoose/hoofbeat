@@ -814,8 +814,9 @@ export class Checker {
     const isOver = wasQuiet && !isQuiet(job.config, now);
     // It is still due, so it runs again at once.
     if (isOver && (canRepeat(site) || !hasSent)) return;
-    const told = { output, duration: seconds, isCheck: true as const, isExcused: isOver };
-    store.ping(project, { job: name, env, ...how, ...told }, now);
+    const told = { output, duration: seconds, isCheck: true as const };
+    const isExcused = isOver && Boolean(problem);
+    store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);
     // Planned work may change what follows, and it is seen again after it.
     if (wasQuiet || isQuiet(job.config, now)) return;
     if (tools) this.#compare(job, site.url, tools, now);

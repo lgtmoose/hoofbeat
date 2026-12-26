@@ -300,6 +300,14 @@ test("a pause and an outage of Hoofbeat's know about a maintenance", () => {
   const early: [string, Step] = ["04T03:00", { maintenance: "" }];
   assert.equal(seen([paused, early, ["04T03:10", "resume"]]), "04T06:05 late");
   assert.equal(seen([early]), "04T06:05 late");
+  // It was moved just after it began.
+  assert.equal(
+    seen([["04T02:01", { maintenance: "2026-01-04T02:30 for 2 hours" }]]),
+    "04T07:35 late",
+  );
+  // An outage during it doesn't hide what was missed before it.
+  const before = { schedule: "57 * * * *", failures: 2, maintenance: ONCE };
+  assert.equal(seen([["04T02:50", { down: "04T03:10" }]], before), "04T05:02 late");
   // An outage that hid nothing doesn't give a dead job more time.
   const daily = { schedule: "every 24 hours", maintenance: NIGHTLY };
   assert.equal(seen([["05T00:00", { down: "05T00:02" }]], daily), "05T04:05 late");
