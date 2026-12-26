@@ -927,3 +927,35 @@ test("names from outside are limited, and what is ignored is said", async (t) =>
   assert.ok(warning.length < 500);
   assert.match((await send("rows:5")).warning, /sent as name:value/);
 });
+
+test("many writes at once leave time for new connections, and each keeps its own result", async (t) => {
+  const { store } = await start(t);
+  let turns = 0;
+  let isDone = false;
+  const count = () => {
+    turns++;
+    if (!isDone) setImmediate(count);
+  };
+  setImmediate(count);
+  const order: number[] = [];
+  const work = (index: number) => () => {
+    const until = performance.now() + 1;
+    while (performance.now() < until);
+    if (index === 50) throw new Error("no");
+    order.push(index);
+    return index;
+  };
+  const results = await Promise.allSettled(
+    Array.from({ length: 200 }, (_, index) => store.write(work(index))),
+  );
+  isDone = true;
+  assert.ok(turns >= 15, `${turns} turns`);
+  assert.deepEqual(
+    results.map((result) => (result.status === "fulfilled" ? result.value : -1)),
+    Array.from({ length: 200 }, (_, index) => (index === 50 ? -1 : index)),
+  );
+  assert.deepEqual(
+    order,
+    order.toSorted((a, b) => a - b),
+  );
+});

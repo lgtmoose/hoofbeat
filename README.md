@@ -483,6 +483,23 @@ Run one process per data folder, on a local disk, not a network folder, and put 
 
 **Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back. A `HOOFBEAT_TOKEN` with fewer than 16 characters stops the start, before anything is changed.
 
+### How much it can take
+
+Measured with [`scripts/load.mjs`](scripts/load.mjs) on cores of a 2.1 GHz Intel Xeon. It sends errors of 4 kB as Sentry's SDKs do, each in a request of its own, and one ping for every nine errors:
+
+| Events a second    | Cores | Half are answered within | 99% within | Most memory |
+| ------------------ | ----- | ------------------------ | ---------- | ----------- |
+| 100                | 1     | 3 ms                     | 7 ms       | 204 MB      |
+| 500                | 1     | 6 ms                     | 54 ms      | 310 MB      |
+| 1,000              | 1     | 27 ms                    | 785 ms     | 402 MB      |
+| 1,000              | 2     | 5 ms                     | 16 ms      | 414 MB      |
+| As many as it gets | 1     | 394 ms                   | 1.5 s      | 805 MB      |
+| As many as it gets | 2     | 316 ms                   | 1.4 s      | 851 MB      |
+
+The most it stored was about 1,100 a second on one core and 1,600 on two. More cores don't help. Past that, senders wait longer: nothing that it answered was lost, every error was counted, and a job's ping on a new connection took 0.4 seconds, 3.6 at worst. An event took about 2 kB of disk.
+
+In 9 minutes at 1,000 a second on two cores, memory went up and down between 450 and 650 MB, with one peak of 1 GB. So give it 2 GB, and a second core if you send that much. Not measured: days at a stretch, other kinds of events, other processors, and searches meanwhile.
+
 ### Back up and restore
 
 **On AWS,** use the daily snapshots, and [restore one of those](deploy/aws/README.md#restore-a-snapshot). The commands below don't work there.
