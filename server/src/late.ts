@@ -22,7 +22,7 @@ export interface Moment {
   isLate?: boolean;
   /** When somebody last changed it by hand, and when it was resumed. */
   edited?: number;
-  resumed?: number;
+  resumed?: number | undefined;
 }
 
 type Heard = PingInput & { config?: Partial<JobConfig> };
@@ -51,7 +51,9 @@ function step(
   if (open && ping.state !== "log") ping.duration ??= Math.max(0, at - open.at) / 1000;
   let next = onPing(config, before, ping, at);
   // What came before the first one that is known can be newer, and what was due then was excused.
-  const { status, since, last } = before;
+  const { status, last } = before;
+  // An end whose start was lost can be the run that was missing.
+  const since = (status === "late" && !open && before.broke) || before.since;
   const newest = Math.max(last?.[0]?.time ?? 0, isBroken(status) ? since : resumed);
   if (isLate && ping.state !== "run" && newest > at) next = { ...before, runs: next.runs };
   else if (isLate && next.due && before.due)

@@ -74,6 +74,9 @@ test("a late end doesn't close an alert that is newer, about a run that didn't s
   const past = [{ at: 0, config: hourly, state: known }];
   const after = hear(past, { state: "ok", run: "a" }, 81_000, 78_000).moments.at(-1)!.state;
   assert.deepEqual([after.status, after.runs], ["late", []]);
+  // One whose start was lost, and that ended after the slot, is the run that was missing.
+  const missing = hear(past, { state: "ok", run: "b" }, 81_000, 78_000).moments.at(-1)!.state;
+  assert.equal(missing.status, "ok");
 });
 
 test("a late end stays with the attempt that was running then", () => {

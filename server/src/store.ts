@@ -443,6 +443,7 @@ export class Store {
   #alive = 0;
   /** For reports that arrive late. */
   #past = new Map<number, Moment[]>();
+  #unedited = new Map<number, Moment[]>();
   #salt = "";
   readonly maps = new SourceMaps(this);
   /** When the results of those checks last reached the disk. */
@@ -1104,10 +1105,12 @@ export class Store {
 
   /** How a job was in the last minutes. Forgotten when something else has changed it. */
   #pastOf({ id, config, state }: Job): Moment[] {
-    const past = this.#past.get(id);
-    const last = past?.at(-1);
-    const isSame = JSON.stringify([last?.config, last?.state]) === JSON.stringify([config, state]);
-    return past && isSame ? past : [{ at: 0, config, state }];
+    const now = JSON.stringify([config, state]);
+    const isSame = (past?: Moment[]) =>
+      JSON.stringify([past?.at(-1)?.config, past?.at(-1)?.state]) === now;
+    // A change by hand can be undone, as when it was only tried.
+    const past = [this.#past.get(id), this.#unedited.get(id)].find(isSame);
+    return past ?? [{ at: 0, config, state }];
   }
 
   find(...place: [project: number, name: string, env: string]): Job | undefined {
@@ -1129,8 +1132,11 @@ export class Store {
     const due = nextDue(config, now);
     const next = afresh({ ...state, ...(state.status === "paused" ? { planned: due } : { due }) });
     const after = moved && state.due === job.state.due ? next : state;
+    const past = this.#pastOf(job);
+    this.#unedited.set(job.id, past);
     this.#save(job, config, after, now);
-    const resumed = job.state.status === "paused" && after.status !== "paused" ? now : 0;
+    const isResumed = job.state.status === "paused" && after.status !== "paused";
+    const resumed = isResumed ? now : past.at(-1)!.resumed;
     this.#past.set(job.id, [{ at: 0, config, state: after, edited: now, resumed }]);
   }
 
