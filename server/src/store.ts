@@ -1744,10 +1744,20 @@ export class Store {
     const these = `${where} AND seq >= ${from} AND seq < ${from + 200_000}`;
     // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
     // not that of what they held before.
+    // That writes the 122,880 rows around them again, 2,048 at once. Version 0.3 stored events of up
+    // to 1 MB: when those there don't fit in the memory, their space has to wait.
+    const near = `bytes IS NULL AND seq >= ${from - 123_000} AND seq < ${from + 323_000}`;
+    const fits = await own.run(`SELECT sum(strlen(data)) FROM events WHERE ${near}`).then(
+      () => true,
+      (error: unknown) => {
+        if (!String(error).includes("Out of Memory")) throw error;
+        return false;
+      },
+    );
     await own.run("BEGIN");
     const texts = TEXTS.filter((name) => name !== "env"); // `where` can ask for it.
     const empty = texts.map((name) => `${name} = NULL`).join(", ");
-    await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
+    if (fits) await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
     await own.run(`DELETE FROM events WHERE ${these}`, values);
     await own.run("COMMIT");
     return from + 200_000;
