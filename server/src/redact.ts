@@ -18,8 +18,7 @@ const isSecret = (name: string) =>
     name
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .trimEnd(),
+      .replace(/[^a-z0-9]+/g, " "),
   );
 
 const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing|account|master)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
@@ -52,7 +51,10 @@ const PATTERNS: [string, RegExp][] = [
   ["password", /(\s(?:-u|--user)[ =]["']?[^\s:"']{1,100}:)[^\s"']+/g],
   ["secret", new RegExp(`(<[\\w:-]{0,40}${NAME}>)[^<\\r\\n]+`, "gi")],
   // The password in https://user:password@host, also with a few plain @ in it
-  ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?:@[^\s/@"',;<>?#&|()\\]{1,100}){0,3}(?=@)/g],
+  [
+    "password",
+    /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?:@[^\s/@"',;<>?#&|()[\]{}`\\]{1,100}){0,3}(?=@)/g,
+  ],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
   // "token": "..."
@@ -203,9 +205,11 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       // Headers and query strings also arrive as ["name", "value"]. Rails has user[password].
       const [first, second] = value as unknown[];
       if (value.length === 2 && typeof first === "string") {
-        const own = named(first, /^[\w.-]+(?:\[[\w.-]*\])*$/);
-        // ["cvv", 123] and ["password", ["..."]], but not ["auth", 401].
-        const isSure = (own.isGone || own.isSecret) && !/^(?:auth|session|bearer)$/i.test(first);
+        const isName = /^[\w.-]+(?:\[[\w.-]*\])*$/.test(first);
+        const own = isName ? judge(first.split(/[[\]]+/).findLast(Boolean) ?? "") : name;
+        // ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
+        const isSure =
+          own.isGone || (own.isSecret && /passw(?:or)?d|^(?:cv[vc]2?|ssn)$/i.test(own.name));
         const isPlain = typeof second === "number" || Array.isArray(second);
         if (typeof second === "string" || (isSure && isPlain))
           return [text(first), clean(second, own, depth + 1)] as T;

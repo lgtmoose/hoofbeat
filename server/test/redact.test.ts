@@ -198,42 +198,37 @@ test("a hostile text or depth doesn't hold up the server", () => {
   assert.match(JSON.stringify(clean(deep)), /too deep/);
 });
 
-test("a secret in a pair is removed, whatever it is", () => {
-  const form = [
-    ["user[password]", "Hunter2"],
-    ["password", ["Hunter2"]],
-    ["cvv", 123],
-    ["login[pass]", "Hunter2"],
+test("a password or card code in a pair is removed, also as a number or in a list", () => {
+  const removed = [
+    ["user[password]", "Hunter2", "password"],
+    ["user[sid]", "Hunter2", "sid"],
+    ["password", ["Hunter2"], "password"],
+    ["cvv", 123, "cvv"],
+    ["card[cvv]", 123, "cvv"],
+  ] as const;
+  for (const [name, value, word] of removed)
+    assert.deepEqual(clean({ form: [[name, value]] }), { form: [[name, `[${word} removed]`]] });
+  for (const pair of [
     ["size", 42],
-    ["[auth]", "wrong tenant"],
-    ["session", { user: 5, token: "Hunter2" }],
     ["colour", ["red", "blue"]],
-  ];
-  assert.deepEqual(clean({ form }), {
-    form: [
-      ["user[password]", "[user[password] removed]"],
-      ["password", "[password removed]"],
-      ["cvv", "[cvv removed]"],
-      ["login[pass]", "[login[pass] removed]"],
-      ["size", 42],
-      ["[auth]", "wrong tenant"],
-      ["session", { user: 5, token: "[token removed]" }],
-      ["colour", ["red", "blue"]],
-    ],
-  });
+    ["[auth]", "wrong tenant"],
+    ["session", { user: 5 }],
+    ["auth", 401],
+    ["invalid_token", 401],
+    ["pass", 12],
+  ])
+    assert.deepEqual(clean([pair, pair]), [pair, pair]);
+  assert.deepEqual(clean(["X-Api-Key", { value: 1 }]), ["X-Api-Key", "[X-Api-Key removed]"]);
 });
 
-test("a pair is read as before when its name says less", () => {
+test("a pair follows the names to remove and to keep", () => {
+  const own = redactor("salt", { remove: ["room"], keep: ["csrf", "set-cookie"] });
+  assert.deepEqual(own.clean(["booking[room]", 12]), ["booking[room]", "[room removed]"]);
   for (const pair of [
-    ["auth", 401],
-    ["session", ["a"]],
-    ["shipping", 4],
+    ["form[csrf]", "abcdef"],
+    ["set-cookie", ["session_id=abcdef"]],
   ])
-    assert.deepEqual(clean(pair), pair);
-  assert.deepEqual(clean(["X-Api-Key", { value: 1 }]), ["X-Api-Key", "[X-Api-Key removed]"]);
-  const kept = redactor("salt", { keep: ["set-cookie"] });
-  const header = ["set-cookie", ["session_id=abcdef"]];
-  assert.deepEqual(kept.clean(header), header);
+    assert.deepEqual(own.clean(pair), pair);
 });
 
 test("a password with an @ in an address is removed, and nothing after it", () => {
@@ -246,6 +241,10 @@ test("a password with an @ in an address is removed, and nothing after it", () =
     "https://ci:[password removed]@one.example?email=joe@mail",
   );
   assert.match(text('{"repo":"ssh://git@github.com:22","by":"a@b"}'), /:22","by":"a@b"\}$/);
+  assert.equal(
+    text("[https://ci:Hunter2@one.example][joe@mail]"),
+    "[https://ci:[password removed]@one.example][joe@mail]",
+  );
   const two = '["https://a:Hunter2@one.example","mailto:@two"]';
   assert.equal(text(two), two.replace("Hunter2", "[password removed]"));
 });
@@ -255,6 +254,9 @@ test("a list with a very long name doesn't hold up the server", () => {
   const long = "k".repeat(1_000_000);
   const items = Array.from({ length: 100_000 }, () => 1);
   assert.deepEqual(clean({ [long]: items }), { [long]: items });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  for (const name of ["a".repeat(500_000) + "[]b[", "a[".repeat(500_000), "[]".repeat(500_000)])
+    clean([name, "x"]);
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   // It is still a secret.
   for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
