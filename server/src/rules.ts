@@ -65,7 +65,8 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
-  /** When a run was due that was missed just before a maintenance. It is told after it. */
+  /** When a run was due that was missed just before a maintenance. It is told after it. Several are
+   * one. */
   owed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
