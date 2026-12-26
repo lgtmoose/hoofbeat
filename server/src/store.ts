@@ -223,6 +223,10 @@ const COLUMNS = {
   data: "JSON",
   issue: "INTEGER",
 };
+/** What says nothing any more once an event is deleted. */
+const TEXTS = Object.keys(COLUMNS).filter(
+  (name) => !["seq", "time", "project", "kind", "issue"].includes(name),
+);
 
 /** How many issues each environment has. Counted once for all events of a request. */
 interface Counts {
@@ -695,8 +699,7 @@ export class Store {
         `SELECT DISTINCT env FROM events WHERE project = ${id} AND env IS NOT NULL`,
       );
       for (const { env: one } of all as { env: string }[])
-        if (sameEnv(one) === env)
-          await this.#duck.run(`DELETE FROM events WHERE project = ${id} AND env = $1`, [one]);
+        if (sameEnv(one) === env) await this.#removeAll(`project = ${id} AND env = $1`, [one]);
       await this.write(() => {
         this.#erase(id, env);
         const project = this.projects().find((one) => one.id === id)?.name;
@@ -722,8 +725,13 @@ export class Store {
   #dropOrphans() {
     return this.#alone(async () => {
       const ids = this.projects().map(({ id }) => id);
-      await this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
+      await this.#removeAll(`project NOT IN (${[0, ...ids].join(", ")})`);
     });
+  }
+
+  async #removeAll(where: string, values: string[] = []) {
+    const own = await this.#instance.connect();
+    await this.#remove(own, where, values).finally(() => own.closeSync());
   }
 
   /** Returns the issue of each error. */
@@ -1561,60 +1569,68 @@ export class Store {
     const own = await this.#instance.connect();
     this.#cleaner = own;
     try {
-      await this.#shrinkWith(own, limit, now);
+      const used = async () => {
+        const sql = "SELECT used_blocks * block_size AS n FROM pragma_database_size()";
+        return Number((await own.runAndReadAll(sql)).getRowObjectsJson()[0]?.["n"]);
+      };
+      if ((await used()) <= limit) return;
+      // A search may have kept what was deleted a minute ago, or something else has deleted more.
+      const over = async () => {
+        await own.run("CHECKPOINT");
+        const all = await used();
+        return all > limit ? all : 0;
+      };
+      let all = 0;
+      await this.#alone(async () => void (all = await over()));
+      if (!all) return;
+      // Reading 5 GB takes long enough. More is a sample, of whole blocks.
+      const part = Math.min(1, Math.max(0.1, 5e9 / all));
+      // At most half of a project, as another one may hold the most after that, and 1 GB.
+      const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
+      const found = await own.runAndReadAll(
+        `WITH sizes AS (
+           SELECT project, seq // 1000 AS place, sum(20 + strlen(concat(${TEXTS.join(", ")}))) AS size
+           FROM events TABLESAMPLE system(${part * 100}%) GROUP BY ALL
+         ), sums AS (
+           SELECT project, place, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
+             sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
+         )
+         SELECT project, (place + 1)::DOUBLE * 1000 AS seq FROM sums
+         WHERE until >= ${most} ORDER BY own DESC, project, place LIMIT 1`,
+      );
+      const [cut] = found.getRowObjectsJson();
+      if (!cut) return;
+      await this.#alone(async () => {
+        if (!(await over())) return;
+        await this.write(() => this.#tellFull(now));
+        await this.#remove(
+          own,
+          `project = ${Number(cut["project"])} AND seq < ${Number(cut["seq"])}`,
+        );
+        await own.run("CHECKPOINT");
+      });
     } finally {
       this.#cleaner = undefined;
       own.closeSync();
     }
   }
 
-  async #shrinkWith(own: DuckDBConnection, limit: number, now: number) {
-    const ask = async (sql: string) => (await own.runAndReadAll(sql)).getRowObjectsJson()[0];
-    const used = async () =>
-      Number(
-        (await ask("SELECT used_blocks * block_size AS n FROM pragma_database_size()"))?.["n"],
-      );
-    if ((await used()) <= limit) return;
-    // A search may have kept what was deleted a minute ago, and something else may have deleted more.
-    const isFull = async () => {
-      await own.run("CHECKPOINT");
-      return (await used()) > limit;
-    };
-    let isStill = false;
-    await this.#alone(async () => void (isStill = await isFull()));
-    if (!isStill) return;
-    const all = await used();
-    // About 1 GB of it says enough, and is read within seconds.
-    const part = Math.min(1, 1e9 / all);
-    // At most half of a project, as another one may hold the most after that, and 1 GB: that took some
-    // seconds and no more memory than usual.
-    const cut = await ask(
-      `WITH sizes AS (
-         SELECT project, epoch_ms(time) // 60000 AS minute,
-           sum(20 + strlen(concat(data, message, type, trace, span))) AS size
-         FROM events TABLESAMPLE system(${part * 100}%) GROUP BY ALL
-       ), sums AS (
-         SELECT project, minute, sum(size) OVER (PARTITION BY project ORDER BY minute) AS until,
-           sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
-       )
-       SELECT project, (minute + 1)::DOUBLE * 60000 AS time FROM sums
-       WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})
-       ORDER BY own DESC, project, minute LIMIT 1`,
-    );
-    if (!cut) return;
-    const where = `project = ${Number(cut["project"])} AND time < epoch_ms(${Number(cut["time"])})`;
-    await this.#alone(async () => {
-      if (!(await isFull())) return;
+  /** Only on a connection of its own, or others would see the emptied events. */
+  async #remove(own: DuckDBConnection, where: string, values: string[] = []) {
+    const sql = `SELECT min(seq)::DOUBLE AS first, max(seq)::DOUBLE AS last FROM events WHERE ${where}`;
+    const [ends] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
+    const last = Number(ends?.["last"]);
+    const step = 200_000; // All at once might not fit in the memory.
+    for (let seq = Number(ends?.["first"]); last && seq <= last; seq += step) {
+      const these = `${where} AND seq >= ${seq} AND seq < ${seq + step}`;
       // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
       // not that of what they held before.
       await own.run("BEGIN");
-      const empty = ["data", "message", "type", "trace", "span"].map((name) => `${name} = NULL`);
-      await own.run(`UPDATE events SET ${empty.join(", ")} WHERE ${where}`);
-      await own.run(`DELETE FROM events WHERE ${where}`);
+      const empty = TEXTS.map((name) => `${name} = NULL`).join(", ");
+      await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
+      await own.run(`DELETE FROM events WHERE ${these}`, values);
       await own.run("COMMIT");
-      await this.write(() => this.#tellFull(now));
-      await own.run("CHECKPOINT");
-    });
+    }
   }
 
   /** As an error of the first project, once a day, so that it reaches the alert channels. */
