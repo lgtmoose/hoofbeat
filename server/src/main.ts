@@ -85,6 +85,15 @@ const prune = () =>
     .catch((error: unknown) => console.error("Old data can't be deleted:", error));
 prune();
 const cleaner = setInterval(prune, 3_600_000);
+let isMaking = false;
+const maker = setInterval(() => {
+  if (isMaking) return;
+  isMaking = true;
+  void store
+    .makeRoom(Date.now())
+    .catch((error: unknown) => console.error("No room can be made on the disk:", error))
+    .finally(() => (isMaking = false));
+}, 60_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
 if (!alerts.channels.length)
@@ -94,6 +103,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {
     clearInterval(timer);
     clearInterval(cleaner);
+    clearInterval(maker);
     checker.isStopped = true;
     server.close(() => void store.close().then(() => process.exit(0)));
     server.closeIdleConnections();
