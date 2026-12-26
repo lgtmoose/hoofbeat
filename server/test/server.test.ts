@@ -349,6 +349,8 @@ test("an error that is too large is cut fairly, and is grouped as before", async
   assert.deepEqual(issues, [[1], [1], [1]]);
   await store.flush();
   const events = await store.query("SELECT data::VARCHAR AS data FROM events ORDER BY seq");
+  const [sizes] = await store.query("SELECT min(bytes - strlen(data)) AS more FROM events");
+  assert.ok(Number(sizes?.["more"]) >= 20, "each event says how large it is");
   for (const { data } of events) {
     assert.match(data as string, /at pay \(\/app\/shop\.js:1:2\).*THE END/);
     assert.ok(Buffer.byteLength(data as string) <= 101_000);
@@ -1018,6 +1020,7 @@ test("too many events cost the largest project its oldest, and it is said once a
          range(if(range < 50000, 150, 50)), lambda x: sha256((range * 1000 + x)::VARCHAR)), '')), NULL)
      FROM range(250000)`,
   );
+  await store.query("UPDATE events SET bytes = 20 + strlen(message) + coalesce(strlen(data), 0)");
   await store.query("CHECKPOINT");
   const look = async (sql: string) =>
     Number((await store.query(`SELECT (${sql})::DOUBLE AS n`))[0]?.["n"]);

@@ -311,8 +311,6 @@ function fit(data: unknown): unknown {
   return cut(data, MAX_DATA);
 }
 
-const noMemory = (error: unknown) => String(error).includes("Out of Memory");
-
 /** JSON for an event. Half an emoji is legal in JavaScript, but DuckDB refuses it. */
 const eventJson = (event: unknown) =>
   JSON.stringify(event).replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g, "$1\\ufffd");
@@ -529,8 +527,6 @@ export class Store {
   #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
   #cleaner?: DuckDBConnection | undefined;
-  #measuring?: Promise<unknown> | undefined;
-  #unmeasured = 0;
   #cleaning?: Promise<void>;
   #isClosing = false;
   #held = { size: Infinity, at: 0 };
@@ -589,6 +585,8 @@ export class Store {
     const columns = Object.entries({ ...COLUMNS, time: "TIMESTAMP" }).map((c) => c.join(" "));
     await duck.run(`CREATE TABLE IF NOT EXISTS events (${columns.join(", ")})`);
     await duck.run("ALTER TABLE events ADD COLUMN IF NOT EXISTS issue INTEGER");
+    // Of its texts. Measuring them later would take all the memory.
+    await duck.run("ALTER TABLE events ADD COLUMN IF NOT EXISTS bytes INTEGER");
     const store = new Store(folder, db, instance, duck, await instance.connect(), options);
     const [row] = await store.query("SELECT coalesce(max(seq), 0) AS last FROM events");
     store.#last = Number(row?.["last"]);
@@ -1097,7 +1095,7 @@ export class Store {
         return this.#reader.runAndReadAll(sql, values).finally(() => clearInterval(timer));
       };
       try {
-        const found = await this.#patiently(read);
+        const found = await read();
         return found.getRowObjectsJson() as unknown as Found[];
       } catch (error) {
         if (!String(error).includes("INTERRUPT")) throw error;
@@ -1658,7 +1656,6 @@ export class Store {
     const { blocks, bsize } = statfsSync(this.folder);
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
-    // Events wait in SQLite meanwhile, as measuring takes the memory.
     this.#cleaning = this.#alone(() => this.#shrink(limit, now));
     await this.#cleaning.then(
       () => (this.roomError = undefined),
@@ -1689,62 +1686,28 @@ export class Store {
       if (!all) return;
       // A search that is still running can keep all that the last round deleted. Then wait a little.
       if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
-      // Reading 5 GB takes long enough. More is a sample, of whole blocks.
-      const part = Math.min(1, 5e9 / all);
-      // At most half of a project, as another one may hold the most after that, and 1 GB. It goes on
-      // 10 seconds later. A flood of several megabytes a second can be faster than that.
-      const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}`;
-      const texts = TEXTS.map((name) => `coalesce(strlen(${name}), 0)`).join(" + ");
-      const find = async (size: string, from: string, rest: string) => {
-        const sql = `WITH sizes AS (
-            SELECT project, seq // 50 AS place, sum(${size}) AS size
-            FROM events ${from} GROUP BY ALL
-          ), sums AS (
-            SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
-              sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
-          ) ${rest}`;
-        const [row] = (await own.runAndReadAll(sql)).getRowObjectsJson();
-        return row && Object.values(row).map(Number);
-      };
-      const choose = async (size: string, cap: number) => {
-        const amounts = `${most}, ${cap * part})`;
-        const [project = 0, about = 0, amount = 0] =
-          (await find(
-            size,
-            `TABLESAMPLE system(${part * 100}%)`,
-            `SELECT project, place::DOUBLE, (${amounts} / ${part})::DOUBLE FROM sums
-             WHERE until >= ${amounts} ORDER BY own DESC, project, place LIMIT 1`,
-          )) ?? [];
-        // Much that the sample left out can be older than the first in it.
-        const [last = 0] =
-          (await find(
-            size,
-            `WHERE project = ${project} AND seq < ${(about + 1) * 50}`,
-            `SELECT max(place)::DOUBLE FROM sums WHERE until - size < ${amount}`,
-          )) ?? [];
-        return { project, last };
-      };
-      // Older versions stored events of up to 1 MB. If many of those don't fit in the memory, the
-      // number of events has to do, after two more tries.
-      const chosen = choose(`20 + ${texts}`, 1e9).then(
-        (found) => {
-          this.#unmeasured = 0;
-          return found;
-        },
-        (error: unknown) => {
-          if (!noMemory(error)) throw error;
-          console.error("Text could not be measured:", error);
-          // A search can have taken the memory for a moment.
-          return ++this.#unmeasured > 2 ? choose("1", 1000) : { project: 0, last: 0 };
-        },
-      );
-      this.#measuring = chosen;
-      const { project, last } = await chosen.finally(() => (this.#measuring = undefined));
+      const one = async (sql: string) =>
+        Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
+      const [count = 0] = await one("SELECT count(*)::DOUBLE FROM events");
+      // Of the project with the most text, the oldest go. At most half of it, as another one may hold
+      // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
+      // second can be faster than that. Events of older versions have no size.
+      const [project = 0, last = 0] = await one(`WITH sizes AS (
+          SELECT project, seq // ${Math.max(50, Math.ceil(count / 1e6))} AS place, max(seq) AS last,
+            sum(coalesce(bytes, ${all / Math.max(1, count)})) AS size
+          FROM events GROUP BY ALL
+        ), sums AS (
+          SELECT *, sum(size) OVER (PARTITION BY project ORDER BY place) AS until,
+            sum(size) OVER (PARTITION BY project) AS own, sum(size) OVER () AS total FROM sizes
+        ) SELECT project, last::DOUBLE FROM sums
+        WHERE until >= least(own / 2, total * ${1 - (0.9 * limit) / all}, 1e9)
+        ORDER BY own DESC, project, place LIMIT 1`);
       if (!project) return;
-      const which = `project = ${project} AND seq < ${(last + 1) * 50}`;
-      const until = `SELECT epoch_ms(max(time))::DOUBLE AS until FROM events WHERE ${which}`;
-      const [row] = (await own.runAndReadAll(until)).getRowObjectsJson();
-      const cut = Math.max(this.cutUntil(project), Number(row?.["until"] ?? 0));
+      const which = `project = ${project} AND seq <= ${last}`;
+      const [until = 0] = await one(
+        `SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`,
+      );
+      const cut = Math.max(this.cutUntil(project), until);
       // A full disk can refuse this, and then the deletion is needed most.
       await this.write(() => {
         this.meta(`cut ${project}`, String(cut));
@@ -1808,9 +1771,10 @@ export class Store {
   async #insert(events: Stored[]): Promise<void> {
     const names = Object.keys(COLUMNS);
     const values = names.map((name) => (name === "time" ? "epoch_ms(r.time)" : `r."${name}"`));
+    const bytes = TEXTS.map((name) => `coalesce(strlen(r."${name}"), 0)`).join(" + ");
     const insert = (rows: string[]) =>
       this.#duck.run(
-        `INSERT INTO events (${names.join(", ")}) SELECT ${values.join(", ")}
+        `INSERT INTO events (${names.join(", ")}, bytes) SELECT ${values.join(", ")}, 20 + ${bytes}
          FROM (SELECT unnest(from_json($1::JSON, '[${JSON.stringify(COLUMNS)}]')) AS r)`,
         [`[${rows.join(",")}]`],
       );
@@ -1833,23 +1797,8 @@ export class Store {
     this.#last = events.at(-1)?.seq ?? this.#last;
   }
 
-  /** #shrink() can take all the memory while it measures. What fails for that is done after it. */
-  async #patiently<T>(work: () => Promise<T>): Promise<T> {
-    const measuring = this.#measuring;
-    try {
-      return await work();
-    } catch (error) {
-      // It can also have begun meanwhile.
-      const cause = measuring ?? this.#measuring;
-      if (!cause || !noMemory(error)) throw error;
-      await cause.catch(() => undefined);
-      return work();
-    }
-  }
-
   async query(sql: string, values: (string | number)[] = []) {
-    const read = () => this.#duck.runAndReadAll(sql, values);
-    return (await this.#patiently(read)).getRowObjectsJson();
+    return (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
   }
 
   /** Copies everything to `target`, in place of what is there, while Hoofbeat keeps working. */
