@@ -1549,7 +1549,7 @@ export class Store {
 
   /**
    * Deletes events early when they take more than `most` bytes, or a quarter of the disk: the oldest
-   * of the project that holds the most text, so that a flood never empties a small one. What else is
+   * of the project that holds the most text (before compression), so that a flood never empties a small one. What else is
    * on the disk doesn't matter, or a backup would cost events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
@@ -1625,14 +1625,16 @@ export class Store {
       const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
       const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
       if (typeof next?.["seq"] !== "number") return;
-      // Millions of rows at once might not fit in the memory. Their texts don't need any.
+      // Millions of rows at once might not fit in the memory. Their texts hardly need any: 2.3 GB
+      // in one go took 85 MB.
       const from = next["seq"];
       seq = from + 200_000;
       const these = `${where} AND seq >= ${from} AND seq < ${seq}`;
       // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
       // not that of what they held before.
       await own.run("BEGIN");
-      const empty = TEXTS.map((name) => `${name} = NULL`).join(", ");
+      const texts = TEXTS.filter((name) => name !== "env"); // `where` can ask for it.
+      const empty = texts.map((name) => `${name} = NULL`).join(", ");
       await own.run(`UPDATE events SET ${empty} WHERE ${these}`, values);
       await own.run(`DELETE FROM events WHERE ${these}`, values);
       await own.run("COMMIT");
