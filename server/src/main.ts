@@ -69,8 +69,10 @@ const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways, ch
 );
 
 const timer = setInterval(() => {
+  // The time before they wait in line, or a ping that came in time and waits behind them is late.
+  const now = Date.now();
   Promise.all([
-    store.write(() => store.tick(Date.now())),
+    store.write(() => store.tick(now)),
     store.write(() => alerts.group(Date.now())),
   ]).then(() => (store.saved = Date.now()), report);
   void store.flush();

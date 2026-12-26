@@ -195,6 +195,8 @@ const MAX_RELEASES = 100;
 const MAX_ENVS = 50;
 /** The most searches that run or wait for their turn. */
 const MAX_SEARCHES = 5;
+/** Node takes one new connection between two commits, so a long one keeps a ping waiting. */
+const TURN_MS = 5;
 const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
   level, type, left(message, 500) AS message, issue`;
 const BATCH = 5000;
@@ -422,6 +424,13 @@ export const sameEnv = (env: string) => env.trim().toLowerCase();
 
 export class StoreError extends Error {}
 
+interface Write {
+  work: () => unknown;
+  by: string | undefined;
+  resolve: (value: never) => void;
+  reject: (e: unknown) => void;
+}
+
 export class Store {
   /** Set while events can't reach DuckDB. They stay safe in SQLite and are tried again. */
   flushError: string | undefined;
@@ -451,12 +460,9 @@ export class Store {
   readonly asker = new AsyncLocalStorage<{ by?: string }>();
   #by: string | undefined;
   #refused = new Map<string, number>();
-  #queue: {
-    work: () => unknown;
-    by: string | undefined;
-    resolve: (value: never) => void;
-    reject: (e: unknown) => void;
-  }[] = [];
+  #queue: Write[] = [];
+  /** How long the disk took for the last commit. A slow one gets more at once. */
+  #synced = 0;
   #flushing: Promise<void> | undefined;
 
   private constructor(
@@ -519,12 +525,16 @@ export class Store {
   }
 
   #commit() {
-    const queue = this.#queue;
-    this.#queue = [];
+    const end = performance.now() + Math.max(TURN_MS, this.#synced);
+    const most = this.#queue.length;
+    const queue: Write[] = [];
     const done: (() => void)[] = [];
     try {
       this.#db.exec("BEGIN IMMEDIATE");
-      for (const { work, by, resolve, reject } of queue) {
+      while (queue.length < most && (!queue.length || performance.now() < end)) {
+        const one = this.#queue[queue.length] as Write;
+        queue.push(one);
+        const { work, by, resolve, reject } = one;
         this.#db.exec("SAVEPOINT one");
         try {
           this.#by = by;
@@ -536,13 +546,18 @@ export class Store {
         }
         this.#db.exec("RELEASE one");
       }
+      const start = performance.now();
       this.#db.exec("COMMIT");
+      this.#synced = performance.now() - start;
       for (const settle of done) settle();
     } catch (error) {
       if (this.#db.isTransaction) this.#db.exec("ROLLBACK");
-      for (const { reject } of queue) reject(error);
+      for (const { reject } of queue.length ? queue : this.#queue) reject(error);
+      if (!queue.length) this.#queue = [];
     } finally {
       this.#by = undefined;
+      this.#queue.splice(0, queue.length);
+      if (this.#queue.length) setImmediate(() => this.#commit());
     }
   }
 
@@ -1585,8 +1600,13 @@ export class Store {
   }
 
   async close() {
+    const empty = async () => {
+      while (this.#queue.length) await this.write(() => undefined).catch(() => undefined);
+    };
     await this.#turn;
+    await empty();
     await this.flush();
+    await empty(); // What came in meanwhile.
     this.#reader.closeSync();
     this.#duck.closeSync();
     this.#instance.closeSync();
