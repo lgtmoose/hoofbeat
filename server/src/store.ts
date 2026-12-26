@@ -18,6 +18,7 @@ import {
   OUTAGE_MS,
   broken,
   isBroken,
+  maintain,
   matchRun,
   newJob,
   nextDue,
@@ -1417,7 +1418,8 @@ export class Store {
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
     for (const job of this.jobs()) {
       try {
-        let state = wake(job.config, job.state, now, Boolean(job.site));
+        const awake = wake(job.config, job.state, now, Boolean(job.site));
+        let state = maintain(job.config, awake, now);
         const isFar = isBack && Number(state.due) > (nextDue(job.config, now) ?? Infinity);
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) state = isFar ? { ...state, due: now } : state;

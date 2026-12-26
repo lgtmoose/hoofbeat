@@ -16,6 +16,8 @@ export interface JobConfig {
   recoveries: number;
   /** What the numbers of a finished run must be: "rows > 0, queue < 500". */
   rules?: string | undefined;
+  /** When nothing is judged: "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes". */
+  maintenance?: string | undefined;
 }
 
 export type Status = "new" | "ok" | "late" | "failing" | "paused";
@@ -58,6 +60,8 @@ export interface JobState {
   lastGood: number | null;
   /** When a paused job resumes by itself. */
   until?: number;
+  /** When the maintenance began that paused it last, so somebody can resume it before the end. */
+  window?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
 }
@@ -222,6 +226,61 @@ export const wake = (config: JobConfig, state: JobState, now: number, atOnce = f
   state.status === "paused" && state.until && state.until <= now
     ? resume(config, state, now, atOnce)
     : state;
+
+/** From when until when nothing is judged. */
+export interface Window {
+  from: number;
+  until: number;
+}
+
+const MAX_WINDOW = 7 * 86_400_000;
+
+/** The windows that are open or come next, one for each part of the setting. Throws when it can't be read. */
+export function windowsOf({ maintenance = "", timezone }: JobConfig, now: number): Window[] {
+  const parts = maintenance.split(/[;\n]/).flatMap((part) => part.trim() || []);
+  return parts.flatMap((part) => {
+    const [, start = "", count, unit = ""] =
+      /^(\d{4}-\d\d-\d\dT\d\d:\d\d|(?:\S+\s+){4}\S+) for (\d+) (minute|hour)s?$/.exec(part) ?? [];
+    const length = Number(count) * UNITS[unit as "hour"] * 1000;
+    const isRight = length > 0 && length <= MAX_WINDOW;
+    const from = isRight
+      ? new Cron(start, { timezone, paused: true }).nextRun(new Date(now - length))?.getTime()
+      : undefined;
+    if (from) return { from, until: from + length };
+    // One that happens once may be over.
+    if (isRight && start.includes("T")) return [];
+    throw new Error(
+      `"${part.slice(0, 60)}" is not a time for maintenance. Write when it starts and how long it takes, a week at most, with a semicolon between two: "0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes"`,
+    );
+  });
+}
+
+/** Asked every second for every job, and working it out takes long. */
+const windows = new Map<string, Window & { at: number }>();
+
+/** The window that is open, or else the next one. */
+export function maintenanceOf(config: JobConfig, now: number): Window | undefined {
+  if (!config.maintenance) return undefined;
+  const key = `${config.timezone} ${config.maintenance}`;
+  let next = windows.get(key);
+  if (!next || now < next.at || now >= next.from) {
+    const all = windowsOf(config, now).toSorted((a, b) => a.from - b.from);
+    const open = all.filter(({ from }) => from <= now).toSorted((a, b) => b.until - a.until);
+    next = { ...(open[0] ?? all[0] ?? { from: Infinity, until: Infinity }), at: now };
+    if (windows.size > 1000) windows.clear();
+    windows.set(key, next);
+  }
+  return next.from < Infinity ? next : undefined;
+}
+
+/** Pauses a job when its maintenance begins. The pause ends by itself. */
+export function maintain(config: JobConfig, state: JobState, now: number): JobState {
+  if (state.status === "paused") return state;
+  const window = maintenanceOf(config, now);
+  if (!window || window.from > now || window.from === state.window) return state;
+  const { from, until } = window;
+  return { ...pause(config, state, "planned maintenance", now, until), window: from };
+}
 
 export const isBroken = (status: Status) => status === "late" || status === "failing";
 

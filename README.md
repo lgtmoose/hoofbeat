@@ -219,6 +219,20 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down for over a minute, it skips the runs it could not have seen.
 
+### Planned maintenance
+
+Say when planned work will stop a job or a check, and nobody is alerted about it then. Set `maintenance` on its page, [in the file](#jobs-and-checks-in-a-file) or over the [API](#api), in the time zone of the job:
+
+```
+0 2 * * 0 for 2 hours; 2026-01-31T22:00 for 90 minutes
+```
+
+The first part is every Sunday at 2:00, as cron with five fields, and the second is once. Each takes from 1 minute to a week. When it begins, the job is paused, which also closes its open alert, and it resumes by itself at the end. Then it is judged again as after any pause: runs that were missed don't count, and a check runs at once. If you are done earlier, resume it on its page.
+
+The status page shows the maintenance from a week before, for jobs that have a public name. A change of the setting counts from the next maintenance, so one that is going on ends when it said. A ping can't bring this setting, because the key of a project may be public.
+
+Not covered: maintenance for a whole environment or project at once, and errors that apps send themselves, which still alert.
+
 ## Numbers of a run
 
 A job can say what it did when it finishes: how many rows it imported, or how long the queue still is. Its page has a chart of the last 60 runs for the duration and for each number, and a list with every value.
