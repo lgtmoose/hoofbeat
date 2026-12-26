@@ -342,7 +342,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       return page({ heading: "Waiting for your first job", body, user, at: "/", refresh: 10 });
     }
     const jobIn = ({ project, name }: Job) => `${project} ${name}`;
-    const live = all.filter(({ env }) => env === "production");
+    const live = all.filter(({ env }) => env.toLowerCase() === "production");
     const known = new Set(live.map(jobIn));
     const missing = jobs.filter(
       (job) =>
@@ -1047,7 +1047,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                 </form>
                 <small>
                   Environments: ${store.environments(id).join(", ") || "none"}. One comes back when
-                  something is sent to it again, so first change the apps that do.
+                  something is sent to it again, so first change the apps that do. Resolve its open
+                  PagerDuty incidents by hand.
                 </small>
               </details>`
             }

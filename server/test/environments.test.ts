@@ -62,7 +62,7 @@ async function start(t: TestContext) {
     const sql = `SELECT count(*) AS n FROM events WHERE project = ${project} AND env = '${env}'`;
     return [...tables, Number((await store.query(sql))[0]?.["n"])];
   };
-  return { store, send, page, api, count };
+  return { folder, store, send, page, api, count };
 }
 
 test("deleting an environment takes all of it, and nothing else", async (t) => {
@@ -77,7 +77,7 @@ test("deleting an environment takes all of it, and nothing else", async (t) => {
   ]);
 
   assert.equal((await api("DELETE", "/projects/1/environments")).status, 400);
-  assert.equal((await api("DELETE", "/projects/1/environments", { name: "Staging" })).status, 404);
+  assert.equal((await api("DELETE", "/projects/1/environments", { name: "stage" })).status, 404);
   assert.equal((await api("DELETE", "/projects/9/environments", { name: "staging" })).status, 404);
   assert.equal(
     (await page("/projects", { action: "delete-environment", id: "1", name: "" })).status,
@@ -100,6 +100,29 @@ test("deleting an environment takes all of it, and nothing else", async (t) => {
   const form = { action: "delete-environment", id: "1", name: "staging" };
   assert.equal((await page("/projects", form)).status, 303);
   assert.deepEqual(store.environments(1), ["production"]);
+});
+
+test("capitals, events that wait and an interruption leave nothing behind", async (t) => {
+  const { folder, store, send, api, count } = await start(t);
+  await send(1, "Staging");
+  await send(1, "staging");
+  assert.deepEqual(store.environments(1), ["staging"]);
+  // Nothing is lost when it doesn't get to its end, so it can be asked again.
+  const cut = t.mock.method(store, "write", () => Promise.reject(new Error("disk is full")));
+  await assert.rejects(store.removeProject(1, "staging"), /disk is full/);
+  cut.mock.restore();
+  assert.deepEqual(store.environments(1), ["staging"]);
+
+  // During a backup, events wait in SQLite.
+  const copy = store.backup(join(folder, "copy"));
+  const event = { time: Date.now(), kind: "log" as const, env: "Staging", message: "waits" };
+  await store.write(() => store.addEvents(1, [event, { ...event, env: "production" }]));
+  const gone = api("DELETE", "/projects/1/environments", { name: "STAGING" });
+  await Promise.all([copy, gone]);
+  assert.equal((await gone).status, 200);
+  await store.flush();
+  for (const env of ["Staging", "staging"]) assert.deepEqual(await count(1, env), [0, 0, 0, 0]);
+  assert.equal((await count(1, "production"))[3], 1);
 });
 
 test("the dashboard hints at a job that is missing from production", async (t) => {

@@ -630,49 +630,53 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Those with a job, an alert, an error or a deploy. */
+  /** Those with a job, an alert, an error or a deploy. Capitals make no difference. */
   environments(project: number): string[] {
     const from = ["jobs", "alerts", "issues", "deploys"].map(
-      (table) => `SELECT env FROM ${table} WHERE project = ?1`,
+      (table) => `SELECT lower(env) AS env FROM ${table} WHERE project = ?1`,
     );
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
   }
 
+  /** Does something while no events are moved to DuckDB. New ones wait in SQLite. */
+  async #alone(work: () => Promise<void>): Promise<void> {
+    while (this.#flushing) await this.#flushing;
+    const done = work();
+    this.#flushing = done.catch(() => undefined).then(() => (this.#flushing = undefined));
+    return done;
+  }
+
   /** Deletes a project, or only one of its environments, and everything that it ever sent. */
-  async removeProject(id: number, env?: string) {
+  removeProject(id: number, env?: string) {
     const place = env === undefined ? [id] : [id, env];
-    const where = `WHERE project = ?${env === undefined ? "" : " AND env = ?"}`;
-    const last = await this.write(() => {
-      const alerts = `(SELECT id FROM alerts ${where})`;
-      this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...place);
-      this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...place);
-      this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...place);
-      for (const table of ["alerts", "deploys", "issues", "jobs"])
-        this.run(`DELETE FROM ${table} ${where}`, ...place);
-      if (env === undefined) {
+    const where = (project = "project", name = "env") =>
+      `WHERE ${project} = ?${env === undefined ? "" : ` AND lower(${name}) = lower(?)`}`;
+    // The events go first. If this is interrupted, the rest is still there, to be deleted again.
+    return this.#alone(async () => {
+      await this.#duck.run(`DELETE FROM events ${where()}`, place);
+      await this.write(() => {
+        const waiting = where("json_extract(event, '$.project')", "json_extract(event, '$.env')");
+        this.run(`DELETE FROM pending ${waiting}`, ...place);
+        const alerts = `(SELECT id FROM alerts ${where()})`;
+        this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where()})`, ...place);
+        this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...place);
+        this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...place);
+        for (const table of ["alerts", "deploys", "issues", "jobs"])
+          this.run(`DELETE FROM ${table} ${where()}`, ...place);
+        if (env !== undefined) {
+          const project = this.projects().find((one) => one.id === id)?.name;
+          this.note(`deleted the environment ${env} of the project ${project}`);
+          return;
+        }
         this.run("DELETE FROM keys WHERE project = ?", id);
         this.run("DELETE FROM map_files WHERE project = ?", id);
         this.run("DELETE FROM projects WHERE id = ?", id);
         this.maps.dropUnused();
-      } else
-        this.note(
-          `deleted the environment ${env} of the project ${this.projects().find((one) => one.id === id)?.name}`,
-        );
-      return Number(
-        this.rows("SELECT seq FROM sqlite_sequence WHERE name = 'pending'")[0]?.["seq"],
-      );
+      });
     });
-    await this.flush();
-    if (env === undefined) await this.#dropOrphans();
-    // What it sends from now on stays.
-    else
-      await this.#duck.run(
-        `DELETE FROM events WHERE project = ${id} AND env = $1 AND seq <= ${last}`,
-        [env],
-      );
   }
 
-  /** Deletes the events of projects that are gone. Also runs hourly, in case it was interrupted. */
+  /** Deletes the events of projects that are gone. Runs hourly: one can arrive meanwhile. */
   #dropOrphans() {
     const ids = this.projects().map(({ id }) => id);
     return this.#duck.run(`DELETE FROM events WHERE project NOT IN (${[0, ...ids].join(", ")})`);
@@ -1512,11 +1516,8 @@ export class Store {
 
   /** Copies everything to `target`, in place of what is there, while Hoofbeat keeps working. */
   async backup(target: string): Promise<void> {
-    // Events wait in SQLite meanwhile, so none can be in neither copy.
-    while (this.#flushing) await this.#flushing;
-    const copy = this.#copy(target).finally(() => remove(`${target}.part`));
-    this.#flushing = copy.catch(() => undefined).then(() => (this.#flushing = undefined));
-    return copy;
+    // Alone, so no event can be in neither copy.
+    return this.#alone(() => this.#copy(target).finally(() => remove(`${target}.part`)));
   }
 
   async #copy(target: string) {

@@ -205,6 +205,7 @@ test("projects are apart, and a deleted key or project stops at once", async (t)
   assert.equal(await change({ action: "delete", id: "2", name: "web shop" }), 303);
   assert.equal(await send(fresh?.key), 401);
   assert.deepEqual([store.jobs().length, store.issues("open").length], [1, 0]);
+  await store.flush();
   const left = await store.query("SELECT DISTINCT project FROM events");
   assert.deepEqual(left, [{ project: 1 }]);
   await change({ action: "add", name: "next" });
