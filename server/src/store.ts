@@ -263,15 +263,22 @@ function fit(data: unknown): unknown {
     const size = sizeOf(value);
     if (size <= room) return value;
     if (typeof value === "string") {
-      const half = Math.max(0, Math.floor((value.length * (room - 20)) / size / 2));
-      return `${value.slice(0, half)}… (cut) …${value.slice(value.length - half)}`;
+      let half = value.length / 2;
+      let short: string = value;
+      // Again when the ends take more bytes than the middle did.
+      for (let now = size; now > room && half >= 1; now = sizeOf(short)) {
+        half = Math.floor((half * Math.max(0, room - 20)) / now);
+        short = `${value.slice(0, half)}… (cut) …${value.slice(value.length - half)}`;
+      }
+      return short;
     }
     if (typeof value !== "object" || value === null) return value;
     const isList = Array.isArray(value);
-    const all = Object.entries(value).map(
-      ([name, part]) => [isList ? "" : name.slice(0, 200), part] as const,
-    );
-    const bySize = all.toSorted(([, a], [, b]) => sizeOf(a) - sizeOf(b));
+    const all = Object.entries(value).map(([key, part]) => {
+      const name = isList ? "" : key.slice(0, 200);
+      return { name, part, size: sizeOf(part), extra: sizeOf(name) };
+    });
+    const bySize = all.toSorted((a, b) => a.size - b.size);
     // The newest frame or step is the last one, and the oldest says where it began.
     const wanted = isList
       ? all.map((_, index) => all.at(index % 2 ? (index - 1) / 2 : -1 - index / 2)!)
@@ -280,18 +287,18 @@ function fit(data: unknown): unknown {
     let left = room;
     for (const one of wanted) {
       // Rather some parts less than a little of each.
-      left -= sizeOf(one[0]) + Math.min(500, sizeOf(one[1]));
+      left -= one.extra + Math.min(500, one.size);
       if (left < 0) break;
       kept.add(one);
     }
     left = room;
     const fitting = new Map<unknown, unknown>();
-    for (const one of bySize.filter((part) => kept.has(part))) {
-      const share = Math.max(0, left / (kept.size - fitting.size) - sizeOf(one[0]));
-      fitting.set(one, cut(one[1], share));
-      left -= sizeOf(one[0]) + Math.min(share, sizeOf(one[1]));
+    for (const one of bySize.filter((each) => kept.has(each))) {
+      const share = Math.max(0, left / (kept.size - fitting.size) - one.extra);
+      fitting.set(one, cut(one.part, share));
+      left -= one.extra + Math.min(share, one.size);
     }
-    const parts = all.filter((one) => kept.has(one)).map((one) => [one[0], fitting.get(one)]);
+    const parts = all.filter((one) => kept.has(one)).map((one) => [one.name, fitting.get(one)]);
     return isList ? parts.map(([, part]) => part) : Object.fromEntries(parts);
   };
   return cut(data, MAX_DATA);
@@ -1682,10 +1689,14 @@ export class Store {
       };
       // Older versions stored events of up to 1 MB. If many of those don't fit in the memory, the
       // number of events has to do.
-      const { project, last } = await choose(`20 + ${texts}`).catch(() => choose("1"));
+      const { project, last } = await choose(`20 + ${texts}`).catch((error: unknown) => {
+        console.error("Text could not be measured, so the number of events decides:", error);
+        return choose("1");
+      });
       if (!project) return;
       await this.#alone(async () => {
-        if (!(await over())) return;
+        // More has arrived since.
+        if (!(all = await over())) return;
         await this.write(() => this.#tellFull(now)).catch((error: unknown) =>
           console.error("Nobody can be told that events are deleted early:", error),
         );
