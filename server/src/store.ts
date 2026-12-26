@@ -1064,7 +1064,7 @@ export class Store {
       config.schedule + config.timezone !== found.config.schedule + found.config.timezone
     )
       before = afresh({ ...before, due: nextDue(config, now) });
-    const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
+    const open = ping.state === "run" ? undefined : matchRun(before, ping, now);
     if (open && ping.state !== "log") ping.duration ??= Math.max(0, now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
     const job = found ?? this.#createJob(project, ping, config, before, now);

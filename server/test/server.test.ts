@@ -308,6 +308,19 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   const [job] = store.jobs();
   assert.equal(job?.state.status, "ok");
   assert.equal(job?.state.runs.length, 0);
+  // Without an ID, it is the run before the one that is open.
+  const plain = (state: string, age: number) =>
+    fetch(`${origin}/p/${key}/loop?state=${state}`, {
+      method: "POST",
+      headers: { "hoofbeat-age": String(age) },
+    });
+  await plain("run", 0);
+  t.mock.timers.tick(20_000);
+  await plain("run", 0);
+  assert.equal(store.jobs()[1]?.state.status, "failing");
+  await plain("ok", 5);
+  assert.equal(store.jobs()[1]?.state.status, "ok");
+  assert.equal(store.jobs()[1]?.state.runs.length, 1);
   // Under 3 seconds, it is only the network that was slow.
   await send("fail", "d", 1);
   assert.equal(store.jobs()[0]?.state.status, "failing");

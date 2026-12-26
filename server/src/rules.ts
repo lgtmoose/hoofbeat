@@ -384,9 +384,11 @@ export interface PingInput {
   metrics?: Record<string, number>;
 }
 
-/** The open run that a ping finishes. A finish with no run ID belongs to the latest one. */
-export const matchRun = (state: JobState, run: string | undefined) =>
-  run === undefined ? state.runs.at(-1) : state.runs.find((open) => open.id === run);
+/** The open run that a ping finishes. An end without a run ID belongs to the latest one before it. */
+export const matchRun = ({ runs }: JobState, { run, arrived }: PingInput, now: number) =>
+  run === undefined
+    ? runs.findLast(({ at }) => !arrived || at <= now)
+    : runs.find((open) => open.id === run);
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
@@ -400,7 +402,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   let state: JobState = { ...before, lastPing: now };
   // A check has its own way in Store.tick().
   if (!ping.isCheck && !isQuiet(config, now)) state = leave(config, state, now);
-  const open = matchRun(before, ping.run);
+  const open = matchRun(before, ping, now);
   // The same ID may also be a second run: a script can use the date.
   const { done } = before;
   const repeated =
@@ -409,13 +411,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     now - done.at < REPEAT_MS &&
     (ping.state === "run" || (!open && ping.state === done.state));
   if (ping.state === "log" || repeated) return state;
-  const isNewer = (at?: number) => Boolean(ping.arrived && at && at > now && at <= ping.arrived);
-  // It says how an older run went, or nobody can tell which run it means.
-  if (
-    ping.state !== "run" &&
-    (isNewer(before.last?.[0]?.time) || (!ping.run && before.runs.some((run) => isNewer(run.at))))
-  )
-    return ping.run ? { ...before, runs: before.runs.filter((run) => run !== open) } : before;
+  // It says how a run went that ended before the last one.
+  const ended = before.last?.[0]?.time ?? 0;
+  if (ping.state !== "run" && ping.arrived && ended > now && ended <= ping.arrived)
+    return { ...before, runs: before.runs.filter((run) => run !== open) };
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
   if (startsSlot) {
@@ -520,8 +519,8 @@ export function onOutage(config: JobConfig, before: JobState, from: number, to: 
 /** After a short restart, as a start that was sent during it can be lost. */
 export function onRestart(config: JobConfig, state: JobState, from: number, to: number): JobState {
   if (state.isExcused) return state;
-  // What was due long before was missed. A job can start up to a minute late.
-  const next = skipHidden({ ...config, grace: Math.min(config.grace, 60) }, state, from, to);
+  // What was due long before was missed. It takes a job a moment to start.
+  const next = skipHidden({ ...config, grace: Math.min(config.grace, 10) }, state, from, to);
   return next.due === state.due ? next : { ...next, isExcused: true };
 }
 
