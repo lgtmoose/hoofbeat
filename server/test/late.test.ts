@@ -98,3 +98,12 @@ test("a late end stays with the attempt that was running then", () => {
   const { state } = hear([{ ...known!, at: 0 }], { state: "ok" }, 71_500, 65_000).moments.at(-1)!;
   assert.deepEqual(state.runs, known!.state.runs);
 });
+
+test("a late end says nothing about a run whose own end may still come", () => {
+  const config = { ...DEFAULTS, limit: 60 };
+  let past = hear([firstMoment(config, 1)], { state: "run", run: "a" }, 5000).moments;
+  past = hear(past, { state: "run", run: "b" }, 6000).moments;
+  const known = [{ ...past.at(-1)!, at: 0 }];
+  const { state } = hear(known, { state: "ok", run: "a" }, 69_000, 62_000, false).moments.at(-1)!;
+  assert.deepEqual([state.status, state.runs.length], ["ok", 1]);
+});

@@ -437,6 +437,8 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
+  /** Reports that waited for the start can still come, so no job is judged yet. */
+  isWaiting = false;
   #process = randomUUID();
   /** For reports that arrive late. */
   #past = new Map<number, Moment[]>();
@@ -1068,7 +1070,13 @@ export class Store {
       ...(message && { message: message.trimStart().slice(0, 400) }),
     };
     const first = firstMoment({ ...DEFAULTS, ...ping.config }, at);
-    const { mine, moments } = hear(found ? this.#pastOf(found) : [first], short, now, at);
+    const { mine, moments } = hear(
+      found ? this.#pastOf(found) : [first],
+      short,
+      now,
+      at,
+      !this.isWaiting,
+    );
     const { config, state } = moments.at(-1)!;
     const job = found ?? this.#createJob(project, ping, config, first.state, now);
     this.#save(job, config, state, now);

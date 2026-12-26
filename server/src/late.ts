@@ -63,8 +63,9 @@ export function firstMoment(config: JobConfig, at: number): Moment {
 /**
  * Adds a ping that was made at `made` and arrived at `now`. When others came first, everything after
  * it is worked out again, so the result is the same as if it had been on time.
+ * Others can still come right after a start, so nothing is found late or too long then.
  */
-export function hear(past: Moment[], ping: Heard, now: number, made = now) {
+export function hear(past: Moment[], ping: Heard, now: number, made = now, canJudge = true) {
   let at = made;
   if (at >= now) {
     const mine = step(past.at(-1)!, ping, at);
@@ -85,6 +86,7 @@ export function hear(past: Moment[], ping: Heard, now: number, made = now) {
   const mine = step(past[index]!, ping, at, true);
   const moments: Moment[] = [...past.slice(0, index + 1), mine];
   const tickUntil = (end: number) => {
+    if (!canJudge) return;
     let last = moments.at(-1)!;
     for (let time = last.at + 1000; time <= end; time += 1000) {
       const state = onTick(last.config, wake(last.config, last.state, time), time);

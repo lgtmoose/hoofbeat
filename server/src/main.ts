@@ -69,12 +69,13 @@ const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways, ch
 );
 
 /** By then, every report that waited for the start has come. Our SDKs try every 2 seconds. */
-const judgeFrom = Date.now() + 5000;
+store.isWaiting = true;
+setTimeout(() => (store.isWaiting = false), 5000);
 const timer = setInterval(() => {
   // The time before they wait in line, or a ping that came in time and waits behind them is late.
   const now = Date.now();
   Promise.all([
-    now > judgeFrom && store.write(() => store.tick(now)),
+    store.isWaiting || store.write(() => store.tick(now)),
     store.write(() => alerts.group(Date.now())),
   ]).then(() => (store.saved = Date.now()), report);
   void store.flush();
