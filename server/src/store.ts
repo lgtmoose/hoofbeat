@@ -229,6 +229,9 @@ const TEXTS = Object.keys(COLUMNS).filter(
   (name) => !["seq", "time", "project", "kind", "issue"].includes(name),
 );
 
+/** What an event counts for when the disk is full: its texts, and a little for the rest. */
+const SIZE = `20 + ${TEXTS.map((name) => `coalesce(strlen("${name}"), 0)`).join(" + ")}`;
+
 /** How many issues each environment has. Counted once for all events of a request. */
 interface Counts {
   issues?: Map<string, number>;
@@ -529,7 +532,6 @@ export class Store {
   #cleaners = new Set<DuckDBConnection>();
   #cleaning?: Promise<void>;
   #isClosing = false;
-  #isSmall = false;
   #triedAt = -Infinity;
   #tries = 0;
   #removing = 0;
@@ -1603,7 +1605,13 @@ export class Store {
       let size = 0;
       const sql = "SELECT seq, event FROM pending WHERE seq > ? ORDER BY seq LIMIT ?";
       for (const { seq, event } of this.#db.prepare(sql).iterate(this.#last, BATCH)) {
-        batch.push({ seq: Number(seq), json: `{"seq":${Number(seq)},${String(event).slice(1)}` });
+        let json = String(event);
+        // Version 0.3 can have left larger ones here.
+        if (json.length > 2 * MAX_DATA) {
+          const old = JSON.parse(json) as { data?: unknown };
+          json = JSON.stringify({ ...old, data: fit(old.data) });
+        }
+        batch.push({ seq: Number(seq), json: `{"seq":${Number(seq)},${json.slice(1)}` });
         size += String(event).length;
         if (size > BATCH_SIZE) break;
       }
@@ -1670,7 +1678,10 @@ export class Store {
     const limit = most ?? (blocks * bsize) / 4;
     if (!limit) return; // Some file systems don't say how large they are.
     if (this.#removing) return; // That may make enough room.
-    this.#cleaning = this.#alone(() => this.#apart((own) => this.#shrink(own, limit, now)));
+    this.#cleaning = this.#apart(async (own) => {
+      if ((await this.#used(own)) <= limit || !(await this.#measure(own))) return;
+      await this.#alone(() => this.#shrink(own, limit, now));
+    });
     await this.#cleaning.then(
       () => (this.roomError = undefined),
       (error: unknown) => {
@@ -1680,16 +1691,16 @@ export class Store {
     );
   }
 
+  async #used(own: DuckDBConnection): Promise<number> {
+    const sql = "SELECT used_blocks * block_size AS n FROM pragma_database_size()";
+    return Number((await own.runAndReadAll(sql)).getRowObjectsJson()[0]?.["n"]);
+  }
+
   async #shrink(own: DuckDBConnection, limit: number, now: number) {
-    const used = async () => {
-      const sql = "SELECT used_blocks * block_size AS n FROM pragma_database_size()";
-      return Number((await own.runAndReadAll(sql)).getRowObjectsJson()[0]?.["n"]);
-    };
-    if ((await used()) <= limit) return;
     // A search may have kept what was deleted a minute ago, or something else has deleted more.
     const over = async () => {
       await own.run("CHECKPOINT");
-      const all = await used();
+      const all = await this.#used(own);
       return all > limit ? all : 0;
     };
     // Once a disk is full, this stops DuckDB until there is room again. So it has to come before.
@@ -1697,15 +1708,10 @@ export class Store {
     if (!all) return;
     // A search that is still running can keep all that the last round deleted. Then wait a little.
     if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
-    if (!(await this.#canWriteAgain(own))) {
-      if (this.#tries < 3) return;
-      throw new Error("The events of version 0.3 are too large to be deleted early.");
-    }
     const one = async (sql: string) =>
       Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
-    const [count = 1, average] = await one("SELECT count(*)::DOUBLE, avg(bytes) FROM events");
-    // Events of older versions have no size, so they count with the average.
-    const sizes = `sum(coalesce(bytes, ${average || all / count})::DOUBLE) AS size`;
+    const [count = 1] = await one("SELECT count(*)::DOUBLE FROM events");
+    const sizes = "sum(bytes)::DOUBLE AS size";
     const [project = 0, size = 0, total = 0] = await one(
       `SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE FROM events
        GROUP BY project ORDER BY size DESC LIMIT 1`,
@@ -1734,7 +1740,7 @@ export class Store {
     );
     await this.#remove(own, which);
     await own.run("CHECKPOINT");
-    const left = await used();
+    const left = await this.#used(own);
     this.#held = { size: left < all ? Infinity : left, at: Date.now() };
   }
 
@@ -1743,27 +1749,39 @@ export class Store {
       seq = await this.#removeNext(own, seq, where, values);
   }
 
+  /** The first event at `from` or later without a size, as version 0.3 stored them. */
+  async #unsized(own: DuckDBConnection, from = 0): Promise<number | undefined> {
+    const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE bytes IS NULL AND seq >= ${from}`;
+    const [row] = (await own.runAndReadAll(sql)).getRowObjectsJson();
+    return typeof row?.["seq"] === "number" ? row["seq"] : undefined;
+  }
+
   /**
-   * To empty some events, DuckDB writes the ones around them again, 2,048 at once. Version 0.3 stored
-   * events of up to 1 MB, without their size, and many of those don't fit in the memory. Then only
-   * whole blocks can be deleted, when all in them have expired.
+   * Notes the size of events of version 0.3, once. Those could be up to 1 MB, and DuckDB takes 2,048
+   * into its memory at once. It fails when that isn't enough, and then they can't be emptied either.
    */
-  async #canWriteAgain(own: DuckDBConnection): Promise<boolean> {
-    const old = "SELECT sum(strlen(data)) FROM events WHERE coalesce(bytes, 200000) > 199_999";
-    // It takes much memory, which others need too. They can also have taken it for a moment.
-    const pause = this.#tries > 2 ? 600_000 : 5000;
-    const isTried = performance.now() - this.#triedAt < pause;
-    if (this.#isSmall || isTried) return this.#isSmall;
-    this.#tries++;
-    this.#triedAt = performance.now();
-    this.#isSmall = await own.run(old).then(
-      () => true,
-      (error: unknown) => {
-        if (!String(error).includes("Out of Memory")) throw error;
-        return false;
-      },
-    );
-    return this.#isSmall;
+  async #measure(own: DuckDBConnection): Promise<boolean> {
+    let next = await this.#unsized(own);
+    if (next === undefined) return true;
+    // Others can also have taken the memory for a moment.
+    if (performance.now() - this.#triedAt < (this.#tries > 2 ? 600_000 : 5000))
+      if (this.#tries < 3) return false;
+      else throw new Error("The events of version 0.3 are too large to be deleted early.");
+    try {
+      for (; next !== undefined; next = await this.#unsized(own, next + 200_000)) {
+        const these = `bytes IS NULL AND seq >= ${next} AND seq < ${next + 200_000}`;
+        if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+        await this.#alone(async () => {
+          await own.run(`UPDATE events SET bytes = ${SIZE} WHERE ${these}`);
+        });
+      }
+      return true;
+    } catch (error) {
+      if (!String(error).includes("Out of Memory")) throw error;
+      this.#tries++;
+      this.#triedAt = performance.now();
+      return false;
+    }
   }
 
   /** Deletes some that start at `seq` or later. Returns where to go on. */
@@ -1778,7 +1796,7 @@ export class Store {
     const these = `${where} AND seq >= ${from} AND seq < ${from + 200_000}`;
     // DuckDB keeps the space of deleted rows until most of those around them are deleted too, but
     // not that of what they held before.
-    const canEmpty = await this.#canWriteAgain(own);
+    const canEmpty = (await this.#unsized(own)) === undefined;
     await own.run("BEGIN");
     const texts = TEXTS.filter((name) => name !== "env"); // `where` can ask for it.
     const empty = texts.map((name) => `${name} = NULL`).join(", ");
@@ -1807,11 +1825,10 @@ export class Store {
   async #insert(events: Stored[]): Promise<void> {
     const names = Object.keys(COLUMNS);
     const values = names.map((name) => (name === "time" ? "epoch_ms(r.time)" : `r."${name}"`));
-    const bytes = TEXTS.map((name) => `coalesce(strlen(r."${name}"), 0)`).join(" + ");
     const insert = (rows: string[]) =>
       this.#duck.run(
-        `INSERT INTO events (${names.join(", ")}, bytes) SELECT ${values.join(", ")}, 20 + ${bytes}
-         FROM (SELECT unnest(from_json($1::JSON, '[${JSON.stringify(COLUMNS)}]')) AS r)`,
+        `INSERT INTO events (${names.join(", ")}, bytes) SELECT ${values.join(", ")}, ${SIZE}
+         FROM (SELECT unnest(from_json($1::JSON, '[${JSON.stringify(COLUMNS)}]'), recursive := true)) AS r`,
         [`[${rows.join(",")}]`],
       );
     try {
