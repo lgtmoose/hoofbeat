@@ -659,13 +659,16 @@ class Processes(Case):
             "hoofbeat.init()\n"
             "job = hoofbeat.beat('parent')\n"
             "job.__enter__()\n"  # Its start is still on its way during the forks.
+            "forks = []\n"
             "for n in range(3):\n"
-            "    if not os.fork():\n"  # As gunicorn does.
+            "    forks.append(os.fork())\n"  # As gunicorn does.
+            "    if not forks[-1]:\n"
             "        hoofbeat.capture(ValueError(n)); sys.exit()\n"
             "context = multiprocessing.get_context('fork')\n"
-            "for n in range(3):\n"
-            "    context.Process(target=hoofbeat.capture, args=(KeyError(n),)).start()\n"
-            "for _ in range(6): os.wait()\n"
+            "others = [context.Process(target=hoofbeat.capture, args=(KeyError(n),)) for n in range(3)]\n"
+            "for other in others: other.start()\n"  # This also waits for those that have ended.
+            "for other in others: other.join()\n"
+            "for fork in forks: os.waitpid(fork, 0)\n"
             "job.__exit__(None, None, None)\n"
         )
         self.assertEqual(len(self.server.errors()), 6, done.stderr)
