@@ -18,7 +18,8 @@ const isSecret = (name: string) =>
     name
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " "),
+      .replace(/[^a-z0-9]+/g, " ")
+      .trimEnd(),
   );
 
 const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing|account|master)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
@@ -50,8 +51,11 @@ const PATTERNS: [string, RegExp][] = [
   // curl -u user:password, <password>...</password>
   ["password", /(\s(?:-u|--user)[ =]["']?[^\s:"']{1,100}:)[^\s"']+/g],
   ["secret", new RegExp(`(<[\\w:-]{0,40}${NAME}>)[^<\\r\\n]+`, "gi")],
-  // The password in https://user:password@host, also when it has an @ that wasn't encoded
-  ["password", /(:\/\/[^\s:/@]{0,100}:)[^\s/@]{1,200}(?:@[^\s/@"',;<>]{1,100}){0,3}(?=@)/g],
+  // The password in https://user:password@host, also when it has a few @ that weren't encoded
+  [
+    "password",
+    /(:\/\/[^\s:/@]{0,100}(?:@[^\s:/@]{1,100})?:)[^\s/@]{1,200}(?:@[^\s/@"',;<>?#&|()\\]{1,100}){0,3}(?=@)/g,
+  ],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
   // "token": "..."
@@ -200,8 +204,14 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       const named = (item: unknown, pattern: RegExp) =>
         typeof item === "string" && pattern.test(item) ? judge(item) : name;
       // Headers, forms and query strings also arrive as ["name", value]. Rails has user[password].
-      if (value.length === 2 && typeof value[0] === "string")
-        return [text(value[0]), clean(value[1], named(value[0], /^[\w.[\]-]+$/), depth + 1)] as T;
+      // An object says itself what is in it.
+      const [first, second] = value as unknown[];
+      if (value.length === 2 && typeof first === "string") {
+        const isObject = typeof second === "object" && !Array.isArray(second);
+        const own = isObject ? name : named(first, /^[\w.-]+(?:\[[\w.-]*\])*$/);
+        const isLoose = own.isKept && typeof second === "object";
+        return [text(first), clean(second, isLoose ? name : own, depth + 1)] as T;
+      }
       // So do command lines, "--password" and then its value, and Node's raw headers.
       const before = /^(?:[\w.]*-[\w.-]*|cookie|authorization)$/i;
       return value.map((item, index) =>

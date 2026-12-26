@@ -176,6 +176,7 @@ test("a hostile text or depth doesn't hold up the server", () => {
     "password ",
     "x://a:",
     "x://a:b@",
+    "x://a@b:",
     "eyJa",
     "-eyJa",
     "token: [",
@@ -202,7 +203,10 @@ test("a secret in a pair is removed, whatever it is", () => {
     ["user[password]", "Hunter2"],
     ["password", ["Hunter2"]],
     ["cvv", 123],
+    ["login[pass]", "Hunter2"],
     ["size", 42],
+    ["[auth]", "wrong tenant"],
+    ["session", { user: 5, token: "Hunter2" }],
     ["colour", ["red", "blue"]],
   ];
   assert.deepEqual(clean({ form }), {
@@ -210,16 +214,36 @@ test("a secret in a pair is removed, whatever it is", () => {
       ["user[password]", "[user[password] removed]"],
       ["password", "[password removed]"],
       ["cvv", "[cvv removed]"],
+      ["login[pass]", "[login[pass] removed]"],
       ["size", 42],
+      ["[auth]", "wrong tenant"],
+      ["session", { user: 5, token: "[token removed]" }],
       ["colour", ["red", "blue"]],
     ],
   });
 });
 
-test("a password with an @ in an address is removed whole, and nothing after it", () => {
+test("a name to keep keeps only what is right behind it in a pair", () => {
+  const kept = redactor("salt", { keep: ["session"] });
+  assert.deepEqual(kept.clean(["session", "abc"]), ["session", "abc"]);
+  assert.deepEqual(kept.clean(["session", [{ password: "Hunter2" }]]), [
+    "session",
+    [{ password: "[password removed]" }],
+  ]);
+});
+
+test("a password with an @ in an address is removed, and nothing after it", () => {
   assert.equal(
     text("postgres://app:p@ss@w0rd@db.internal/x failed"),
     "postgres://app:[password removed]@db.internal/x failed",
+  );
+  assert.equal(
+    text("https://ci:Hunter2@one.example?email=joe@mail"),
+    "https://ci:[password removed]@one.example?email=joe@mail",
+  );
+  assert.equal(
+    text("postgres://app@server:Hunter2@db/x"),
+    "postgres://app@server:[password removed]@db/x",
   );
   const two = '["https://a:Hunter2@one.example","mailto:@two"]';
   assert.equal(text(two), two.replace("Hunter2", "[password removed]"));
