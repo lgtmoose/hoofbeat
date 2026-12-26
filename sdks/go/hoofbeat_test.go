@@ -158,8 +158,6 @@ func TestSuccess(t *testing.T) {
 	equal(t, err, nil)
 	equal(t, r.paths[0], "/p/key/nightly%20report%2F%C3%A9")
 	run := r.bodies[0]["run"]
-	equal(t, r.bodies[1]["duration"].(float64) < 1, true)
-	delete(r.bodies[1], "duration")
 	equal(t, len(run.(string)), 36)
 	equal(t, r.bodies, []body{
 		{"env": "test", "state": "run", "run": run, "schedule": "0 2 * * *", "grace": 0.0},
@@ -187,7 +185,6 @@ func TestNumbers(t *testing.T) {
 	}
 	equal(t, hoofbeat.Beat(context.Background(), "job", options, work(nil)), nil)
 	run := r.bodies[0]["run"]
-	delete(r.bodies[1], "duration")
 	equal(t, r.bodies, []body{
 		{"env": "test", "state": "run", "run": run, "rules": "rows > 0"},
 		{"env": "test", "state": "ok", "run": run, "numbers": body{"rows": 2.0, "queue": 2.0, "share": "NaN"}},

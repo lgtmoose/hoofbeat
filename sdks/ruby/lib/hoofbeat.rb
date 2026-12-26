@@ -54,7 +54,6 @@ module Hoofbeat
     def beat(job, numbers: nil, **options)
       run = SecureRandom.uuid
       pid = Process.pid
-      begun = now
       begin
         # Not waited for: the job starts at once.
         started = signal(job, **options, state: "run", run: run)
@@ -66,7 +65,7 @@ module Hoofbeat
       ensure
         # Also reached by `return` and `break` in the block, which are not failures, and by a child
         # that the job forked, which doesn't speak for the job.
-        ended(job, run, error, options[:env], started, found, now - begun) if Process.pid == pid
+        ended(job, run, error, options[:env], started, found) if Process.pid == pid
       end
     end
 
@@ -128,8 +127,7 @@ module Hoofbeat
     end
 
     # Everything is on its way before this waits, so nothing that stops the waiting can lose it.
-    # The reports can arrive late, so they say how long the run took.
-    def ended(job, run, error, env, started, numbers, duration)
+    def ended(job, run, error, env, started, numbers)
       problem = case error
                 # A thread that is killed also gets here, without an error.
                 when nil then "The job's thread was stopped" if Thread.current.status == "aborting"
@@ -138,8 +136,7 @@ module Hoofbeat
                 else message(error)
                 end
       state = problem ? "fail" : "ok"
-      sent = [signal(job, after: started, state: state, run: run, message: problem, env: env, numbers: numbers,
-                     duration: duration)]
+      sent = [signal(job, after: started, state: state, run: run, message: problem, env: env, numbers: numbers)]
       sent << report(error, { "hoofbeat.job" => job, "hoofbeat.run" => run }, env) if bug?(error)
       sent.each { |thread| wait(thread) }
     end
@@ -164,7 +161,7 @@ module Hoofbeat
         plain = value.transform_values { |v| v.is_a?(Numeric) && v.finite? ? v : text(v) } if name == :numbers && value.is_a?(Hash)
         [name, plain || (value.is_a?(Numeric) ? value : text(value))]
       end
-      # A start that comes later could come after its end, which says how long the run took anyway.
+      # A start that comes later could come after its end.
       post(body, after, can_wait: body[:state] != "run") { |key| "/p/#{key}/#{ERB::Util.url_encode(text(job))}" }
     end
 
@@ -250,7 +247,8 @@ module Hoofbeat
       target = @target or return
       json = JSON.generate(body)
       path = yield(target.user)
-      id = SecureRandom.uuid
+      # When it was made, and an ID.
+      id = [Time.now, SecureRandom.uuid]
       work = lambda do |alone|
         after&.join
         deliver(target, path, json, id, alone)
@@ -274,10 +272,9 @@ module Hoofbeat
       return if Thread.list.count { |thread| thread[:hoofbeat_late] } >= MAX_LATE
 
       thread = Thread.new do
-        stop = Time.now + MAX_WAIT
         LATE_TRIES.times do
           sleep PAUSE
-          break if Time.now > stop || !deliver(target, path, json, id, false, 1)
+          break if Time.now > id.first + MAX_WAIT || !deliver(target, path, json, id, false, 1)
         end
       end
       thread[:hoofbeat_late] = true
@@ -310,7 +307,8 @@ module Hoofbeat
       headers = { "content-type" => "application/json", "authorization" => "Bearer #{target.user}",
                   "accept-encoding" => "identity",
                   # An answer can get lost. This tells the server that the next try is the same report.
-                  "idempotency-key" => id }
+                  "idempotency-key" => id.last,
+                  "hoofbeat-age" => (Time.now - id.first).to_s }
       http = Net::HTTP.new(target.hostname, target.port)
       http.use_ssl = target.scheme == "https"
       limit_steps(http) if alone

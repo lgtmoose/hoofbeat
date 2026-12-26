@@ -105,10 +105,12 @@ export function serve(
     });
   }
 
-  async function record(owner: number, batch: ingest.Batch) {
+  /** `age` is how long ago it was sent first, in milliseconds. */
+  async function record(owner: number, batch: ingest.Batch, age = 0) {
     const now = clock();
     await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner, ping, now);
+      for (const { ping } of batch.pings)
+        store.ping(owner, { ...ping, isLate: age > 0 }, now - age);
       store.addEvents(owner, batch.events);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
@@ -154,7 +156,8 @@ export function serve(
       throw new BadInput("The job name is not valid.");
     }
     const parsed = ingest.parsePing(job, input, query.getAll("metric"), output);
-    return record(owner, { pings: [parsed], events: [], ignored: [] });
+    const age = Math.min(KEPT_MS, 1000 * Number(request.headers["hoofbeat-age"]));
+    return record(owner, { pings: [parsed], events: [], ignored: [] }, age > 0 ? age : 0);
   }
 
   async function envelope(request: IncomingMessage, url: URL) {
@@ -262,12 +265,12 @@ export function serve(
     if (!id) return work();
     const all = [owner, request.method, request.url, id].join("\n");
     const key = createHash("sha256").update(all).digest("base64");
-    const before = taken.get(key);
-    if (before) return before.done.catch(() => once(request, owner, work));
     const at = performance.now();
     for (const [old, one] of taken)
       if (taken.size >= 10_000 || one.at < at - KEPT_MS) taken.delete(old);
       else break;
+    const before = taken.get(key);
+    if (before) return before.done.catch(() => once(request, owner, work));
     const done = work();
     taken.set(key, { at, done });
     done.catch(() => taken.delete(key));

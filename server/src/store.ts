@@ -1,7 +1,7 @@
 // Storage for one organisation, in one folder: SQLite holds state, DuckDB holds events.
 // An accepted event is first committed to SQLite's on-disk log, then moved to DuckDB in batches.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
@@ -438,7 +438,7 @@ export class Store {
   folder: string;
   /** When the jobs were last checked. */
   ticked = Date.now();
-  #hasTicked = false;
+  #process = randomUUID();
   #salt = "";
   readonly maps = new SourceMaps(this);
   /** When the results of those checks last reached the disk. */
@@ -1065,7 +1065,7 @@ export class Store {
     )
       before = afresh({ ...before, due: nextDue(config, now) });
     const open = ping.state === "run" ? undefined : matchRun(before, ping.run);
-    if (open && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
+    if (open && open.at <= now && ping.state !== "log") ping.duration ??= (now - open.at) / 1000;
     const state = onPing(config, before, ping, now);
     const job = found ?? this.#createJob(project, ping, config, before, now);
     this.#save(job, config, state, now);
@@ -1426,8 +1426,9 @@ export class Store {
   /** Checks every job against the clock. */
   tick(now: number) {
     this.ticked = Date.now();
-    const isFirst = !this.#hasTicked;
-    this.#hasTicked = true;
+    // Kept with what it changes, as this can fail and be undone.
+    const isFirst = this.meta("process") !== this.#process;
+    if (isFirst) this.meta("process", this.#process);
     const alive = Number(this.meta("alive") ?? now);
     const outage = now - alive > OUTAGE_MS;
     // The clock was ahead, and is right again.
@@ -1449,13 +1450,12 @@ export class Store {
           if (!isOpen && quiet)
             state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
         } else {
-          if (outage) state = onOutage(job.config, state, alive, now);
           // What was due long before a restart was missed. A job can start up to a minute late.
-          else if (isFirst) {
-            const grace = Math.min(job.config.grace, 60);
-            state = skipHidden({ ...job.config, grace }, state, alive, now);
-          }
-          state = onTick(job.config, state, now);
+          const near = { ...job.config, grace: Math.min(job.config.grace, 60) };
+          const skip = (one: JobState) => (isFirst ? skipHidden(near, one, alive, now) : one);
+          state = outage ? onOutage(job.config, state, alive, now) : skip(state);
+          // Again, as the end of a maintenance can bring another one.
+          state = skip(onTick(job.config, state, now));
         }
         if (state !== job.state) this.#save(job, job.config, state, now);
       } catch (error) {

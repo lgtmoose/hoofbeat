@@ -286,14 +286,28 @@ test("an empty schedule takes the job's schedule away, and other settings don't"
   assert.equal(job?.state.due, null, "so it can't be late");
 });
 
-test("a job's own number called duration goes before the one that our SDKs measure", async (t) => {
+test("a late end says when it ended, and doesn't overrule a newer run", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const { store, key, origin } = await start(t);
-  const body = JSON.stringify({ state: "ok", duration: 1000, numbers: { duration: 100 } });
-  const headers = { "content-type": "application/json" };
-  await fetch(`${origin}/p/${key}/job`, { method: "POST", headers, body });
+  const send = (state: string, run: string, age: number) =>
+    fetch(`${origin}/p/${key}/job?state=${state}&run=${run}`, {
+      method: "POST",
+      headers: { "hoofbeat-age": String(age) },
+    });
+  await send("run", "a", 0);
+  t.mock.timers.tick(40_000);
+  await send("ok", "a", 30);
   await store.flush();
-  const [run] = await store.query("SELECT data ->> 'seconds' AS seconds FROM events");
-  assert.equal(Number(run?.["seconds"]), 100);
+  const seconds = "SELECT (data ->> 'seconds')::INTEGER AS seconds FROM events ORDER BY seq DESC";
+  assert.equal((await store.query(seconds))[0]?.["seconds"], 10);
+  await send("run", "b", 0);
+  await send("run", "c", 0);
+  t.mock.timers.tick(10_000);
+  await send("ok", "c", 0);
+  await send("fail", "b", 5);
+  const [job] = store.jobs();
+  assert.equal(job?.state.status, "ok");
+  assert.equal(job?.state.runs.length, 0);
 });
 
 test("a report that is sent again under its ID counts once", async (t) => {

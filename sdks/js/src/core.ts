@@ -40,8 +40,6 @@ export interface PingOptions extends JobOptions {
   message?: string;
   count?: number;
   numbers?: Numbers;
-  /** Seconds. Without it, the server takes the time between the start and the end. */
-  duration?: number;
 }
 
 export type Attributes = Record<string, string | number | boolean | undefined>;
@@ -153,7 +151,8 @@ function send(path: (key: string) => string, body: unknown, isLate = true): Prom
   const { origin, key } = target;
   // An answer can get lost. The ID tells the server that the next try is the same report. On a page
   // without https, a browser has no crypto.randomUUID().
-  const id = `${Date.now()}-${Math.random()}`;
+  const begin = Date.now();
+  const id = `${begin}-${Math.random()}`;
   let [url, json] = ["", ""];
   try {
     url = origin + path(key);
@@ -173,6 +172,7 @@ function send(path: (key: string) => string, body: unknown, isLate = true): Prom
         "content-type": "application/json",
         authorization: `Bearer ${key}`,
         "idempotency-key": id,
+        "hoofbeat-age": String((Date.now() - begin) / 1000),
       },
       body: json,
       ...(keepalive && { keepalive }),
@@ -237,7 +237,7 @@ export function addStep(text: string): void {
 /** Sends one signal by hand, for a job that can't be wrapped in `beat()`. */
 export async function ping(job: string, options: PingOptions = {}): Promise<void> {
   if (!ready) init();
-  // A start that comes later could come after its end, which says how long the run took anyway.
+  // A start that comes later could come after its end.
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
   await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run");
 }
@@ -254,28 +254,22 @@ export async function runJob<T>(
   job: string,
   work: () => T | Promise<T>,
   { numbers, ...options }: BeatOptions<T>,
-  known?: string,
+  run: string = globalThis.crypto.randomUUID(),
   isMoved: (error: unknown) => boolean = () => false,
 ): Promise<T> {
-  const run = known ?? globalThis.crypto.randomUUID();
-  const begin = performance.now();
-  // A report can arrive late. But a run whose ID is known can have begun before.
-  const time = () => (known ? {} : { duration: (performance.now() - begin) / 1000 });
   // Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
   const started = ping(job, { ...options, state: "run", run });
   try {
     const result = await work();
-    const took = time();
     const sent = await count(numbers, result);
     await started;
-    await ping(job, { state: "ok", run, ...took, ...(sent && { numbers: sent }) });
+    await ping(job, { state: "ok", run, ...(sent && { numbers: sent }) });
     return result;
   } catch (error) {
-    const took = time();
     await started;
     if (isMoved(error)) throw error;
     await Promise.all([
-      ping(job, { state: "fail", run, ...took, message: describe(error).message }),
+      ping(job, { state: "fail", run, message: describe(error).message }),
       capture(error, { "hoofbeat.job": job, "hoofbeat.run": run }),
     ]);
     throw error;

@@ -60,8 +60,6 @@ type PingOptions struct {
 	Message string             `json:"message,omitempty"`
 	Count   *float64           `json:"count,omitempty"` // How much the job did: Number(3), or Number(0)
 	Numbers map[string]float64 `json:"-"`               // The same, by name
-	// Seconds. When 0, the server takes the time between the start and the end.
-	Duration float64 `json:"duration,omitempty"`
 }
 
 // numbers are those of one run. The job's goroutines may all set them.
@@ -163,7 +161,7 @@ func ready() *settings {
 }
 
 // try reports what went wrong, and whether another try can help.
-func (s *settings) try(path, id string, body []byte) (problem string, again bool) {
+func (s *settings) try(path, id string, begin int64, body []byte) (problem string, again bool) {
 	request, err := http.NewRequest("POST", s.origin+path, bytes.NewReader(body))
 	if err != nil {
 		return "a report can't be sent", false
@@ -173,6 +171,7 @@ func (s *settings) try(path, id string, body []byte) (problem string, again bool
 	request.Header.Set("User-Agent", "hoofbeat-go")
 	// An answer can get lost. This tells the server that the next try is the same report.
 	request.Header.Set("Idempotency-Key", id)
+	request.Header.Set("Hoofbeat-Age", fmt.Sprint(float64(time.Now().UnixMilli()-begin)/1000))
 	response, err := client.Do(request)
 	if err != nil {
 		var outer *url.Error // It holds the address, and with it the key.
@@ -192,7 +191,7 @@ func (s *settings) try(path, id string, body []byte) (problem string, again bool
 // send works in the background. The channel closes when it is done, 4 seconds after `after` at most.
 // Just before that it calls release. What failed is then tried again later, if canWait.
 func (s *settings) send(path string, body any, after <-chan struct{}, canWait bool, release func()) <-chan struct{} {
-	done := make(chan struct{})
+	done, begin := make(chan struct{}), time.Now().UnixMilli()
 	data, _ := json.Marshal(body) // It holds only text and numbers, so this can't fail.
 	if s.origin == "" {
 		release()
@@ -207,9 +206,9 @@ func (s *settings) send(path string, body any, after <-chan struct{}, canWait bo
 			<-after
 		}
 		id := newID()
-		problem, again := s.try(path, id, data)
+		problem, again := s.try(path, id, begin, data)
 		if again {
-			problem, again = s.try(path, id, data)
+			problem, again = s.try(path, id, begin, data)
 		}
 		if problem != "" {
 			warn(strings.ReplaceAll(problem, s.key, "<key>"))
@@ -220,27 +219,26 @@ func (s *settings) send(path string, body any, after <-chan struct{}, canWait bo
 		release()
 		close(done)
 		if again && canWait {
-			s.tryLater(path, id, data)
+			s.tryLater(path, id, begin, data)
 		}
 	}()
 	return done
 }
 
 // tryLater goes on in the background, as Hoofbeat may only be restarting.
-func (s *settings) tryLater(path, id string, data []byte) {
+func (s *settings) tryLater(path, id string, begin int64, data []byte) {
 	select {
 	case late <- struct{}{}:
 		defer func() { <-late }()
 	default:
 		return
 	}
-	stop := time.Now().Add(maxWait).Unix() // Not the time that the process ran.
 	for i := 0; i < lateTries; i++ {
 		time.Sleep(pause)
-		if time.Now().Unix() > stop {
+		if time.Now().UnixMilli() > begin+maxWait.Milliseconds() { // Not the time that the process ran.
 			return
 		}
-		if _, again := s.try(path, id, data); !again {
+		if _, again := s.try(path, id, begin, data); !again {
 			return
 		}
 	}
@@ -271,9 +269,6 @@ func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) 
 			*number = nil // JSON has no such numbers.
 		}
 	}
-	if math.IsNaN(options.Duration) || math.IsInf(options.Duration, 0) {
-		options.Duration = 0
-	}
 	numbers := map[string]any{}
 	for name, value := range options.Numbers {
 		numbers[name] = value
@@ -287,7 +282,7 @@ func (s *settings) ping(job string, options PingOptions, after <-chan struct{}) 
 		PingOptions
 	}{s.env, numbers, options}
 	name := url.PathEscape(strings.ToValidUTF8(job, "?")) // The server refuses other bytes.
-	// A start that comes later could come after its end, which says how long the run took anyway.
+	// A start that comes later could come after its end.
 	return s.send("/p/"+url.PathEscape(s.key)+"/"+name, body, after, options.State != "run", func() {})
 }
 
@@ -299,12 +294,11 @@ func Ping(job string, options PingOptions) {
 // Beat runs work as the job: it reports the start, the end, how long it took and any error. It
 // returns work's own error. A panic is reported, and then goes on.
 func Beat(ctx context.Context, job string, options JobOptions, work func(context.Context) error) (err error) {
-	s, run, begin := ready(), newID(), time.Now()
+	s, run := ready(), newID()
 	// Not awaited: the job starts at once. The end waits for it, so the two arrive in order.
 	started := s.ping(job, PingOptions{JobOptions: options, State: "run", Run: run}, nil)
 	fail := func(kind, message, stack string) {
-		took := time.Since(begin).Seconds() // The report can arrive late.
-		sent := s.ping(job, PingOptions{State: "fail", Run: run, Message: message, Duration: took}, started)
+		sent := s.ping(job, PingOptions{State: "fail", Run: run, Message: message}, started)
 		<-s.capture(kind, message, stack, map[string]any{"hoofbeat.job": job, "hoofbeat.run": run}, func() {})
 		<-sent
 	}
@@ -329,9 +323,8 @@ func Beat(ctx context.Context, job string, options JobOptions, work func(context
 	err = work(context.WithValue(ctx, numbersKey{}, found))
 	returned = true
 	if err == nil {
-		took := time.Since(begin).Seconds()
 		found.Lock() // A goroutine that the job left behind may still set one.
-		sent := s.ping(job, PingOptions{State: "ok", Run: run, Numbers: found.values, Duration: took}, started)
+		sent := s.ping(job, PingOptions{State: "ok", Run: run, Numbers: found.values}, started)
 		found.Unlock()
 		<-sent
 		return nil

@@ -85,8 +85,6 @@ export const OUTAGE_MS = 60_000;
 const MAX_OPEN_RUNS = 100;
 /** A ping of a run that ended this recently was sent twice, or arrived late. */
 const REPEAT_MS = 30_000;
-/** Our SDKs try to send an end for a minute and a half at most. */
-const REPEATED_END_MS = 100_000;
 const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
 
 /** The most numbers that a run may have, and the most rules of a job. */
@@ -375,6 +373,8 @@ export interface PingInput {
   isCheck?: true;
   /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
+  /** Did it have to wait for Hoofbeat? Then `now` is when it was sent first. */
+  isLate?: boolean;
   /** The other numbers that the job sent. */
   metrics?: Record<string, number>;
 }
@@ -401,13 +401,20 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const repeated =
     ping.run !== undefined &&
     ping.run === done?.id &&
-    (ping.state === "run"
-      ? now - done.at < REPEAT_MS
-      : now - done.at < REPEATED_END_MS && !open && ping.state === done.state);
+    now - done.at < REPEAT_MS &&
+    (ping.state === "run" || (!open && ping.state === done.state));
   if (ping.state === "log" || repeated) return state;
+  const isNewer = (at?: number) => Boolean(ping.isLate && at && at > now);
+  // It says how an older run went, or nobody can tell which run it means.
+  if (isNewer(before.last?.[0]?.time) || (!ping.run && before.runs.some((run) => isNewer(run.at))))
+    return ping.run ? { ...before, runs: before.runs.filter((run) => run !== open) } : before;
   // An interval counts from the last sign of life. A cron slot is only met by a start.
   const startsSlot = ping.state === "run" || !open || intervalSeconds(config.schedule ?? "");
-  if (startsSlot) state = afresh({ ...state, due: dueAfterPing(config, now) });
+  if (startsSlot) {
+    const due = dueAfterPing(config, now);
+    const isBack = ping.isLate && due !== null && due < Number(state.due);
+    state = afresh({ ...state, due: isBack ? state.due : due });
+  }
 
   if (ping.state === "run") {
     const id = ping.run ?? "";

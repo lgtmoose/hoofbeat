@@ -119,7 +119,6 @@ class Jobs(Case):
         self.assertEqual(
             start, {"env": "test", "state": "run", "schedule": "0 2 * * *", "grace": 60}
         )
-        self.assertLess(end.pop("duration"), 1)
         self.assertEqual(end, {"env": "test", "state": "ok", "run": run})
 
     def test_numbers_that_are_made_from_the_result(self):
