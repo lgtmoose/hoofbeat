@@ -1623,7 +1623,7 @@ export class Store {
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();
     await this.#alone(async () => {
-      await this.#duck.run("DELETE FROM events WHERE time < epoch_ms($1::BIGINT)", [before]);
+      await this.#removeAll(`time < epoch_ms(${before}::BIGINT)`);
     });
     await this.#dropOrphans();
     await this.#alone(async () => {
@@ -1673,7 +1673,7 @@ export class Store {
       // A search that is still running can keep all that the last round deleted. Then wait a little.
       if (all >= this.#held.size && Date.now() - this.#held.at < 60_000) return;
       // Reading 5 GB takes long enough. More is a sample, of whole blocks.
-      const part = Math.min(1, Math.max(0.1, 5e9 / all));
+      const part = Math.min(1, 5e9 / all);
       // At most half of a project, as another one may hold the most after that, and 1 GB. It goes on
       // 10 seconds later. A flood of several megabytes a second can be faster than that.
       const most = `least(own / 2, total * ${1 - (0.9 * limit) / all}, ${1e9 * part})`;
