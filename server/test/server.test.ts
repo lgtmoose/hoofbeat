@@ -326,6 +326,13 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   await send("ok", "x", 6);
   await send("run", "x", 8);
   assert.deepEqual(store.jobs()[0]?.state.runs, []);
+  // The proxy lets the newer start through first. It has newer settings, too.
+  await plain("run&schedule=every+6+hours", 2);
+  await plain("run&schedule=every+1+hour", 9);
+  assert.deepEqual(
+    [store.jobs()[1]?.state.status, store.jobs()[1]?.config.schedule],
+    ["ok", "every 6 hours"],
+  );
   // The second attempt has the ID of the first, whose end is late.
   await send("run", "2026-01-01", 0);
   t.mock.timers.tick(20_000);
@@ -334,7 +341,7 @@ test("a late end says when it ended, and doesn't overrule a newer run", async (t
   assert.equal(store.jobs()[0]?.state.runs.length, 1);
   await send("ok", "2026-01-01", 0);
   assert.equal(store.jobs()[0]?.state.runs.length, 0);
-  // Under 3 seconds, it is only the network that was slow.
+  // Under 1.5 seconds, it is only the network that was slow.
   await send("fail", "d", 1);
   assert.equal(store.jobs()[0]?.state.status, "failing");
 });

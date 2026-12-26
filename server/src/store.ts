@@ -1057,7 +1057,9 @@ export class Store {
     // The key may be public, and only Hoofbeat knows how its own checks went.
     if (found?.site && !ping.isCheck)
       throw new StoreError("A website check has this name. Give the job another one.");
-    const config = { ...(found?.config ?? DEFAULTS), ...ping.config };
+    // A late one can be older than the settings.
+    const isOld = ping.arrived && Number(found?.state.lastPing) > now;
+    const config = { ...(found?.config ?? DEFAULTS), ...(!isOld && ping.config) };
     let before = found?.state ?? newJob(config, now);
     if (
       found &&

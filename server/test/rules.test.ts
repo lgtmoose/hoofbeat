@@ -537,3 +537,12 @@ test("a job remembers its latest finished runs, also while it is paused", () => 
   assert.equal(state.last?.length, 24);
   assert.equal(state.last?.[0]?.time, 98);
 });
+
+test("a late success closes only an alert about its own run", () => {
+  const config = { ...DEFAULTS, limit: 60 };
+  let state = onPing(config, newJob(config, 0), { state: "run", run: "b" }, 0);
+  state = onTick(config, state, 61_000);
+  const late = (run: string) =>
+    onPing(config, state, { state: "ok", run, arrived: 65_000 }, 55_000).status;
+  assert.deepEqual([state.status, late("a"), late("b")], ["failing", "failing", "ok"]);
+});

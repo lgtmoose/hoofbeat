@@ -68,6 +68,8 @@ export interface JobState {
   quiet?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
+  /** The last run that took too long. */
+  over?: string;
   /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
   isExcused?: true;
   /** When a run was due that was missed just before a maintenance. It is told after it. Several are
@@ -387,14 +389,14 @@ export interface PingInput {
   metrics?: Record<string, number>;
 }
 
-/** A report that is younger is not late: its time of arrival counts. */
-export const LATE_MS = 3000;
+/** A report that is younger is not late: its time of arrival counts. Our SDKs wait longer. */
+export const LATE_MS = 1500;
 
 /** The open run that a ping finishes. An end without a run ID belongs to the latest one before it. */
 export const matchRun = ({ runs }: JobState, { run, arrived }: PingInput, now: number) =>
   run === undefined
     ? runs.findLast(({ at }) => !arrived || at <= now)
-    : runs.find((open) => open.id === run && !(arrived && (open.again ?? open.at) > now + LATE_MS));
+    : runs.find((open) => open.id === run && !(arrived && (open.again ?? open.at - LATE_MS) > now));
 
 export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: number): JobState {
   const before = wake(config, sent, now);
@@ -449,6 +451,8 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
       state.runs = before.runs.map((run) => (run === same ? { ...run, again: now } : run));
       return state;
     }
+    // Two that waited in the proxy can change places.
+    if (same && arrived && same.at > now) return before;
     if (same && !same.unsure) {
       const reason = `The run that started ${clock(config, same.at)} never finished: the next one has started.`;
       state = bad(config, state, "failing", reason, now, same.at);
@@ -472,9 +476,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     if (broke)
       return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
     // The alert came after this run, and is about another one, or none.
-    const isOther = arrived && open && isBroken(state.status) && now < state.since;
     const isAwaited = startsSlot || Number(open?.at) >= (before.broke ?? state.since);
-    if (isOther && !(state.status === "late" && isAwaited)) return state;
+    const isOwn = ping.run === undefined ? !open : ping.run === before.over;
+    if (arrived && isBroken(state.status) && now < state.since)
+      if (state.status === "late" ? !isAwaited : !isOwn) return state;
     return good(config, state, now);
   }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
@@ -491,7 +496,7 @@ export function onTick(config: JobConfig, before: JobState, now: number): JobSta
   if (state.status === "paused") return state;
   for (const run of before.runs) {
     if (now <= run.at + config.limit * 1000) continue;
-    state = { ...state, runs: state.runs.filter((other) => other !== run) };
+    state = { ...state, runs: state.runs.filter((other) => other !== run), over: run.id };
     const reason = `The run that started ${clock(config, run.at)} has not finished within ${duration(config.limit)}.`;
     if (!run.unsure) state = bad(config, state, "failing", reason, now, run.at);
   }
