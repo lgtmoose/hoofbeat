@@ -340,7 +340,10 @@ function record(
 ) {
   const what = `${did} the ${site ? "check" : "job"} ${name}`;
   const message = `${who.by} ${what}`;
-  store.note(`${what} (${env})${changed.length ? `: ${changed.join(", ")}` : ""}`);
+  const of = store.projectName(project);
+  store.note(
+    `${what} (${of ? `${of}, ` : ""}${env})${changed.length ? `: ${changed.join(", ")}` : ""}`,
+  );
   const event = { time: who.now, kind: "log" as const, level: "info", service: "hoofbeat" };
   store.addEvents(project, [{ ...event, env, message, data }]);
 }

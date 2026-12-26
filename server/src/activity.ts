@@ -10,7 +10,9 @@ export interface Activity {
 }
 
 const NOW = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
-const nameOf = (row: string) => `(SELECT name FROM people WHERE id = ${row}.person)`;
+/** With the address, because two people can have the same name. */
+const nameOf = (row: string) =>
+  `(SELECT name || ' (' || email || ')' FROM people WHERE id = ${row}.person)`;
 /** What goes away with its person isn't listed one by one. */
 const isAlone = `${nameOf("old")} IS NOT NULL`;
 const projectOf = (row: string) => `(SELECT name FROM projects WHERE id = ${row}.project)`;
@@ -39,7 +41,7 @@ const CHANGES: [on: string, what: string, when?: string][] = [
   ["DELETE ON tokens", `'removed the token ' || old.name || ' of ' || ${nameOf("old")}`, isAlone],
   [
     "DELETE ON sessions",
-    "'ended a session of ' || old.who || ' in ' || old.name",
+    `'ended a session of ' || coalesce(${nameOf("old")}, old.who || ', with the admin token') || ', in ' || old.name`,
     `(old.person IS NULL OR ${isAlone})`,
   ],
   ["INSERT ON projects", "'added the project ' || new.name"],

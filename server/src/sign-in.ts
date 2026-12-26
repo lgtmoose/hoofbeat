@@ -92,7 +92,7 @@ export function signIn(store: Store, options: WebOptions, keys: Passkeys) {
   }
 
   function login(next: string, problem?: string, status = 401): Page {
-    if (problem && [401, 403].includes(status)) store.refused(`was not signed in: ${problem}`);
+    if (problem && [401, 403, 410].includes(status)) store.refused(`was not signed in: ${problem}`);
     // Until somebody was added, the other ways lead nowhere.
     const to = html`<input type="hidden" name="next" value="${next}" />`;
     const isTeam = people.people(store).length > 0;

@@ -66,13 +66,13 @@ test("the log says who signed in, and who changed people and what they have", as
   const root = await signIn("/login", { name: "Root", token: "admin" });
   assert.deepEqual(fresh(), [`${ROOT} signed in with the admin token in Firefox on Linux`]);
 
+  const KIM = "Kim (kim@example.com)";
   const kim = { action: "add", name: "Kim", email: "kim@example.com", role: "member" };
   const link = /token=([\w-]+)/.exec(await (await ask("/people", kim, root)).text())?.[1] ?? "";
   const cookie = await signIn("/login/link", { token: link });
-  const KIM = "Kim (kim@example.com)";
   assert.deepEqual(fresh(), [
     `${ROOT} added ${KIM} as member`,
-    `${ROOT} made a sign-in link for Kim`,
+    `${ROOT} made a sign-in link for ${KIM}`,
     `${KIM} signed in with a link in Firefox on Linux`,
   ]);
 
@@ -81,9 +81,9 @@ test("the log says who signed in, and who changed people and what they have", as
   await ask("/account", { action: "remove", kind: "tokens", id: "1" }, cookie);
   await ask("/logout", {}, cookie);
   assert.deepEqual(fresh(), [
-    `${KIM} added the token Laptop of Kim, with their role`,
-    `${KIM} removed the token Laptop of Kim`,
-    `${KIM} ended a session of Kim in Firefox on Linux`,
+    `${KIM} added the token Laptop of ${KIM}, with their role`,
+    `${KIM} removed the token Laptop of ${KIM}`,
+    `${KIM} ended a session of ${KIM}, in Firefox on Linux`,
   ]);
   assert.ok(token && !JSON.stringify(store.activity(100)).includes(token));
 
@@ -101,7 +101,7 @@ test("the log says who signed in, and who changed people and what they have", as
   await ask("/people", { action: "remove", id: "1" }, root);
   assert.deepEqual(fresh(), [
     `${ROOT} changed the role of ${KIM} from member to admin`,
-    `${ROOT} removed the passkey Phone of Kim`,
+    `${ROOT} removed the passkey Phone of ${KIM}`,
     `${ROOT} removed ${KIM}`,
   ]);
   assert.equal((await api("GET", "/activity?limit=1")).activity[0].what, `removed ${KIM}`);
@@ -151,6 +151,10 @@ test("the log says who changed projects, channels and jobs, and from where", asy
     "An agent with a shared token, over MCP paused the job a (production)",
     `${API} deleted the job a (production)`,
   ]);
+  await api("POST", "/projects", { name: "blog" });
+  fresh();
+  await api("DELETE", "/jobs/2");
+  assert.deepEqual(fresh(), [`${API} deleted the job b (shop, production)`]);
   assert.ok(!JSON.stringify(store.activity(100)).includes(SECRET));
 });
 
@@ -179,11 +183,13 @@ test("whoever is refused is noted, but can't fill the log", async (t) => {
     await agent("wrong", "list", {});
   }
   await ask("/login");
+  await ask("/login/link", { token: "old" });
   await store.write(() => undefined);
   assert.deepEqual(fresh(), [
     "Somebody was not signed in: That token is not right.",
     "Somebody sent the API a wrong token, or none",
     "Somebody sent /mcp a wrong token, or none",
+    "Somebody was not signed in: This link is too old or was used. Ask for a new one.",
   ]);
 });
 
