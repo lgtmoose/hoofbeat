@@ -176,7 +176,7 @@ const ITS_VALUE = new RegExp(
   "my",
 );
 /** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
-const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)\d{0,9}$/;
+const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
 
 /** What stands for something that was removed, also in an address that was encoded. */
 export const MARKER =
@@ -254,7 +254,9 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       isKept,
       isGone,
       isSecret: !isFine,
-      isCommon: !isExact && secrets.every((one) => COMMON.test(plain(one))),
+      isCommon:
+        !isExact &&
+        (!secrets.length || (secrets.every((one) => one === word) && COMMON.test(plain(last)))),
     };
   };
 
