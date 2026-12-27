@@ -106,35 +106,42 @@ export function learnSchedule(
   const gaps = starts.slice(1).map((time, index) => time - (starts[index] as number));
   const gap = gaps.toSorted((a, b) => a - b)[gaps.length >> 1] as number;
   const span = now - since;
-  // A clock can be a bit behind.
-  const clocks = clocksIn(
-    timezone,
-    starts.map((time) => time + 10_000),
-  );
-  const most = (part: "minute" | "hour" | "day" | "weekday", every = Infinity) =>
-    usual(clocks.map((clock) => (every < Infinity ? clock[part] % every : clock[part])));
   const minutes = Math.round(gap / MINUTE);
   const hours = Math.round(minutes / 60);
   const days = Math.round(gap / DAY);
   const step = (every: number, first: number, last: number) =>
     every === 1 ? "*" : `${first ? `${first}-${last}` : "*"}/${every}`;
 
-  const tries: string[] = [];
-  // Each needs enough days to show that it also runs at night, in the weekend and in every month.
-  if (days >= 28 && days <= 31 && span > 58 * DAY)
-    tries.push(`${most("minute")} ${most("hour")} ${most("day")} * *`);
-  else if (days === 7 && span > 21 * DAY)
-    tries.push(`${most("minute")} ${most("hour")} * * ${most("weekday")}`);
-  else if (days === 1 && hours > 20 && span > 8 * DAY) {
-    tries.push(`${most("minute")} ${most("hour")} * * *`);
-    if (span > 14 * DAY) tries.push(`${most("minute")} ${most("hour")} * * 1-5`);
-  } else if (span > DAY && minutes >= 60 && hours < 24 && 24 % hours === 0)
-    tries.push(`${most("minute")} ${step(hours, most("hour", hours), 23)} * * *`);
-  else if (span > DAY && minutes > 0 && minutes < 60 && 60 % minutes === 0)
-    tries.push(`${step(minutes, most("minute", minutes), 59)} * * * *`);
+  /** The schedules that this many minutes before most starts would be. */
+  const schedules = (before: number) => {
+    // A clock can be a bit behind.
+    const clocks = clocksIn(
+      timezone,
+      starts.map((time) => time + 10_000 - before * MINUTE),
+    );
+    const most = (part: "minute" | "hour" | "day" | "weekday", every = Infinity) =>
+      usual(clocks.map((clock) => (every < Infinity ? clock[part] % every : clock[part])));
+    const tries: string[] = [];
+    // Each needs enough days to show that it also runs at night, in the weekend and in every month.
+    if (days >= 28 && days <= 31 && span > 58 * DAY)
+      tries.push(`${most("minute")} ${most("hour")} ${most("day")} * *`);
+    else if (days === 7 && span > 21 * DAY)
+      tries.push(`${most("minute")} ${most("hour")} * * ${most("weekday")}`);
+    else if (days === 1 && hours > 20 && span > 8 * DAY) {
+      tries.push(`${most("minute")} ${most("hour")} * * *`);
+      if (span > 14 * DAY) tries.push(`${most("minute")} ${most("hour")} * * 1-5`);
+    } else if (span > DAY && minutes >= 60 && hours < 24 && 24 % hours === 0)
+      tries.push(`${most("minute")} ${step(hours, most("hour", hours), 23)} * * *`);
+    else if (span > DAY && minutes > 0 && minutes < 60 && 60 % minutes === 0)
+      tries.push(`${step(minutes, most("minute", minutes), 59)} * * * *`);
+    return tries;
+  };
   // Later than its grace would be an alert.
   const slack = Math.min(5 * MINUTE, Math.max(gap / 4, 0.75 * MINUTE), grace * 1000);
-  const cron = tries.find((schedule) => fits(schedule, timezone, starts, gap, slack, now));
+  // It can start some minutes after its time, and not always the same.
+  const cron = (minutes < 60 ? [0] : [0, 1, 2, 3, 4])
+    .flatMap(schedules)
+    .find((schedule) => fits(schedule, timezone, starts, gap, slack, now));
   if (cron) return { schedule: cron, runs: starts.length, since };
 
   const isSteady = (one: number) => Math.abs(one - gap) < Math.max(gap / 10, MINUTE / 2);

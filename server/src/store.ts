@@ -1272,7 +1272,8 @@ export class Store {
     const run = ping.run ?? mine.open?.id;
     this.addEvents(project, [
       {
-        time: at,
+        // As in `state.last`: a late end can have moved to its start.
+        time: Math.floor(mine.at),
         kind: "ping",
         env: ping.env,
         level: ping.state,

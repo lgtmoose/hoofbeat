@@ -98,6 +98,9 @@ test("nothing is suggested when the runs don't say enough", () => {
   const week = starts("0 * * * 1-5", 5);
   assert.equal(learnSchedule(week, { timezone: "UTC", grace: 300 }, begin + 5.23 * DAY), undefined);
   assert.equal(learn(starts("0 3 * * *", 20), 30), undefined, "it stopped");
+  const spread = [61, 125, 130, 185, 128, 62, 122, 190, 63, 124, 126, 181];
+  const daily = starts("0 3 * * *", 12).map((time, index) => time + spread[index]! * SECOND);
+  assert.equal(learn(daily, 12), "1 3 * * *", "from one to three minutes later");
   const monthly = ["02-15T04:00:02", "03-15T04:00:05", "04-15T04:00:09"];
   const times = monthly.map((time) => Date.parse(`2026-${time}Z`));
   const april = learnSchedule(times, { timezone: "UTC", grace: 300 }, times[2]! + 5 * DAY);

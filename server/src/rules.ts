@@ -190,18 +190,16 @@ function learn(
   return odd.length ? { ...next, odd: Object.fromEntries(odd) } : next;
 }
 
-/** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. It is
- * stored with this `time`, which can differ a bit for a late report. */
+/** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. */
 export function accept(
   config: JobConfig,
   { badOdd, goodOdd = 0, ...before }: JobState,
   now: number,
-  time?: number,
 ): JobState {
   const state = withOdd(before);
   const [run, ...older] = state.last ?? [];
   if (!run || badOdd === undefined) return state;
-  const fine = [time ?? run.time, ...(state.fine ?? [])].slice(0, USUAL_RUNS);
+  const fine = [Math.floor(run.time), ...(state.fine ?? [])].slice(0, USUAL_RUNS);
   const lastGood = Math.max(run.time, state.lastGood ?? 0);
   const next = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
   // Something else can have gone wrong since.
@@ -547,6 +545,8 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
     if (broke) {
       const isOnlyOdd = state.odd && !broken(config, withOdd({ ...before, ...state }), ping);
+      // It stays a bad one, so nobody is asked.
+      if (!isOnlyOdd) delete state.odd;
       state = bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
       return isOnlyOdd ? { ...state, badOdd: state.bad, goodOdd: before.good } : state;
     }
