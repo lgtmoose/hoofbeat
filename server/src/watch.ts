@@ -52,7 +52,8 @@ const isStop = (reason = "") => /^(No|Only) /.test(reason);
 
 /**
  * What is wrong with the count of the last window, which ends at `end`. Without a reason, nobody
- * can say: `before` is what was wrong until now.
+ * can say: `before` is what was wrong until now. `part` is how much of the window went by before
+ * they can have stopped.
  */
 function judge(
   { expect = "some", least = 0, most = Infinity, minutes = 60 }: Site,
@@ -60,23 +61,26 @@ function judge(
   counted: Counted,
   end: number,
   before?: string,
-): { reason?: string } | undefined {
+): { reason?: string; part?: number } | undefined {
   const count = counted.countAt(0);
   const start = `${count || "No"} event${count === 1 ? "" : "s"} in ${duration(minutes * 60)}`;
   const few = count ? `Only ${start}` : start;
-  if (expect === "some") return count ? undefined : { reason: start };
+  if (expect === "some") return count ? undefined : { reason: start, part: 0 };
   if (expect === "limits") {
-    if (count < least) return { reason: `${few}, expected at least ${least}` };
+    if (count < least) return { reason: `${few}, expected at least ${least}`, part: count / least };
     return count > most ? { reason: `${start}, expected at most ${most}` } : undefined;
   }
   const known = usual(counted, minutes);
   // A stop isn't over because the night began, or because it is as usual by now.
-  if (isStop(before) && !count && !(known && known.low > 0)) return {};
+  // What was wrong by another rule, such as "some", doesn't count.
+  if (isStop(before) && before?.includes("usually") && !count && !(known && known.low > 0))
+    return {};
   if (!known || (count >= known.low && count <= known.high)) return undefined;
   const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
   const day = new Intl.DateTimeFormat("en", { timeZone: timezone, weekday: "long" }).format(end);
   return {
     reason: `${count < known.low ? few : start}, usually ${range} at this time on a ${day}`,
+    ...(count < known.low && { part: count / known.from }),
   };
 }
 
@@ -178,7 +182,13 @@ export async function countEvents(
     // Hoofbeat was down, or has deleted some to make room.
     const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
     const isExplained = (lost > start && isStop(found.reason)) || isPlanned(job.config, start, now);
-    if (!isExplained) return { ...none, metrics, problem: found.reason, broke: start };
+    if (!isExplained)
+      return {
+        ...none,
+        metrics,
+        problem: found.reason,
+        broke: start + (found.part ?? 1) * counted.size,
+      };
     return {
       ...none,
       metrics,

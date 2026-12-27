@@ -253,6 +253,13 @@ test("a stop isn't over because there are usually none now", async (t) => {
   // Another search didn't stop.
   await add({ name: "night", expect: "usual", url: "night", minutes: 30 });
   assert.equal((await look(ids[1]!))[0], "failing");
+  // By the rule that there must be some, a night was a stop.
+  const some = store.job(ids[1]!)!;
+  const early = { ...some.state, reason: "No events in 1 hour" };
+  await store.write(() => store.update(some, some.config, early, now));
+  assert.equal((await look(ids[1]!))[0], "ok");
+  await store.write(() => store.update(some, some.config, some.state, now));
+  assert.equal((await look(ids[1]!))[0], "failing");
   await add({ name: "night", expect: "usual", url: "other" });
   assert.equal((await look(ids[1]!))[0], "ok");
   // One open week isn't enough.
@@ -274,7 +281,7 @@ test("a stop isn't over because there are usually none now", async (t) => {
 });
 
 test("names the deploy that can have stopped them", async (t) => {
-  const { store, project, add, look } = await start(t);
+  const { store, project, send, add, look } = await start(t);
   const now = Date.now();
   const time = now - 65 * MINUTE;
   const sent = { release: "v2", env: "production", time, commits: [] };
@@ -283,6 +290,11 @@ test("names the deploy that can have stopped them", async (t) => {
   const alerts = new Alerts(store, []);
   await store.write(() => alerts.group(Date.now()));
   assert.match(alerts.open()[0]?.jobs[0]?.deployed?.[0]?.text ?? "", /: v2/);
+  // Half of what is needed arrived, so they stopped about halfway.
+  await send(now - 200 * MINUTE, 5);
+  const half = await add({ name: "half", minutes: 360, expect: "limits", least: 10 });
+  await look(half);
+  assert.ok(Math.abs(now - 181 * MINUTE - Number(store.job(half)?.state.broke)) < MINUTE);
 });
 
 test("a slow count alerts only when it goes on", async (t) => {
