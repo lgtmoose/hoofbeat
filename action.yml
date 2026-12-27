@@ -26,7 +26,14 @@ runs:
           *) echo "::error::There is no hoofbeat command for $SYSTEM." && exit 1 ;;
         esac
         at=https://github.com/lgtmoose/hoofbeat/releases
-        fetch() { curl -fsSL --retry 5 "$@"; } # Older systems know no more options than these.
+        # Older versions of curl can't try again after every failure.
+        fetch() {
+          for pause in 1 3 9 0; do
+            if curl -fsSL --connect-timeout 10 --max-time 120 "$@"; then return; fi
+            sleep $pause
+          done
+          return 1
+        }
         digest() {
           if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi
         }
@@ -44,7 +51,7 @@ runs:
           tag=$(fetch -o /dev/null -w "%{url_effective}" "$at/latest")
           tag=${tag##*/}
         fi
-        folder=$(mktemp -d)
+        folder=$(mktemp -d "${RUNNER_TEMP//\\//}/hoofbeat.XXXXXX") # It is emptied after the job.
         cd "$folder"
         for name in "$file" checksums.txt; do
           fetch -O "$at/download/$tag/$name"

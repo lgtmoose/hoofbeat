@@ -127,7 +127,7 @@ jobs:
       SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: lgtmoose/hoofbeat@main
+      - uses: lgtmoose/hoofbeat@v0.4.0
       # In a pull request, a difference (1) is fine, and an error (2) isn't.
       - if: github.event_name == 'pull_request'
         run: hoofbeat sync --check || test $? -eq 1
@@ -186,13 +186,13 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
   ```
 
-  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. With `@main` it is the latest release, and with a tag such as `@v0.4.0`, or `version: 0.4.0`, that one. If you pin the action to a commit, add the `version` too. `deploy` needs 0.4.0. Install it before you deploy, so that a failed download can't make a finished deploy look broken:
+  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. The tag says which release you get, from 0.4.0 on. `@main` is the latest one, and an input `version: 0.4.0` chooses another. If you pin the action to a commit, add the `version` too. Install it before you deploy, so that a failed download can't make a finished deploy look broken:
 
   ```yaml
   - uses: actions/checkout@v7
     with:
       fetch-depth: 200
-  - uses: lgtmoose/hoofbeat@main
+  - uses: lgtmoose/hoofbeat@v0.4.0
   - run: ./deploy.sh # What you have already.
   - run: hoofbeat deploy --env production
     env:
