@@ -76,12 +76,15 @@ function judge(
       ...(count < known.low && { part: count / known.from }),
     };
   }
-  // It isn't over because the night or closed hours began, but when as many as usual arrive. What was
-  // wrong by another rule, such as "some", doesn't count.
+  // It isn't over because the night or closed hours began, but when about as many as usual arrive. What
+  // was wrong by another rule, such as "some", doesn't count.
   const was = isStop(before) && /( in .*), usually (\d+)/.exec(before ?? "");
   // That number is only right for as many minutes.
   const old = was && start.endsWith(was[1] as string) ? Number(was[2]) : 1;
-  return was && count < Math.max(1, known?.from ?? old) ? {} : undefined;
+  // Halfway to the usual ones is enough, or it would stay open when there are a few less from now on.
+  // Where some usually have none, this hour can't tell.
+  const need = known && known.low > 0 ? (known.low + known.from) / 2 : known?.from || old;
+  return was && count < need ? {} : undefined;
 }
 
 /** What the address of such a check looks for. */

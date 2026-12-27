@@ -247,6 +247,9 @@ test("a stop isn't over because there are usually none now", async (t) => {
     await store.write(() => store.update(job, job.config, failing, now));
     assert.deepEqual(await look(id), ["failing", reason]);
   }
+  // One of them isn't enough at an hour that usually has none.
+  await send(now - 5 * MINUTE, 1);
+  assert.equal((await look(ids[0]!))[0], "failing");
   await send(now - 5 * MINUTE, 90);
   assert.equal((await look(ids[0]!))[0], "ok");
   // A few aren't enough, also when nothing is known to compare with. As many as usual are.
@@ -305,9 +308,9 @@ test("names the deploy that can have stopped them", async (t) => {
   await look(part);
   assert.ok(Math.abs(now - 289 * MINUTE - Number(store.job(part)?.state.broke)) < MINUTE);
   // Some more arrive, but by far not as many as usual.
-  await send(now - 5 * MINUTE, 50);
+  await send(now - 5 * MINUTE, 45);
   assert.equal((await look(part))[0], "failing");
-  await send(now - 5 * MINUTE, 30);
+  await send(now - 5 * MINUTE, 25);
   assert.equal((await look(part))[0], "ok");
 });
 
