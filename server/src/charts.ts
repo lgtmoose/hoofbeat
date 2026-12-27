@@ -165,10 +165,12 @@ export function numberCharts({ config, state }: Job, runs: Run[], canLearn: bool
     const limits = [isTime ? usual?.low || undefined : usual?.low, usual?.high].map(
       (limit = NaN) => ({ name, is: "", limit }),
     );
-    // One that is sent only sometimes would be missed.
+    // One that is sent only sometimes would be missed. A start that got lost leaves out the duration.
     const good = runs.filter(({ level }) => level === "ok");
-    const sent = good.filter((run) => valueOf(run) !== undefined).length;
-    const isSteady = sent >= MIN_USUAL && sent > good.length * 0.9;
+    const isSent = (run: Run) => valueOf(run) !== undefined;
+    const sent = good.filter(isSent).length;
+    const most = isTime ? good.length * 0.9 : good.findLastIndex(isSent) + 1;
+    const isSteady = sent >= MIN_USUAL && sent >= most;
     return html`<section>
       <h3>${isTime ? "Duration" : name}</h3>
       <small>${words}.${must && ` Must be ${must}${isTime ? " seconds" : ""}.`} ${learned}</small>

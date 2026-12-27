@@ -1047,8 +1047,10 @@ export class Store {
     const names = [job.project, job.name, job.env];
     const rows = await this.query(
       `SELECT epoch_ms(time)::DOUBLE AS time, level ${pings} AND level IN ('run', 'ok', 'fail')
+         -- Some can be later when the clock was ahead for a while.
+         AND epoch_ms(time) < $5
        ORDER BY time DESC LIMIT $4`,
-      [...names, limit * 2],
+      [...names, limit * 2, Date.now() + 600_000],
     );
     // Many ends in a row without a start: it sends none, or no longer.
     const first = rows.findIndex(({ level }) => level === "run");
@@ -1065,8 +1067,8 @@ export class Store {
         `SELECT max(gap)::DOUBLE AS longest FROM (
            SELECT time, epoch_ms(time) - lag(epoch_ms(time)) OVER (ORDER BY time) AS gap
            ${pings} AND level IN (${isStarted ? "'run'" : "'ok', 'fail'"}))
-         WHERE time > epoch_ms($4::BIGINT)`,
-        [...names, newest - 8 * 86_400_000],
+         WHERE time > epoch_ms($4::BIGINT) AND time <= epoch_ms($5::BIGINT)`,
+        [...names, newest - 8 * 86_400_000, newest],
       );
       if (Number(rest?.["longest"]) > 3_600_000) return [];
     }

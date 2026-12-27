@@ -655,6 +655,21 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   assert.equal(store.job(1)?.state.seen, undefined);
 });
 
+test("a number that a run left out isn't offered as a rule", async (t) => {
+  const { store, see, time } = await start(t);
+  for (let run = 0; run < 40; run++) {
+    const metrics = { rows: run, ...(run !== 35 && { odd: run }), ...(run > 20 && { fresh: run }) };
+    const at = time.now - (40 - run) * 60_000;
+    await store.write(() =>
+      store.ping(1, { job: "a", env: "production", state: "ok", metrics }, at, at),
+    );
+  }
+  await store.flush();
+  const text = await see("/jobs/1");
+  const offered = [...text.matchAll(/name="number" value="(\w+)"/g)].map(([, name]) => name);
+  assert.deepEqual(offered.toSorted(), ["fresh", "rows"]);
+});
+
 test("a job that runs often shows a schedule only when it doesn't rest in the weekend", async (t) => {
   const { store, see, time } = await start(t);
   const now = Math.floor(time.now / 60_000) * 60_000;
@@ -668,6 +683,8 @@ test("a job that runs often shows a schedule only when it doesn't rest in the we
   await store.write(() =>
     store.addEvents(1, [
       ...minutes.flatMap((at) => [pinged("busy", at), pinged("rests", at), pinged("again", at)]),
+      // The clock was ahead once.
+      ...[0, 1, 2].map((one) => pinged("rests", now + 30 * 24 * HOUR + one * 60_000)),
       // It stood still for longer than a week.
       pinged("again", now - 12 * 24 * HOUR),
       // Two days of nothing, three days ago.
