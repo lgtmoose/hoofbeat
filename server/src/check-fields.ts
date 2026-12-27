@@ -9,10 +9,16 @@ export const KINDS = {
   mcp: "MCP server",
   tcp: "TCP port",
   dns: "DNS record",
+  events: "Events that arrive here",
 } as const;
 export const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 export const RULES: Rule[] = ["equals", "contains", "exists"];
 export const RECORDS = ["A", "AAAA", "CNAME", "MX", "TXT", "NS"];
+export const EXPECTED = {
+  some: "There are some",
+  usual: "As many as usual at this time of the week",
+  limits: "Between the two limits below",
+};
 /** Stands for a header's value, or a body, that was saved before. It is never shown again. */
 export const SAVED = "(saved)";
 /** They belong to the connection, or Hoofbeat sets them itself. */
@@ -39,6 +45,20 @@ export function addressOf(kind: keyof typeof KINDS, given?: string): string {
     if (!host || isIP(host) || /[[:]/.test(given.replace(/^dns:/i, "")))
       throw new BadInput("The address must be a name, such as example.com.");
     return `dns://${host}`;
+  }
+  if (kind === "events") {
+    const found = new Map(
+      given.startsWith("events:") ? new URLSearchParams(given.slice(7)) : [["text", given]],
+    );
+    for (const [name, value] of found) {
+      if (!["text", "kind", "service", "level"].includes(name) || value.length > 200)
+        throw new BadInput(
+          "A search for events can have text, kind, service and level, such as events:?text=checkout&kind=log.",
+        );
+      if (name === "kind" && value !== "error" && value !== "log")
+        throw new BadInput("Only the kinds error and log can be counted.");
+    }
+    return `events:?${new URLSearchParams([...found]).toString()}`;
   }
   const url = URL.canParse(given) ? new URL(given) : undefined;
   if (!url || !/^https?:$/.test(url.protocol))
@@ -83,8 +103,21 @@ export function readSite(merged: Site, given: Record<string, unknown>, old?: Kno
   if (kind !== "http")
     drop("method", "status", "contains", "jsonPath", "jsonIs", "jsonValue", "headerName");
   if (kind !== "http") drop("headerIs", "headerValue");
-  if (site.domainDays === 14 || kind === "tcp" || kind === "dns") drop("domainDays");
-  if (kind === "tcp" || kind === "dns") return done();
+  const isSite = kind === "http" || kind === "mcp";
+  if (site.domainDays === 14 || !isSite) drop("domainDays");
+  if (kind === "events") {
+    const { minutes = 60, expect = "some", least = 0, most = Infinity } = site;
+    Object.assign(site, { minutes, expect });
+    if (1440 % minutes)
+      throw new BadInput("The minutes must fit into a day, such as 5, 20, 60 or 1440.");
+    const hasLimit = Boolean(given["least"]) || (given["most"] ?? "") !== "";
+    if (expect !== "limits" && hasLimit)
+      throw new BadInput("The fewest and the most events need limits as what is right.");
+    if (expect !== "limits") drop("least", "most");
+    else if (least > most || (!least && most === Infinity))
+      throw new BadInput("Give the least or the most events that are right, or both.");
+  } else drop("minutes", "expect", "least", "most");
+  if (!isSite) return done();
 
   /** Whoever changes the address must not get to see the saved secrets on a server of their own. */
   const keep = (saved: string | undefined, words: string) => {

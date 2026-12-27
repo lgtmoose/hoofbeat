@@ -1620,6 +1620,8 @@ test("agents can't reach a private address with any kind of check, or break one 
   // Each setting is tried, also one that is added later.
   const tried = new Set(cases.flatMap(({ changes }) => changes.flatMap(Object.keys)));
   for (const name of ["url", "timeout", "slowest"]) tried.add(name);
+  // Those of events ask no address. See watch.test.ts.
+  for (const name of ["minutes", "expect", "least", "most"]) tried.add(name);
   assert.deepEqual([...tried].toSorted(), Object.keys(SITE).toSorted());
 
   const { call } = await browser(t, store);

@@ -1127,11 +1127,18 @@ export class Store {
     });
   }
 
-  /** Searches what was sent, the last to arrive first. */
-  search(wanted: Search, limit: number): Promise<Found[]> {
-    const { from, to, before, project, kind, env, service, level, text } = wanted;
-    const where = ["time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)"];
-    const values: (string | number)[] = [from, to];
+  /** The conditions of a search in these times, and their values. */
+  #matching(wanted: Partial<Search>, ranges: (readonly [from: number, to: number])[]) {
+    const { before, project, kind, env, service, level, text } = wanted;
+    const where = [
+      ranges
+        .map(
+          (_, at) =>
+            `time BETWEEN epoch_ms($${2 * at + 1}::BIGINT) AND epoch_ms($${2 * at + 2}::BIGINT)`,
+        )
+        .join(" OR "),
+    ];
+    const values: (string | number)[] = ranges.flat();
     const add = (value: string | number | undefined, test: (name: string) => string) => {
       // DuckDB refuses NUL and half an emoji.
       const clean = typeof value === "string" ? value.replaceAll("\0", "").toWellFormed() : value;
@@ -1142,13 +1149,49 @@ export class Store {
     add(before, (value) => `seq < ${value}::BIGINT`);
     add(project, (value) => `project = ${value}::BIGINT`);
     add(kind, (value) => `kind = ${value}`);
-    // Whatever their case, as a host and an SDK can write the same name in two ways.
-    add(env, (value) => `lower(env) = lower(${value})`);
+    // Whatever their case, and as `sameEnv` does, without a line break from a file.
+    add(env && sameEnv(env), (value) => `lower(trim(env, E' \\t\\r\\n')) = lower(${value})`);
     add(service, (value) => `service = ${value}`);
     add(level, (value) => `starts_with(lower(level), lower(${value}))`);
     add(text, (value) =>
       ["message", "type"].map((name) => `contains(lower(${name}), lower(${value}))`).join(" OR "),
     );
+    return { where, values };
+  }
+
+  /** How many errors and logs of apps match, for each `size` ms before `end`: 0 is the last. */
+  async tally(
+    wanted: Partial<Search>,
+    size: number,
+    end: number,
+    ranges: (readonly [from: number, to: number])[],
+  ): Promise<Map<number, number>> {
+    const { where, values } = this.#matching(wanted, ranges);
+    where.push("kind IN ('error', 'log') AND service IS DISTINCT FROM 'hoofbeat'");
+    const which = where.join(") AND (");
+    const rows = await this.count(
+      `SELECT ((${end} - epoch_ms(time)) // ${size})::DOUBLE AS place, count(*)::DOUBLE AS n
+       FROM events WHERE (${which}) AND seq NOT IN (
+         -- What Hoofbeat wrote itself, as a warning can name what is looked for. The rest comes
+         -- first: the data of other errors is long, and reading it all would take the memory.
+         SELECT seq FROM events WHERE (${which}) AND kind = 'error' AND level = 'warning'
+           AND type IS NULL AND bytes < 4000 AND (data ->> '$.format') = 'check')
+       GROUP BY place`,
+      values,
+    );
+    return new Map(rows.map(({ place, n }) => [Number(place), Number(n)]));
+  }
+
+  /** Is all that has arrived until now in the event database? It waits a second for that at most. */
+  async isCaughtUp(): Promise<boolean> {
+    const [row] = this.rows("SELECT max(seq) AS last FROM pending");
+    await this.flushSoon();
+    return this.#last >= Number(row?.["last"] ?? 0);
+  }
+
+  /** Searches what was sent, the last to arrive first. */
+  search(wanted: Search, limit: number): Promise<Found[]> {
+    const { where, values } = this.#matching(wanted, [[wanted.from, wanted.to]]);
     return this.#read(
       `SELECT ${LISTED} FROM events WHERE (${where.join(") AND (")})
        ORDER BY events.seq DESC LIMIT ${limit}`,
@@ -1682,9 +1725,14 @@ export class Store {
     const alive = Number(this.meta("alive") ?? now);
     this.#alive = now;
     const outage = now - alive > OUTAGE_MS;
+    if (outage) this.meta("outage", String(now));
     // The clock was ahead, and is right again.
     const isBack = now < alive;
     if (isBack) {
+      this.run(
+        "UPDATE meta SET value = ?1 WHERE (name IN ('outage', 'pruned') OR name LIKE 'cut %') AND CAST(value AS REAL) > ?1",
+        String(now),
+      );
       this.#correctDeploys(now);
       this.#past.clear();
     }
@@ -1696,13 +1744,18 @@ export class Store {
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) {
           if (isFar) state = { ...state, due: now };
+          if (isBack && (state.calm ?? 0) > now) state = { ...state, calm: now };
           const { quiet, ...rest } = state;
           const window = maintenanceOf(job.config, now);
           const isOpen = window && window.from <= now;
-          if (isOpen && !quiet) state = { ...state, quiet: window.until };
+          if (isOpen && quiet !== window.until) state = { ...state, quiet: window.until };
           // What it found didn't count, so it runs again when the work is done.
           if (!isOpen && quiet)
-            state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
+            state = {
+              ...rest,
+              calm: Math.min(quiet, now),
+              due: rest.due && canRepeat(job.site) ? now : rest.due,
+            };
         } else {
           const skip = (one: JobState) => (isFirst ? onRestart(job.config, one, alive, now) : one);
           state = outage ? onOutage(job.config, state, alive, now) : skip(state);
@@ -1806,6 +1859,7 @@ export class Store {
         now - 366 * 86_400_000,
       );
       this.maps.prune(before);
+      this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
       this.run("DELETE FROM incidents WHERE resolved < ?", history);
       // An ignored issue is kept, or it would come back as a new one.
@@ -1893,7 +1947,8 @@ export class Store {
     if (!project) return;
     const which = `project = ${project} AND seq <= ${last}`;
     const [until = 0] = await one(`SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`);
-    const cut = Math.max(this.cutUntil(project), until);
+    // The clock may have been ahead.
+    const cut = Math.min(Date.now(), Math.max(this.cutUntil(project), until));
     // A full disk can refuse this, and then the deletion is needed most.
     await this.write(() => {
       this.meta(`cut ${project}`, String(cut));

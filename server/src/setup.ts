@@ -8,6 +8,7 @@ import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
 import {
   newJob,
+  intervalSeconds,
   broken,
   accept,
   DEFAULTS,
@@ -21,6 +22,7 @@ import {
   type JobConfig,
 } from "./rules.ts";
 import { type Run, sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
+import { nextRoom } from "./watch.ts";
 
 export type Fields = Record<string, unknown>;
 export interface Field {
@@ -117,11 +119,12 @@ export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
   url: {
     type: "string",
     maxLength: 2000,
-    description: "Needed for a new check. A TCP port is host:port, and a DNS record a name",
+    description:
+      "Needed for a new check. A TCP port is host:port, a DNS record a name, and events a text or events:?text=checkout&kind=log&service=web&level=info",
   },
   kind: choice(
     Object.keys(fields.KINDS),
-    "http, the default, is a web page or an API. mcp lists the tools of an MCP server",
+    "http, the default, is a web page or an API. mcp lists the tools of an MCP server. events counts the errors and logs that arrive here",
   ),
   method: choice(fields.METHODS, "GET is the default"),
   headers: setting("object", {
@@ -156,6 +159,13 @@ export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
   headerValue: text(200, "What it is compared with"),
   record: choice(fields.RECORDS, "The type of the DNS record. A is the default"),
   recordValue: text(1000, "What one of the DNS records must be"),
+  minutes: whole(5, 1440, "Of events, how many minutes are counted. 60 is the default"),
+  expect: choice(
+    Object.keys(fields.EXPECTED),
+    "How many events are right. some, the default, is at least one. usual compares with the same time in the last 4 weeks. limits is from least to most",
+  ),
+  least: whole(0, 1e9, "The fewest events that are right"),
+  most: whole(0, 1e9, "The most events that are right"),
 };
 
 export const SHAPES: Record<Kind, Shape> = {
@@ -308,6 +318,7 @@ export const USUAL = {
 
 /** An address for agents: any value of a query can be a secret, whatever its name is. */
 export function withoutQuery(address: string): string {
+  if (address.startsWith("events:")) return address;
   const [start = "", ...query] = address.split("?");
   if (!query.length) return address;
   const hidden = query.join("?").replace(/(^|&)([^=&]*=)?[^&]+/g, "$1$2[value removed]");
@@ -440,14 +451,25 @@ export async function save(
     if (site) {
       // Agents read what a failed check was sent, so they must not make one fail that may ask a
       // private address, or choose such an address. Only another address from a person lifts this.
-      const isOpen = who.isAgent && who.allowPrivate && known && !known.site.publicOnly;
+      const isOpen =
+        who.isAgent &&
+        who.allowPrivate &&
+        known &&
+        !known.site.publicOnly &&
+        known.site.kind !== "events";
       const same = isOpen && fields.readSite(merge<Site>(SITE, known.site, {}), {}, known);
       if (same && !isDeepStrictEqual({ site, secrets }, same))
         throw new BadInput(
           "Only a person can change what this check asks for or expects, because it may ask a private address. You can change its schedule, its failures and its other alert settings.",
           403,
         );
-      if (site.url === old?.site?.url ? old.site.publicOnly : who.isAgent) site.publicOnly = true;
+      const isNew = site.url !== old?.site?.url;
+      // An address can have a secret in it, and what is searched for is shown to everybody.
+      const isOther = old?.site && (old.site.kind === "events") !== (site.kind === "events");
+      if (isOther && settings["url"] === undefined)
+        throw new BadInput("Another kind of check needs its url too.");
+      if (site.kind !== "events" && (isNew ? who.isAgent : old.site?.publicOnly))
+        site.publicOnly = true;
     }
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
     if (warning) throw new BadInput(warning);
@@ -456,6 +478,15 @@ export async function save(
     } catch (error) {
       throw new BadInput((error as Error).message);
     }
+    const every = intervalSeconds(config.schedule ?? "") ?? Infinity;
+    if (site?.kind === "events" && every > (site.minutes ?? 60) * 60)
+      throw new BadInput(
+        "Count at least as often as the minutes that are counted, such as every 5 minutes. Add a maintenance for the hours when you are closed.",
+      );
+    if (site?.kind === "events" && !nextRoom(config, site.minutes ?? 60, who.now))
+      throw new BadInput(
+        "The maintenance leaves no time that is long enough to count. Choose fewer minutes.",
+      );
     const shown = settings["public"] as string | null | undefined;
     const before = settingsOf(old ?? {}, known?.secrets);
     const next = { config, site, public: shown === undefined ? (old?.public ?? null) : shown };
@@ -487,7 +518,11 @@ export async function save(
       const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
       // What a new rule learns starts with the runs before, not with those of an earlier rule.
       const kept = Object.entries(old.state.seen ?? {}).filter(([one]) => !learns.includes(one));
-      store.update(old, config, { ...old.state, due, seen: Object.fromEntries(kept) }, now);
+      const state = { ...old.state, due, seen: Object.fromEntries(kept) };
+      // What stopped was another search. See `isStop`.
+      if (site?.kind === "events" && old.site?.url !== site.url && state.status === "failing")
+        state.reason = `Before a change: ${state.reason.replace("Before a change: ", "")}`;
+      store.update(old, config, state, now);
     }
     const { id: number } = saved as Job;
     if (shown !== undefined) store.publish(saved as Job, shown);

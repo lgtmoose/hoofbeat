@@ -63,6 +63,8 @@ export interface JobState {
   until?: number;
   /** A maintenance goes on, and is planned until then. */
   quiet?: number;
+  /** When a maintenance or a pause of a check was over. The first can end earlier than planned. */
+  calm?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
   /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
@@ -329,6 +331,7 @@ export function resume(
     ...state,
     ...(stays && isAgain && { isAgain }),
     ...(undo && { undo: { bad: 0 } }),
+    ...(atOnce && { calm: end }),
   };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
@@ -484,6 +487,8 @@ export interface PingInput {
   duration?: number;
   /** Hoofbeat itself sends this, as the result of a website check. */
   isCheck?: true;
+  /** When it can have begun to fail, if that was before the run. */
+  broke?: number | undefined;
   /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
   /** The other numbers that the job sent. */
@@ -561,7 +566,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     }
     return good(config, state, now);
   }
-  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at ?? ping.broke);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
   return bad(config, state, "failing", `The run reported a failure${detail}`, now, open?.at);
