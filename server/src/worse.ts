@@ -82,7 +82,11 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   // The day before says what is usual, and the same day a week ago what is after a weekend.
   const rows = await store.query(
     `WITH parts AS (
-       SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n FROM events
+       SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
+         -- At this rate it came just before the deploy.
+         count(*) FILTER (time BETWEEN epoch_ms($2::BIGINT - ${10 * MINUTE}) AND epoch_ms($2::BIGINT - 1))
+           * ($6 - $2) / ${10 * MINUTE} AS rate
+       FROM events
        WHERE kind = 'error' AND project = $1 AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
          AND ($4 = '' OR service = $4)
          AND CASE WHEN time >= epoch_ms($2::BIGINT)
@@ -95,7 +99,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
        GROUP BY ALL)
      SELECT issue, sum(n) FILTER (part >= 0)::DOUBLE AS since,
        coalesce(max(n) FILTER (part < 0), 0)::DOUBLE AS before
-     FROM parts GROUP BY issue HAVING since >= 2 * before + 10 ORDER BY since DESC`,
+     FROM parts GROUP BY issue HAVING since >= 2 * greatest(before, sum(rate)) + 10 ORDER BY since DESC`,
     [
       project,
       time,

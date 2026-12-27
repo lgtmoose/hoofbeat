@@ -859,6 +859,10 @@ test("a release is only said to do worse when what was usual is known", async (t
   assert.deepEqual(await compare(), []); // It can also be the other service.
   await store.query("DELETE FROM events WHERE release = 'latest'");
   await deploy("10.0.3.17", 12 * MINUTE);
+  // It began a few minutes before the deploy.
+  await send(19 * MINUTE, 8, "Began before");
+  store.run("UPDATE issues SET created = ? WHERE title = 'Began before'", now - 2 * DAY);
+  await send(10 * MINUTE, 27, "Began before");
   const said = (release: string) =>
     `${release} does worse: 30 times in 12 minutes, and at most 1 in half an hour before: Refused 1`;
   assert.deepEqual(await compare(), [said("10.0.3.17")]);
