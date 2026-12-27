@@ -29,10 +29,11 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
   const weeks = Array.from({ length: WEEKS }, (_, week) => (week + 1) * perWeek)
     .filter((same) => same + (near.at(-1) as number) < gone)
     .map((same) => near.map((step) => same + step).filter((index) => !isClosed(index)))
+    .filter((open) => open.length)
     .map((open) => open.map(countAt));
+  if (weeks.filter((all) => all.some(Boolean)).length < 2) return undefined;
   // Before the first of them, nothing was sent yet.
   const first = weeks.findLastIndex((all) => all.some(Boolean));
-  if (first < 1) return undefined;
   const known = weeks.slice(0, first + 1).flat();
   known.sort((a, b) => a - b);
   // As many on each side as a week has, so that one bad week doesn't count.

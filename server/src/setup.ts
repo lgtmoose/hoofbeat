@@ -512,7 +512,15 @@ export async function save(
       const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
       // What a new rule learns starts with the runs before, not with those of an earlier rule.
       const kept = Object.entries(old.state.seen ?? {}).filter(([one]) => !learns.includes(one));
-      store.update(old, config, { ...old.state, due, seen: Object.fromEntries(kept) }, now);
+      const state = { ...old.state, due, seen: Object.fromEntries(kept) };
+      // What stopped was another search. See `isStop`.
+      if (
+        site?.kind === "events" &&
+        !isDeepStrictEqual(old.site, site) &&
+        state.status === "failing"
+      )
+        state.reason = `Before a change: ${state.reason.replace("Before a change: ", "")}`;
+      store.update(old, config, state, now);
     }
     const { id: number } = saved as Job;
     if (shown !== undefined) store.publish(saved as Job, shown);

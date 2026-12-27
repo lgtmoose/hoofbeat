@@ -250,6 +250,25 @@ test("a stop isn't over because there are usually none now", async (t) => {
   }
   await send(now - 5 * MINUTE, 90);
   assert.equal((await look(ids[0]!))[0], "ok");
+  // Another search didn't stop.
+  await add({ name: "night", expect: "usual", url: "other" });
+  assert.equal((await look(ids[1]!))[0], "ok");
+  // One open week isn't enough.
+  const [from] = new Date(now - 8 * DAY).toISOString().split(".");
+  const maintenance = `${from?.slice(0, 16)} for 48 hours`;
+  await send(now - 7 * DAY - 5 * MINUTE, 90, "sale");
+  await send(now - 14 * DAY - 5 * MINUTE, 90, "sale");
+  await send(now - 5 * MINUTE, 1, "sale");
+  const open = await add({ name: "open", expect: "usual", minutes: 240, url: "sale" });
+  assert.equal((await look(open))[0], "failing");
+  const closed = await add({
+    name: "closed",
+    expect: "usual",
+    minutes: 240,
+    url: "sale",
+    maintenance,
+  });
+  assert.equal((await look(closed))[0], "ok");
 });
 
 test("a slow count alerts only when it goes on", async (t) => {

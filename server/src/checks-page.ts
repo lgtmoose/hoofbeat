@@ -218,13 +218,20 @@ function show(
   return page({ heading: "Website checks", body, ...shared });
 }
 
+/** One preview reads weeks of events, so several at once would hold up the counts and searches. */
+let isPreviewing = false;
+
 /** When a check of events would have alerted. */
 async function previewOf(store: Store, job: Job, now: number): Promise<Html> {
   if (job.site?.kind !== "events") throw new BadInput("Only a check of events can show this.");
-  const found = await preview(store, job, now).catch((error: unknown) => {
-    if (!isTooMuch(error)) throw error;
-    throw new BadInput("This took too long. Search for something rarer.");
-  });
+  if (isPreviewing) throw new BadInput("Another one is being worked out. Try again in a moment.");
+  isPreviewing = true;
+  const found = await preview(store, job, now)
+    .catch((error: unknown) => {
+      if (!isTooMuch(error)) throw error;
+      throw new BadInput("This took too long. Search for something rarer.");
+    })
+    .finally(() => (isPreviewing = false));
   if (!found) return html`<p role="status">There was no such event in the last weeks.</p>`;
   const { since, alerts } = found;
   return html`<section role="status">
