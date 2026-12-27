@@ -156,7 +156,8 @@ export const save = (store: Store, given: Fields, now: number, id?: number, seen
       : before &&
         isDeepStrictEqual([before.title, new Set(before.affects)], [title, new Set(affects ?? [])]);
     if (seen && before && isDone) return before;
-    if (seen && before && seen !== seenOf(before, update))
+    const about = text === undefined ? 0 : (update ?? updates.length);
+    if (seen && before && !isAgain && seen !== seenOf(before, about))
       throw new BadInput("Somebody else has changed this meanwhile. Look at it again first.", 409);
     if ((text ?? state) !== undefined && (old || !isAgain)) {
       // When it ended is when somebody says so.
@@ -338,7 +339,7 @@ export async function incidentPage(
       Everybody can read this on the <a href="/status">status page</a>.
     </p>
     ${!last && write(html`${about()} ${update("", "investigating")}`, "Publish")}
-    ${last && !incident?.resolved && write(update("", last.state), "Publish an update")}
+    ${last && !incident?.resolved && write(html`${seen(incident?.updates.length)} ${update("", last.state)}`, "Publish an update")}
     ${
       last &&
       html`<h2>Correct it</h2>

@@ -378,14 +378,17 @@ test("an old page takes nothing back, and a hidden job stays with its incident",
     ["affects", "Shop"],
   ]);
   const old = await see("/incidents/1");
-  const [about, first] = [...old.matchAll(/name="seen" value="([^"]*)"/g)].map(([, text]) =>
+  const [newest, about, first] = [...old.matchAll(/name="seen" value="([^"]*)"/g)].map(([, text]) =>
     String(text).replaceAll("&quot;", '"'),
-  ) as [string, string];
+  ) as [string, string, string];
+  assert.equal(newest, first);
   await call("PUT", "/incidents/1", { update: 1, state: "resolved" });
   const typo = { update: "1", text: "We look.", state: "investigating", seen: first };
   assert.match(String((await act("/incidents/1", typo))[1]), /Somebody else has changed this/);
   const read = async () => (await call("GET", "/incidents"))[1].incidents[0];
   assert.equal((await read()).updates[0].state, "resolved");
+  const late = await act("/incidents/1", { ...INCIDENT, text: "Still looking.", seen: newest });
+  assert.match(String(late[1]), /Somebody else has changed this/);
   // The same form twice is no news.
   const again = { ...typo, text: INCIDENT.text, state: "resolved" };
   assert.deepEqual(await act("/incidents/1", again), [303, "/status?done=saved"]);
