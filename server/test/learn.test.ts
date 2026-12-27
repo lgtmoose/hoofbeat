@@ -239,3 +239,16 @@ test("an accepted run counts with the good ones before it", () => {
   assert.equal(state.status, "failing");
   assert.equal(accept(config, state, begin + 24 * MINUTE).status, "ok", "the third in a row");
 });
+
+test("an accepted run no longer counts toward the next alert", () => {
+  const config = { ...DEFAULTS, rules: "rows usual", failures: 3, schedule: "0 * * * *" };
+  let state = newJob(config, begin);
+  for (let hour = 0; hour < 20; hour++)
+    state = onPing(config, state, { state: "ok", metrics: { rows: 4000 + hour } }, begin + hour * 60 * MINUTE); // prettier-ignore
+  state = onPing(config, state, { state: "ok", metrics: { rows: 9000 } }, begin + 20 * 60 * MINUTE);
+  const missed = (hour: number) =>
+    (state = onTick(config, state, begin + (hour + 0.5) * 60 * MINUTE));
+  assert.equal(missed(21).bad, 2);
+  state = accept(config, state, begin + 21.6 * 60 * MINUTE);
+  assert.deepEqual([state.bad, missed(22).status, missed(23).status], [1, "ok", "late"]);
+});

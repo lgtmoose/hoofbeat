@@ -201,11 +201,13 @@ export function accept(
   if (!run || badOdd === undefined) return state;
   const fine = [Math.floor(run.time), ...(state.fine ?? [])].slice(0, USUAL_RUNS);
   const lastGood = Math.max(run.time, state.lastGood ?? 0);
-  const next = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
-  // Something else can have gone wrong since.
-  return badOdd === state.bad && state.status !== "paused"
-    ? { ...good(config, { ...next, good: goodOdd }, now), lastGood }
-    : next;
+  const next: JobState = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
+  if (badOdd === state.bad && state.status !== "paused")
+    return { ...good(config, { ...next, good: goodOdd }, now), lastGood };
+  // Something else has gone wrong since, and only that still counts.
+  if (state.bad > badOdd && badOdd > 0) next.bad = state.bad - badOdd;
+  if (!isBroken(state.status)) delete next.broke;
+  return next;
 }
 
 function withOdd({ odd = {}, ...state }: JobState): JobState {
