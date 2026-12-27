@@ -78,6 +78,7 @@ func runImport(args []string) int {
 		}
 		_, err = written.WriteString(from.clean(text))
 		if err = errors.Join(err, written.Close()); err != nil {
+			_ = os.Remove(*output) // Half a file would set up half of the monitors.
 			return fail(err)
 		}
 	}

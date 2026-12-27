@@ -578,6 +578,10 @@ func TestImportDoubts(t *testing.T) {
 	}
 	value := `{"type": "API", "friendlyName": "a", "url": "https://example.com", "config": {"apiAssertions": {"logic": "AND", "checks": [{"property": "$.error", "comparison": "equals"%s}]}}}`
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": null`)), `jsonValue: "null"`)
+	contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", "url": "2001:db8::1", "port": 25}`), "url: '[2001:db8::1]:25'")
+	twice := `{"slug": "a", "environments": [{"name": "Production", "status": "disabled"}, {"name": "production", "status": "ok"}]}`
+	contains(t, made(fromSentryCron, twice), "\n  - name: a\n")
+
 	records := `{"type": "DNS", "friendlyName": "a", "url": "example.com", "config": {"dnsRecords": {%s}}}`
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(records, `"SRV": ["x"]`)), "left out: Hoofbeat can't look up any of its records")
 	long := made(fromUptimeRobot, fmt.Sprintf(records, `"TXT": ["`+strings.Repeat("x", 1001)+`"]`))

@@ -404,7 +404,8 @@ func fromUptimeRobot(from map[string]any) *monitor {
 			m.webPage(strings.HasPrefix(address, "https:"))
 		}
 	case "PORT":
-		m.port(fmt.Sprintf("%s:%.0f", address, port))
+		host := strings.Trim(address[strings.LastIndex(address, "/")+1:], "[]")
+		m.port(net.JoinHostPort(host, strconv.FormatFloat(port, 'f', -1, 64)))
 	case "DNS":
 		m.dns(address)
 	case "HEARTBEAT":
@@ -583,6 +584,7 @@ func fromSentryCron(from map[string]any) *monitor {
 	m.carry("config.max_runtime", "limit", 60)
 	m.carry("config.failure_issue_threshold", "failures", 1)
 	m.carry("config.recovery_threshold", "recoveries", 1)
+	var active []string
 	environments := m.list("environments")
 	for _, one := range environments {
 		environment, _ := one.(map[string]any)
@@ -593,10 +595,16 @@ func fromSentryCron(from map[string]any) *monitor {
 		m.environment(name)
 		if status == "disabled" {
 			m.pausedEnvs = append(m.pausedEnvs, strings.ToLower(name))
-			m.note("it is disabled in the environment %s there, so that is only a comment here", name)
-		} else if environment["isMuted"] == true {
+			continue
+		}
+		active = append(active, strings.ToLower(name))
+		if environment["isMuted"] == true {
 			m.note("it is muted in the environment %s there", name)
 		}
+	}
+	m.pausedEnvs = slices.DeleteFunc(m.pausedEnvs, func(name string) bool { return slices.Contains(active, name) })
+	for _, name := range m.pausedEnvs {
+		m.note("it is disabled in the environment %s there, so that is only a comment here", name)
 	}
 	if len(environments) > 0 && len(m.envs) == 0 {
 		m.leaveOut("it has no environment that Hoofbeat can use")
