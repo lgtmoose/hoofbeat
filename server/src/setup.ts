@@ -522,21 +522,17 @@ async function learnFrom(store: Store, { id }: Job) {
     const now = store.job(id);
     // A run that has finished meanwhile is one of them.
     if (!now || !isDeepStrictEqual(now.config, job.config)) return;
-    const sent = before.flatMap(([name, values]) => (values.length ? name : []));
-    const state = {
-      ...now.state,
-      seen: { ...now.state.seen, ...Object.fromEntries(before) },
-      sent: [...new Set([...(now.state.sent ?? []), ...sent])],
-    };
+    const state = { ...now.state, seen: { ...now.state.seen, ...Object.fromEntries(before) } };
     store.update(now, now.config, state, Date.now());
   });
 }
 
-/** The numbers of the last run, which weren't usual, are fine. */
-export const acceptNumbers = (store: Store, id: number, who: Who) =>
+/** The numbers of the last run, which weren't usual, are fine. `shown` is what the person saw. */
+export const acceptNumbers = (store: Store, id: number, shown: string | null, who: Who) =>
   store.write(() => {
     const job = jobOf(store, "job", id);
-    if (!job.state.odd) return;
+    if (!job.state.odd || JSON.stringify(job.state.odd) !== shown)
+      throw new BadInput("The job has run again meanwhile, so look at its numbers first.");
     store.update(job, job.config, accept(job.state), who.now);
     record(store, job, "accepted the numbers of", who, job.state.odd);
   });

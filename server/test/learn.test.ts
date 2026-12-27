@@ -33,7 +33,7 @@ function starts(schedule: string, days: number, timezone = "UTC", from = begin):
   return found;
 }
 const learn = (given: number[], days: number, timezone = "UTC", from = begin) =>
-  learnSchedule(given, timezone, from + days * DAY)?.schedule;
+  learnSchedule(given, { timezone, grace: 300 }, from + days * DAY)?.schedule;
 
 test("a schedule is found again from when the runs started", () => {
   const cases: [string, number, string?][] = [
@@ -66,6 +66,8 @@ test("a program that waits between two runs gets an interval", () => {
   assert.equal(learn(loop, (loop.at(-1)! - begin) / DAY), "every 5 minutes");
   const slow = Array.from({ length: 60 }, (_, index) => begin + index * 121 * MINUTE);
   assert.equal(learn(slow, (slow.at(-1)! - begin) / DAY), "every 121 minutes");
+  const hourly = Array.from({ length: 26 }, (_, index) => begin + index * 3605_000);
+  assert.equal(learn(hourly, (hourly.at(-1)! - begin) / DAY), "every 1 hours");
 });
 
 test("nothing is suggested when the runs don't say enough", () => {
@@ -73,10 +75,20 @@ test("nothing is suggested when the runs don't say enough", () => {
   assert.equal(learn(starts("0 3 * * *", 5), 5), undefined, "it may not run in the weekend");
   assert.equal(learn(starts("*/5 * * * *", 0.5), 0.5), undefined, "it may not run at night");
   assert.equal(learn(starts("*/5 8-17 * * *", 6), 6), undefined, "it doesn't run at night");
+  assert.equal(learn(starts("*/5 8-17 * * *", 6), 5.5), undefined, "also when asked at noon");
+  assert.equal(learn(starts("*/5 0-3,5-23 * * *", 6), 5.5), undefined, "it rests an hour a night");
+  const late = starts("0 3 * * *", 20).map((time, index) => time + (index % 4 ? 0 : 3 * MINUTE));
+  assert.equal(learn(late, 20), "0 3 * * *");
+  const strict = { timezone: "UTC", grace: 60 };
+  assert.equal(learnSchedule(late, strict, begin + 20 * DAY), undefined, "it would alert");
   assert.equal(learn(starts("0 3 * * *", 20), 30), undefined, "it stopped");
   assert.equal(learn(starts("0 9,17 * * *", 20), 20), undefined);
   const random = Array.from({ length: 300 }, (_, index) => begin + ((index * 7919) % 9000) * 100_000 / 3); // prettier-ignore
   assert.equal(learn(random, 4), undefined);
+  const ancient = [Date.parse("1700-01-01T00:00Z"), ...starts("*/5 * * * *", 3)];
+  const from = performance.now();
+  learn(ancient, 3); // One wrong clock must not keep the server busy.
+  assert.ok(performance.now() - from < 2000);
   const same = Array.from({ length: 50 }, () => begin);
   assert.equal(learn(same, 20), undefined);
 });
@@ -137,6 +149,14 @@ test("nothing is unusual before there are enough runs", () => {
   const few = usualRows.slice(0, MIN_USUAL - 1);
   assert.deepEqual(runs({ rules: "rows usual" }, [...few, 3]).found, []);
   assert.equal(runs({ rules: "rows usual" }, [...few, 4000, 3]).found.length, 1);
+});
+
+test("only the numbers of good runs are learned", () => {
+  const rules = "rows > 0, rows usual";
+  const { state } = runs({ rules }, [0, 0, 0, ...usualRows]);
+  assert.ok(!state.seen!["rows"]!.includes(0));
+  assert.equal(runs({ rules }, [0, 0, 0, ...usualRows, 5]).found.at(-1), "rows is 5 and is usually 3800 to 4190"); // prettier-ignore
+  assert.equal(usualOf({ ...state, seen: { duration: usualRows.map((_, index) => index % 5) } }, "duration")!.low, 0); // prettier-ignore
 });
 
 test("a quiet weekend is usual when it was one before", () => {

@@ -1038,15 +1038,16 @@ export class Store {
     });
   }
 
-  /** When the latest finished runs of a job started, as far as that is known. */
+  /** When the latest runs of a job were first heard of: their start, or their end if it sends no starts. */
   async starts(job: Job, limit: number): Promise<number[]> {
     const rows = await this.query(
-      `SELECT epoch_ms(time)::DOUBLE - coalesce(json_extract(data, '$.seconds')::DOUBLE, 0) * 1000 AS start
-       FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
-         AND level IN ('ok', 'fail') ORDER BY time DESC LIMIT $4`,
-      [job.project, job.name, job.env, limit],
+      `SELECT epoch_ms(time)::DOUBLE AS time, level FROM events
+       WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
+         AND level IN ('run', 'ok', 'fail') ORDER BY time DESC LIMIT $4`,
+      [job.project, job.name, job.env, limit * 2],
     );
-    return rows.map(({ start }) => Number(start));
+    const started = rows.filter(({ level }) => level === "run");
+    return (started.length ? started : rows).slice(0, limit).map(({ time }) => Number(time));
   }
 
   /** The latest finished runs of a job, newest first. */

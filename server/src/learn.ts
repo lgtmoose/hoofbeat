@@ -1,6 +1,6 @@
 // Works out from its runs when a job runs. Only a suggestion: nothing alerts before somebody takes it.
 import { Cron } from "croner";
-import { intervalSeconds } from "./rules.ts";
+import { intervalSeconds, type JobConfig } from "./rules.ts";
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -42,39 +42,56 @@ function clocksIn(timezone: string, times: number[]) {
   });
 }
 
+/** How often it can have stopped for a while in this time, such as for an update. */
+const pausesIn = (span: number) => (span < 8 * DAY ? 0 : 2);
+
 /** Did a run start at nearly every time of the schedule until now, and hardly one at another time? */
 function fits(
   schedule: string,
   timezone: string,
   starts: number[],
-  gap: number,
+  slack: number,
   now: number,
 ): boolean {
   const cron = new Cron(schedule, { timezone, paused: true });
+  // Each time that it didn't run would have been an alert, and may be every night or weekend.
+  const mostPauses = pausesIn(now - (starts[0] as number));
   const most = Math.ceil(starts.length * (1 - FITS));
-  // One that drifts away from the clock would fit everything otherwise.
-  const slack = Math.min(5 * MINUTE, Math.max(gap / 4, 0.75 * MINUTE));
+  let pauses = 0;
+  let isPaused = false;
+  let behind = 0;
+  let rises = 0;
   let met = 0;
   let missed = 0;
   let index = 0;
   let slot = cron.nextRun(new Date((starts[0] as number) - 5 * MINUTE));
   // The last one may still start.
-  while (slot && slot.getTime() < now - 5 * MINUTE && missed <= most) {
+  while (slot && slot.getTime() < now - 5 * MINUTE && missed <= most && pauses <= mostPauses) {
     const time = slot.getTime();
     while ((starts[index] ?? Infinity) < time - MINUTE / 2) index++;
     if ((starts[index] ?? Infinity) <= time + slack) {
+      const offset = (starts[index++] as number) - time;
+      if (offset > behind) rises++;
+      behind = offset;
       met++;
-      index++;
-    } else if (met) missed++;
+      isPaused = false;
+    } else if (time >= (starts[0] as number)) {
+      missed++;
+      if (!isPaused) pauses++;
+      isPaused = true;
+    }
     slot = cron.nextRun(slot);
   }
-  return met / (met + missed) >= FITS && met / starts.length >= FITS;
+  // A program that waits between two runs is a bit later each time, until it no longer fits.
+  const isDrifting = rises > met * 0.9;
+  const isMet = met / (met + missed) >= FITS && met / starts.length >= FITS;
+  return isMet && !isDrifting && pauses <= mostPauses;
 }
 
 /** A schedule that the starts of a job fit, if they say enough. */
 export function learnSchedule(
   given: number[],
-  timezone: string,
+  { timezone, grace }: Pick<JobConfig, "timezone" | "grace">,
   now: number,
 ): Suggestion | undefined {
   const starts = given.toSorted((a, b) => a - b);
@@ -109,16 +126,19 @@ export function learnSchedule(
     tries.push(`${most("minute")} ${step(hours, most("hour", hours), 23)} * * *`);
   else if (span > DAY && minutes > 0 && minutes < 60 && 60 % minutes === 0)
     tries.push(`${step(minutes, most("minute", minutes), 59)} * * * *`);
-  const cron = tries.find((schedule) => fits(schedule, timezone, starts, gap, now));
+  // Later than its grace would be an alert.
+  const slack = Math.min(5 * MINUTE, Math.max(gap / 4, 0.75 * MINUTE), grace * 1000);
+  const cron = tries.find((schedule) => fits(schedule, timezone, starts, slack, now));
   if (cron) return { schedule: cron, runs: starts.length, since };
 
-  // A program that waits between two runs drifts away from the clock.
   const isSteady = (one: number) => Math.abs(one - gap) < Math.max(gap / 10, MINUTE / 2);
   const steady = gaps.filter(isSteady).length / gaps.length;
   const last = now - (starts.at(-1) as number);
   if (minutes < 1 || gap > 12 * 60 * MINUTE || span < DAY || steady < FITS || last > 2 * gap)
     return undefined;
   const count = Math.ceil(gap / MINUTE - 0.1);
+  const pauses = gaps.filter((one) => one > count * MINUTE + slack).length;
+  if (pauses > pausesIn(span)) return undefined;
   const schedule = count % 60 ? `every ${count} minutes` : `every ${count / 60} hours`;
   return intervalSeconds(schedule) ? { schedule, runs: starts.length, since } : undefined;
 }

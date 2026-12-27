@@ -132,7 +132,7 @@ export function responseTime(runs: Run[]): Html | false {
 }
 
 /** The duration and each number of a job. Those with a rule come first, then the most sent. */
-export function numberCharts({ config, state }: Job, runs: Run[], canChange: boolean): Html {
+export function numberCharts({ config, state }: Job, runs: Run[], canLearn: boolean): Html {
   const rules = parseRules(config.rules);
   const counts = new Map<string, number>();
   for (const { numbers } of runs)
@@ -160,15 +160,22 @@ export function numberCharts({ config, state }: Job, runs: Run[], canChange: boo
     const isLearned = own.length > fixed.length;
     const usual = isLearned ? usualOf(state, name) : undefined;
     const learned = usual
-      ? `Usually ${say(usual.from)} to ${say(usual.to)}. Alerts below about ${say(near(usual.low))} and above ${say(near(usual.high))}.`
+      ? `Usually ${say(usual.from)} to ${say(usual.to)}. Alerts ${isTime && !usual.low ? "" : `below about ${say(near(usual.low))} and `}above ${say(near(usual.high))}.`
       : isLearned && "Still learning what is usual.";
-    const limits = [usual?.low, usual?.high].flatMap((limit = NaN) => ({ name, is: "", limit }));
-    const canLearn = canChange && !own.length && values.length >= MIN_USUAL;
+    const limits = [isTime ? usual?.low || undefined : usual?.low, usual?.high].map(
+      (limit = NaN) => ({ name, is: "", limit }),
+    );
+    // One that is sent only sometimes would be missed.
+    const good = runs.filter(({ level }) => level === "ok");
+    const sent = good.filter((run) => valueOf(run) !== undefined).length;
+    const isSteady = sent >= MIN_USUAL && sent > good.length * 0.9;
     return html`<section>
       <h3>${isTime ? "Duration" : name}</h3>
       <small>${words}.${must && ` Must be ${must}${isTime ? " seconds" : ""}.`} ${learned}</small>
       ${
         canLearn &&
+        isSteady &&
+        !own.length &&
         html`<form method="post">
           <input
             type="hidden"

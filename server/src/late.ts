@@ -63,6 +63,11 @@ function step(
     (run) => isLater(run) && !next.runs.some(({ id }) => id === run.id),
   );
   if (later.length) next = { ...next, runs: [...next.runs, ...later] };
+  // The end of a run brings none.
+  if (sent.state !== "log") {
+    const brings = [...((open && next.brings) || []), ...Object.keys(sent.config ?? {})];
+    next = { ...next, brings: [...new Set(brings)] };
+  }
   return {
     at,
     config,

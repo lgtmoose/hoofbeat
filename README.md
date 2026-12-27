@@ -221,9 +221,9 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 
 ### A schedule from its runs
 
-A job that only sends pings has no schedule, so nobody hears when it stops. Once its runs show one, its page suggests it, and one click takes it: every so many minutes or hours, every day, every weekday, every week or every month, in the time zone of the job. Nothing alerts before that.
+A job that only sends pings has no schedule, so nobody hears when it stops. Once its runs show one, its page suggests it, and one click takes it: every so many minutes or hours, every day, every weekday, every week or every month, in the time zone of the job. Nothing alerts before that. If its pings or a file bring its schedule, set it there: they would replace it.
 
-At least 95% of the last 2,000 runs must fit it. Hoofbeat waits for a day of runs at least, 8 days for a daily job, 3 weeks for a weekly one and 2 months for a monthly one. It can't know what it hasn't seen: a job that ran every 5 minutes from Monday to Wednesday may not run on Saturday.
+At least 95% of the last 2,000 runs must fit it, without a pause every night or weekend. Hoofbeat waits for a day of runs at least, 8 days for a daily job, 3 weeks for a weekly one and 2 months for a monthly one. It can't know what it hasn't seen: a job that ran every 5 minutes from Monday to Wednesday may not run on Saturday.
 
 Not covered: several times a day that aren't evenly spread, such as 9:00 and 17:00, and guessing the time zone.
 
@@ -278,7 +278,7 @@ A run that finished but broke a rule counts as a failed one: "The run finished, 
 
 ### What is usual
 
-If you don't know the limits, let Hoofbeat learn them: `rows usual` is a rule too, and so is `duration usual`. Once a number was in 10 runs, its chart on the job's page has a button for it.
+If you don't know the limits, let Hoofbeat learn them: `rows usual` is a rule too, and so is `duration usual`. Once 10 good runs, and nearly all of the last 60, had a number, its chart on the job's page has a button for it, unless the pings or a file bring the rules.
 
 It alerts when a number is far outside that of the last 50 good runs: "The run finished, but rows is 3 and is usually 3800 to 4200."
 

@@ -72,7 +72,9 @@ export interface JobState {
   owed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
-  /** The latest numbers of runs that must be as usual, newest first. */
+  /** The settings that its pings bring, which replace what somebody sets by hand. */
+  brings?: string[];
+  /** The latest numbers of good runs that must be as usual, newest first. */
   seen?: Record<string, number[]>;
   /** The numbers of the last run that weren't, until somebody says that they are fine. */
   odd?: Record<string, number>;
@@ -149,15 +151,22 @@ export function usualOf(state: JobState, name: string) {
   if (values.length < MIN_USUAL) return undefined;
   const [from, to] = [at(0), at(1)];
   // One that was far off once doesn't make everything usual.
-  const spread = Math.max(at(0.9) - at(0.1), Math.abs(at(0.5)) / 5, name === "duration" ? 10 : 0);
-  return { from, to, low: from - spread, high: to + spread };
+  const isTime = name === "duration";
+  const spread = Math.max(at(0.9) - at(0.1), Math.abs(at(0.5)) / 5, isTime ? 10 : 0);
+  const low = from - spread;
+  return { from, to, low: isTime ? Math.max(0, low) : low, high: to + spread };
 }
 
 const seenOf = ({ seen = {} }: JobState, name: string) =>
   Object.hasOwn(seen, name) ? (seen[name] as number[]) : [];
 
 /** Notes the numbers of a finished run that must be as usual. */
-function learn(config: JobConfig, before: JobState, ping: PingInput): Partial<JobState> {
+function learn(
+  config: JobConfig,
+  before: JobState,
+  ping: PingInput,
+  isGood: boolean,
+): Partial<JobState> {
   const names = parseRules(config.rules).flatMap(({ name, is }) => (is === "usual" ? name : []));
   if (!names.length) return {};
   const odd: [string, number][] = [];
@@ -166,10 +175,8 @@ function learn(config: JobConfig, before: JobState, ping: PingInput): Partial<Jo
     const old = seenOf(before, name);
     const usual = usualOf(before, name);
     if (value === undefined) return [name, old] as const;
-    if (!usual || (value >= usual.low && value <= usual.high))
-      return [name, [value, ...old].slice(0, USUAL_RUNS)] as const;
-    odd.push([name, value]);
-    return [name, old] as const;
+    if (usual && (value < usual.low || value > usual.high)) odd.push([name, value]);
+    return [name, isGood ? [value, ...old].slice(0, USUAL_RUNS) : old] as const;
   });
   const next = { seen: Object.fromEntries(seen) };
   return odd.length ? { ...next, odd: Object.fromEntries(odd) } : next;
@@ -500,7 +507,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (ping.state === "ok") {
     delete state.odd;
     delete state.seen;
-    Object.assign(state, learn(config, before, ping));
+    Object.assign(state, learn(config, before, ping, !broke));
     if (config.rules || before.sent)
       state.sent = parseRules(config.rules)
         .map(({ name }) => name)

@@ -507,9 +507,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       job.id,
     );
     const [newest] = runs;
+    // Its next ping, or the next sync of its file, would take a change here away again.
+    const isKept = (name: string) =>
+      state.brings?.includes(name) || job.source?.settings.includes(name) || false;
     const isUnplanned = canChange && !config.schedule && runs.length > 2;
     const starts = isUnplanned ? await store.starts(job, LEARNED) : [];
-    const learned = learnSchedule(starts, config.timezone, clock());
+    const learned = learnSchedule(starts, config, clock());
     const odd = Object.entries(state.odd ?? {});
     const isBad = isBroken(state.status);
     const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
@@ -539,6 +542,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               Is ${odd.map(([name, value]) => `${name} ${value}`).join(", ")} fine? Then it counts
               as usual from now on.
             </p>
+            <input type="hidden" name="numbers" value="${JSON.stringify(state.odd)}" />
             ${button("accept", "This is fine")}
           </form>`
         }
@@ -561,13 +565,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             schedule <code>${learned.schedule}</code> (${config.timezone}). With a schedule,
             Hoofbeat tells you when a run doesn't start.
           </p>
-          <input type="hidden" name="schedule" value="${learned.schedule}" />
-          ${button("settings", "Use this schedule")}
+          ${
+            isKept("schedule")
+              ? html`<p>Set it in the code or the file that sets up this job.</p>`
+              : html`<input type="hidden" name="schedule" value="${learned.schedule}" />
+                  ${button("settings", "Use this schedule")}`
+          }
         </form>`
       }
       ${plan && html`<p>${planned(config, plan)}</p>`}
       ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
-      ${job.site ? responseTime(charted) : numberCharts(job, runs, canChange)}
+      ${job.site ? responseTime(charted) : numberCharts(job, runs, canChange && !isKept("rules"))}
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
       ${
@@ -686,7 +694,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         await setup.pauseJob(store, kind, id, who, hours ? who.now + hours * 3_600_000 : undefined);
       }
       if (action === "resume") await setup.resumeJob(store, kind, id, who);
-      if (action === "accept") await setup.acceptNumbers(store, id, who);
+      if (action === "accept") await setup.acceptNumbers(store, id, form.get("numbers"), who);
       if (action === "settings" || action === "publish") {
         const shape = setup.SHAPES[kind];
         const given = setup.check(shape, [], setup.fromText(shape, form));
