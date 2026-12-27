@@ -200,6 +200,7 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   - uses: lgtmoose/hoofbeat@v0.4.0
     id: hoofbeat
     continue-on-error: true
+    timeout-minutes: 2
   - if: steps.hoofbeat.outcome == 'success'
     run: hoofbeat deploy --env production
     env:

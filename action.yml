@@ -29,7 +29,7 @@ runs:
         # Older versions of curl can't try again after every failure.
         fetch() {
           for pause in 1 3 9 0; do
-            if curl -fsSL --connect-timeout 10 --max-time 120 "$@"; then return; fi
+            if curl -fsSL --connect-timeout 10 --max-time 60 "$@"; then return; fi
             sleep $pause
           done
           return 1
@@ -37,7 +37,7 @@ runs:
         digest() {
           if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi
         }
-        is='^v?([0-9]+\.[0-9]+\.[0-9]+.*)$'
+        is='^v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?)$'
         ref=${REF#refs/tags/}
         if [[ -n $VERSION && ! $VERSION =~ $is ]]; then
           echo "::error::\"$VERSION\" isn't a whole version, such as 0.4.0." && exit 1
