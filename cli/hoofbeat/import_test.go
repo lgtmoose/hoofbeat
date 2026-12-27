@@ -598,6 +598,10 @@ func TestImportDoubts(t *testing.T) {
 	contains(t, twice, "\n  - name: a\n")
 	contains(t, twice, "\n  # - name: a\n  #   env: Production\n")
 	contains(t, made(fromSentryCron, `{"slug": "a", "status": "disabled"}`, `{"slug": "a"}`), "\n  - name: a\n")
+	none := made(fromSentryCron, `{"slug": "a", "config": {"checkin_margin": null, "max_runtime": null}}`)
+	contains(t, none, "its grace time is 5 minutes here")
+	contains(t, none, "24 hours here")
+	contains(t, made(fromSentryCron, `{"slug": "a", "config": {"checkin_margin": 0}}`), "    grace: 0\n")
 	was := made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", "keywordValue": "hi", "keywordType": "ALERT_NOT_EXISTS"}`)
 	equal(t, "a keyword from when it had another type", strings.Contains(was, "contains"), false)
 

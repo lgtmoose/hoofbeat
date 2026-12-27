@@ -665,8 +665,14 @@ func fromSentryCron(from map[string]any) *monitor {
 	default:
 		m.lost("the schedule", schedule)
 	}
-	m.carry("config.checkin_margin", "grace", 60)
-	m.carry("config.max_runtime", "limit", 60)
+	if _, isGiven := m.from["config.checkin_margin"].(json.Number); isGiven {
+		m.setNumber("grace", 60*m.number("config.checkin_margin"))
+	} else {
+		m.note("it names no check-in margin, so its grace time is 5 minutes here")
+	}
+	if m.carry("config.max_runtime", "limit", 60); !m.has("limit") {
+		m.note("it names no longest time of a run, so that is 24 hours here")
+	}
 	m.carry("config.failure_issue_threshold", "failures", 1)
 	m.carry("config.recovery_threshold", "recoveries", 1)
 	environments := m.list("environments")
