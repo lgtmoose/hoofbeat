@@ -916,6 +916,14 @@ test("a release is only said to do worse when what was usual is known", async (t
   assert.equal((await compare()).length, 2);
   store.run("UPDATE deploys SET release = '8' WHERE service = 'web'");
   assert.match((await compare())[2] ?? "", /^9 does worse: 70 times/);
+  // Its environment is written like that of the app.
+  assert.equal(store.rows("SELECT DISTINCT env FROM issues").length, 1);
+  store.run("UPDATE issues SET env = 'Production'");
+  assert.equal((await compare()).length, 3);
+  store.run("DELETE FROM issues WHERE title LIKE '9 does worse%'");
+  assert.equal((await compare()).length, 3);
+  assert.deepEqual(store.rows("SELECT DISTINCT env FROM issues").map((row) => row["env"]), ["Production"]); // prettier-ignore
+  store.run("UPDATE issues SET env = 'production'");
   // Other code with the same name can't be the reason for what came before it.
   store.run("DELETE FROM deploys");
   await send(25 * MINUTE, 30, "Refused", "new");
