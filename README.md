@@ -127,7 +127,11 @@ jobs:
       SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: lgtmoose/hoofbeat@v0.4.0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
       # In a pull request, a difference (1) is fine, and an error (2) isn't.
       - if: github.event_name == 'pull_request'
         run: hoofbeat sync --check || test $? -eq 1
@@ -186,7 +190,7 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
   ```
 
-  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. The tag says which release you get, from 0.4.0 on. `@main` is the latest one, and an input `version: 0.4.0` chooses another. If you pin the action to a commit, add the `version` too. The checksums that it compares are from that release too, so they find a broken download, not a file that somebody replaced. If the download fails, this deploy still succeeds:
+  In GitHub Actions, the whole job is this. It works from version 0.4.0 on, once that is [released](https://github.com/lgtmoose/hoofbeat/releases): the versions before have neither this action nor `deploy`. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows. The tag says which release you get. `@main` is the latest one, and an input `version: 0.4.0` chooses another. If you pin the action to a commit, add the `version` too. The checksums that it compares are from that release too, so they find a broken download, not a file that somebody replaced. If the download fails, this deploy still succeeds:
 
   ```yaml
   - uses: actions/checkout@v7
