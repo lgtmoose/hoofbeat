@@ -1,0 +1,68 @@
+name: Hoofbeat
+description: Installs the hoofbeat command, for deploys, source maps, sync and jobs
+branding:
+  icon: activity
+  color: green
+inputs:
+  version:
+    description: Such as 0.4.0. Without it, that of the tag that you use the action with, or else the latest
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        REF: ${{ github.action_ref }}
+        SYSTEM: ${{ runner.os }}-${{ runner.arch }}
+      run: |
+        case "$SYSTEM" in
+          Linux-X64) file=hoofbeat-linux-amd64 ;;
+          Linux-ARM64) file=hoofbeat-linux-arm64 ;;
+          macOS-X64) file=hoofbeat-darwin-amd64 ;;
+          macOS-ARM64) file=hoofbeat-darwin-arm64 ;;
+          Windows-X64) file=hoofbeat-windows-amd64.exe ;;
+          Windows-ARM64) file=hoofbeat-windows-arm64.exe ;;
+          *) echo "::error::There is no hoofbeat command for $SYSTEM." && exit 1 ;;
+        esac
+        at=https://github.com/lgtmoose/hoofbeat/releases
+        # Older versions of curl can't try again after every failure.
+        fetch() {
+          for pause in 1 3 9 0; do
+            if curl -fsSL --connect-timeout 10 --max-time 60 "$@"; then return; fi
+            sleep $pause
+          done
+          return 1
+        }
+        digest() {
+          if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi
+        }
+        is='^v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?)$'
+        ref=${REF#refs/tags/}
+        if [[ -n $VERSION && ! $VERSION =~ $is ]]; then
+          echo "::error::\"$VERSION\" isn't a whole version, such as 0.4.0." && exit 1
+        elif [[ ${VERSION:-${ref#cli/}} =~ $is ]]; then
+          tag=v${BASH_REMATCH[1]}
+        elif [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+          # Somebody who wants the same thing each time shouldn't get the latest.
+          echo "::error::A commit doesn't say which release to install. Add its version, such as 0.4.0." && exit 1
+        else
+          # Asked once, as another one can come out between two downloads.
+          tag=$(fetch -o /dev/null -w "%{url_effective}" "$at/latest")
+          tag=${tag##*/}
+        fi
+        folder=$(mktemp -d "${RUNNER_TEMP//\\//}/hoofbeat.XXXXXX") # It is emptied after the job.
+        cd "$folder"
+        for name in "$file" checksums.txt; do
+          fetch -O "$at/download/$tag/$name"
+        done
+        want=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' checksums.txt)
+        have=$(digest "$file" | cut -d " " -f 1)
+        if [[ -z $want || $want != "$have" ]]; then echo "::error::$file isn't the file that was released." && exit 1; fi
+        case "$file" in *.exe) name=hoofbeat.exe ;; *) name=hoofbeat ;; esac
+        mv "$file" "$name"
+        chmod +x "$name"
+        # Windows wants a path of its own kind.
+        if command -v cygpath >/dev/null; then folder=$(cygpath -w "$folder"); fi
+        echo "$folder" >>"$GITHUB_PATH"
+        "./$name" version

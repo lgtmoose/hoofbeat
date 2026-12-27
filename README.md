@@ -190,6 +190,23 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
   ```
 
+  In GitHub Actions, the whole job is this. It works from version 0.4.0 on, once that is [released](https://github.com/lgtmoose/hoofbeat/releases): the versions before have neither this action nor `deploy`. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows. The tag says which release you get. `@main` is the latest one, and an input `version: 0.4.0` chooses another. If you pin the action to a commit, add the `version` too. The checksums that it compares are from that release too, so they find a broken download, not a file that somebody replaced. If the download fails, this deploy still succeeds:
+
+  ```yaml
+  - uses: actions/checkout@v7
+    with:
+      fetch-depth: 200
+  - run: ./deploy.sh # What you have already.
+  - uses: lgtmoose/hoofbeat@v0.4.0
+    id: hoofbeat
+    continue-on-error: true
+    timeout-minutes: 2
+  - if: steps.hoofbeat.outcome == 'success'
+    run: hoofbeat deploy --env production
+    env:
+      HOOFBEAT_DEPLOY_DSN: ${{ secrets.HOOFBEAT_DEPLOY_DSN }}
+  ```
+
   It sends the last 200 commits: their IDs, their authors' names and the first lines of their messages. The server keeps those that are new to that environment and service. Like `ping`, it never fails a deploy.
 
 - **With plain HTTP:** `curl -X POST "https://hoofbeat.example.com/deploy/<deploy key>/1.4.2?env=production"`. The other fields are `service`, `by`, `url` and `repo`, and the body can be `{"commits": [{"id": "…", "author": "…", "message": "…"}]}`, newest first. They must reach back to the commit that was deployed before, or what is new isn't known, and the answer says so. Without `parents`, a list of IDs, each commit is taken to follow the next.

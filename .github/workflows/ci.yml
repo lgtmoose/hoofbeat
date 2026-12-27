@@ -162,6 +162,26 @@ jobs:
       - run: docker build -t hoofbeat .
       - run: scripts/smoke.sh hoofbeat
 
+  # Downloads the latest release, on each system that it is for.
+  action:
+    # A release that is being made has no files yet.
+    if: github.ref_type != 'tag'
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+      - run: hoofbeat version # In the system's own shell.
+      - uses: ./
+        with:
+          version: 0.3.0
+      - run: test "$(hoofbeat version)" = 0.3.0
+        shell: bash
+
   template:
     runs-on: ubuntu-latest
     timeout-minutes: 5
