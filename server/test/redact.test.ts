@@ -536,10 +536,21 @@ test("what is set for a whole name with brackets counts more than its word", () 
   assert.doesNotMatch(JSON.stringify(both), /Hunter2/);
   const session = redactor("salt", { keep: ["session"] });
   assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
-  for (const name of ["otp[code]", "totp[code]", "user[pin][confirmation]"])
+  for (const name of [
+    "otp[code]",
+    "totp[code]",
+    "db_pass[x]",
+    "user_session[id]",
+    "user[pin][confirmation]",
+  ])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: "Hunter2" })), /Hunter2/);
   assert.doesNotMatch(text('{"value":"Hunter2","name":"user[password]"}'), /Hunter2/);
-  const group = { "session[locale]": "en", "auth[method]": "form", "pass[count]": 2 };
+  const group = {
+    "session[locale]": "en",
+    "auth[method]": "form",
+    "pass[passenger]": "Kim",
+    "user_session[id_type]": 2,
+  };
   assert.deepEqual(clean(group), group);
   assert.match(JSON.stringify(clean({ "session[email]": "joe@corp.example" })), /\[email/);
   assert.match(JSON.stringify(session.clean({ "session[by]": "joe@corp.example" })), /\[email/);
