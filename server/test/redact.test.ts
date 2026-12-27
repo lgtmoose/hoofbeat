@@ -456,3 +456,74 @@ test("a name that is secret in structured data is secret in name=value too", () 
     text(part.repeat(300_000));
   assert.ok(Date.now() - begin < 5000);
 });
+
+test("names with brackets, as forms have them, count by the word in them", () => {
+  const secret = "Hunter2Secret";
+  const names = ["user[password]", "user[sid]", "token[0]", "user[cards][1][cvv]", "user[pin][]"];
+  for (const name of names) {
+    for (const value of [{ [name]: secret }, [name, secret], { name, value: secret }])
+      assert.doesNotMatch(JSON.stringify(clean(value)), /Hunter2/, name);
+    for (const line of [`${name}=${secret}&a=1`, `${encodeURIComponent(name)}=${secret}&a=1`]) {
+      assert.match(text(line), /=\[secret removed\]&a=1$/, line);
+    }
+  }
+  assert.deepEqual(clean(["user[password]", secret]), [
+    "user[password]",
+    "[user password removed]",
+  ]);
+  const kept = { "user[name]": "Kim", "tokens[used]": 12 };
+  assert.deepEqual(clean(kept), kept);
+  assert.deepEqual(clean(Object.entries(kept)), Object.entries(kept));
+  assert.equal(text("user[name]=Kim&list%5B0%5D=2"), "user[name]=Kim&list%5B0%5D=2");
+  const own = redactor("salt", { remove: ["room", "guest[pin]"], keep: ["pin", "form[room]"] });
+  assert.deepEqual(own.clean({ "a[room]": 1, "guest[pin]": 2, "a[pin]": 3, "form[room]": 4 }), {
+    "a[room]": "[a room removed]",
+    "guest[pin]": "[guest pin removed]",
+    "a[pin]": 3,
+    "form[room]": 4,
+  });
+});
+
+test("a secret in a pair with a list or an object is removed, and a message isn't", () => {
+  for (const pair of [
+    ["access_token", ["Hunter2"]],
+    ["set-cookie", ["sid=Hunter2; Path=/"]],
+    ["credentials", { user: "Hunter2" }],
+  ])
+    assert.doesNotMatch(JSON.stringify(clean([pair])), /Hunter2/);
+  for (const pair of [
+    ["access_token", ["must be set"]],
+    ["access_token", [401]],
+    ["access_token", null],
+    ["session", { user: "kim" }],
+  ])
+    assert.deepEqual(clean([pair]), [pair]);
+});
+
+test("a password in an address may hold what should have been encoded", () => {
+  for (const [user, password] of [
+    ["app", "ab/cd"],
+    ["app", "@bcdef"],
+    ["app", "p@ss#w0rd"],
+    ["app", "p@ss?w&r,d:x"],
+    ["app", "k".repeat(2500)],
+    ["joe@corp", "hunter2"],
+  ])
+    assert.equal(
+      text(`smtp://${user}:${password}@mail.example/x failed`).replace(/\[email \w+\]/, "joe@corp"),
+      `smtp://${user}:[password removed]@mail.example/x failed`,
+    );
+  for (const line of [
+    "https://shop.example:8080/users/joe@mail",
+    "ssh://git@host:22/x@y",
+    "git+ssh://git@host:org/repo@v1",
+    "https://ci@build:8080 by @joe",
+  ])
+    assert.equal(text(line), line);
+  for (const next of [":5432,joe@mail", ":5432/x?by=joe@mail", "?email=joe@mail"])
+    assert.equal(text(`pg://a:Hunter2@db${next}`), `pg://a:[password removed]@db${next}`);
+  const started = performance.now();
+  for (const part of ["x://a:@", "x://a@b:c", "x://a:b/c", "x://:", "a[a]", "a%5Ba%5D", "://a:@a#"])
+    text(part.repeat(200_000 / part.length));
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+});
