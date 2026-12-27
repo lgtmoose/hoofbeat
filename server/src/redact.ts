@@ -39,6 +39,8 @@ const MORE = String.raw`@[\w!$%*+.^~-]{1,100}`;
 /** Long ones, such as tokens. Without quotes, as the next @ can be in another field. Not a port. */
 const LONGER = String.raw`(?!\d{1,5}[^\w@!$%*+.^~-])[^\s/@"'<>]{1,3000}`;
 
+const USER = String.raw`[^\s:/@?#,;&="']{1,100}`;
+
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
   [
@@ -64,12 +66,12 @@ const PATTERNS: [string, RegExp][] = [
     ),
   ],
   // With a / in it, but not a port and a path
-  ["password", /(:\/\/[^\s:/@[]{0,100}:)(?!\d{1,5}\/)[\w+.~!$%^*=-][\w+/.~!$%^*=-]{1,500}(?=@)/g],
-  // smtp://joe@corp:password@mail, but not a port
   [
     "password",
-    new RegExp(`(://[^\\s:/@]{1,100}@[^\\s:/@]{1,100}:)${LONGER}(?:${MORE}){0,3}(?=@)`, "g"),
+    /(:\/\/[^\s:/@[?#,;&="']{0,100}:)(?!\d{1,5}\/)[\w+.~!$%^*=-][\w+/.~!$%^*=-]{1,500}(?=@)/g,
   ],
+  // smtp://joe@corp:password@mail, but not a port
+  ["password", new RegExp(`(://${USER}@${USER}:)${LONGER}(?:${MORE}){0,3}(?=@)`, "g")],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
   // "token": "..."

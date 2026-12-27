@@ -549,6 +549,8 @@ test("a password in an address may hold what should have been encoded", () => {
     "http://[::1]:5173/node_modules/react@18.2.0/index.js",
     "ssh://git@host:22/x@y",
     "ssh://git@host:22,joe@mail",
+    "https://osv.example?purl=pkg:npm/lodash@4.17.21",
+    "repo:ssh://git@host,by:joe@mail",
     "ssh://git@host:22|by=joe@mail",
     "[ssh://git@host:22][joe@mail]",
     `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
