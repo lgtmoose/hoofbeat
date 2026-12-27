@@ -274,6 +274,12 @@ test("a job is as if an accepted run had been a good one", () => {
   const after = accept(calm, late, at(21.6));
   assert.deepEqual([after.status, after.bad, after.broke], ["ok", 1, at(21)]);
   assert.equal(onTick(calm, after, at(22.5)).broke, at(21));
+  // It was late before, and is still.
+  const gone = onTick(slow, onPing(slow, state, { state: "ok", metrics: { rows: 4000 } }, at(20)), at(21.5)); // prettier-ignore
+  const again = onPing(slow, gone, { state: "ok", metrics: { rows: 9000 } }, at(21.6));
+  assert.deepEqual([gone.status, again.status], ["late", "failing"]);
+  const half = accept(slow, again, at(21.7));
+  assert.deepEqual([half.status, half.good, half.reason], ["failing", 1, gone.reason]);
   // With an alert for each, it stays late since then.
   const strict = onTick(config, onPing(config, state, { state: "ok", metrics: { rows: 9000 } }, at(20)), at(21.5)); // prettier-ignore
   const still = accept(config, strict, at(21.6));

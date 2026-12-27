@@ -207,7 +207,8 @@ export function accept(config: JobConfig, { undo, ...before }: JobState, now: nu
   const ok = { ...good(config, past, now), lastGood };
   // What has gone wrong since still counts, and can be too little for an alert.
   const count = state.bad - undo.bad;
-  if (count <= 0) return ok;
+  // Whoever knows of it isn't told of another problem.
+  if (count <= 0) return isBroken(ok.status) ? { ...ok, status: state.status } : ok;
   const since = { bad: count, good: 0, broke: undo.next ?? now };
   if (isBroken(ok.status)) return { ...next, bad: ok.bad + count };
   return { ...(count < config.failures ? ok : next), ...since };
