@@ -542,6 +542,7 @@ test("what is set for a whole name with brackets counts more than its word", () 
   for (const name of [
     "api[key]",
     "user_api[keys]",
+    "a[0][api][key][1]",
     "myApi[key1]",
     "one_time[code]",
     "otp[code]",
@@ -552,6 +553,7 @@ test("what is set for a whole name with brackets counts more than its word", () 
   assert.deepEqual(only.clean({ "valid[token]": "x" }), { "valid[token]": "x" });
   assert.equal(text("token[limit]=4096"), "token[limit]=4096");
   const group = {
+    "session[0][id]": 5,
     "token[limit]": 4096,
     "dsn[host]": "db",
     "session[locale]": "en",

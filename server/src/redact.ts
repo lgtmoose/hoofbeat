@@ -130,11 +130,12 @@ const decode = (name: string) => name.replace(/%5B/gi, "[").replace(/%5D/gi, "]"
 const plain = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
 /** One word, or more in brackets as forms have them: user[password], token[0] */
 const NAMED = /^[\w.-]+(?:\[[\w.-]*\])*$/;
-/** The words in a name, without numbers in brackets: user and password */
+/** The words in a name, without the numbers at its end: user and password */
 function wordsOf(given: string): string[] {
   const name = decode(given);
-  const words = NAMED.test(name) ? name.split(/[[\]]+/).filter((word) => /\D/.test(word)) : [];
-  return words.length ? words : [name];
+  const words = NAMED.test(name) ? name.split(/[[\]]+/).filter(Boolean) : [name];
+  while (words.length > 1 && !/\D/.test(words.at(-1) ?? "")) words.pop();
+  return words;
 }
 /** If words are only a secret together, such as api[key], and if that is with whole words, so not valid[tokens] */
 function jointOf(words: string[], parts: string[]): [boolean, boolean] {
@@ -233,14 +234,15 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
 
   /** Worked out once for a list, because its name can be long and it can have many items. */
   const judge = (name: string) => {
-    const words = wordsOf(name);
+    const all = wordsOf(name);
+    const words = all.length > 1 ? all.filter((one) => /\D/.test(one)) : all;
     const word = words.at(-1) as string;
     const parts = words.map(plain);
     // As without brackets: session[email] and token[limit] aren't secrets. Also pass[pass1].
     const last = words.length > 1 ? word.replace(/(?<=pass)\d{1,9}$/i, "") : word;
     const secrets = words.filter((one) => isSecret(one === word ? last : `${one}_x`));
     const whole = parts.join("");
-    const [isJoint, isExact] = jointOf(words, parts);
+    const [isJoint, isExact] = jointOf(all, all.map(plain));
     // What is set for the whole name counts more than what is set for a word in it, and with its
     // numbers even more.
     const exact = plain(decode(name));
