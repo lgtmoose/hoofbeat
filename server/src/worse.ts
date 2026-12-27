@@ -60,7 +60,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   if (store.cutUntil(project) > time - 7 * DAY) return [];
   // The same goes for an error that is new, or came back, since then.
   const known = store.rows(
-    `SELECT id FROM issues WHERE project = ? AND same_env(env) = ? AND status = 'open' AND max(created, coalesce(back, 0)) < ?
+    `SELECT id FROM issues WHERE project = ? AND same_env(env) = same_env(?) AND status = 'open' AND max(created, coalesce(back, 0)) < ?
        AND deploy IS NOT ? AND owner IS NULL`,
     project,
     env,
@@ -80,6 +80,17 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     service,
     id,
   ).length;
+  const names = store
+    .rows("SELECT DISTINCT service FROM deploys WHERE project = ?", project)
+    .map((row) => row["service"]);
+  // When several services have this release, nobody knows which of them a machine runs.
+  const isAlone = !store.rows(
+    "SELECT 1 FROM deploys WHERE project = ? AND env = ? AND release = ? AND service <> ? LIMIT 1",
+    project,
+    env,
+    release,
+    service,
+  ).length;
   // The day before says what is usual, and the same day a week ago what is after a weekend.
   const rows = await store.query(
     `WITH parts AS (
@@ -93,7 +104,10 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
            -- The version before can still run somewhere, such as in open pages.
            THEN time <= epoch_ms($6::BIGINT) AND (release IS NULL OR release = $5)
              -- What came before counts from any service, as one can have got another name.
-             AND ($4 = '' OR service = $4)
+             AND ($4 = '' OR service = $4
+               -- Some name none, and Sentry's SDKs the machine, as which nothing is deployed.
+               OR $8 <> '[]' AND release = $5 AND (service IS NULL
+                 OR service NOT IN (SELECT unnest(from_json($8::JSON, '["VARCHAR"]')))))
            -- And a new one runs already before its deploy is over.
            ELSE $7 = 0 OR release IS DISTINCT FROM $5 OR time < epoch_ms($2::BIGINT - ${2 * PART}) END
          AND (time >= epoch_ms($2::BIGINT - ${DAY})
@@ -110,6 +124,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
       release,
       now,
       Number(isNew),
+      JSON.stringify(isAlone ? names : []),
     ],
   );
   return rows as unknown as Risen[];

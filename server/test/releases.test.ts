@@ -896,6 +896,26 @@ test("a release is only said to do worse when what was usual is known", async (t
   await everywhere("api", 3 * HOUR);
   await everywhere("web", 12 * MINUTE);
   assert.deepEqual(await compare(), [said("10.0.3.17"), said("10.0.3.18")]);
+  // Sentry's SDKs say the machine as the service. One of another deployed service doesn't count.
+  store.run("DELETE FROM deploys");
+  await everywhere("web", 3 * HOUR);
+  await store.write(() =>
+    store.deploy(
+      project,
+      { release: "9", service: "api", env: "production", commits: [] },
+      now - 12 * MINUTE,
+    ),
+  );
+  time.now = now - 10 * MINUTE;
+  for (let n = 0; n < 70; n++) await fail("Refused", "9", "web");
+  assert.equal((await compare()).length, 2);
+  for (let n = 0; n < 40; n++) await fail("Refused", "9", "web-7f9c");
+  for (let n = 0; n < 30; n++) await fail("Refused", "9", null);
+  // It can also be the other service that has this release.
+  store.run("UPDATE deploys SET release = '9'");
+  assert.equal((await compare()).length, 2);
+  store.run("UPDATE deploys SET release = '8' WHERE service = 'web'");
+  assert.match((await compare())[2] ?? "", /^9 does worse: 70 times/);
   // Other code with the same name can't be the reason for what came before it.
   store.run("DELETE FROM deploys");
   await send(25 * MINUTE, 30, "Refused", "new");
@@ -911,5 +931,5 @@ test("a release is only said to do worse when what was usual is known", async (t
         now - ago * MINUTE,
       ),
     );
-  assert.equal((await compare()).length, 2);
+  assert.equal((await compare()).length, 3);
 });
