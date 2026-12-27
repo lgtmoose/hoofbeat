@@ -593,6 +593,44 @@ test("the page of a job charts its numbers, and refuses a bad rule", async (t) =
   assert.equal(store.job(1)?.config.rules, undefined);
 });
 
+test("the page of a job suggests a schedule, and learns what is usual", async (t) => {
+  const { store, see, act, time, ask } = await start(t);
+  const first = Math.floor(time.now / HOUR) * HOUR - 60 * HOUR;
+  const send = (rows: number, at: number) =>
+    store.write(() =>
+      store.ping(1, { job: "import", env: "production", state: "ok", metrics: { rows } }, at, at),
+    );
+  for (let hour = 0; hour < 60; hour++) await send(4000 + hour, first + hour * HOUR + 2000);
+  await store.flush();
+  const text = await see("/jobs/1");
+  assert.match(text, /Its last 60 runs[^]*fit the\s+schedule <code>0 \* \* \* \*<\/code> \(UTC\)/);
+  const value = (name: string) =>
+    new RegExp(`type="hidden"\\s+name="${name}"\\s+value="([^"]*)"`).exec(text)?.[1] as string;
+  await act("/jobs/1", { action: "settings", schedule: value("schedule") });
+  await act("/jobs/1", { action: "settings", rules: value("rules") });
+  const { config, state } = store.job(1)!;
+  assert.deepEqual([config.schedule, config.rules], ["0 * * * *", "rows usual"]);
+  assert.equal(state.seen?.["rows"]?.length, 50, "it learned from the runs before");
+  const next = await see("/jobs/1");
+  assert.match(next, /Usually 4,010 to 4,059\. Alerts below about 3,\d+/);
+  assert.doesNotMatch(next, /Use this schedule|Tell me when it is unusual/);
+
+  await send(3, time.now);
+  await store.flush();
+  assert.equal(store.job(1)?.state.status, "failing");
+  assert.match(await see("/jobs/1"), /rows is 3 and is usually 4010 to 4059[^]*Is rows 3 fine\?/);
+  const anyone = await ask("/jobs/1", { action: "accept" });
+  assert.equal(anyone.status, 303);
+  assert.deepEqual(store.job(1)?.state.odd, { rows: 3 }, "only for who is signed in");
+  await act("/jobs/1", { action: "accept" });
+  assert.equal(store.job(1)?.state.odd, undefined);
+  await send(4, time.now + 1);
+  assert.equal(store.job(1)?.state.status, "ok");
+  await act("/jobs/1", { action: "settings", rules: "" });
+  await send(4, time.now + 2);
+  assert.equal(store.job(1)?.state.seen, undefined);
+});
+
 test("odd and many numbers never break the page of a job", async (t) => {
   const { store, see, time } = await start(t);
   const max = Number.MAX_VALUE;

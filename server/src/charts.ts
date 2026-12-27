@@ -1,5 +1,5 @@
 // The charts on a job's page: the response time of a check, and the numbers that a job sends.
-import { MAX_NUMBERS, parseRules, type Rule } from "./rules.ts";
+import { MAX_NUMBERS, MIN_USUAL, parseRules, usualOf, type Rule } from "./rules.ts";
 import type { Job, Run } from "./store.ts";
 import { html, took, type Html } from "./web.ts";
 
@@ -20,6 +20,9 @@ const at = (time: number) => `${new Date(time).toISOString().slice(0, 16).replac
 const isPlain = (value: number) => !value || (Math.abs(value) >= 1e-6 && Math.abs(value) < 1e15);
 const exact = (value: number) =>
   isPlain(value) ? value.toLocaleString("en", { maximumSignificantDigits: 15 }) : String(value);
+
+/** Nobody needs to know a learned limit exactly. */
+const near = (value: number) => Number(value.toPrecision(3));
 
 /** The difference between two values must be a number too. */
 const inside = (value: number) => Math.max(-1e300, Math.min(1e300, value));
@@ -129,7 +132,7 @@ export function responseTime(runs: Run[]): Html | false {
 }
 
 /** The duration and each number of a job. Those with a rule come first, then the most sent. */
-export function numberCharts({ config, state }: Job, runs: Run[]): Html {
+export function numberCharts({ config, state }: Job, runs: Run[], canChange: boolean): Html {
   const rules = parseRules(config.rules);
   const counts = new Map<string, number>();
   for (const { numbers } of runs)
@@ -152,11 +155,30 @@ export function numberCharts({ config, state }: Job, runs: Run[]): Html {
     const range = low === high ? "" : `, from ${say(low)} to ${say(high)}`;
     const words = `Last ${say(values[0] as number)}${range}`;
     const own = of(name);
-    const must = own.map(({ is, limit }) => `${is} ${exact(limit)}`).join(" and ");
+    const fixed = own.filter(({ is }) => is !== "usual");
+    const must = fixed.map(({ is, limit }) => `${is} ${exact(limit)}`).join(" and ");
+    const isLearned = own.length > fixed.length;
+    const usual = isLearned ? usualOf(state, name) : undefined;
+    const learned = usual
+      ? `Usually ${say(usual.from)} to ${say(usual.to)}. Alerts below about ${say(near(usual.low))} and above ${say(near(usual.high))}.`
+      : isLearned && "Still learning what is usual.";
+    const limits = [usual?.low, usual?.high].flatMap((limit = NaN) => ({ name, is: "", limit }));
+    const canLearn = canChange && !own.length && values.length >= MIN_USUAL;
     return html`<section>
       <h3>${isTime ? "Duration" : name}</h3>
-      <small>${words}.${must && ` Must be ${must}${isTime ? " seconds" : ""}.`}</small>
-      ${draw({ words: `${name} of the last ${runs.length} runs. ${words}.`, runs, valueOf, rules: own, isTime })}
+      <small>${words}.${must && ` Must be ${must}${isTime ? " seconds" : ""}.`} ${learned}</small>
+      ${
+        canLearn &&
+        html`<form method="post">
+          <input
+            type="hidden"
+            name="rules"
+            value="${[config.rules, `${name} usual`].filter(Boolean).join(", ")}"
+          />
+          <button name="action" value="settings" class="quiet">Tell me when it is unusual</button>
+        </form>`
+      }
+      ${draw({ words: `${name} of the last ${runs.length} runs. ${words}.`, runs, valueOf, rules: [...fixed, ...limits], isTime })}
     </section>`;
   };
   const shown = [...(isTimed ? ["duration"] : []), ...names.slice(0, MAX_CHARTS)];

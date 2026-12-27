@@ -1038,6 +1038,17 @@ export class Store {
     });
   }
 
+  /** When the latest finished runs of a job started, as far as that is known. */
+  async starts(job: Job, limit: number): Promise<number[]> {
+    const rows = await this.query(
+      `SELECT epoch_ms(time)::DOUBLE - coalesce(json_extract(data, '$.seconds')::DOUBLE, 0) * 1000 AS start
+       FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
+         AND level IN ('ok', 'fail') ORDER BY time DESC LIMIT $4`,
+      [job.project, job.name, job.env, limit],
+    );
+    return rows.map(({ start }) => Number(start));
+  }
+
   /** The latest finished runs of a job, newest first. */
   async runs(job: Job, limit: number): Promise<Run[]> {
     const rows = await this.query(

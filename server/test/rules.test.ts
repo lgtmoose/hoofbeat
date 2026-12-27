@@ -506,7 +506,7 @@ test("a rule that can't be read is refused with a message that names it", () => 
     "a b > 1",
   ])
     assert.throws(() => parseRules(`ok > 1, ${bad}`), {
-      message: `"${bad}" is not a rule. Write a name, one of > >= < <= =, and a number, with a comma between two rules: "rows > 0, queue < 500"`,
+      message: `"${bad}" is not a rule. Write a name, one of > >= < <= =, and a number, with a comma between two rules: "rows > 0, queue < 500". Or "rows usual"`,
     });
   assert.throws(() => parseRules("rows > 1,000"), /^Error: "000" is not a rule/);
   assert.throws(() => parseRules("rows > 1e999"), /is not a rule/);

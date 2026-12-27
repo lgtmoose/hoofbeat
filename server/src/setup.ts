@@ -6,7 +6,17 @@ import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
-import { DEFAULTS, MAX_RULE_TEXT, pause, resume, windowsOf, type JobConfig } from "./rules.ts";
+import {
+  accept,
+  DEFAULTS,
+  MAX_RULE_TEXT,
+  parseRules,
+  pause,
+  resume,
+  USUAL_RUNS,
+  windowsOf,
+  type JobConfig,
+} from "./rules.ts";
 import { sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
 
 export type Fields = Record<string, unknown>;
@@ -89,7 +99,7 @@ const SHARED = {
 };
 const RULES = text(
   MAX_RULE_TEXT,
-  'What the numbers of a finished run must be, such as "rows > 0, queue < 500", with > >= < <= or =. "count" and "duration", in seconds, are numbers too',
+  'What the numbers of a finished run must be, such as "rows > 0, queue < 500", with > >= < <= or =. "rows usual" learns what is usual. "count" and "duration", in seconds, are numbers too',
 );
 const CONFIG: Record<keyof JobConfig, Field> = {
   schedule: SCHEDULE,
@@ -372,7 +382,7 @@ interface Saved {
  * Adds a job or a check, or changes the one with this name, environment and project. `given` went
  * through `check()`. With an `id`, that one is changed. With `isNew`, a name that is taken is refused.
  */
-export function save(
+export async function save(
   store: Store,
   kind: Kind,
   given: Fields,
@@ -484,11 +494,52 @@ export function save(
     dry = { job, created: false, changed };
     throw new Error("A dry run takes everything back.");
   };
-  return store.write(work).catch((error: unknown) => {
+  const saved = await store.write(work).catch((error: unknown) => {
     if (dry) return dry;
     throw error;
   });
+  if (!dry && saved.changed.includes("rules")) await learnFrom(store, saved.job);
+  return saved;
 }
+
+/** The runs before a new rule already say what is usual. */
+async function learnFrom(store: Store, { id }: Job) {
+  const job = store.job(id);
+  const names = parseRules(job?.config.rules).flatMap(({ name, is }) =>
+    is === "usual" && !job?.state.seen?.[name] ? name : [],
+  );
+  if (!job || !names.length) return;
+  const runs = (await store.runs(job, USUAL_RUNS)).filter(
+    (run) => run.level === "ok" && !run.broke,
+  );
+  const before = names.map((name) => {
+    const values = runs.map((run) =>
+      name === "duration" ? run.seconds : (run.numbers.get(name) ?? null),
+    );
+    return [name, values.filter((value) => value !== null)] as const;
+  });
+  await store.write(() => {
+    const now = store.job(id);
+    // A run that has finished meanwhile is one of them.
+    if (!now || !isDeepStrictEqual(now.config, job.config)) return;
+    const sent = before.flatMap(([name, values]) => (values.length ? name : []));
+    const state = {
+      ...now.state,
+      seen: { ...now.state.seen, ...Object.fromEntries(before) },
+      sent: [...new Set([...(now.state.sent ?? []), ...sent])],
+    };
+    store.update(now, now.config, state, Date.now());
+  });
+}
+
+/** The numbers of the last run, which weren't usual, are fine. */
+export const acceptNumbers = (store: Store, id: number, who: Who) =>
+  store.write(() => {
+    const job = jobOf(store, "job", id);
+    if (!job.state.odd) return;
+    store.update(job, job.config, accept(job.state), who.now);
+    record(store, job, "accepted the numbers of", who, job.state.odd);
+  });
 
 export function pauseJob(store: Store, kind: Kind, id: number, who: Who, until?: number) {
   if (until !== undefined && !(until > who.now && until <= who.now + YEAR))

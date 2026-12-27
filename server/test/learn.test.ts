@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Cron } from "croner";
+import { learnSchedule } from "../src/learn.ts";
+import {
+  accept,
+  broken,
+  DEFAULTS,
+  isBroken,
+  MIN_USUAL,
+  newJob,
+  onPing,
+  onTick,
+  parseRules,
+  usualOf,
+  type JobConfig,
+} from "../src/rules.ts";
+
+const SECOND = 1000;
+const MINUTE = 60_000;
+const DAY = 86_400_000;
+const begin = Date.parse("2026-02-02T00:00Z"); // A Monday.
+
+/** The starts of a job with a schedule, each a few seconds late, as in real life. */
+function starts(schedule: string, days: number, timezone = "UTC", from = begin): number[] {
+  const cron = new Cron(schedule, { timezone, paused: true });
+  const found: number[] = [];
+  let slot = cron.nextRun(new Date(from - 1));
+  while (slot && slot.getTime() < from + days * DAY) {
+    found.push(slot.getTime() + ((found.length * 7919) % 40) * SECOND);
+    slot = cron.nextRun(slot);
+  }
+  return found;
+}
+const learn = (given: number[], days: number, timezone = "UTC", from = begin) =>
+  learnSchedule(given, timezone, from + days * DAY)?.schedule;
+
+test("a schedule is found again from when the runs started", () => {
+  const cases: [string, number, string?][] = [
+    ["* * * * *", 1.3],
+    ["*/5 * * * *", 6],
+    ["3-59/15 * * * *", 5],
+    ["20 * * * *", 5],
+    ["10 */6 * * *", 5],
+    ["10 2-23/8 * * *", 5],
+    ["0 3 * * *", 10],
+    ["30 2 * * *", 80, "America/New_York"], // The clocks change on 8 March, and 2:30 isn't there.
+    ["0 3 * * *", 80, "Europe/Amsterdam"],
+    ["45 23 * * 1-5", 20],
+    ["0 6 * * 0", 30],
+    ["0 4 15 * *", 88],
+  ];
+  for (const [schedule, days, timezone] of cases)
+    assert.equal(learn(starts(schedule, days, timezone), days, timezone), schedule, schedule);
+});
+
+test("a run by hand, one that was missed and a clock that is behind don't matter", () => {
+  const daily = starts("0 3 * * *", 40);
+  assert.equal(learn([...daily, begin + 5.6 * DAY], 40), "0 3 * * *");
+  assert.equal(learn(daily.toSpliced(20, 1), 40), "0 3 * * *");
+  assert.equal(learn(starts("0 3 * * *", 40).map((time) => time - 5 * SECOND), 40), "0 3 * * *"); // prettier-ignore
+});
+
+test("a program that waits between two runs gets an interval", () => {
+  const loop = Array.from({ length: 700 }, (_, index) => begin + index * (5 * MINUTE + 900));
+  assert.equal(learn(loop, (loop.at(-1)! - begin) / DAY), "every 5 minutes");
+  const slow = Array.from({ length: 60 }, (_, index) => begin + index * 121 * MINUTE);
+  assert.equal(learn(slow, (slow.at(-1)! - begin) / DAY), "every 121 minutes");
+});
+
+test("nothing is suggested when the runs don't say enough", () => {
+  assert.equal(learn([], 5), undefined);
+  assert.equal(learn(starts("0 3 * * *", 5), 5), undefined, "it may not run in the weekend");
+  assert.equal(learn(starts("*/5 * * * *", 0.5), 0.5), undefined, "it may not run at night");
+  assert.equal(learn(starts("*/5 8-17 * * *", 6), 6), undefined, "it doesn't run at night");
+  assert.equal(learn(starts("0 3 * * *", 20), 30), undefined, "it stopped");
+  assert.equal(learn(starts("0 9,17 * * *", 20), 20), undefined);
+  const random = Array.from({ length: 300 }, (_, index) => begin + ((index * 7919) % 9000) * 100_000 / 3); // prettier-ignore
+  assert.equal(learn(random, 4), undefined);
+  const same = Array.from({ length: 50 }, () => begin);
+  assert.equal(learn(same, 20), undefined);
+});
+
+test("a suggestion that is taken raises no alert while the job goes on like that", () => {
+  for (const [schedule, days] of [
+    ["*/10 * * * *", 4],
+    ["0 3 * * *", 20],
+    ["45 23 * * 1-5", 20],
+  ] as const) {
+    // prettier-ignore
+    const all = starts(schedule, days + 14);
+    const now = begin + days * DAY;
+    const config = { ...DEFAULTS, schedule: learn(all.filter((time) => time < now), days) }; // prettier-ignore
+    assert.ok(config.schedule);
+    let state = newJob(config, now);
+    const later = all.filter((time) => time >= now);
+    for (let time = now; time < now + 14 * DAY; time += MINUTE / 2) {
+      while ((later[0] ?? Infinity) <= time)
+        state = onPing(config, state, { state: "ok" }, later.shift()!);
+      state = onTick(config, state, time);
+      assert.ok(!isBroken(state.status), `${schedule}: ${state.reason}`);
+    }
+  }
+});
+
+/** Plays finished runs, and gives what was wrong with each. */
+function runs(config: Partial<JobConfig>, all: (number | undefined)[], isTime = false) {
+  const full = { ...DEFAULTS, ...config };
+  let state = newJob(full, begin);
+  const found = all.map((value, index) => {
+    const given = isTime ? { duration: value } : { metrics: { rows: value } };
+    const ping = { state: "ok" as const, ...(value !== undefined && given) } as Parameters<typeof onPing>[2]; // prettier-ignore
+    const broke = broken(full, state, ping);
+    state = onPing(full, state, ping, begin + index * DAY);
+    return broke;
+  });
+  return { state, found: found.filter(Boolean) };
+}
+const usualRows = Array.from({ length: 30 }, (_, index) => 3800 + ((index * 37) % 41) * 10);
+
+test("a number that is far outside what is usual breaks its rule", () => {
+  const rules = "rows usual";
+  assert.deepEqual(parseRules("rows usual, x > 1").map(({ name, is }) => [name, is]), [["rows", "usual"], ["x", ">"]]); // prettier-ignore
+  assert.throws(() => parseRules("rows usual 3"), /is not a rule/);
+  const { state, found } = runs({ rules }, [...usualRows, 3]);
+  assert.deepEqual(found, ["rows is 3 and is usually 3800 to 4190"]);
+  assert.equal(state.status, "failing");
+  assert.deepEqual(state.odd, { rows: 3 });
+  // What was wrong once is wrong again, and a bit more or less isn't.
+  assert.equal(runs({ rules }, [...usualRows, 3, 4000, 3]).found.length, 2);
+  assert.deepEqual(runs({ rules }, [...usualRows, 4500, 3500]).found, []);
+  assert.deepEqual(runs({ rules }, [...usualRows, undefined]).found, ["rows wasn't sent and is usually 3800 to 4190"]); // prettier-ignore
+  assert.deepEqual(runs({ rules: "duration usual" }, [2, 3, 2, 2, 3, 2, 2, 3, 2, 2, 9, 60], true).found, ["duration is 60 and is usually 2 to 9 seconds"]); // prettier-ignore
+});
+
+test("nothing is unusual before there are enough runs", () => {
+  const few = usualRows.slice(0, MIN_USUAL - 1);
+  assert.deepEqual(runs({ rules: "rows usual" }, [...few, 3]).found, []);
+  assert.equal(runs({ rules: "rows usual" }, [...few, 4000, 3]).found.length, 1);
+});
+
+test("a quiet weekend is usual when it was one before", () => {
+  const weeks = Array.from({ length: 35 }, (_, day) => (day % 7 > 4 ? 0 : 4000 + day));
+  assert.deepEqual(runs({ rules: "rows usual" }, weeks).found, []);
+});
+
+test("somebody can say that an odd number is fine", () => {
+  const { state } = runs({ rules: "rows usual" }, [...usualRows, 9000]);
+  const next = accept(state);
+  assert.equal(next.odd, undefined);
+  const config = { ...DEFAULTS, rules: "rows usual" };
+  const again = onPing(config, next, { state: "ok", metrics: { rows: 9100 } }, begin + 90 * DAY);
+  assert.equal(again.status, "ok");
+  // It doesn't make everything fine.
+  assert.ok(usualOf(next, "rows")!.low > 2000);
+});
+
+test("names and values can be anything", () => {
+  const rules = "__proto__ usual, constructor usual, rows usual";
+  const config = { ...DEFAULTS, rules };
+  let state = newJob(config, begin);
+  for (let index = 0; index < 60; index++) {
+    const metrics = JSON.parse(`{"__proto__": ${index % 3}, "constructor": 1, "rows": ${index % 2 ? 1e308 : -1e308}}`) as Record<string, number>; // prettier-ignore
+    state = JSON.parse(JSON.stringify(onPing(config, state, { state: "ok", metrics }, begin + index))) as typeof state; // prettier-ignore
+    assert.equal(state.status, "ok");
+  }
+  assert.equal(Object.keys(state.seen!).length, 3);
+  assert.equal(state.seen!["rows"]!.length, 50);
+});
