@@ -188,7 +188,8 @@ test("somebody can say that an odd number is fine", () => {
   assert.equal(accept(both, wrong, begin + 40 * DAY).status, "failing");
   const failed = onPing(config, state, { state: "run" }, begin + 40 * DAY);
   const stuck = onTick(config, failed, begin + 50 * DAY);
-  assert.equal(accept(config, stuck, begin + 50 * DAY).status, "failing");
+  const still = accept(config, { ...stuck, badOdd: state.badOdd! }, begin + 50 * DAY);
+  assert.deepEqual([still.status, still.last?.[0]?.ok, still.fine?.length], ["failing", true, 1]);
   const again = resume(config, pause(config, state, "Sam", begin + 40 * DAY), begin + 41 * DAY);
   const worse = onPing(config, again, { state: "fail" }, begin + 42 * DAY);
   assert.equal(accept(config, worse, begin + 43 * DAY).status, "failing");

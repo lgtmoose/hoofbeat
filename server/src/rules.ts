@@ -80,7 +80,7 @@ export interface JobState {
   odd?: Record<string, number>;
   /** When the runs finished that somebody accepted, as they aren't bad ones any more. */
   fine?: number[];
-  /** Nothing else was wrong with that run, and how many were bad then. */
+  /** Nothing else was wrong with that run, and how many were bad then. -1 after a pause. */
   badOdd?: number;
 }
 
@@ -190,10 +190,11 @@ function learn(
 export function accept(config: JobConfig, { badOdd, ...before }: JobState, now: number): JobState {
   const state = withOdd(before);
   const [run, ...older] = state.last ?? [];
-  // Something else can have gone wrong since.
-  if (!run || badOdd !== state.bad || state.status === "paused") return state;
+  if (!run || badOdd === undefined) return state;
   const fine = [run.time, ...(state.fine ?? [])].slice(0, USUAL_RUNS);
-  return good(config, { ...state, fine, last: [{ ...run, ok: true }, ...older] }, now);
+  const next = { ...state, fine, last: [{ ...run, ok: true }, ...older] };
+  // Something else can have gone wrong since.
+  return badOdd === state.bad && state.status !== "paused" ? good(config, next, now) : next;
 }
 
 function withOdd({ odd = {}, ...state }: JobState): JobState {
@@ -294,7 +295,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, badOdd: _4, ...state }: JobState,
+  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, badOdd, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -307,7 +308,11 @@ export function resume(
   const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
   const stays = planned && planned >= end;
   const due = stays ? planned : next;
-  const kept = { ...state, ...(stays && isAgain && { isAgain }) };
+  const kept = {
+    ...state,
+    ...(stays && isAgain && { isAgain }),
+    ...(badOdd !== undefined && { badOdd: -1 }),
+  };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
   return { ...kept, status, reason, since, bad, good, runs, due: atOnce ? now : due };

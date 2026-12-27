@@ -1038,16 +1038,35 @@ export class Store {
     });
   }
 
-  /** When the latest runs of a job were first heard of: their start, or their end if it sends no starts. */
+  /**
+   * When the latest runs of a job were first heard of: their start, or their end if it sends no
+   * starts. None if these are too few days to see that it rests in the weekend.
+   */
   async starts(job: Job, limit: number): Promise<number[]> {
+    const pings = "FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3";
+    const names = [job.project, job.name, job.env];
     const rows = await this.query(
-      `SELECT epoch_ms(time)::DOUBLE AS time, level FROM events
-       WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
-         AND level IN ('run', 'ok', 'fail') ORDER BY time DESC LIMIT $4`,
-      [job.project, job.name, job.env, limit * 2],
+      `SELECT epoch_ms(time)::DOUBLE AS time, level ${pings} AND level IN ('run', 'ok', 'fail')
+       ORDER BY time DESC LIMIT $4`,
+      [...names, limit * 2],
     );
-    const started = rows.filter(({ level }) => level === "run");
-    return (started.length ? started : rows).slice(0, limit).map(({ time }) => Number(time));
+    // Many ends in a row without a start: it sends none, or no longer.
+    const first = rows.findIndex(({ level }) => level === "run");
+    const isStarted = first !== -1 && first < 5;
+    const all = isStarted
+      ? rows.filter(({ level }) => level === "run")
+      : rows.slice(0, first === -1 ? rows.length : first);
+    if (all.length >= limit) {
+      const [rest] = await this.query(
+        `SELECT max(gap)::DOUBLE AS longest FROM (
+           SELECT epoch_ms(time) - lag(epoch_ms(time)) OVER (ORDER BY time) AS gap
+           ${pings} AND level IN (${isStarted ? "'run'" : "'ok', 'fail'"})
+             AND time > epoch_ms($4::BIGINT))`,
+        [...names, Number(all[0]?.["time"]) - 8 * 86_400_000],
+      );
+      if (Number(rest?.["longest"]) > 3_600_000) return [];
+    }
+    return all.slice(0, limit).map(({ time }) => Number(time));
   }
 
   /** The latest finished runs of a job, newest first. */

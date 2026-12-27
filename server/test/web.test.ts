@@ -650,6 +650,31 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   assert.equal(store.job(1)?.state.seen, undefined);
 });
 
+test("a job that runs often shows a schedule only when it doesn't rest in the weekend", async (t) => {
+  const { store, see, time } = await start(t);
+  const now = Math.floor(time.now / 60_000) * 60_000;
+  time.now = now + 30_000;
+  const pinged = (job: string, at: number, level = "ok") =>
+    event({ kind: "ping", type: job, level, time: at });
+  for (const job of ["busy", "rests", "tried"])
+    await store.write(() => store.ping(1, { job, env: "production", state: "ok" }, now));
+  const minutes = Array.from({ length: 2100 }, (_, index) => now - (index + 1) * 60_000);
+  const days = Array.from({ length: 30 }, (_, index) => now - (index + 1) * 24 * HOUR);
+  await store.write(() =>
+    store.addEvents(1, [
+      ...minutes.flatMap((at) => [pinged("busy", at), pinged("rests", at)]),
+      // Two days of nothing, three days ago.
+      ...[0, 1, 2].map((one) => pinged("rests", now - 85 * HOUR - one * 60_000)),
+      ...days.map((at) => pinged("tried", at)),
+      ...[0, 1].map((one) => pinged("tried", now - 30.5 * 24 * HOUR - one * 60_000, "run")),
+    ]),
+  );
+  await store.flush();
+  assert.match(await see("/jobs/1"), /<code>\* \* \* \* \*<\/code>/);
+  assert.doesNotMatch(await see("/jobs/2"), /Use this schedule/);
+  assert.match(await see("/jobs/3"), /Its last 31 runs[^]*Use this schedule/);
+});
+
 test("nothing is suggested that the next ping would take away, or that would alert at once", async (t) => {
   const { store, see, time } = await start(t);
   // Twenty to the hour.
