@@ -478,9 +478,10 @@ export async function save(
     } catch (error) {
       throw new BadInput((error as Error).message);
     }
-    if (site?.kind === "events" && !intervalSeconds(config.schedule ?? ""))
+    const every = intervalSeconds(config.schedule ?? "") ?? Infinity;
+    if (site?.kind === "events" && every > (site.minutes ?? 60) * 60)
       throw new BadInput(
-        "Events are counted every so many minutes, such as every 5 minutes. Add a maintenance for the hours when you are closed.",
+        "Count at least as often as the minutes that are counted, such as every 5 minutes. Add a maintenance for the hours when you are closed.",
       );
     if (site?.kind === "events" && !nextRoom(config, site.minutes ?? 60, who.now))
       throw new BadInput(

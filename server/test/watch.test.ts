@@ -137,7 +137,7 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   const closed = await add({
     name: "two",
     minutes: 20,
-    schedule: "every 1 hour",
+    schedule: "every 20 minutes",
     maintenance: `${time} for 1 hour`,
   });
   assert.equal((await look(closed))[0], "new");
@@ -192,6 +192,8 @@ test("compares with the same time in the last weeks", async (t) => {
     `Only 3 events in 1 hour, usually 36 to 45 at this time of the week`,
   ]);
   await send(now - 5 * MINUTE, 90);
+  // That trouble is over, and too many are another one, with an alert of its own.
+  assert.equal((await look(id))[0], "ok");
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
 });
 
@@ -467,7 +469,7 @@ test("refuses a search or limits that can't be right", async (t) => {
   await wrong({ minutes: 7 }, /must fit into a day/);
   await wrong({ expect: "limits" }, /the least or the most/);
   await wrong({ least: 5 }, /need limits/);
-  await wrong({ schedule: "0 10 * * *" }, /every so many minutes/);
+  await wrong({ schedule: "0 10 * * *" }, /Count at least as often/);
   await wrong({ most: 0 }, /need limits/);
   await wrong({ expect: "limits", least: 5, most: 4 }, /the least or the most/);
   await wrong({ url: "events:?kind=ping" }, /Only the kinds error and log/);
