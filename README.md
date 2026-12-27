@@ -186,14 +186,14 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
   ```
 
-  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. With `@main` it is the latest release, and with a tag such as `@v0.4.0`, or `version: 0.4.0`, that one:
+  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. With `@main` it is the latest release, and with a tag such as `@v0.4.0`, or `version: 0.4.0`, that one. If you pin the action to a commit, add the `version` too. `deploy` needs 0.4.0. Install it before you deploy, so that a failed download can't make a finished deploy look broken:
 
   ```yaml
   - uses: actions/checkout@v7
     with:
       fetch-depth: 200
-  - run: ./deploy.sh # What you have already.
   - uses: lgtmoose/hoofbeat@main
+  - run: ./deploy.sh # What you have already.
   - run: hoofbeat deploy --env production
     env:
       HOOFBEAT_DEPLOY_DSN: ${{ secrets.HOOFBEAT_DEPLOY_DSN }}

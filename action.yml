@@ -12,7 +12,8 @@ runs:
   steps:
     - shell: bash
       env:
-        VERSION: ${{ inputs.version || github.action_ref }}
+        VERSION: ${{ inputs.version }}
+        REF: ${{ github.action_ref }}
         SYSTEM: ${{ runner.os }}-${{ runner.arch }}
       run: |
         case "$SYSTEM" in
@@ -24,13 +25,26 @@ runs:
           Windows-ARM64) file=hoofbeat-windows-arm64.exe ;;
           *) echo "::error::There is no hoofbeat command for $SYSTEM." && exit 1 ;;
         esac
-        from=latest/download
-        # A branch or a commit has no files of its own.
-        if [[ $VERSION =~ ^v?([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then from=download/v${BASH_REMATCH[1]}; fi
+        at=https://github.com/lgtmoose/hoofbeat/releases
+        fetch() { curl -fsSL --retry 5 --retry-all-errors "$@"; }
+        is='^v?([0-9]+\.[0-9]+\.[0-9]+.*)$'
+        ref=${REF#refs/tags/}
+        if [[ -n $VERSION && ! $VERSION =~ $is ]]; then
+          echo "::error::\"$VERSION\" isn't a whole version, such as 0.4.0." && exit 1
+        elif [[ ${VERSION:-${ref#cli/}} =~ $is ]]; then
+          tag=v${BASH_REMATCH[1]}
+        elif [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+          # Somebody who wants the same thing each time shouldn't get the latest.
+          echo "::error::A commit doesn't say which release to install. Add its version, such as 0.4.0." && exit 1
+        else
+          # Asked once, as another one can come out between two downloads.
+          tag=$(fetch -o /dev/null -w "%{url_effective}" "$at/latest")
+          tag=${tag##*/}
+        fi
         folder=$(mktemp -d)
         cd "$folder"
         for name in "$file" checksums.txt; do
-          curl -fsSLO --retry 5 --retry-all-errors "https://github.com/lgtmoose/hoofbeat/releases/$from/$name"
+          fetch -O "$at/download/$tag/$name"
         done
         want=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' checksums.txt)
         have=$(openssl dgst -sha256 -r "$file" | cut -d " " -f 1)

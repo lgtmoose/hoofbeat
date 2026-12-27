@@ -164,6 +164,8 @@ jobs:
 
   # Downloads the latest release, on each system that it is for.
   action:
+    # A release that is being made has no files yet.
+    if: github.ref_type != 'tag'
     runs-on: ${{ matrix.system }}
     timeout-minutes: 5
     strategy:
