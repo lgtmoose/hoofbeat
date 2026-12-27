@@ -11,18 +11,14 @@ const SECRET_NAME =
   /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|authkey|sharedkey|licensekey|tokenvalue|totp|pincode|onetimecode|pwdhash|tokenhash|authheader|(?:client|stripe|webhook|hmac|servicerole)key$|(?:auth|mfa|verification|recovery|backup)codes?$|(?:cvv|cvc)2?$|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|(?:db|sql|pg|smtp|mail|user|root|admin)pass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api|session|id|bearer)tokens$/;
 const SECRET_NAMES = new RegExp(SECRET_NAME, "g");
 /** Short names that are also parts of words, so they count only as a word: card_cvc and userPin, but not spinner. */
-const SECRET_WORD = /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp|pw)(?: |$)/;
-/** These count only at the end, because they can also be the group of other fields: session[email] */
-const GROUP = /(?:^| )(?:pass|auth|session|jwt|bearer)$/;
+const SECRET_WORD =
+  /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp|pw)(?: |$)|(?:^| )(?:pass|auth|session|jwt|bearer)$/;
 const spaced = (name: string) =>
   name
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ");
-const isSecret = (name: string) =>
-  SECRET_NAME.test(plain(name)) || SECRET_WORD.test(spaced(name)) || GROUP.test(spaced(name));
-const isGroup = (name: string) =>
-  GROUP.test(spaced(name)) && (GROUP.test(plain(name)) || !SECRET_NAME.test(plain(name)));
+const isSecret = (name: string) => SECRET_NAME.test(plain(name)) || SECRET_WORD.test(spaced(name));
 
 const NAME = String.raw`(?:(?:passw(?:or)?d|secret)(?:s|hash|\d|[_-]?conf\w{0,20}|[_-][\w-]{0,30})?|passphrase|passcode|(?:api|access|secret|private|encryption|signing|account|master)[_-]?key(?:[_-]?base)?|credentials?|token|sess(?:ion)?[_-]?id|dbpass|(?:(?<![a-z0-9])|(?<=%5B)|(?-i:(?<=[a-z0-9])(?=P)))pass)`;
 /** Names that are also common words, so they count only in quotes. */
@@ -180,7 +176,7 @@ const ITS_VALUE = new RegExp(
   "my",
 );
 /** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
-const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
+const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)\d{0,9}$/;
 
 /** What stands for something that was removed, also in an address that was encoded. */
 export const MARKER =
@@ -240,9 +236,9 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     const words = wordsOf(name);
     const word = words.at(-1) as string;
     const parts = words.map(plain);
-    // Also pass[pass1]
-    const isEnd = GROUP.test(spaced(word).replace(/\d{1,9}$/, ""));
-    const secrets = words.filter((one) => isSecret(one) && (isEnd || !isGroup(one)));
+    // As without brackets: session[email] and token[limit] aren't secrets. Also pass[pass1].
+    const last = words.length > 1 ? word.replace(/(?<=pass)\d{1,9}$/i, "") : word;
+    const secrets = words.filter((one) => isSecret(one === word ? last : `${one}_x`));
     const whole = parts.join("");
     const [isJoint, isExact] = jointOf(words, parts);
     // What is set for the whole name counts more than what is set for a word in it, and with its

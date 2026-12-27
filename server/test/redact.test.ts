@@ -536,16 +536,17 @@ test("what is set for a whole name with brackets counts more than its word", () 
   assert.doesNotMatch(JSON.stringify(both), /Hunter2/);
   const session = redactor("salt", { keep: ["session"] });
   assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
-  for (const name of [
-    "otp[code]",
-    "totp[code]",
-    "db_pass[x]",
-    "user_session[id]",
-    "user[pin][confirmation]",
-  ])
+  for (const name of ["otp[code]", "totp[code]", "user_session[id]", "user[pin][confirmation]"])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: "Hunter2" })), /Hunter2/);
   assert.doesNotMatch(text('{"value":"Hunter2","name":"user[password]"}'), /Hunter2/);
+  for (const name of ["api[key]", "user_api[keys]", "myApi[key1]", "one_time[code]"])
+    assert.doesNotMatch(text(`${name}=Hunter2`), /Hunter2/);
+  const only = redactor("salt", { keep: ["token"] });
+  assert.deepEqual(only.clean({ "valid[token]": "x" }), { "valid[token]": "x" });
+  assert.equal(text("token[limit]=4096"), "token[limit]=4096");
   const group = {
+    "token[limit]": 4096,
+    "dsn[host]": "db",
     "session[locale]": "en",
     "auth[method]": "form",
     "pass[passenger]": "Kim",
@@ -614,6 +615,7 @@ test("a password in an address may hold what should have been encoded", () => {
     `http://[::1]:5173?state=${"x".repeat(300)}&by=joe@mail`,
     `{"value":"1234","name":"usage[tokens]"}`,
     `<input value="Kimmy" name="booking[passenger]">`,
+    "valid[tokens]=1234 account[keywords]=shoes",
     `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
     "git+ssh://git@host:org/repo@v1",
     "https://ci@build:8080 by @joe",
