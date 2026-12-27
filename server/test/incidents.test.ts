@@ -281,15 +281,15 @@ test("the API lists, adds, changes and deletes incidents, and each change is not
   assert.deepEqual(
     noted.toReversed().map(({ what }) => what),
     [
-      "added the incident Slow payouts",
-      "added an update to the incident Slow payouts, which is identified",
-      "changed the incident Slow payouts, which is identified",
-      "changed the incident Slow payouts, which is identified",
-      "changed the incident Payouts are slow, which is resolved",
-      "changed the incident Payouts are slow, which is resolved",
-      "added the incident Next",
-      "deleted the incident Payouts are slow",
-      "added the incident Slow payouts",
+      "added the incident 1",
+      "added an update to the incident 1, which is identified",
+      "changed the incident 1, which is identified",
+      "changed the incident 1, which is identified",
+      "changed the incident 1, which is resolved",
+      "changed the incident 1, which is resolved",
+      "added the incident 2",
+      "deleted the incident 1",
+      "added the incident 3",
     ],
   );
 });
@@ -322,7 +322,8 @@ test("wrong input and too much of it are refused", async (t) => {
   }
   assert.doesNotMatch(await see("/status"), /incident-/);
 
-  for (let one = 0; one < 10; one++) await call("POST", "/incidents", INCIDENT);
+  for (let one = 0; one < 10; one++)
+    await call("POST", "/incidents", { ...INCIDENT, title: `Number ${one}` });
   const [status, { error }] = await call("POST", "/incidents", INCIDENT);
   assert.deepEqual([status, /10 incidents are open/.test(error)], [409, true]);
   assert.equal((await call("POST", "/incidents", { ...INCIDENT, state: "resolved" }))[0], 201);
@@ -338,6 +339,31 @@ test("wrong input and too much of it are refused", async (t) => {
   for (let one = 1; one < 30; one++)
     await call("PUT", "/incidents/2", { text: `Update ${one}`, state: "identified" });
   assert.equal(count(await see("/status.xml"), "<entry>"), 50);
+});
+
+test("the same words later are an update, and the same form at once is one incident", async (t) => {
+  const { call, see, time, ask, ping } = await start(t);
+  const same = { text: INCIDENT.text, state: INCIDENT.state };
+  await Promise.all([call("POST", "/incidents", INCIDENT), call("POST", "/incidents", INCIDENT)]);
+  const [, { incidents }] = await call("GET", "/incidents");
+  assert.deepEqual([incidents.length, incidents[0].updates.length], [1, 1]);
+  await ping("a", "ok", "Payouts");
+  const [, other] = await call("POST", "/incidents", { ...INCIDENT, affects: ["Payouts"] });
+  assert.deepEqual([other.id, other.affects], [2, ["Payouts"]], "that isn't the same one");
+  time.now += 20 * DAY;
+  assert.equal((await call("PUT", "/incidents/1", same))[1].updates.length, 2);
+  time.now += 20 * DAY;
+  // It ends when somebody says so, however old the update is that they correct.
+  const [, over] = await call("PUT", "/incidents/1", { update: 2, state: "resolved" });
+  assert.equal(over.resolved, time.now);
+  assert.match(await see("/status"), /Resolved in the last 14 days[^]*Slow payouts[^]*just now/);
+  assert.match(
+    await (await ask("/status.xml")).text(),
+    new RegExp(new Date(time.now).toISOString()),
+  );
+  time.now += HOUR;
+  await call("PUT", "/incidents/1", { update: 2, text: "Over." });
+  assert.equal((await call("GET", "/incidents"))[1].incidents.at(-1).resolved, time.now - HOUR);
 });
 
 test("only the newest resolved incidents are shown, and old ones are deleted", async (t) => {

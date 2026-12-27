@@ -54,7 +54,7 @@ export const CHANGE: Shape = {
   },
 };
 
-const find = (store: Store, rest: string, ...values: number[]) =>
+const find = (store: Store, rest: string, ...values: (string | number | null)[]) =>
   store
     .rows(
       `SELECT id, title, resolved, updates, (
@@ -117,15 +117,26 @@ export const save = (store: Store, given: Fields, now: number, id?: number) =>
     const { title, affects, update, text, state } = given as Partial<
       Omit<Incident, "updates"> & Update & { update: number }
     >;
-    const updates = id === undefined ? [] : incidentOf(store, id).updates;
+    const before = id === undefined ? undefined : incidentOf(store, id);
+    const updates = before?.updates ?? [];
     const latest = updates.at(-1);
-    // A form that is sent twice adds one update.
-    const isAgain = latest && latest.text === text && latest.state === state;
+    // A form that is sent twice adds one update, or one incident.
+    const isSame = (one: Update | undefined) =>
+      one?.text === text && one?.state === state && (one?.time ?? 0) > now - 60_000;
+    const isAgain = isSame(latest);
+    const jobs = affects === undefined ? null : idsOf(store, affects ?? []);
+    const [twin] = before
+      ? []
+      : find(store, "WHERE title = ? AND affects = coalesce(?, '[]')", String(title), jobs);
+    if (twin?.updates.length === 1 && isSame(twin.updates[0])) return twin;
     const at = update ? update - 1 : updates.length;
     const old = updates[at];
     if (update && !old) throw new BadInput(`There is no update ${update}.`, 404);
     if ((text ?? state) !== undefined && (old || !isAgain)) {
-      const next = { time: now, ...old, ...(text && { text }), ...(state && { state }) };
+      // When it ended is when somebody says so.
+      const isEnd = state === "resolved" && old?.state !== state;
+      const time = isEnd ? now : (old?.time ?? now);
+      const next = { ...old, time, ...(text && { text }), ...(state && { state }) };
       if (!next.text || !next.state) throw new BadInput("A new update needs a text and a state.");
       updates[at] = next as Update;
     }
@@ -144,7 +155,7 @@ export const save = (store: Store, given: Fields, now: number, id?: number) =>
         : `UPDATE incidents SET title = coalesce(?, title), affects = coalesce(?, affects),
              updates = ?, resolved = ? WHERE id = ?`,
       title ?? null,
-      affects === undefined ? null : idsOf(store, affects ?? []),
+      jobs,
       JSON.stringify(updates),
       last?.state === "resolved" ? last.time : null,
       id ?? null,

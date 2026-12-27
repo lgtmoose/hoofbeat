@@ -66,13 +66,14 @@ const CHANGES: [on: string, what: string, when?: string][] = [
     "(old.kind, old.settings, old.envs, old.jobs, old.project) IS NOT (new.kind, new.settings, new.envs, new.jobs, new.project)",
   ],
   ["DELETE ON channels", "'removed the channel ' || old.name"],
-  ["INSERT ON incidents", "'added the incident ' || new.title"],
+  // By number, so that a title with something secret in it can be corrected.
+  ["INSERT ON incidents", "'added the incident ' || new.id"],
   [
     "UPDATE ON incidents",
-    `iif(json_array_length(new.updates) > json_array_length(old.updates), 'added an update to', 'changed') || ' the incident ' || old.title || ', which is ' || (new.updates ->> '$[#-1].state')`,
+    `iif(json_array_length(new.updates) > json_array_length(old.updates), 'added an update to', 'changed') || ' the incident ' || old.id || ', which is ' || (new.updates ->> '$[#-1].state')`,
     "(old.title, old.affects, old.updates) IS NOT (new.title, new.affects, new.updates)",
   ],
-  ["DELETE ON incidents", "'deleted the incident ' || old.title"],
+  ["DELETE ON incidents", "'deleted the incident ' || old.id"],
 ];
 
 /** `who` says who asks. What Hoofbeat does by itself is nobody's, and isn't noted. */
