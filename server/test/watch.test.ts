@@ -250,6 +250,15 @@ test("a stop isn't over because there are usually none now", async (t) => {
   }
   await send(now - 5 * MINUTE, 90);
   assert.equal((await look(ids[0]!))[0], "ok");
+  // A few aren't enough, also when nothing is known to compare with. As many as usual are.
+  const night = store.job(ids[1]!)!;
+  const few = { ...night.state, reason: "Only 3 events in 1 hour, usually 36 to 45" };
+  await store.write(() => store.update(night, night.config, few, now));
+  await send(now - 5 * MINUTE, 1, "night");
+  assert.equal((await look(ids[1]!))[0], "failing");
+  await send(now - 5 * MINUTE, 40, "night");
+  assert.equal((await look(ids[1]!))[0], "ok");
+  await store.write(() => store.update(night, night.config, night.state, now));
   // Another search didn't stop.
   await add({ name: "night", expect: "usual", url: "night", minutes: 30 });
   assert.equal((await look(ids[1]!))[0], "failing");

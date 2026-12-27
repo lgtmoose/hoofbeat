@@ -71,9 +71,10 @@ function judge(
     return count > most ? { reason: `${start}, expected at most ${most}` } : undefined;
   }
   const known = usual(counted, minutes);
-  // A stop isn't over because the night began, or because it is as usual by now.
-  // What was wrong by another rule, such as "some", doesn't count.
-  if (isStop(before) && before?.includes("usually") && !count && !(known && known.low > 0))
+  // It isn't over because the night or closed hours began, but when as many as usual arrive. What was
+  // wrong by another rule, such as "some", doesn't count.
+  const was = isStop(before) && /usually (\d+)/.exec(before ?? "")?.[1];
+  if (was && !(known && known.low > 0) && count < Math.max(1, known?.from ?? Number(was)))
     return {};
   if (!known || (count >= known.low && count <= known.high)) return undefined;
   const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
