@@ -813,6 +813,7 @@ export class Store {
     // The events go first. If this is interrupted, the rest is still there, to be deleted again.
     return this.#alone(async () => {
       // Without the events before them, the last deploys would look like the cause of every error.
+      // They stay until the end, as those of 0 don't expire: this environment may have nothing else.
       await this.write(() =>
         this.run("UPDATE deploys SET time = 0 WHERE project = ? AND same_env(env) = ?", id, env),
       );
@@ -1175,7 +1176,7 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
-  /** For what isn't urgent and can take long. No event waits for it. */
+  /** For what isn't urgent. It waits its turn between searches, and no event waits for it. */
   count(sql: string, values: (string | number)[]): Promise<Record<string, unknown>[]> {
     return this.#read(sql, values) as Promise<object[]> as Promise<Record<string, unknown>[]>;
   }
@@ -1785,7 +1786,7 @@ export class Store {
       // The last one of each place can still run, and says what the next one changes. After a year,
       // it is more likely from a preview that is gone.
       this.run(
-        `DELETE FROM deploys WHERE time < ?1 AND (time < ?2 OR id NOT IN (
+        `DELETE FROM deploys WHERE time BETWEEN 1 AND ?1 - 1 AND (time < ?2 OR id NOT IN (
            SELECT max(id) FROM deploys GROUP BY project, env, service))`,
         before,
         now - 366 * 86_400_000,

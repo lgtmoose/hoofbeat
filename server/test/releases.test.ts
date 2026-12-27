@@ -1006,4 +1006,8 @@ test("a release is only said to do worse when what was usual is known", async (t
   };
   await store.removeEnvironment(project, "production");
   assert.ok(times.length > 0 && times.every((row) => (row as { time: number }).time === 0));
+  // One that is interrupted can be deleted again, also when it only has deploys.
+  store.run("INSERT INTO deploys (project, env, service, release, time, head) VALUES (?, 'x', '', '1', 0, '')", project); // prettier-ignore
+  await store.prune(90, now + 400 * DAY);
+  assert.equal(store.rows("SELECT 1 FROM deploys WHERE env = 'x'").length, 1);
 });
