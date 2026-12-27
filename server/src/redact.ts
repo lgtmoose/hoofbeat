@@ -140,6 +140,24 @@ function wordsOf(given: string): string[] {
   const words = NAMED.test(name) ? name.split(/[[\]]+/).filter((word) => /\D/.test(word)) : [];
   return words.length ? words : [name];
 }
+/** If words are only a secret together, such as api[key], and if that is with whole words, so not valid[tokens] */
+function jointOf(words: string[], parts: string[]): [boolean, boolean] {
+  if (words.length < 2) return [false, false];
+  const matches = [...parts.join("").matchAll(SECRET_NAMES)];
+  // Each is looked for once, as a name can be long.
+  const across = new Set(matches.map(([one]) => one));
+  for (const one of across) if (parts.some((part) => part.includes(one))) across.delete(one);
+  const [starts, ends] = [new Set<number>(), new Set<number>()];
+  let at = 0;
+  for (const word of spaced(words.join(" ")).split(" ")) {
+    starts.add(at);
+    ends.add(at + word.replace(/s?\d{0,9}$/, "").length).add((at += word.length));
+  }
+  const isExact = matches.some(
+    ({ 0: one, index }) => across.has(one) && starts.has(index) && ends.has(index + one.length),
+  );
+  return [across.size > 0, isExact];
+}
 // Without empty names: the whole event has no name.
 const plainSet = (names: string[]) =>
   new Set(names.map((name) => plain(decode(name))).filter(Boolean));
@@ -226,22 +244,21 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     const isEnd = GROUP.test(spaced(word).replace(/\d{1,9}$/, ""));
     const secrets = words.filter((one) => isSecret(one) && (isEnd || !isGroup(one)));
     const whole = parts.join("");
-    // Such as api[key], where neither word is one. Each is looked for once, as a name can be long.
-    const found = new Set([...whole.matchAll(SECRET_NAMES)].map(([one]) => one));
-    const isJoint = [...found].some((one) => !parts.some((part) => part.includes(one)));
+    const [isJoint, isExact] = jointOf(words, parts);
     // What is set for the whole name counts more than what is set for a word in it, and with its
     // numbers even more.
     const exact = plain(decode(name));
     const isKept = kept.has(exact) || (kept.has(whole) && !removed.has(exact));
     const isGone = !isKept && [exact, whole, ...parts].some((part) => removed.has(part));
-    const isFine = !isJoint && secrets.every((one) => kept.has(plain(one)));
+    const isFine =
+      !(secrets.length ? isExact : isJoint) && secrets.every((one) => kept.has(plain(one)));
     return {
       name,
       word,
       isKept,
       isGone,
       isSecret: !isFine,
-      isCommon: !isJoint && secrets.every((one) => COMMON.test(plain(one))),
+      isCommon: !isExact && secrets.every((one) => COMMON.test(plain(one))),
     };
   };
 
