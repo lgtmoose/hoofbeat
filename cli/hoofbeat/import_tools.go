@@ -66,10 +66,11 @@ func cronOf(schedule string) string {
 				return ""
 			}
 			if hasStep && from != "*" && !isRange { // 5/20 goes on to the end.
-				if from != strconv.Itoa(start) || i == 4 && start == 7 {
+				// The tools don't agree on whether 1/2 has the Sunday at the end of the week.
+				if from != strconv.Itoa(start) || i == 4 {
 					return ""
 				}
-				end = map[bool]int{true: 6, false: last}[i == 4]
+				end = last
 				parts[j] = fmt.Sprintf("%d-%d/%d", start, end, count)
 			}
 			if from == "*" {
@@ -272,8 +273,8 @@ func fromCronitor(from map[string]any) *monitor {
 	if tolerated > 0 {
 		m.setNumber("failures", tolerated+1)
 		defer func() {
-			if len(m.rules) > 0 {
-				m.note("a number that breaks a rule alerts at once there. Here it is one of the %v failures", tolerated+1)
+			if len(m.rules) > 0 || m.has("limit") {
+				m.note("a number that breaks a rule or a limit alerts at once there. Here it is one of the %v failures", tolerated+1)
 			}
 		}()
 	}

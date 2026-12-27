@@ -99,7 +99,7 @@ jobs:
   # daily-backup: the assertion (metric.queue_depth.mean < 100 over 24 hours) isn't carried over
   # daily-backup: the setting brand_new isn't carried over
   # daily-backup: the setting notify (devops-team) isn't carried over
-  # daily-backup: a number that breaks a rule alerts at once there. Here it is one of the 2 failures
+  # daily-backup: a number that breaks a rule or a limit alerts at once there. Here it is one of the 2 failures
   # daily-backup: a run that doesn't send a number of its rules is skipped there. Here it has failed, if an earlier one sent it
   - name: daily-backup
     schedule: 0 2 * * *
@@ -651,6 +651,7 @@ func TestImportDoubts(t *testing.T) {
 	}
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 1.0`)), `jsonValue: "1"`)
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b contains 2.0`)), `jsonValue: "2.0"`)
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "failure_tolerance": 2, "assertions": ["metric.duration < 90"]}`), "or a limit alerts at once there")
 	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.duration < 90"]}`), "    limit: 150\n")
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = []`)), "isn't carried over")
 	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.queue.mean < 100"]}`), "(metric.queue.mean < 100) isn't carried over")
@@ -663,12 +664,12 @@ func TestImportDoubts(t *testing.T) {
 
 func TestImportCron(t *testing.T) {
 	for given, want := range map[string]string{
-		"0/15 * * * *": "0-59/15 * * * *", "5/20 1/4 1/2 1/3 1/2": "5-59/20 1-23/4 1-31/2 1-12/3 1-6/2",
+		"0/15 * * * *": "0-59/15 * * * *", "5/20 1/4 1/2 1/3 1-6/2": "5-59/20 1-23/4 1-31/2 1-12/3 1-6/2",
 		"0 9 ? * MON-FRI": "0 9 * * MON-FRI", "*/5,59 0-6,22 L jan,DEC *": "*/5,59 0-6,22 L jan,DEC *", "0 0 * * 5#2": "0 0 * * 5#2", "0 0 * * 7": "0 0 * * 7", "0 0 29 2 *": "0 0 29 2 *", "0 0 31 4-6 *": "0 0 31 4-6 *", "0 0 31 2 1": "0 0 31 2 1", "0 0 ? 2 *": "0 0 * 2 *",
 	} {
 		equal(t, given, cronOf(given), want)
 	}
-	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2", "0 0 31 2 *", "0 0 31 2 ?", "0 0 30 FEB *", "0 0 31 4-6/2 *", "*-5 * * * *"} {
+	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2", "0 0 * * 1/2", "0 0 31 2 *", "0 0 31 2 ?", "0 0 30 FEB *", "0 0 31 4-6/2 *", "*-5 * * * *"} {
 		equal(t, bad, cronOf(bad), "")
 	}
 }
