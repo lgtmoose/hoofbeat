@@ -1748,7 +1748,7 @@ export class Store {
           const { quiet, ...rest } = state;
           const window = maintenanceOf(job.config, now);
           const isOpen = window && window.from <= now;
-          if (isOpen && !quiet) state = { ...state, quiet: window.until };
+          if (isOpen && quiet !== window.until) state = { ...state, quiet: window.until };
           // What it found didn't count, so it runs again when the work is done.
           if (!isOpen && quiet)
             state = {

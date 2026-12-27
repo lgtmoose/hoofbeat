@@ -147,6 +147,11 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   // Somebody ended the planned work early.
   const early = await add({ name: "early", minutes: 20, maintenance: `${time} for 3 hours` });
   await store.write(() => store.tick(Date.now()));
+  // First it was planned to take longer.
+  await add({ name: "early", maintenance: `${time} for 4 hours` });
+  await store.write(() => store.tick(Date.now()));
+  const until = Date.parse(`${time}Z`) + 4 * HOUR;
+  assert.equal(store.job(early)?.state.quiet, until);
   await add({ name: "early", maintenance: null });
   assert.equal((await look(early))[0], "new");
   await store.write(() => store.tick(Date.now()));
