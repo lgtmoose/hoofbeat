@@ -258,6 +258,11 @@ test("a list with a very long name doesn't hold up the server", () => {
   const items = Array.from({ length: 100_000 }, () => 1);
   assert.deepEqual(clean({ [long]: items }), { [long]: items });
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  clean({ [`a${"[b]".repeat(200_000)}[${"csrf".repeat(200_000)}]`]: 1 });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  clean({ [`a${"[pin]".repeat(200_000)}[${"k".repeat(1_000_000)}]`]: 1 });
+  clean({ [`a${"[pass]".repeat(200_000)}[${"k".repeat(1_000_000)}]`]: 1 });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   // It is still a secret.
   for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: ["Hunter2"] })), /Hunter2/);
@@ -455,4 +460,181 @@ test("a name that is secret in structured data is secret in name=value too", () 
   for (const part of ["a", "a=", "pin", "ssh_key=x ", "ssh_key=1:1", "=", "a.-", 'pin="'])
     text(part.repeat(300_000));
   assert.ok(Date.now() - begin < 5000);
+});
+
+test("names with brackets, as forms have them, count by the word in them", () => {
+  const secret = "Hunter2Secret";
+  const names = ["user[password]", "user[sid]", "token[0]", "user[cards][1][cvv]", "user[pin][]"];
+  for (const plain of names)
+    for (const name of [plain, encodeURIComponent(plain)])
+      for (const value of [{ [name]: secret }, [name, secret], { name, value: secret }])
+        assert.doesNotMatch(JSON.stringify(clean(value)), /Hunter2/, name);
+  for (const line of [
+    "user[password]=",
+    "user%5Bssh_key%5D=",
+    "token[0]=",
+    "session[id]=",
+    "u%5Bpass%5D=",
+  ])
+    assert.equal(text(`${line}${secret}&a=1`), `${line}[secret removed]&a=1`);
+  // A secret in what isn't one itself
+  for (const line of [
+    "to[url]=https://x.example/?csrf=",
+    "argv[2]=--ssh-key=",
+    "a[b]=c,a[ssh_key]=",
+  ])
+    assert.equal(text(`${line}abc123`), `${line}[secret removed]`);
+  for (const line of [
+    `{"user[password]":"${secret}"}`,
+    `{ 'user[password]': '${secret}' }`,
+    `{"name":"user[account][password]","value":"${secret}"}`,
+    `access_tokens=abc123,${"k".repeat(60)}${secret}=&a=1`,
+    JSON.stringify(clean({ "pass[pass1]": secret, "password[again]": secret })),
+  ])
+    assert.doesNotMatch(text(line), /Hunter2/);
+  const pair = ["user[password]", "[user password removed]"];
+  assert.deepEqual(clean(["user[password]", secret]), pair);
+  const kept = { "user[name]": "Kim", "tokens[used]": 12 };
+  assert.deepEqual(clean(kept), kept);
+  assert.deepEqual(clean(Object.entries(kept)), Object.entries(kept));
+  for (const line of ["user[name]=Kim&list%5B0%5D=2", "results[pass]=12 checks[auth]=timeout"])
+    assert.equal(text(line), line);
+});
+
+test("what is set for a whole name with brackets counts more than its word", () => {
+  const own = redactor("salt", { remove: ["room", "guest[pin]"], keep: ["pin", "form[room]"] });
+  assert.deepEqual(own.clean({ "a[room]": 1, "guest[pin]": 2, "a[pin]": 3, "form[room]": 4 }), {
+    "a[room]": "[a room removed]",
+    "guest[pin]": "[guest pin removed]",
+    "a[pin]": 3,
+    "form[room]": 4,
+  });
+  assert.equal(
+    own.text("form[room]=4 form%5Broom%5D=4 guest%5Bpin%5D=12"),
+    "form[room]=4 form%5Broom%5D=4 guest%5Bpin%5D=[secret removed]",
+  );
+  const key = redactor("salt", { keep: ["key"] }).clean({ "api[key]": "Hunter2" });
+  assert.doesNotMatch(JSON.stringify(key), /Hunter2/);
+  const auth = "auth_header=/login?csrf=abc123";
+  assert.equal(redactor("salt", { keep: ["auth_header"] }).text(auth), auth);
+  const first = redactor("salt", { keep: ["pin"], remove: ["pin[0]"] });
+  assert.deepEqual(first.clean({ "pin[0]": 1, "pin[1]": 2 }), {
+    "pin[0]": "[pin 0 removed]",
+    "pin[1]": 2,
+  });
+  assert.equal(own.text("password[pin]=Hunter2"), "password[pin]=[secret removed]");
+  const encoded = redactor("salt", { remove: ["guest%5Broom%5D", "address"] });
+  assert.equal(encoded.text("guest%5Broom%5D=12"), "guest%5Broom%5D=[secret removed]");
+  assert.equal(encoded.text("user[address][zip]=12"), "user[address][zip]=[secret removed]");
+  const field = { name: "csrf", value: "joe@corp.example" };
+  assert.deepEqual(redactor("salt", { keep: ["csrf"] }).clean(field), field);
+  const both = redactor("salt", { keep: ["form"] }).clean({
+    key: "form",
+    name: "password",
+    value: "Hunter2",
+  });
+  assert.doesNotMatch(JSON.stringify(both), /Hunter2/);
+  const session = redactor("salt", { keep: ["session"] });
+  assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
+  for (const name of ["otp[code]", "totp[code]", "user_session[id]", "user[pin][confirmation]"])
+    assert.doesNotMatch(JSON.stringify(clean({ [name]: "Hunter2" })), /Hunter2/);
+  assert.doesNotMatch(text('{"value":"Hunter2","name":"user[password]"}'), /Hunter2/);
+  for (const name of [
+    "api[key]",
+    "user_api[keys]",
+    "a[0][api][key][1]",
+    "myApi[key1]",
+    "one_time[code]",
+    "otp[code]",
+    "otp_2",
+  ])
+    assert.doesNotMatch(text(`${name}=Hunter2`), /Hunter2/);
+  const only = redactor("salt", { keep: ["token"] });
+  assert.deepEqual(only.clean({ "valid[token]": "x" }), { "valid[token]": "x" });
+  assert.equal(text("token[limit]=4096"), "token[limit]=4096");
+  const group = {
+    "session[0][id]": 5,
+    "token[limit]": 4096,
+    "dsn[host]": "db",
+    "session[locale]": "en",
+    "auth[method]": "form",
+    "pass[passenger]": "Kim",
+    "user_session[id_type]": 2,
+  };
+  assert.deepEqual(clean(group), group);
+  assert.match(JSON.stringify(clean({ "session[email]": "joe@corp.example" })), /\[email/);
+  assert.match(JSON.stringify(session.clean({ "session[by]": "joe@corp.example" })), /\[email/);
+  assert.doesNotMatch(JSON.stringify(session.clean({ "session[id]": "Hunter2" })), /Hunter2/);
+  assert.deepEqual(own.clean({ "form[room][0]": 4, "guest[pin][0]": 5 }), {
+    "form[room][0]": 4,
+    "guest[pin][0]": "[guest pin 0 removed]",
+  });
+  const numbered = redactor("salt", { remove: ["a", " b[0][c]"], keep: ["token[0]", "csrf"] });
+  assert.deepEqual(numbered.clean({ "token[0]": "x", token: "y", "b[0][c]": 1 }), {
+    "token[0]": "x",
+    token: "[token removed]",
+    "b[0][c]": "[b 0 c removed]",
+  });
+  const deep = JSON.stringify(numbered.clean({ "csrf[api][key]": "Hunter2" }));
+  assert.doesNotMatch(deep, /Hunter2/);
+  // The word is fine, but not what it is in.
+  assert.doesNotMatch(JSON.stringify(own.clean({ "password[pin]": "Hunter2" })), /Hunter2/);
+});
+
+test("a cookie or passphrase in a pair with a list is removed, and a message isn't", () => {
+  for (const pair of [
+    ["set-cookie", ["sid=Hunter2; Path=/"]],
+    ["passphrase", ["correct horse Hunter2"]],
+    ["user[password]", ["Hunter2"]],
+  ])
+    assert.doesNotMatch(JSON.stringify(clean([pair])), /Hunter2/);
+  for (const pair of [
+    ["access_token", ["ERR_REQUIRED"]],
+    ["access_token", null],
+    ["invalid_token", { path: "/login", status: 401 }],
+  ])
+    assert.deepEqual(clean([pair]), [pair]);
+});
+
+test("a password in an address may hold what should have been encoded", () => {
+  for (const [user, password] of [
+    ["app", "@bcdef"],
+    ["app", "p@@ssw0rd"],
+    ["app", "k".repeat(2500)],
+  ])
+    assert.equal(
+      text(`smtp://${user}:${password}@mail.example/x failed`),
+      `smtp://${user}:[password removed]@mail.example/x failed`,
+    );
+  for (const line of [
+    "https://shop.example:8080/users/joe@mail",
+    "http://localhost:3000?next=/u/joe@mail",
+    "http://[::1]:5173/node_modules/react@18.2.0/index.js",
+    "ssh://git@host:22/x@y",
+    "ssh://git@host:22,joe@mail",
+    "https://osv.example?purl=pkg:npm/lodash@4.17.21",
+    "repo:ssh://git@host,by:joe@mail",
+    "http://localhost:$PORT/node_modules/react@18.2.0/index.js",
+    "git+ssh://git@host:repo@v1",
+    "redis://cache:6379/0?by=joe@mail",
+    "redis://[::1]:6379/0?by=joe@mail",
+    "ssh://git@host:22|by=joe@mail",
+    "[ssh://git@host:22][joe@mail]",
+    `https://login.example?scope=read:user&state=${"x".repeat(300)}&by=joe@mail`,
+    `http://[::1]:5173?state=${"x".repeat(300)}&by=joe@mail`,
+    `{"value":"1234","name":"usage[tokens]"}`,
+    `<input value="Kimmy" name="booking[passenger]">`,
+    "valid[tokens]=1234 account[keywords]=shoes",
+    `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
+    "git+ssh://git@host:org/repo@v1",
+    "https://ci@build:8080 by @joe",
+    `{"url":"http://api:8080","path":"${"x".repeat(300)}","by":"@joe"}`,
+  ])
+    assert.equal(text(line), line);
+  for (const next of [":5432,joe@mail", ":5432/x?by=joe@mail", "?email=joe@mail", ":joe@mail"])
+    assert.equal(text(`pg://a:Hunter2@db${next}`), `pg://a:[password removed]@db${next}`);
+  const started = performance.now();
+  for (const part of ["x://a:@", "x://a@b:c", "x://a:b/c", "x://:", "a[a]", "a%5Ba%5D", "://a:@a#"])
+    text(part.repeat(200_000 / part.length));
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
 });
