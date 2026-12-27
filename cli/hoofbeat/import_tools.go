@@ -25,6 +25,7 @@ func cronOf(schedule string) string {
 	if len(fields) != 5 {
 		return ""
 	}
+	earliest, longest := 31, 0
 	for i, field := range fields {
 		first, last := limits[i][0], limits[i][1]
 		number := func(text string) (int, bool) {
@@ -37,10 +38,15 @@ func cronOf(schedule string) string {
 		parts := strings.Split(field, ",")
 		for j, part := range parts {
 			if i == 2 && part == "L" || part == "*" {
+				if i == 3 {
+					longest = 31
+				} else if i == 2 {
+					earliest = 1
+				}
 				continue
 			}
 			if part == "?" && (i == 2 || i == 4) && len(parts) == 1 {
-				parts[j] = "*"
+				parts[j], earliest = "*", 1
 				continue
 			}
 			span, step, hasStep := strings.Cut(part, "/")
@@ -51,17 +57,30 @@ func cronOf(schedule string) string {
 			count, err := strconv.ParseUint(step, 10, 8)
 			if from != "*" && !isStart || isRange && (!isEnd || start > end) ||
 				hasStep && (err != nil || count == 0 || int(count) > last) ||
-				hasWeek && (i != 4 || from == "*" || isRange || hasStep || len(week) != 1 || week < "1" || week > "5") {
+				isRange && from == "*" || hasWeek && (i != 4 || from == "*" || isRange || hasStep || len(week) != 1 || week < "1" || week > "5") {
 				return ""
 			}
 			if hasStep && from != "*" && !isRange { // 5/20 goes on to the end.
 				if from != strconv.Itoa(start) || i == 4 && start == 7 {
 					return ""
 				}
-				parts[j] = fmt.Sprintf("%d-%d/%d", start, map[bool]int{true: 6, false: last}[i == 4], count)
+				end = map[bool]int{true: 6, false: last}[i == 4]
+				parts[j] = fmt.Sprintf("%d-%d/%d", start, end, count)
+			}
+			if from == "*" {
+				start, end = first, last
+			}
+			if i == 2 {
+				earliest = min(earliest, start)
+			}
+			for month := start; i == 3 && month <= max(start, end); month += max(1, int(count)) {
+				longest = max(longest, [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[month])
 			}
 		}
 		fields[i] = strings.Join(parts, ",")
+	}
+	if fields[4] == "*" && earliest > longest { // Such as 31 February, which some use for never.
+		return ""
 	}
 	return strings.Join(fields, " ")
 }
@@ -225,6 +244,11 @@ func fromCronitor(from map[string]any) *monitor {
 	}
 	if tolerated > 0 {
 		m.setNumber("failures", tolerated+1)
+		defer func() {
+			if len(m.rules) > 0 {
+				m.note("a number that breaks a rule alerts at once there. Here it is one of the %v failures", tolerated+1)
+			}
+		}()
 	}
 	m.carry("request.timeout_seconds", "timeout", 1)
 	assertions := m.list("assertions")
@@ -271,6 +295,10 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 			return false
 		}
 		value = inner
+	} else if strings.HasPrefix(value, "'") { // The documentation doesn't say what this is.
+		return false
+	} else if subject == "response.json" {
+		value = asJSON(json.Number(value))
 	}
 	seconds, isSpan := secondsOf(value)
 	number, err := strconv.ParseFloat(value, 64)
@@ -294,7 +322,7 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 		return false
 	case subject == "response.time" && isMost && isSpan && !m.has("slowest"):
 		m.setNumber("slowest", seconds)
-	case subject == "ssl_certificate.expires_in" && strings.ContainsAny(is, ">=") && !isMost && isSpan && !m.has("certificateDays"):
+	case subject == "ssl_certificate.expires_in" && slices.Contains([]string{">", ">=", "="}, is) && isSpan && !m.has("certificateDays"):
 		m.setNumber("certificateDays", seconds/86_400)
 	case subject == "response.code" && is == "=":
 		return m.status(value)
@@ -308,6 +336,17 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 		return false
 	}
 	return true
+}
+
+// asJSON writes a number as the server compares it: 1.50 is 1.5.
+func asJSON(value any) string {
+	text := fmt.Sprint(value)
+	if _, isNumber := value.(json.Number); isNumber {
+		if number, err := strconv.ParseFloat(text, 64); err == nil && math.Abs(number) < 1e21 && (number == 0 || math.Abs(number) > 1e-6) {
+			return strconv.FormatFloat(number, 'f', -1, 64)
+		}
+	}
+	return text
 }
 
 func (m *monitor) status(code string) bool {
@@ -330,10 +369,10 @@ func (m *monitor) compare(start, field, key, how, value string) bool {
 }
 
 func (m *monitor) port(address string) {
-	host := address[strings.LastIndex(address, "/")+1:]
+	host := strings.TrimSuffix(strings.TrimPrefix(address, "tcp://"), "/")
 	m.kind = "check"
 	_, port, err := net.SplitHostPort(host)
-	if number, _ := strconv.Atoi(port); err != nil || number < 1 || number > 65_535 || host[0] == ':' || strings.ContainsAny(host, "@?") || !m.setText("url", host) {
+	if number, _ := strconv.Atoi(port); err != nil || number < 1 || number > 65_535 || host[0] == ':' || strings.ContainsAny(host, "/@?") || !m.setText("url", host) {
 		m.leaveOut("its address isn't a host and a port")
 	}
 	m.set("kind", "tcp")
@@ -404,8 +443,15 @@ func fromUptimeRobot(from map[string]any) *monitor {
 			m.webPage(strings.HasPrefix(address, "https:"))
 		}
 	case "PORT":
-		host := strings.Trim(address[strings.LastIndex(address, "/")+1:], "[]")
-		m.port(net.JoinHostPort(host, strconv.FormatFloat(port, 'f', -1, 64)))
+		if when := m.text("portAlertCondition"); when != "" && when != "CLOSED" {
+			m.leaveOut("it alerts when the port is " + strings.ToLower(when))
+			return m
+		}
+		address = strings.TrimSuffix(strings.TrimPrefix(address, "tcp://"), "/")
+		if _, given, err := net.SplitHostPort(address); err != nil || given == "" {
+			address = net.JoinHostPort(strings.Trim(address, "[]"), strconv.FormatFloat(port, 'f', -1, 64))
+		}
+		m.port(address)
 	case "DNS":
 		m.dns(address)
 	case "HEARTBEAT":
@@ -444,19 +490,21 @@ func (m *monitor) webPage(isSecure bool) {
 	checks, _ := assertions["checks"].([]any)
 	for _, one := range checks {
 		check, _ := one.(map[string]any)
-		path, how, target := strings.TrimPrefix(fmt.Sprint(check["property"]), "$."), describe(check["comparison"]), ""
+		property, how, target := fmt.Sprint(check["property"]), describe(check["comparison"]), ""
 		value, isGiven := check["target"]
 		switch value.(type) {
 		case string, json.Number, bool:
-			target = fmt.Sprint(value)
+			target = asJSON(value)
 		case nil:
 			target = "null"
 		default:
 			isGiven = false
 		}
 		isSame := (how == "exists" || isGiven && (how == "equals" || how == "contains")) && (assertions["logic"] == "AND" || len(checks) == 1)
-		if !isSame || !jsonPath.MatchString(path) || !m.compare("json", "jsonPath", path, how, target) {
-			m.lost("the assertion", path+" "+how+" "+target)
+		path, isJSON := strings.CutPrefix(property, "$.")
+		isDone := isSame && isJSON && jsonPath.MatchString(path) && m.compare("json", "jsonPath", path, how, target)
+		if !isDone && !(isSame && property == "status_code" && how == "equals" && m.status(target)) {
+			m.lost("the assertion", property+" "+how+" "+target)
 		}
 	}
 	if codes := describe(m.take("successHttpResponseCodes")); !m.status(codes) && codes != "" && codes != "2xx" && codes != "2xx, 3xx" {

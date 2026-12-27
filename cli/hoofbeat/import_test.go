@@ -295,7 +295,7 @@ checks:
     domainDays: 0
     schedule: every 5 minutes
     timeout: 30
-  # API: the assertion (data.count greater_than 0) isn't carried over
+  # API: the assertion ($.data.count greater_than 0) isn't carried over
   # API: it doesn't follow redirects there, and does here
   # API: it runs every 30 seconds here, because every 15 seconds isn't possible
   # API: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
@@ -596,18 +596,35 @@ func TestImportDoubts(t *testing.T) {
 	}
 	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.error_rate < 0.05"]}`), "the assertion (metric.error_rate < 0.05) isn't carried over")
 
-	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, "")), "the assertion (error equals")
-	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": {"a": 1}`)), "the assertion (error equals")
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": 1.50`)), `jsonValue: "1.5"`)
+	for property, want := range map[string]string{"status_code": "    status: 201\n", "body": "the assertion (body equals 201) isn't", "headers.x": "the assertion (headers.x equals 201) isn't"} {
+		text := strings.Replace(fmt.Sprintf(value, `, "target": 201`), "$.error", property, 1)
+		contains(t, made(fromUptimeRobot, text), want)
+	}
+	for text, want := range map[string]string{
+		`"url": "example.com", "port": 1, "portAlertCondition": "OPEN"`:   "left out: it alerts when the port is open",
+		`"url": "example.com", "port": 1, "portAlertCondition": "CLOSED"`: "url: example.com:1\n",
+		`"url": "example.com/a", "port": 443`:                             "left out",
+		`"url": "tcp://example.com:25/", "port": 25`:                      "url: example.com:25\n",
+		`"url": "example.com:25", "port": 25`:                             "url: example.com:25\n",
+	} {
+		contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", `+text+`}`), want)
+	}
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 1.0`)), `jsonValue: "1"`)
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.body contains 'ok'`)), "isn't carried over")
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "failure_tolerance": 2, "assertions": ["metric.errors = 0"]}`), "alerts at once there. Here it is one of the 3 failures")
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, "")), "the assertion ($.error equals")
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": {"a": 1}`)), "the assertion ($.error equals")
 }
 
 func TestImportCron(t *testing.T) {
 	for given, want := range map[string]string{
 		"0/15 * * * *": "0-59/15 * * * *", "5/20 1/4 1/2 1/3 1/2": "5-59/20 1-23/4 1-31/2 1-12/3 1-6/2",
-		"0 9 ? * MON-FRI": "0 9 * * MON-FRI", "*/5,59 0-6,22 L jan,DEC *": "*/5,59 0-6,22 L jan,DEC *", "0 0 * * 5#2": "0 0 * * 5#2", "0 0 * * 7": "0 0 * * 7",
+		"0 9 ? * MON-FRI": "0 9 * * MON-FRI", "*/5,59 0-6,22 L jan,DEC *": "*/5,59 0-6,22 L jan,DEC *", "0 0 * * 5#2": "0 0 * * 5#2", "0 0 * * 7": "0 0 * * 7", "0 0 29 2 *": "0 0 29 2 *", "0 0 31 4-6 *": "0 0 31 4-6 *", "0 0 31 2 1": "0 0 31 2 1", "0 0 ? 2 *": "0 0 * 2 *",
 	} {
 		equal(t, given, cronOf(given), want)
 	}
-	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2"} {
+	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2", "0 0 31 2 *", "0 0 30 FEB *", "0 0 31 4-6/2 *", "*-5 * * * *"} {
 		equal(t, bad, cronOf(bad), "")
 	}
 }
