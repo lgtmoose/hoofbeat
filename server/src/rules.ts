@@ -72,7 +72,22 @@ export interface JobState {
   owed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
+  /** When its pings last brought a setting, which replaces what somebody sets by hand. */
+  brings?: Record<string, number>;
+  /** The latest numbers of good runs that must be as usual, newest first. */
+  seen?: Record<string, number[]>;
+  /** The numbers of the last run that weren't, until somebody says that they are fine. */
+  odd?: Record<string, number>;
+  /** When the runs finished that somebody accepted, as they aren't bad ones any more. */
+  fine?: number[];
+  /**
+   * Set when nothing else was wrong with that run: how the job was before it, how many were bad with
+   * it, and when something went wrong since. A job that was paused since starts again anyway.
+   */
+  undo?: { was?: Before; bad: number; next?: number };
 }
+
+type Before = Pick<JobState, "status" | "reason" | "since" | "bad" | "good" | "broke">;
 
 export const DEFAULTS: JobConfig = {
   timezone: "UTC",
@@ -93,6 +108,9 @@ const UNITS = { second: 1, minute: 60, hour: 3600, day: 86_400, week: 604_800 };
 export const MAX_NUMBERS = 30;
 const MAX_RULES = 20;
 export const MAX_RULE_TEXT = 2000;
+/** How many runs say what is usual, and how many are needed. */
+export const USUAL_RUNS = 50;
+export const MIN_USUAL = 10;
 /** The most broken rules that a reason names. */
 const MAX_BROKEN = 5;
 /** What Hoofbeat itself stores next to the numbers of a run. */
@@ -102,6 +120,7 @@ export const isNumberName = (name: string) =>
 
 export interface Rule {
   name: string;
+  /** "usual" has no limit of its own. */
   is: string;
   limit: number;
 }
@@ -113,14 +132,16 @@ export function parseRules(text = ""): Rule[] {
     throw new Error(`a job can have ${MAX_RULES} rules, in ${MAX_RULE_TEXT} characters`);
   return given.map((part) => {
     const [, name = "", is = "", limit = "none"] =
-      /^([^\s<>=]+)\s*([<>]=?|=)\s*([-+.\de]+)$/i.exec(part) ?? [];
+      /^([^\s<>=]+)\s*([<>]=?|=)\s*([-+.\de]+)$/i.exec(part) ??
+      /^(\S+) (usual)()$/.exec(part) ??
+      [];
     if (TAKEN.includes(name))
       throw new Error(
         `no number can be called "${name}". The seconds that a run took are "duration"`,
       );
     if (!isNumberName(name) || !Number.isFinite(Number(limit)))
       throw new Error(
-        `"${part.slice(0, 60)}" is not a rule. Write a name, one of > >= < <= =, and a number, with a comma between two rules: "rows > 0, queue < 500"`,
+        `"${part.slice(0, 60)}" is not a rule. Write a name, one of > >= < <= =, and a number, with a comma between two rules: "rows > 0, queue < 500". Or "rows usual"`,
       );
     return { name, is, limit: Number(limit) };
   });
@@ -132,15 +153,91 @@ const holds = (value: number, { is, limit }: Rule) =>
   (is.includes("<") && value < limit) ||
   (is.includes("=") && value === limit);
 
+/** What is usual for a number, and the limits that are far outside it. */
+export function usualOf(state: JobState, name: string) {
+  const values = seenOf(state, name).toSorted((a, b) => a - b);
+  const at = (part: number) => values[Math.round((values.length - 1) * part)] as number;
+  if (values.length < MIN_USUAL) return undefined;
+  const [from, to] = [at(0), at(1)];
+  // One that was far off once doesn't make everything usual.
+  const isTime = name === "duration";
+  // Nearly always 0, and a few times up to 5: then 6 isn't far off.
+  const spread =
+    Math.max(at(0.9) - at(0.1), Math.abs(at(0.5)) / 5, isTime ? 10 : 0) || Math.max(-from, to);
+  const low = from - spread;
+  return { from, to, low: isTime ? Math.max(0, low) : low, high: to + spread };
+}
+
+export const seenOf = ({ seen = {} }: JobState, name: string) =>
+  Object.hasOwn(seen, name) ? (seen[name] as number[]) : [];
+
+/** Notes the numbers of a finished run that must be as usual. */
+function learn(
+  config: JobConfig,
+  before: JobState,
+  ping: PingInput,
+  isGood: boolean,
+): Partial<JobState> {
+  const names = parseRules(config.rules).flatMap(({ name, is }) => (is === "usual" ? name : []));
+  if (!names.length) return {};
+  const odd: [string, number][] = [];
+  const seen = names.map((name) => {
+    const value = valueOf(ping, name);
+    const old = seenOf(before, name);
+    const usual = usualOf(before, name);
+    if (value === undefined) return [name, old] as const;
+    if (usual && (value < usual.low || value > usual.high)) odd.push([name, value]);
+    return [name, isGood ? [value, ...old].slice(0, USUAL_RUNS) : old] as const;
+  });
+  const next = { seen: Object.fromEntries(seen) };
+  return odd.length ? { ...next, odd: Object.fromEntries(odd) } : next;
+}
+
+/** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. */
+export function accept(config: JobConfig, { undo, ...before }: JobState, now: number): JobState {
+  const state = withOdd(before);
+  const [run, ...older] = state.last ?? [];
+  if (!run || !undo) return state;
+  const fine = [Math.floor(run.time), ...(state.fine ?? [])].slice(0, USUAL_RUNS);
+  const lastGood = Math.max(run.time, state.lastGood ?? 0);
+  const next: JobState = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
+  if (!undo.was || state.status === "paused") return next;
+  const past: JobState = { ...next, ...undo.was };
+  if (!undo.was.broke) delete past.broke;
+  const ok = { ...good(config, past, now), lastGood };
+  // What has gone wrong since still counts, and can be too little for an alert.
+  const count = state.bad - undo.bad;
+  // Whoever knows of it isn't told of another problem.
+  if (count <= 0) return isBroken(ok.status) ? { ...ok, status: state.status } : ok;
+  const since = { bad: count, good: 0, broke: undo.next ?? now };
+  if (isBroken(ok.status)) return { ...next, bad: ok.bad + count };
+  return { ...(count < config.failures ? ok : next), ...since };
+}
+
+function withOdd({ odd = {}, ...state }: JobState): JobState {
+  const added = Object.entries(odd).map(
+    ([name, value]) => [name, [value, ...seenOf(state, name)].slice(0, USUAL_RUNS)] as const,
+  );
+  return { ...state, seen: { ...state.seen, ...Object.fromEntries(added) } };
+}
+
 /** What is wrong with the numbers of a finished run, in words for people. */
 export function broken(config: JobConfig, state: JobState, ping: PingInput): string | undefined {
   if (ping.state !== "ok") return undefined;
   const all = parseRules(config.rules).flatMap((rule) => {
     const { name, is, limit } = rule;
     const isTime = name === "duration";
-    const value = isTime ? ping.duration : numberOf(ping, name);
+    const value = valueOf(ping, name);
     // Hoofbeat measures the duration itself, so only a start that got lost can leave it out.
     if (value === undefined && (isTime || !state.sent?.includes(name))) return [];
+    if (is === "usual") {
+      const usual = usualOf(state, name);
+      if (!usual || (value !== undefined && value >= usual.low && value <= usual.high)) return [];
+      const [from, to] = [usual.from, usual.to].map((one) => (isTime ? Math.round(one) : one));
+      const range = from === to ? from : `${from} to ${to}`;
+      const now = value === undefined ? "wasn't sent" : `is ${isTime ? Math.round(value) : value}`;
+      return `${name} ${now} and is usually ${range}${isTime ? " seconds" : ""}`;
+    }
     if (value !== undefined && holds(value, rule)) return [];
     const found = value === undefined ? "wasn't sent" : `is ${value}${isTime ? " seconds" : ""}`;
     return `${name} ${found} and must be ${is} ${limit}`;
@@ -151,6 +248,9 @@ export function broken(config: JobConfig, state: JobState, ping: PingInput): str
 
 const numberOf = ({ metrics = {} }: PingInput, name: string) =>
   Object.hasOwn(metrics, name) ? metrics[name] : undefined;
+
+const valueOf = (ping: PingInput, name: string) =>
+  name === "duration" ? ping.duration : numberOf(ping, name);
 
 export function intervalSeconds(schedule: string): number | undefined {
   const match = /^every (\d+) (second|minute|hour|day|week)s?$/.exec(schedule.trim());
@@ -212,7 +312,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, ...state }: JobState,
+  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, undo, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -225,7 +325,11 @@ export function resume(
   const next = nextDue(config, isInterval ? end : end - 1); // A slot at the very end counts.
   const stays = planned && planned >= end;
   const due = stays ? planned : next;
-  const kept = { ...state, ...(stays && isAgain && { isAgain }) };
+  const kept = {
+    ...state,
+    ...(stays && isAgain && { isAgain }),
+    ...(undo && { undo: { bad: 0 } }),
+  };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
   return { ...kept, status, reason, since, bad, good, runs, due: atOnce ? now : due };
@@ -346,7 +450,8 @@ function bad(
   // A run that hangs can be noticed after a later one that didn't start.
   const known = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
   const broke = Math.min(known, at);
-  const next = { ...state, bad: state.bad + 1, good: 0, broke };
+  const next: JobState = { ...state, bad: state.bad + 1, good: 0, broke };
+  if (state.undo) next.undo = { ...state.undo, next: Math.min(state.undo.next ?? at, at) };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
@@ -433,15 +538,27 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
+  delete state.odd;
+  delete state.undo;
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
+    delete state.seen;
+    Object.assign(state, learn(config, before, ping, !broke));
     if (config.rules || before.sent)
       state.sent = parseRules(config.rules)
         .map(({ name }) => name)
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
-    if (broke)
-      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
+    if (broke) {
+      const isOnlyOdd = state.odd && !broken(config, withOdd({ ...before, ...state }), ping);
+      // It stays a bad one, so nobody is asked.
+      if (!isOnlyOdd) delete state.odd;
+      state = bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
+      if (!isOnlyOdd) return state;
+      const { status, reason, since, bad: count, good: row, broke: from } = before;
+      const was = { status, reason, since, bad: count, good: row, ...(from && { broke: from }) };
+      return { ...state, undo: { was, bad: state.bad } };
+    }
     return good(config, state, now);
   }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);

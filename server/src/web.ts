@@ -28,6 +28,7 @@ import {
   type Status,
   type Window,
 } from "./rules.ts";
+import { learnSchedule, LEARNED } from "./learn.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
@@ -508,6 +509,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       job.id,
     );
     const [newest] = runs;
+    // Its next ping, or the next sync of its file, would take a change here away again.
+    const lately = runs[9]?.time ?? 0;
+    const isKept = (name: string) =>
+      (state.brings?.[name] ?? 0) > lately || job.source?.settings.includes(name) || false;
+    const isUnplanned = canChange && !config.schedule && runs.length > 2;
+    const starts = isUnplanned ? await store.starts(job, LEARNED) : [];
+    const learned = learnSchedule(starts, config, clock());
+    const odd = Object.entries(state.odd ?? {});
     const isBad = isBroken(state.status);
     const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
     const usual = usually(runs.filter(({ level }) => level === "ok"));
@@ -528,6 +537,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           <span>${tags(job)}</span>
         </div>
         <p>${state.reason}</p>
+        ${
+          canChange &&
+          odd.length > 0 &&
+          html`<form method="post">
+            <p>
+              Is ${odd.map(([name, value]) => `${name} ${value}`).join(", ")} fine? Then it counts
+              as usual from now on.
+            </p>
+            <input type="hidden" name="numbers" value="${JSON.stringify(state.odd)}" />
+            ${button("accept", "This is fine")}
+          </form>`
+        }
         ${open && html`<p><a href="/alerts/${Number(open["id"])}">See the alert, and who is on it</a></p>`}
       </section>
       ${aboutCheck(job, canChange)}
@@ -539,9 +560,25 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${usual && fact("Usually takes", usual)}
         ${runs.length > 0 && fact("Bad runs", `${failed} of the last ${runs.length}`)}
       </dl>
+      ${
+        learned &&
+        html`<form method="post" class="card answered">
+          <p>
+            Its last ${learned.runs} runs, since ${ago(learned.since, config.timezone)}, fit the
+            schedule <code>${learned.schedule}</code> (${config.timezone}). With a schedule,
+            Hoofbeat tells you when a run doesn't start.
+          </p>
+          ${
+            isKept("schedule")
+              ? html`<p>Set it in the code or the file that sets up this job.</p>`
+              : html`<input type="hidden" name="schedule" value="${learned.schedule}" />
+                  ${button("settings", "Use this schedule")}`
+          }
+        </form>`
+      }
       ${plan && html`<p>${planned(config, plan)}</p>`}
       ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
-      ${job.site ? responseTime(charted) : numberCharts(job, runs)}
+      ${job.site ? responseTime(charted) : numberCharts(job, runs, canChange && !isKept("rules"))}
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
       ${
@@ -660,6 +697,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         await setup.pauseJob(store, kind, id, who, hours ? who.now + hours * 3_600_000 : undefined);
       }
       if (action === "resume") await setup.resumeJob(store, kind, id, who);
+      if (action === "accept") await setup.acceptNumbers(store, id, form.get("numbers"), who);
+      if (action === "learn")
+        await setup.save(store, kind, {}, who, { id, usual: form.get("number") ?? undefined });
       if (action === "settings" || action === "publish") {
         const shape = setup.SHAPES[kind];
         const given = setup.check(shape, [], setup.fromText(shape, form));

@@ -5,6 +5,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { setTimeout as pause } from "node:timers/promises";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { watch, type Activity } from "./activity.ts";
 import { canRepeat, type Secrets, type Site } from "./checks.ts";
@@ -1044,6 +1045,43 @@ export class Store {
     });
   }
 
+  /**
+   * When the latest runs of a job were first heard of: their start, or their end if it sends no
+   * starts. None if these are too few days to see that it rests in the weekend.
+   */
+  async starts(job: Job, limit: number): Promise<number[]> {
+    const pings = "FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3";
+    const names = [job.project, job.name, job.env];
+    const rows = await this.query(
+      `SELECT epoch_ms(time)::DOUBLE AS time, level ${pings} AND level IN ('run', 'ok', 'fail')
+         -- Some can be later when the clock was ahead for a while.
+         AND epoch_ms(time) < $5
+       ORDER BY time DESC LIMIT $4`,
+      [...names, limit * 2, Date.now() + 600_000],
+    );
+    // Many ends in a row without a start: it sends none, or no longer.
+    const first = rows.findIndex(({ level }) => level === "run");
+    const isStarted = first !== -1 && first < 5;
+    const all = isStarted
+      ? rows.filter(({ level }) => level === "run")
+      : rows.slice(0, first === -1 ? rows.length : first);
+    // Not all of them are looked at, and those that are can lie between two weekends.
+    const latest = all.slice(0, limit).map(({ time }) => Number(time));
+    const [newest = 0, oldest = 0] = [latest[0], latest.at(-1)];
+    const isCut = all.length > limit || rows.length === limit * 2;
+    if (isCut && newest - oldest < 8 * 86_400_000) {
+      const [rest] = await this.query(
+        `SELECT max(gap)::DOUBLE AS longest FROM (
+           SELECT time, epoch_ms(time) - lag(epoch_ms(time)) OVER (ORDER BY time) AS gap
+           ${pings} AND level IN (${isStarted ? "'run'" : "'ok', 'fail'"}))
+         WHERE time > epoch_ms($4::BIGINT) AND time <= epoch_ms($5::BIGINT)`,
+        [...names, newest - 8 * 86_400_000, newest],
+      );
+      if (Number(rest?.["longest"]) > 3_600_000) return [];
+    }
+    return latest;
+  }
+
   /** The latest finished runs of a job, newest first. */
   async runs(job: Job, limit: number): Promise<Run[]> {
     const rows = await this.query(
@@ -1061,7 +1099,13 @@ export class Store {
         ...sent
       } = JSON.parse(data as string) as Record<string, unknown>;
       const numbers = Object.entries(sent).filter(([, value]) => typeof value === "number");
-      return { ...row, broke, seconds, numbers: new Map(numbers) } as unknown as Run;
+      const isFine = job.state.fine?.includes(Number(row["time"]));
+      return {
+        ...row,
+        broke: isFine ? undefined : broke,
+        seconds,
+        numbers: new Map(numbers),
+      } as unknown as Run;
     });
   }
 
@@ -1228,7 +1272,8 @@ export class Store {
     const run = ping.run ?? mine.open?.id;
     this.addEvents(project, [
       {
-        time: at,
+        // As in `state.last`: a late end can have moved to its start.
+        time: Math.floor(mine.at),
         kind: "ping",
         env: ping.env,
         level: ping.state,
@@ -1665,6 +1710,11 @@ export class Store {
       )
       .then(() => (this.#flushing = undefined));
     return this.#flushing;
+  }
+
+  /** Holds nobody up for long, as other work, or steady traffic, can take a while. */
+  flushSoon(): Promise<unknown> {
+    return Promise.race([this.flush(), pause(1000, undefined, { ref: false })]);
   }
 
   async #flush() {

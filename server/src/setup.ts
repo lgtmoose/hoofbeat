@@ -6,8 +6,21 @@ import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
-import { DEFAULTS, MAX_RULE_TEXT, pause, resume, windowsOf, type JobConfig } from "./rules.ts";
-import { sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
+import {
+  newJob,
+  broken,
+  accept,
+  DEFAULTS,
+  MAX_RULE_TEXT,
+  parseRules,
+  pause,
+  resume,
+  seenOf,
+  USUAL_RUNS,
+  windowsOf,
+  type JobConfig,
+} from "./rules.ts";
+import { type Run, sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
 
 export type Fields = Record<string, unknown>;
 export interface Field {
@@ -89,7 +102,7 @@ const SHARED = {
 };
 const RULES = text(
   MAX_RULE_TEXT,
-  'What the numbers of a finished run must be, such as "rows > 0, queue < 500", with > >= < <= or =. "count" and "duration", in seconds, are numbers too',
+  'What the numbers of a finished run must be, such as "rows > 0, queue < 500", with > >= < <= or =. "rows usual" learns what is usual. "count" and "duration", in seconds, are numbers too',
 );
 const CONFIG: Record<keyof JobConfig, Field> = {
   schedule: SCHEDULE,
@@ -372,15 +385,16 @@ interface Saved {
  * Adds a job or a check, or changes the one with this name, environment and project. `given` went
  * through `check()`. With an `id`, that one is changed. With `isNew`, a name that is taken is refused.
  */
-export function save(
+export async function save(
   store: Store,
   kind: Kind,
   given: Fields,
   who: Who,
-  { id, isNew }: { id?: number; isNew?: boolean } = {},
+  { id, isNew, usual }: { id?: number; isNew?: boolean; usual?: string | undefined } = {},
 ): Promise<Saved> {
   const { now } = who;
   let dry: Saved | undefined;
+  let learns: string[] = [];
   const work = (): Saved => {
     const { name, project: place, env, source: file, dryRun, ...settings } = given;
     const ping = {
@@ -403,6 +417,10 @@ export function save(
         ? old?.source
         : file && { name: file, settings: Object.keys(settings).sort() }
     ) as Job["source"];
+    // Somebody else can have added another one since this page was opened.
+    const rules = old?.config.rules;
+    if (usual && !parseRules(rules).some((rule) => rule.name === usual && rule.is === "usual"))
+      settings["rules"] = [rules, `${usual} usual`].filter(Boolean).join(", ");
     if (file) for (const gone of old?.source?.settings ?? []) settings[gone] ??= null;
 
     // Agents are shown a check without its secrets. Sent back like that, it would break.
@@ -446,6 +464,8 @@ export function save(
       (one) => !isDeepStrictEqual(before[one], after[one]),
     );
     if (old && !changed.length) return { job: old, created: false, changed };
+    const learned = usualIn(old?.config);
+    learns = usualIn(config).filter((one) => !learned.includes(one));
 
     let saved = old;
     if (!old) {
@@ -465,7 +485,9 @@ export function save(
         [{ ...config, maintenance: "" }, site, secrets],
       );
       const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
-      store.update(old, config, { ...old.state, due }, now);
+      // What a new rule learns starts with the runs before, not with those of an earlier rule.
+      const kept = Object.entries(old.state.seen ?? {}).filter(([one]) => !learns.includes(one));
+      store.update(old, config, { ...old.state, due, seen: Object.fromEntries(kept) }, now);
     }
     const { id: number } = saved as Job;
     if (shown !== undefined) store.publish(saved as Job, shown);
@@ -484,11 +506,71 @@ export function save(
     dry = { job, created: false, changed };
     throw new Error("A dry run takes everything back.");
   };
-  return store.write(work).catch((error: unknown) => {
+  const saved = await store.write(work).catch((error: unknown) => {
     if (dry) return dry;
     throw error;
   });
+  // Without its history, a rule learns from the next runs.
+  if (!dry && learns.length)
+    await learnFrom(store, saved.job, learns, now).catch((error: unknown) =>
+      console.error("could not learn from earlier runs:", error),
+    );
+  return saved;
 }
+
+const usualIn = (config?: JobConfig) =>
+  parseRules(config?.rules).flatMap(({ name, is }) => (is === "usual" ? name : []));
+
+/** The runs before a new rule already say what is usual. */
+async function learnFrom(store: Store, { id }: Job, names: string[], since: number) {
+  const job = store.job(id);
+  if (!job || !names.length) return;
+  const plain = newJob(job.config, 0);
+  // The rule has seen the later ones itself.
+  const isGood = ({ time, level, broke, seconds, numbers }: Run) =>
+    time <= since &&
+    level === "ok" &&
+    !broke &&
+    !broken(job.config, plain, {
+      state: "ok",
+      metrics: Object.fromEntries(numbers),
+      ...(seconds !== null && { duration: seconds }),
+    });
+  await store.flushSoon();
+  const runs = (await store.runs(job, USUAL_RUNS)).filter(isGood);
+  const before = names.map((name) => {
+    const values = runs.map((run) =>
+      name === "duration" ? run.seconds : (run.numbers.get(name) ?? null),
+    );
+    return [name, values.filter((value) => value !== null)] as const;
+  });
+  await store.write(() => {
+    const now = store.job(id);
+    if (!now) return;
+    // Somebody else can have changed its rules too.
+    const still = usualIn(now.config);
+    const learned = Object.fromEntries(
+      before
+        .filter(([name]) => still.includes(name))
+        .map(([name, values]) => {
+          const later = seenOf(now.state, name);
+          return [name, [...later, ...values].slice(0, USUAL_RUNS)];
+        }),
+    );
+    const state = { ...now.state, seen: { ...now.state.seen, ...learned } };
+    store.update(now, now.config, state, Date.now());
+  });
+}
+
+/** The numbers of the last run, which weren't usual, are fine. `shown` is what the person saw. */
+export const acceptNumbers = (store: Store, id: number, shown: string | null, who: Who) =>
+  store.write(() => {
+    const job = jobOf(store, "job", id);
+    if (!job.state.odd || JSON.stringify(job.state.odd) !== shown)
+      throw new BadInput("The job has run again meanwhile, so look at its numbers first.");
+    store.update(job, job.config, accept(job.config, job.state, who.now), who.now);
+    record(store, job, "accepted the numbers of", who, job.state.odd);
+  });
 
 export function pauseJob(store: Store, kind: Kind, id: number, who: Who, until?: number) {
   if (until !== undefined && !(until > who.now && until <= who.now + YEAR))
