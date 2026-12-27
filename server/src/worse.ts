@@ -66,7 +66,8 @@ async function compare(store: Store, deploy: Deploy, now: number) {
 async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]> {
   const { id, project, env, service, release, time } = deploy;
   // Without all of them, nobody knows what is usual.
-  if (store.cutUntil(project) > time - 7 * DAY) return [];
+  const isCut = () => store.cutUntil(project) > time - 7 * DAY;
+  if (isCut()) return [];
   // The same goes for an error that is new, or came back, since then.
   const known = store.rows(
     `SELECT id FROM issues WHERE project = ? AND same_env(env) = same_env(?) AND status = 'open' AND max(created, coalesce(back, 0)) < ?
@@ -149,5 +150,6 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
       others,
     ],
   );
-  return rows as unknown as Risen[];
+  // They can be deleted while they are counted.
+  return isCut() ? [] : (rows as unknown as Risen[]);
 }
