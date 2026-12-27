@@ -34,10 +34,10 @@ const PAIR = `${LABEL}${NAME}(?:\\\\?["'])?[,\\s]\\s{0,20}(?:\\\\?["'])?value${I
 /** Up to the closing quote, which the pattern's second group has opened. In JSON inside a string, that is \". */
 const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){3,}`;
 
-/** A raw @ in a password, and what follows it. Not user:password@one.example?by=joe@mail or @db:5432. */
-const MORE = String.raw`@(?![\w-]+(?:\.[\w.-]+[:?#&,]|:\d{1,5}(?!\w)))[\w!$%*+.^~#&?,:-]{1,100}`;
-/** With a / it takes more care, as in https://host:8080/users/joe@mail. */
-const SLASHED = String.raw`(?!\d{1,5}/)[^\s/@"'<>]{1,200}(?:/[^\s/@"'<>]{1,200}){1,5}`;
+/** A raw @ in a password, and what follows it. No :, ? or comma, as those can follow the host. */
+const MORE = String.raw`@[\w!$%*+.^~-]{1,100}`;
+/** Long ones, such as tokens. Without quotes, as the next @ can be in another field. */
+const LONGER = String.raw`[^\s/@"'<>]{1,3000}`;
 
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
@@ -55,16 +55,27 @@ const PATTERNS: [string, RegExp][] = [
   // curl -u user:password, <password>...</password>
   ["password", /(\s(?:-u|--user)[ =]["']?[^\s:"']{1,100}:)[^\s"']+/g],
   ["secret", new RegExp(`(<[\\w:-]{0,40}${NAME}>)[^<\\r\\n]+`, "gi")],
-  // The password in https://user:password@host, also with a few plain @ or / in it
+  // The password in https://user:password@host, also with a few plain @ in it
   [
     "password",
     new RegExp(
-      `(://[^\\s:/@]{0,100}:)(?:(?:[^\\s/@]{1,3000}|${SLASHED})(?:${MORE}){0,3}|(?:${MORE}){1,3})(?=@)`,
+      `(://[^\\s:/@]{0,100}:)(?:(?:[^\\s/@]{1,200}|${LONGER})(?:${MORE}){0,3}|(?:${MORE}){1,3})(?=@)`,
       "g",
     ),
   ],
-  // smtp://joe@corp:password@mail, but not the port in ssh://git@host:22
-  ["password", /(:\/\/[^\s:/@]{1,100}@[^\s:/@]{1,100}:)(?!\d{1,5}(?!\w))[^\s/@"'<>]{1,3000}(?=@)/g],
+  // With a / in it, but not a port and a path
+  [
+    "password",
+    /(:\/\/[^\s:/@[]{1,100}:)(?!\d{1,5}(?!\w))[\w+.~!$%^*=-][\w+/.~!$%^*=-]{1,500}(?=@)/g,
+  ],
+  // smtp://joe@corp:password@mail, but not a port
+  [
+    "password",
+    new RegExp(
+      `(://[^\\s:/@]{1,100}@[^\\s:/@]{1,100}:)(?!\\d{1,5}[?#&,;)])${LONGER}(?:${MORE}){0,3}(?=@)`,
+      "g",
+    ),
+  ],
   // cookie: ['...', '...'], as Node prints headers
   ["secret", new RegExp(`((?:${NAME}|cookie|authorization)${IS})\\[[^[\\]]{4,}\\]`, "gi")],
   // "token": "..."
@@ -137,17 +148,13 @@ const plainSet = (names: string[]) => new Set(names.map(plain).filter(Boolean));
 const network = (address: string) =>
   `${address.split("::")[0]?.split(":").slice(0, 3).join(":")}::`;
 
-const BRACKETS = /^[\w.-]+(?:\[[\w.-]*\])+$/;
-/** The word that says what it is: password in user[password], token in token[0], as forms have them. */
-function wordOf(name: string) {
-  const decoded = name.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
-  if (!BRACKETS.test(decoded)) return name;
-  return decoded.split(/[[\]]+/).findLast((part) => /\D/.test(part)) ?? name;
-}
+/** One word, or more in brackets as forms have them: user[password], token[0] */
+const NAMED = /^[\w.-]+(?:\[[\w.-]*\])*$/;
+const decode = (name: string) => name.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
 
 /** Any `name=value`. The value ends before the next name, an escape, and a stack frame's position. */
 const ASSIGNED = new RegExp(
-  String.raw`(?<![\w.-])(([\w.-]{1,100}(?:(?:\[|%5B)[\w.-]{0,50}(?:\]|%5D)){0,4})=(?:\\?["'])?)(?!\[(?:email \w{10}|[\w ]{1,30} removed)\])` +
+  String.raw`(?<![\w.-])(([\w.-]{1,100}(?:(?:\[|%5[Bb])[\w.-]{0,50}(?:\]|%5[Dd])){0,4})=(?:\\?["'])?)(?!\[(?:email \w{10}|[\w ]{1,30} removed)\])` +
     String.raw`(?:[^\s"'&;,|\\):]|[,|](?![\w.-]{1,50}=)|\\(?![nrt"'\\])|\)(?=\S)|:(?!\d{1,9}:\d{1,9}(?:\)|$)))+`,
   "gm",
 );
@@ -179,8 +186,9 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       .replace(CARD, (number) => (isCard(number) ? "[card number removed]" : number))
       .replace(ASSIGNED, (all, before: string, name: string) => {
         const { word, isKept, isGone, isSecret } = judge(name);
-        const isCommon = word === name && COMMON.test(plain(name));
-        return isGone || (isSecret && !isCommon && !isKept) ? `${before}[secret removed]` : all;
+        return isGone || (isSecret && !COMMON.test(plain(word)) && !isKept)
+          ? `${before}[secret removed]`
+          : all;
       });
     if (keepIps) return clean;
     return clean
@@ -192,12 +200,17 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
   const shared = new WeakMap<object, unknown>();
 
   /** Worked out once for a list, because its name can be long and it can have many items. */
-  const judge = (name: string) => {
-    const word = wordOf(name);
+  const judge = (given: string) => {
+    const name = decode(given);
+    const parts = NAMED.test(name) ? name.split(/[[\]]+/) : [];
+    // The last one that isn't a number says what it is.
+    const last = parts.findLastIndex((part) => /\D/.test(part));
+    const word = parts[last] ?? name;
     const [whole, short] = [plain(name), plain(word)];
     // What is set for the whole name counts more than what is set for a word in it.
-    const isKept = kept.has(whole) || (kept.has(short) && !removed.has(whole));
-    const isGone = removed.has(whole) || removed.has(short);
+    const isGone = removed.has(whole) || (removed.has(short) && !kept.has(whole));
+    const isOther = parts.slice(0, last).some(isSecret);
+    const isKept = kept.has(whole) || (kept.has(short) && !isGone && !isOther);
     return { name, word, isKept, isGone, isSecret: isSecret(name) || isSecret(word) };
   };
 
@@ -224,19 +237,19 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     if (depth > MAX_DEPTH) return "[too deep]" as T;
     if (Array.isArray(value)) {
       const named = (item: unknown, pattern: RegExp) =>
-        typeof item === "string" && pattern.test(item) ? judge(item) : name;
+        typeof item === "string" && pattern.test(decode(item)) ? judge(item) : name;
       // Headers and query strings also arrive as ["name", "value"].
       const [first, second] = value as unknown[];
       if (value.length === 2 && typeof first === "string") {
-        const own = named(first, /^[\w.-]+(?:\[[\w.-]*\])*$/);
+        const own = named(first, NAMED);
         // Also ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
         const isSure = own.isGone || /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(own.word);
         const isPlain = typeof second === "number" || Array.isArray(second);
         // And ["access_token", ["..."]], but not ["access_token", ["must be set"]].
-        const holds = own.isSecret && !COMMON.test(plain(own.word)) && Object.values(second ?? {});
+        const isList = Array.isArray(second) && own.isSecret && !COMMON.test(plain(own.word));
         const isOne = (item: unknown) =>
-          typeof item === "string" && (/cookie$/i.test(own.word) || /^\S+$/.test(item));
-        if (typeof second === "string" || (isSure && isPlain) || (holds && holds.some(isOne)))
+          typeof item === "string" && (/cookies?$/i.test(own.word) || /^\S+$/.test(item));
+        if (typeof second === "string" || (isSure && isPlain) || (isList && second.some(isOne)))
           return [text(first), clean(second, own, depth + 1)] as T;
       }
       // So do command lines, "--password" and then its value, and Node's raw headers.
