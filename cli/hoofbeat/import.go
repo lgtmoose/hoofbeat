@@ -355,7 +355,7 @@ func (m *monitor) cron(schedule, zone string) {
 		schedule = word
 	}
 	if same := cronOf(schedule); same == "" || needsBothDays(same) || !m.setText("schedule", same) {
-		m.lost("the schedule", schedule)
+		m.lost("the schedule", strings.TrimSpace(schedule+" "+zone))
 	} else if zone != "" && !m.setText("timezone", zone) {
 		m.lost("the time zone", zone)
 	}

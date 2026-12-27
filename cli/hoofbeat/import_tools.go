@@ -231,7 +231,7 @@ func fromCronitor(from map[string]any) *monitor {
 			m.lost("a further schedule", schedule)
 		} else if isSpan {
 			m.every(seconds)
-		} else if m.cron(schedule, zone); zone == "" {
+		} else if m.cron(schedule, zone); zone == "" && m.has("schedule") {
 			m.note("it has the time zone of the account there. Add a timezone, or it is UTC")
 		}
 	}
@@ -249,7 +249,9 @@ func fromCronitor(from map[string]any) *monitor {
 	}
 	tolerated, missed := m.number("failure_tolerance"), m.number("schedule_tolerance")
 	if m.kind == "job" {
-		m.setNumber("grace", amount(grace))
+		if grace != "" {
+			m.setNumber("grace", amount(grace))
+		}
 		if missed != tolerated {
 			m.note("it tolerates %v missed runs there. Here they count like failures, of which it tolerates %v", missed, tolerated)
 		}
@@ -461,7 +463,7 @@ func fromUptimeRobot(from map[string]any) *monitor {
 	switch what := strings.ToUpper(describe(m.take("type"))); what {
 	case "HTTP", "KEYWORD", "API":
 		if m.address(address); m.kind != "" {
-			m.webPage(strings.HasPrefix(strings.ToLower(address), "https:"))
+			m.webPage(what, strings.HasPrefix(strings.ToLower(address), "https:"))
 		}
 	case "PORT":
 		if when := m.text("portAlertCondition"); when != "" && when != "CLOSED" {
@@ -499,7 +501,14 @@ func fromUptimeRobot(from map[string]any) *monitor {
 	return m
 }
 
-func (m *monitor) webPage(isSecure bool) {
+func (m *monitor) webPage(what string, isSecure bool) {
+	// Another type can still have those of an earlier one.
+	if what != "KEYWORD" {
+		m.take("keywordValue")
+	}
+	if what != "API" {
+		m.take("config.apiAssertions")
+	}
 	if keyword := m.text("keywordValue"); keyword != "" {
 		if when := m.text("keywordType"); when != "ALERT_NOT_EXISTS" || !m.setText("contains", keyword) {
 			m.lost("the keyword", keyword+", "+when)

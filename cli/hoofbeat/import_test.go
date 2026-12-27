@@ -113,7 +113,6 @@ jobs:
   # queue: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
   # - name: queue
   #   schedule: every 1 minute
-  #   grace: 0
   #   rules: duration < 60, count > 0
 checks:
   # API Health Endpoint: timeout is 30 here, because 60 isn't possible
@@ -184,7 +183,6 @@ source: shop
 jobs:
   - name: service-health
     schedule: every 5 minutes
-    grace: 0
   # nightly-backup: it has the time zone of the account there. Add a timezone, or it is UTC
   # nightly-backup: the setting notify (default) isn't carried over
   - name: nightly-backup
@@ -243,7 +241,7 @@ jobs:
   #   timezone: Europe/Riga
   #   grace: 1200
   #   limit: 1200
-  # unnamed: the schedule (*-*~1 12:00) isn't carried over
+  # unnamed: the schedule (*-*~1 12:00 UTC) isn't carried over
   # unnamed: its limit is the grace time. Raise it if its runs take longer and don't say there when they start
   # unnamed: the setting channels (4ec5a071,746a083e) isn't carried over
   # unnamed: it is called "" there. Whatever pings it must use the new name
@@ -593,6 +591,8 @@ func TestImportDoubts(t *testing.T) {
 	contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", "url": "2001:db8::1", "port": 25}`), "url: '[2001:db8::1]:25'")
 	twice := `{"slug": "a", "environments": [{"name": "Production", "status": "disabled"}, {"name": "production", "status": "ok"}]}`
 	contains(t, made(fromSentryCron, twice), "\n  - name: a\n")
+	was := made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", "keywordValue": "hi", "keywordType": "ALERT_NOT_EXISTS"}`)
+	equal(t, "a keyword from when it had another type", strings.Contains(was, "contains"), false)
 	contains(t, made(fromSentryCron, twice), "so its pings must all say production")
 
 	for text, want := range map[string]string{
@@ -601,7 +601,7 @@ func TestImportDoubts(t *testing.T) {
 		`"regionalData": {"THRESHOLD": 1500}`:                                                                      "regionalData.THRESHOLD isn't carried over",
 		`"config": {"apiAssertions": "status 200"}`:                                                                "config.apiAssertions isn't carried over",
 	} {
-		contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", `+text+`}`), want)
+		contains(t, made(fromUptimeRobot, `{"type": "API", "friendlyName": "a", "url": "https://example.com", `+text+`}`), want)
 	}
 	contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "http://example.com", "domainExpirationReminder": true}`), "the reminder about its domain")
 	check := made(fromCronitor, `{"type": "check", "key": "a", "grace_seconds": 300, "schedule_tolerance": 2, "request": {"url": "https://example.com"}}`)
