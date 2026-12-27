@@ -82,8 +82,10 @@ function judge(
   // That number is only right for as many minutes.
   const old = was && start.endsWith(was[1] as string) ? Number(was[2]) : 1;
   // Halfway to the usual ones is enough, or it would stay open when there are a few less from now on.
-  // A quiet hour can't tell, so there it takes as many as when it alerted.
-  const need = known && known.low > 0 ? (known.low + known.from) / 2 : old;
+  // The few that still arrived can be as usual in a quiet hour, so there it takes clearly more.
+  const still = Number(/^Only (\d+)/.exec(before ?? "")?.[1] ?? 0);
+  const quiet = known?.from ? Math.max(known.from, 3 * still) : old;
+  const need = known && known.low > 0 ? (known.low + known.from) / 2 : quiet;
   return was && count < need ? {} : undefined;
 }
 
@@ -253,6 +255,8 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
     const found = judge(site, counted, bad >= most ? last : undefined);
     if (found && !found.reason) continue;
     const reason = found?.reason;
+    // Too many that turn into too few are another alert. See `isOther`.
+    if (reason && bad >= most && isStop(last) !== isStop(reason)) bad = most - 1;
     last = reason;
     bad = reason ? bad + 1 : 0;
     if (reason && bad === most) alerts.unshift({ time: until, reason });

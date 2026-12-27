@@ -192,10 +192,34 @@ test("compares with the same time in the last weeks", async (t) => {
     `Only 3 events in 1 hour, usually 36 to 45 at this time of the week`,
   ]);
   await send(now - 5 * MINUTE, 90);
-  // That trouble is over, and too many are another one, with an alert of its own.
+  // That trouble is over, and too many are another one, with an alert of its own at once.
+  const job = store.job(id)!;
+  await store.write(() => store.update(job, { ...job.config, failures: 3 }, job.state, now));
   assert.equal((await look(id))[0], "ok");
   assert.ok(Number(store.job(id)?.state.due) < Date.now() + 6000);
+  assert.equal(store.job(id)?.state.lastGood, job.state.lastGood);
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
+});
+
+test("in a quiet hour, a drop is over when more arrive than before", async (t) => {
+  const { store, send, add, look } = await start(t);
+  const now = Date.now();
+  for (const week of [1, 2, 3, 4])
+    for (const hour of [0, 1, 2])
+      await send(now - week * 7 * DAY + (hour - 1) * HOUR - 5 * MINUTE, 6);
+  await send(now - 5 * MINUTE, 6);
+  const id = await add({ name: "one", expect: "usual" });
+  assert.equal((await look(id))[0], "ok");
+  const job = store.job(id)!;
+  for (const [still, status] of [
+    [6, "failing"],
+    [1, "ok"],
+  ] as const) {
+    const reason = `Only ${still} events in 1 hour, usually 60 to 70 at this time of the week`;
+    const failing = { ...job.state, status: "failing" as const, reason };
+    await store.write(() => store.update(store.job(id)!, job.config, failing, now));
+    assert.equal((await look(id))[0], status);
+  }
 });
 
 test("compares a day with the same weekday, and says nothing when there are usually none", async (t) => {
@@ -399,6 +423,11 @@ test("shows before it is saved when it would have alerted", async (t) => {
   const usual = { ...job, site: { ...job.site!, expect: "usual" as const } };
   const { since = 0 } = (await preview(store, usual, now)) ?? {};
   assert.ok(Math.abs(now - 6 * DAY - since) < 3 * HOUR);
+  // Too many right before there are none are two alerts.
+  await send(now - 78 * HOUR - 5 * MINUTE, 9);
+  const limits = { expect: "limits" as const, least: 1, most: 5 };
+  const both = await preview(store, { ...job, site: { ...job.site!, ...limits } }, now);
+  assert.equal(both?.alerts.length, 2);
   // Three in a row, every 5 minutes, are within one hour.
   const failures = { ...job.config, failures: 3 };
   assert.equal((await preview(store, { ...job, config: failures }, now))?.alerts.length, 1);

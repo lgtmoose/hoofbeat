@@ -862,8 +862,10 @@ export class Checker {
     };
     const isExcused = isOver && Boolean(problem);
     const saved = store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);
-    // A moment later, so that the alert that is over closes first.
-    if (result.isOther) store.update(saved, saved.config, { ...saved.state, due: now + 5000 }, now);
+    // A moment later, so that the alert that is over closes first. It was never right in between.
+    const { lastGood } = job.state;
+    const other = { ...saved.state, lastGood, bad: config.failures - 1, due: now + 5000 };
+    if (result.isOther) store.update(saved, saved.config, other, now);
     // Planned work may change what follows, and it is seen again after it.
     if (wasQuiet || isQuiet(job.config, now)) return;
     if (tools) this.#compare(job, site.url, tools, now);
