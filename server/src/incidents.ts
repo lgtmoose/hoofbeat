@@ -1,4 +1,5 @@
 // Incidents that people write for the public status page. Nothing here is written or shown by itself.
+import { isDeepStrictEqual } from "node:util";
 import { BadInput } from "./ingest.ts";
 import { may, type User } from "./people.ts";
 import { check, fromText, refusal, type Fields, type Shape } from "./setup.ts";
@@ -149,6 +150,11 @@ export const save = (store: Store, given: Fields, now: number, id?: number, seen
     const at = update ? update - 1 : updates.length;
     const old = updates[at];
     if (update && !old) throw new BadInput(`There is no update ${update}.`, 404);
+    // Sent twice, it is done already.
+    const isDone = old
+      ? isDeepStrictEqual([old.text, old.state], [text, state])
+      : before && isDeepStrictEqual([before.title, before.affects], [title, affects ?? []]);
+    if (seen && before && isDone) return before;
     if (seen && before && seen !== seenOf(before, update))
       throw new BadInput("Somebody else has changed this meanwhile. Look at it again first.", 409);
     if ((text ?? state) !== undefined && (old || !isAgain)) {

@@ -386,6 +386,9 @@ test("an old page takes nothing back, and a hidden job stays with its incident",
   assert.match(String((await act("/incidents/1", typo))[1]), /Somebody else has changed this/);
   const read = async () => (await call("GET", "/incidents"))[1].incidents[0];
   assert.equal((await read()).updates[0].state, "resolved");
+  // The same form twice is no news.
+  const again = { ...typo, text: INCIDENT.text, state: "resolved" };
+  assert.deepEqual(await act("/incidents/1", again), [303, "/status?done=saved"]);
 
   const [job] = store.jobs().filter(({ name }) => name === "a");
   await store.write(() => store.publish(job!, null));
@@ -394,6 +397,7 @@ test("an old page takes nothing back, and a hidden job stays with its incident",
   const now = JSON.stringify([INCIDENT.title, ["Shop"]]);
   assert.equal((await act("/incidents/1", { ...title, seen: now }))[0], 303);
   assert.deepEqual((await read()).affects, ["Shop"]);
+  assert.equal((await act("/incidents/1", { ...title, seen: now }))[0], 303);
   await store.write(() => store.publish(job!, "Payouts"));
   assert.deepEqual((await read()).affects.toSorted(), ["Payouts", "Shop"]);
 
