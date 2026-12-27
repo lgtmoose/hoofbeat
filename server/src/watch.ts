@@ -82,8 +82,8 @@ function judge(
   // That number is only right for as many minutes.
   const old = was && start.endsWith(was[1] as string) ? Number(was[2]) : 1;
   // Halfway to the usual ones is enough, or it would stay open when there are a few less from now on.
-  // Where some usually have none, this hour can't tell.
-  const need = known && known.low > 0 ? (known.low + known.from) / 2 : known?.from || old;
+  // A quiet hour can't tell, so there it takes as many as when it alerted.
+  const need = known && known.low > 0 ? (known.low + known.from) / 2 : old;
   return was && count < need ? {} : undefined;
 }
 
@@ -187,9 +187,9 @@ export async function countEvents(
     // Hoofbeat was down, or has deleted some to make room.
     const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
     const isExplained = (lost > start && isStop(found.reason)) || isPlanned(job.config, start, now);
-    // Too many are over when they stop. The next count alerts again, as it is another trouble.
+    // Too many are over when they stop. It counts again soon, and that alerts, as it is another trouble.
     if (!isExplained && before && isStop(before) !== isStop(found.reason))
-      return { ...none, metrics };
+      return { ...none, metrics, isOther: true };
     if (!isExplained)
       return {
         ...none,

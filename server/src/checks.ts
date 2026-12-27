@@ -362,6 +362,8 @@ export interface Result {
   metrics?: Record<string, number>;
   /** When it can have begun to fail, for what only shows later. */
   broke?: number;
+  /** What was wrong is over, but something else is wrong now. */
+  isOther?: true;
   /** Something else can be the reason, so this says nothing. It is when to count again. */
   again?: number | null;
 }
@@ -859,7 +861,9 @@ export class Checker {
       broke,
     };
     const isExcused = isOver && Boolean(problem);
-    store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);
+    const saved = store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);
+    // A moment later, so that the alert that is over closes first.
+    if (result.isOther) store.update(saved, saved.config, { ...saved.state, due: now + 5000 }, now);
     // Planned work may change what follows, and it is seen again after it.
     if (wasQuiet || isQuiet(job.config, now)) return;
     if (tools) this.#compare(job, site.url, tools, now);

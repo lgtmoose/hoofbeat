@@ -194,6 +194,7 @@ test("compares with the same time in the last weeks", async (t) => {
   await send(now - 5 * MINUTE, 90);
   // That trouble is over, and too many are another one, with an alert of its own.
   assert.equal((await look(id))[0], "ok");
+  assert.ok(Number(store.job(id)?.state.due) < Date.now() + 6000);
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
 });
 
