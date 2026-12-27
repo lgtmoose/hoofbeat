@@ -11,8 +11,8 @@ Please report vulnerabilities privately with **Report a vulnerability** on this 
 From the release after 0.3.0, GitHub signs which commit and workflow made each file and the image. With [GitHub's command line](https://cli.github.com):
 
 ```sh
-gh attestation verify hoofbeat-linux-amd64 --repo lgtmoose/hoofbeat
-gh attestation verify oci://ghcr.io/lgtmoose/hoofbeat:latest --repo lgtmoose/hoofbeat
+gh attestation verify hoofbeat-linux-amd64 --repo lgtmoose/hoofbeat --signer-workflow lgtmoose/hoofbeat/.github/workflows/release.yml
+gh attestation verify oci://ghcr.io/lgtmoose/hoofbeat:latest --repo lgtmoose/hoofbeat --signer-workflow lgtmoose/hoofbeat/.github/workflows/release.yml
 ```
 
 The image also has a list of the software in it: `docker buildx imagetools inspect ghcr.io/lgtmoose/hoofbeat:latest --format "{{ json .SBOM }}"`.

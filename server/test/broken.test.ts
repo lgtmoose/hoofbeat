@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
+import { agentToken } from "../src/mcp.ts";
 import { Store } from "../src/store.ts";
 
 const SECONDS = Number(process.env["BROKEN_SECONDS"] ?? 3);
@@ -47,7 +48,9 @@ function changed(value: unknown, roll: Dice): unknown {
   const what = roll.below(12);
   if (what === 0 && !Array.isArray(copy)) delete copy[key];
   else if (what === 1 && Array.isArray(copy)) copy.push(...(copy as unknown[]));
-  else if (what === 2 && !Array.isArray(copy)) copy[roll.one(TEXTS)] = copy[key];
+  else if (what === 2 && !Array.isArray(copy))
+    // A plain copy[name] would set the prototype for "__proto__".
+    return Object.fromEntries([...Object.entries(copy), [roll.one(TEXTS), copy[key]]]);
   else copy[key] = changed(copy[key], roll);
   return copy;
 }
@@ -136,13 +139,14 @@ const DEPLOY = {
   environment: "production",
   commits: [{ id: "abc", message: "x" }],
 };
-const CALL = {
-  jsonrpc: "2.0",
-  id: 1,
-  method: "tools/call",
-  params: { name: "search_events", arguments: { query: "level:error", limit: 5 } },
+const CALLS = {
+  search_events: { text: "x", kind: "error", env: "production", from: now(), limit: 5 },
+  list_jobs: { status: "ok" },
+  set_job: { name: "nightly", project: "test", schedule: "0 2 * * *", grace: 60, by: "Sam" },
 };
-const INCIDENT = { title: "x", message: "y", state: "investigating", jobs: ["x"] };
+const INCIDENT = { title: "x", text: "y", state: "resolved", affects: null };
+const PING = { state: "ok", schedule: "0 2 * * *", timezone: "Europe/Amsterdam", grace: "60" };
+const PLACE = { run: "1", metric: "rows:5", env: "production", series: "a" };
 
 test("broken input is answered, and never as a fault of the server", async (t) => {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
@@ -166,70 +170,84 @@ test("broken input is answered, and never as a fault of the server", async (t) =
   const project = { authorization: `Bearer ${key}` };
   const admin = { authorization: "Bearer admin", "content-type": "application/json" };
   const item = (type: string, value: unknown) =>
-    [{ event_id: EVENT.event_id, sent_at: now() }, { type }, value].map((one) =>
-      JSON.stringify(one),
-    );
+    [{ event_id: EVENT.event_id, sent_at: now() }, { type }, value]
+      .map((one) => JSON.stringify(one))
+      .join("\n");
   const roll = dice(SEED);
-  const makers: (() => [string, string, Record<string, string>, unknown])[] = [
-    () => ["POST", `/api/1/envelope/?sentry_key=${key}`, {}, item("event", changed(EVENT, roll))],
-    () => [
-      "POST",
-      `/api/1/envelope/?sentry_key=${key}`,
-      {},
-      item("check_in", changed(CHECK_IN, roll)),
-    ],
-    () => [
-      "POST",
-      "/v1/logs",
-      { ...project, "content-type": "application/json" },
-      changed(LOGS, roll),
-    ],
-    () => ["POST", `/sourcemaps/${key}/1.0.0?file=a.js`, {}, changed(MAP, roll)],
-    () => ["POST", `/deploy/${key}/1.0.0`, {}, changed(DEPLOY, roll)],
-    () => ["POST", "/mcp", admin, changed(CALL, roll)],
-    () => ["POST", "/api/v1/incidents", admin, changed(INCIDENT, roll)],
-    ...["state", "schedule", "timezone", "grace", "run", "metric", "env", "at", "rules"].map(
-      (name) => () =>
-        ["GET", `/p/${key}/job?state=ok&${name}=${encode(roll.one(ODD))}`, {}, undefined] as [
-          string,
-          string,
-          Record<string, string>,
-          undefined,
-        ],
-    ),
-    () => ["GET", `/p/${key}/${encode(roll.one(ODD))}/`, {}, undefined],
-    ...["events?query", "issues?project", "deploys?project", "events?before"].map(
-      (name) => () =>
-        ["GET", `/api/v1/${name}=${encode(roll.one(ODD))}`, admin, undefined] as [
-          string,
-          string,
-          Record<string, string>,
-          undefined,
-        ],
-    ),
+  const json = { "content-type": "application/json" };
+  const agent = { ...json, authorization: `Bearer ${agentToken("admin", "setup")}` };
+  const owner = store.deployKey(key);
+  /** Where each thing goes, and what is right there. A list of lines isn't JSON as a whole. */
+  const all: [string, Record<string, string>, unknown, ((value: unknown) => string)?][] = [
+    [`/api/1/envelope/?sentry_key=${key}`, {}, EVENT, (value) => item("event", value)],
+    [`/api/1/envelope/?sentry_key=${key}`, {}, CHECK_IN, (value) => item("check_in", value)],
+    ["/v1/logs", { ...project, ...json }, LOGS],
+    [`/sourcemaps/${owner}/1.0.0?file=a.js`, {}, MAP],
+    [`/deploy/${owner}/1.0.0`, {}, DEPLOY],
+    ["/api/v1/incidents", admin, INCIDENT],
+    ...Object.entries(CALLS).map(([name, given]): [string, Record<string, string>, unknown] => {
+      const params = { name, arguments: given };
+      return ["/mcp", agent, { jsonrpc: "2.0", id: 1, method: "tools/call", params }];
+    }),
   ];
+  const reads: [string, Record<string, string>][] = [
+    [`/p/${key}/job`, PING],
+    [`/p/${key}/job`, PLACE],
+    ["/api/v1/events", { kind: "error", limit: "5" }],
+    ["/api/v1/issues", { status: "open", limit: "5" }],
+    ["/api/v1/activity", { before: "5", limit: "5" }],
+    ["/api/v1/deploys", { env: "production", project: "test" }],
+  ];
+  const send = async (path: string, headers: Record<string, string>, body?: Buffer) => {
+    const response = await fetch(origin + path, {
+      headers,
+      ...(body && { method: "POST", body: new Uint8Array(body) }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    return { status: response.status, text: await response.text() };
+  };
+  // What is right is taken, so that what is broken gets as far.
+  for (const [path, headers, value, print = JSON.stringify] of all) {
+    const { status, text } = await send(path, headers, Buffer.from(print(value)));
+    assert.ok(status < 300 && !text.includes('"isError":true'), `${path}: ${status} ${text}`);
+  }
+  for (const [path, query] of reads) {
+    const { status, text } = await send(`${path}?${new URLSearchParams(query).toString()}`, admin);
+    assert.ok(status < 300, `${path}: ${status} ${text}`);
+  }
+
+  const post = () => {
+    const [path, headers, value, print = JSON.stringify] = roll.one(all);
+    let body: Buffer = Buffer.from(print(changed(value, roll)) ?? "");
+    if (roll.below(3) === 0) body = damaged(body, roll);
+    if (!path.includes("envelope") || roll.below(3)) return [path, headers, body] as const;
+    body = gzipSync(body);
+    if (roll.below(3) === 0) body = damaged(body, roll);
+    return [path, { ...headers, "content-encoding": "gzip" }, body] as const;
+  };
+  const read = () => {
+    if (roll.below(8) === 0) return [`/p/${key}/${encode(roll.one(ODD))}/`, {}] as const;
+    const [path, query] = roll.one(reads);
+    const name = roll.one(Object.keys(query));
+    const given = Object.entries(query).filter(([one]) => one !== name);
+    return [
+      `${path}?${new URLSearchParams(given).toString()}&${name}=${encode(roll.one(ODD))}`,
+      admin,
+    ] as const;
+  };
+  t.diagnostic(`Seed ${SEED}`);
   const until = Date.now() + SECONDS * 1000;
   let sent = 0;
   while (Date.now() < until) {
     await Promise.all(
       Array.from({ length: 20 }, async () => {
-        const [method, path, headers, value] = roll.one(makers)();
-        const whole = Array.isArray(value) && path.includes("envelope");
-        let body: Buffer = Buffer.from(whole ? value.join("\n") : (JSON.stringify(value) ?? ""));
-        if (roll.below(3) === 0) body = damaged(body, roll);
-        const isPacked = path.includes("envelope") && roll.below(3) === 0;
-        if (isPacked) body = gzipSync(body);
-        if (isPacked && roll.below(3) === 0) body = damaged(body, roll);
-        const response = await fetch(origin + path, {
-          method,
-          headers: { ...headers, ...(isPacked && { "content-encoding": "gzip" }) },
-          ...(method === "POST" && { body: new Uint8Array(body) }),
-          signal: AbortSignal.timeout(10_000),
+        const [path, headers, body] = roll.below(3) ? post() : read();
+        const what = `${path} ${body?.toString("latin1").slice(0, 2000) ?? ""} (seed ${SEED})`;
+        const { status } = await send(path, headers, body).catch((cause: unknown) => {
+          throw new Error(`No answer for ${what}`, { cause });
         });
-        await response.text();
         sent++;
-        const what = `${method} ${path} ${body.toString("latin1").slice(0, 2000)} (seed ${SEED})`;
-        assert.ok(response.status < 500, `${response.status} for ${what} ${String(errors.at(-1))}`);
+        assert.ok(status < 500, `${status} for ${what} ${String(errors.at(-1))}`);
       }),
     );
     await store.write(() => store.tick(Date.now()));
@@ -238,11 +256,10 @@ test("broken input is answered, and never as a fault of the server", async (t) =
   assert.deepEqual(errors, [], `seed ${SEED}`);
   t.diagnostic(`${sent} requests, seed ${SEED}, ${store.jobs().length} jobs`);
   // What is right still arrives, and pages show what came before.
-  const response = await fetch(`${origin}/p/${key}/last?state=ok`);
-  assert.equal(response.status, 202);
-  for (const path of ["events", "issues", "deploys", "alerts"]) {
-    const read = await fetch(`${origin}/api/v1/${path}`, { headers: admin });
-    assert.equal(read.status, 200, `${path}: ${await read.text()}`);
+  assert.equal((await send(`/p/${key}/last?state=ok`, {})).status, 202);
+  for (const path of ["events", "issues", "deploys", "alerts", "incidents"]) {
+    const { status, text } = await send(`/api/v1/${path}`, admin);
+    assert.equal(status, 200, `${path}: ${text}`);
   }
 });
 
