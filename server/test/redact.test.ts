@@ -516,6 +516,8 @@ test("what is set for a whole name with brackets counts more than its word", () 
   const encoded = redactor("salt", { remove: ["guest%5Broom%5D", "address"] });
   assert.equal(encoded.text("guest%5Broom%5D=12"), "guest%5Broom%5D=[secret removed]");
   assert.equal(encoded.text("user[address][zip]=12"), "user[address][zip]=[secret removed]");
+  const field = { name: "csrf", value: "joe@corp.example" };
+  assert.deepEqual(redactor("salt", { keep: ["csrf"] }).clean(field), field);
   const session = redactor("salt", { keep: ["session"] });
   assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
   assert.match(JSON.stringify(session.clean({ "session[by]": "joe@corp.example" })), /\[email/);
@@ -572,6 +574,7 @@ test("a password in an address may hold what should have been encoded", () => {
       `smtp://${user}:[password removed]@mail.example/x failed`,
     );
   assert.equal(text("redis://:ab/cdEF@cache:6379"), "redis://:[password removed]@cache:6379");
+  assert.doesNotMatch(text("mysql+pymysql://app:9+kD/Hunter2@db/x"), /Hunter2/);
   for (const line of [
     "https://shop.example:8080/users/joe@mail",
     "http://localhost:3000?next=/u/joe@mail",
