@@ -26,7 +26,10 @@ runs:
           *) echo "::error::There is no hoofbeat command for $SYSTEM." && exit 1 ;;
         esac
         at=https://github.com/lgtmoose/hoofbeat/releases
-        fetch() { curl -fsSL --retry 5 --retry-all-errors "$@"; }
+        fetch() { curl -fsSL --retry 5 "$@"; } # Older systems know no more options than these.
+        digest() {
+          if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi
+        }
         is='^v?([0-9]+\.[0-9]+\.[0-9]+.*)$'
         ref=${REF#refs/tags/}
         if [[ -n $VERSION && ! $VERSION =~ $is ]]; then
@@ -47,7 +50,7 @@ runs:
           fetch -O "$at/download/$tag/$name"
         done
         want=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' checksums.txt)
-        have=$(openssl dgst -sha256 -r "$file" | cut -d " " -f 1)
+        have=$(digest "$file" | cut -d " " -f 1)
         if [[ -z $want || $want != "$have" ]]; then echo "::error::$file isn't the file that was released." && exit 1; fi
         case "$file" in *.exe) name=hoofbeat.exe ;; *) name=hoofbeat ;; esac
         mv "$file" "$name"

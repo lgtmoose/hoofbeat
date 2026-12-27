@@ -24,7 +24,7 @@ Push a tag from `main`:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-Or [publish a release](https://github.com/lgtmoose/hoofbeat/releases/new) on GitHub with a new tag, such as `v0.1.0`, from `main`. That release is public at once, and its files and the image follow within about 15 minutes. If the workflow doesn't start or can't be fixed, delete the release and its tag.
+Or [publish a release](https://github.com/lgtmoose/hoofbeat/releases/new) on GitHub with a new tag, such as `v0.1.0`, from `main`. **Tick "Set as a pre-release".** That release is public at once, but its files and the image follow only after about 15 minutes, and until then the GitHub Action would find nothing in the latest release. The workflow takes the tick away at the end. If the workflow doesn't start or can't be fixed, delete the release and its tag.
 
 When the release is out, push the same version for `go install`, which looks for a tag of its own. Not earlier: Go keeps what it once saw under a version, even if the tag moves.
 
