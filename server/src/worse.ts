@@ -53,12 +53,8 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   const name = /^[0-9a-f]{40,}$/.test(release) ? release.slice(0, 7) : release.slice(0, 50);
   await store.write(() => {
     const known = store.issue(worst.issue);
-    // Its project or environment can be gone by now, or about to go.
-    if (
-      !known ||
-      !store.rows("SELECT 1 FROM deploys WHERE id = ? AND time = ?", id, deploy.time).length
-    )
-      return;
+    // Its project or environment can be gone by now.
+    if (!known || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length) return;
     // Its environment is spelled as the app does, and that decides who hears of it.
     // The event itself is redacted, and 10.0.3.17 can also be an address.
     const others = more.length ? `, and ${more.length} more` : "";
@@ -75,7 +71,7 @@ async function compare(store: Store, deploy: Deploy, now: number) {
 async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]> {
   const { id, project, env, service, release, time } = deploy;
   // Without all of them, nobody knows what is usual.
-  const isCut = () => store.cutUntil(project) > time - 7 * DAY - EARLY;
+  const isCut = () => store.cutUntil(project, env) > time - 7 * DAY - EARLY;
   if (isCut()) return [];
   // The same goes for an error that is new, or came back, since then.
   const known = store.rows(

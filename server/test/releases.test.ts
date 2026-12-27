@@ -997,17 +997,16 @@ test("a release is only said to do worse when what was usual is known", async (t
       ),
     );
   assert.equal((await compare()).length, 4);
-  // An environment that is being deleted has no events before a deploy, for a while.
+  // An environment that is being deleted has no events before a deploy, for a while. When that is
+  // interrupted, it can stay so.
+  await send(5 * MINUTE, 200, "Refused", "new");
   const query = store.query.bind(store);
-  const times: unknown[] = [];
-  store.query = (...given) => {
-    if (given[0].includes("DISTINCT env")) times.push(...store.rows("SELECT time FROM deploys"));
-    return query(...given);
-  };
+  store.query = () => Promise.reject(new Error("The disk is broken."));
+  await assert.rejects(store.removeEnvironment(project, "production"), /broken/);
+  store.query = query;
+  assert.equal((await compare()).length, 4);
+  store.run("DELETE FROM meta WHERE name LIKE 'cut % production'");
+  assert.equal((await compare()).length, 5);
   await store.removeEnvironment(project, "production");
-  assert.ok(times.length > 0 && times.every((row) => (row as { time: number }).time === 0));
-  // One that is interrupted can be deleted again, also when it only has deploys.
-  store.run("INSERT INTO deploys (project, env, service, release, time, head) VALUES (?, 'x', '', '1', 0, '')", project); // prettier-ignore
-  await store.prune(90, now + 400 * DAY);
-  assert.equal(store.rows("SELECT 1 FROM deploys WHERE env = 'x'").length, 1);
+  assert.equal(store.cutUntil(project, "production"), 0);
 });

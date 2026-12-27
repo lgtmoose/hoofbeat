@@ -704,9 +704,11 @@ export class Store {
     return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
-  /** The newest event of a project that was deleted early, or 0. */
-  cutUntil(project: number): number {
-    return Number(this.meta(`cut ${project}`) ?? 0);
+  /** The newest event of a project that was deleted early, or 0. With an environment, also when
+   * somebody began to delete that one. */
+  cutUntil(project: number, env?: string): number {
+    const own = env === undefined ? 0 : (this.meta(`cut ${project} ${sameEnv(env)}`) ?? 0);
+    return Math.max(Number(this.meta(`cut ${project}`) ?? 0), Number(own));
   }
 
   /** The name of a project, when there is more than one to tell apart. */
@@ -801,7 +803,7 @@ export class Store {
       this.run("DELETE FROM keys WHERE project = ?", id);
       this.run("DELETE FROM map_files WHERE project = ?", id);
       this.run("DELETE FROM projects WHERE id = ?", id);
-      this.run("DELETE FROM meta WHERE name = ?", `cut ${id}`);
+      this.run("DELETE FROM meta WHERE name = ?1 OR instr(name, ?1 || ' ') = 1", `cut ${id}`);
       this.maps.dropUnused();
     });
     await this.flush();
@@ -812,10 +814,11 @@ export class Store {
   removeEnvironment(id: number, env: string) {
     // The events go first. If this is interrupted, the rest is still there, to be deleted again.
     return this.#alone(async () => {
-      // Without the events before them, the last deploys would look like the cause of every error.
-      // They stay until the end, as those of 0 don't expire: this environment may have nothing else.
-      await this.write(() =>
-        this.run("UPDATE deploys SET time = 0 WHERE project = ? AND same_env(env) = ?", id, env),
+      // Until all is gone, what is left doesn't say what was usual. A full disk can refuse this, and
+      // then the deletion is needed most.
+      const mark = () => this.meta(`cut ${id} ${env}`, String(Date.now()));
+      await this.write(mark).catch((error: unknown) =>
+        console.error("It can't be noted that an environment is deleted:", error),
       );
       // What DuckDB refused was stored without one, and goes when it is old.
       const all = await this.query(
@@ -825,6 +828,7 @@ export class Store {
         if (sameEnv(one) === env) await this.#removeAll(`project = ${id} AND env = $1`, [one]);
       await this.write(() => {
         this.#erase(id, env);
+        this.run("DELETE FROM meta WHERE name = ?", `cut ${id} ${env}`);
         const project = this.projects().find((one) => one.id === id)?.name;
         this.note(`deleted the environment ${env} of the project ${project}`);
       });
@@ -1176,9 +1180,19 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
-  /** For what isn't urgent. It waits its turn between searches, and no event waits for it. */
-  count(sql: string, values: (string | number)[]): Promise<Record<string, unknown>[]> {
-    return this.#read(sql, values) as Promise<object[]> as Promise<Record<string, unknown>[]>;
+  /** For what nobody waits for. No page and no event waits for it either. */
+  async count(sql: string, values: (string | number)[]): Promise<Record<string, unknown>[]> {
+    let rows: Record<string, unknown>[] = [];
+    await this.#apart(async (own) => {
+      const end = Date.now() + 2 * this.searchMs;
+      // Again and again: one that arrives before the query has started does nothing.
+      const timer = setInterval(() => {
+        if (this.isClosing || Date.now() > end) own.interrupt();
+      }, 50);
+      const found = own.runAndReadAll(sql, values).finally(() => clearInterval(timer));
+      rows = (await found).getRowObjectsJson();
+    });
+    return rows;
   }
 
   /** Reads one after the other. One that takes too long is stopped. */
@@ -1786,7 +1800,7 @@ export class Store {
       // The last one of each place can still run, and says what the next one changes. After a year,
       // it is more likely from a preview that is gone.
       this.run(
-        `DELETE FROM deploys WHERE time BETWEEN 1 AND ?1 - 1 AND (time < ?2 OR id NOT IN (
+        `DELETE FROM deploys WHERE time < ?1 AND (time < ?2 OR id NOT IN (
            SELECT max(id) FROM deploys GROUP BY project, env, service))`,
         before,
         now - 366 * 86_400_000,
