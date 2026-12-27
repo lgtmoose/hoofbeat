@@ -127,11 +127,7 @@ jobs:
       SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: false
-      - run: go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+      - uses: lgtmoose/hoofbeat@main
       # In a pull request, a difference (1) is fine, and an error (2) isn't.
       - if: github.event_name == 'pull_request'
         run: hoofbeat sync --check || test $? -eq 1
@@ -188,6 +184,19 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   ```bash
   hoofbeat deploy --env production          # the commit that is checked out
   hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
+  ```
+
+  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. With `@main` it is the latest release, and with a tag such as `@v0.4.0`, or `version: 0.4.0`, that one:
+
+  ```yaml
+  - uses: actions/checkout@v7
+    with:
+      fetch-depth: 200
+  - run: ./deploy.sh # What you have already.
+  - uses: lgtmoose/hoofbeat@main
+  - run: hoofbeat deploy --env production
+    env:
+      HOOFBEAT_DEPLOY_DSN: ${{ secrets.HOOFBEAT_DEPLOY_DSN }}
   ```
 
   It sends the last 200 commits: their IDs, their authors' names and the first lines of their messages. The server keeps those that are new to that environment and service. Like `ping`, it never fails a deploy.

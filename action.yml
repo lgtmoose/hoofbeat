@@ -1,0 +1,44 @@
+name: Hoofbeat
+description: Installs the hoofbeat command, for deploys, source maps, sync and jobs
+branding:
+  icon: activity
+  color: green
+inputs:
+  version:
+    description: Such as 0.4.0. Without it, that of the tag that you use the action with, or else the latest
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version || github.action_ref }}
+        SYSTEM: ${{ runner.os }}-${{ runner.arch }}
+      run: |
+        case "$SYSTEM" in
+          Linux-X64) file=hoofbeat-linux-amd64 ;;
+          Linux-ARM64) file=hoofbeat-linux-arm64 ;;
+          macOS-X64) file=hoofbeat-darwin-amd64 ;;
+          macOS-ARM64) file=hoofbeat-darwin-arm64 ;;
+          Windows-X64) file=hoofbeat-windows-amd64.exe ;;
+          Windows-ARM64) file=hoofbeat-windows-arm64.exe ;;
+          *) echo "::error::There is no hoofbeat command for $SYSTEM." && exit 1 ;;
+        esac
+        from=latest/download
+        # A branch or a commit has no files of its own.
+        if [[ $VERSION =~ ^v?([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then from=download/v${BASH_REMATCH[1]}; fi
+        folder=$(mktemp -d)
+        cd "$folder"
+        for name in "$file" checksums.txt; do
+          curl -fsSLO --retry 5 --retry-all-errors "https://github.com/lgtmoose/hoofbeat/releases/$from/$name"
+        done
+        want=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' checksums.txt)
+        have=$(openssl dgst -sha256 -r "$file" | cut -d " " -f 1)
+        if [[ -z $want || $want != "$have" ]]; then echo "::error::$file isn't the file that was released." && exit 1; fi
+        case "$file" in *.exe) name=hoofbeat.exe ;; *) name=hoofbeat ;; esac
+        mv "$file" "$name"
+        chmod +x "$name"
+        # Windows wants a path of its own kind.
+        if command -v cygpath >/dev/null; then folder=$(cygpath -w "$folder"); fi
+        echo "$folder" >>"$GITHUB_PATH"
+        "./$name" version
