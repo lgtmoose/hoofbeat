@@ -158,10 +158,12 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   // The clock was ahead, which looked like an outage.
   await store.write(() => store.meta("outage", String(Date.now() + DAY)));
   await store.write(() => store.meta("pruned", String(Date.now() + DAY)));
+  await store.write(() => store.meta(`cut ${project}`, String(Date.now() + DAY)));
   await store.write(() => store.meta("alive", String(Date.now() + DAY)));
   await store.write(() => store.tick(Date.now()));
   assert.ok(Number(store.meta("outage")) <= Date.now());
   assert.ok(Number(store.meta("pruned")) <= Date.now());
+  assert.ok(store.cutUntil(project) <= Date.now());
 });
 
 test("compares with the same time in the last weeks", async (t) => {
@@ -187,7 +189,7 @@ test("compares with the same time in the last weeks", async (t) => {
   const day = new Intl.DateTimeFormat("en", { weekday: "long", timeZone: "UTC" });
   assert.deepEqual(await look(id), [
     "failing",
-    `3 events in 1 hour, usually 36 to 45 at this time on a ${day.format(now - MINUTE)}`,
+    `Only 3 events in 1 hour, usually 36 to 45 at this time on a ${day.format(now - MINUTE)}`,
   ]);
   await send(now - 5 * MINUTE, 90);
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
@@ -228,6 +230,38 @@ test("leaves out closed hours and deleted weeks from what is usual", async (t) =
   assert.equal(store.meta("pruned"), String(now - 14 * DAY));
 });
 
+test("a stop isn't over because there are usually none now", async (t) => {
+  const { store, send, add, look } = await start(t);
+  const now = Date.now();
+  // Two weeks with none of them, which is as usual by now, and nothing at night.
+  for (const week of [3, 4]) await send(now - week * 7 * DAY - 5 * MINUTE, 100);
+  const ids = [
+    await add({ name: "long", expect: "usual" }),
+    await add({ name: "night", expect: "usual", url: "night" }),
+  ];
+  const reason = "No events in 1 hour, usually 36 to 45 at this time on a Friday";
+  for (const id of ids) {
+    assert.equal((await look(id))[0], "ok");
+    const job = store.job(id)!;
+    const failing = { ...job.state, status: "failing" as const, reason };
+    await store.write(() => store.update(job, job.config, failing, now));
+    assert.deepEqual(await look(id), ["failing", reason]);
+  }
+  await send(now - 5 * MINUTE, 90);
+  assert.equal((await look(ids[0]!))[0], "ok");
+});
+
+test("a slow count alerts only when it goes on", async (t) => {
+  const { store, add, look } = await start(t);
+  const id = await add({ name: "slow" });
+  store.tally = () => Promise.reject(new Error("INTERRUPT Error: Interrupted!"));
+  assert.equal((await look(id))[0], "new");
+  const job = store.job(id)!;
+  const since = { ...job.state, since: Date.now() - 2 * HOUR };
+  await store.write(() => store.update(job, job.config, since, Date.now()));
+  assert.match((await look(id)).join(), /^failing,Counting the events took too long/);
+});
+
 test("counts errors, and an environment with a line break", async (t) => {
   const { store, project, add, look, ask } = await start(t);
   const send = (env: string, to = project) =>
@@ -245,6 +279,10 @@ test("counts errors, and an environment with a line break", async (t) => {
   const link = async (query: string) => (await ask(`/events?${query}`)).text;
   await store.flush();
   assert.match(await link("text=timeout"), new RegExp(`env=production&(amp;)?project=${project}"`));
+  const runs = [{ time: Date.now(), kind: "ping" as const, env: "staging", message: "backup" }];
+  await store.write(() => store.addEvents(project, runs));
+  await store.flush();
+  assert.doesNotMatch(await link("text=backup"), /when these stop/);
   assert.match(await link("text=nothing"), /choose one project and environment/);
   await send("production", other);
   await store.flush();

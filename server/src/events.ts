@@ -128,7 +128,9 @@ export function eventPages(
       }),
     );
     const projects = store.projects();
-    const counts = found.filter(({ kind: one }) => one === "error" || one === "log");
+    const counts = found.filter(
+      (one) => (one.kind === "error" || one.kind === "log") && one.service !== "hoofbeat",
+    );
     const only = <T>(all: T[]) => (new Set(all).size === 1 ? all[0] : undefined);
     const inProject =
       wanted.project ??
@@ -145,7 +147,8 @@ export function eventPages(
       inProject && inEnv
         ? html`<a href="/checks?${check.toString()}">Tell me when these stop</a>`
         : "To be told when these stop, choose one project and environment.";
-    const canWatch = may(user, "member") && kind !== "ping" && kind !== "deploy";
+    const canWatch =
+      may(user, "member") && kind !== "ping" && kind !== "deploy" && (counts[0] || !found[0]);
     const envs = store.rows("SELECT env FROM jobs UNION SELECT env FROM issues ORDER BY env");
     const choose = (key: string, words: string, options: [string, string][], chosen: unknown) =>
       html`<label

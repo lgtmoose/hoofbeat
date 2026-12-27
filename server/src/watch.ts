@@ -46,28 +46,37 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
   return { from, to, low: from - spread, high: to + spread };
 }
 
-/** What is wrong with the count of the last window, which ends at `end`. */
+/** Did it say that there were too few? */
+const isStop = (reason = "") => /^(No|Only) /.test(reason);
+
+/**
+ * What is wrong with the count of the last window, which ends at `end`. Without a reason, nobody
+ * can say: `before` is what was wrong until now.
+ */
 function judge(
   { expect = "some", least = 0, most = Infinity, minutes = 60 }: Site,
   { timezone }: JobConfig,
   counted: Counted,
   end: number,
-): { reason: string; isLow: boolean } | undefined {
+  before?: string,
+): { reason?: string } | undefined {
   const count = counted.countAt(0);
   const start = `${count || "No"} event${count === 1 ? "" : "s"} in ${duration(minutes * 60)}`;
-  if (expect === "some") return count ? undefined : { reason: start, isLow: true };
+  const few = count ? `Only ${start}` : start;
+  if (expect === "some") return count ? undefined : { reason: start };
   if (expect === "limits") {
-    if (count < least) return { reason: `${start}, expected at least ${least}`, isLow: true };
-    return count > most
-      ? { reason: `${start}, expected at most ${most}`, isLow: false }
-      : undefined;
+    if (count < least) return { reason: `${few}, expected at least ${least}` };
+    return count > most ? { reason: `${start}, expected at most ${most}` } : undefined;
   }
   const known = usual(counted, minutes);
+  // A stop isn't over because the night began, or because it is as usual by now.
+  if (isStop(before) && !count && !(known && known.low > 0)) return {};
   if (!known || (count >= known.low && count <= known.high)) return undefined;
   const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
   const day = new Intl.DateTimeFormat("en", { timeZone: timezone, weekday: "long" }).format(end);
-  const reason = `${start}, usually ${range} at this time on a ${day}`;
-  return { reason, isLow: count < known.low };
+  return {
+    reason: `${count < known.low ? few : start}, usually ${range} at this time on a ${day}`,
+  };
 }
 
 /** What the address of such a check looks for. */
@@ -129,7 +138,7 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
   const end = now - DELAY;
   const none = { seconds: 0, certificates: [], hasSent: false };
   // Without those that still wait for the event database, there would be too few.
-  if (!(await store.isCaughtUp())) throw new Error("The newest events can't be counted yet.");
+  if (!(await store.isCaughtUp())) return { ...none, again: now + MINUTE };
   const { minutes = 60 } = site;
   const near = nearOf(minutes);
   const past = Array.from({ length: WEEKS }, (_, week): [number, number] => {
@@ -142,12 +151,14 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
       ...(site.expect === "usual" ? past : []),
     ]);
     const metrics = { events: counted.countAt(0) };
-    const found = judge(site, job.config, counted, end);
+    const { status, reason: before } = job.state;
+    const found = judge(site, job.config, counted, end, status === "failing" ? before : undefined);
     if (!found) return { ...none, metrics };
+    if (!found.reason) return { ...none, again: null };
     const start = end - counted.size;
     // Hoofbeat was down, or has deleted some to make room.
     const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
-    const isExplained = (lost > start && found.isLow) || isPlanned(job.config, start, now);
+    const isExplained = (lost > start && isStop(found.reason)) || isPlanned(job.config, start, now);
     if (!isExplained) return { ...none, metrics, problem: found.reason };
     return {
       ...none,
@@ -156,6 +167,10 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
     };
   } catch (error) {
     if (!String(error).includes("INTERRUPT")) throw error;
+    // Another query or a backup can be the reason, unless it goes on.
+    const { lastPing, since } = job.state;
+    const every = (nextDue(job.config, now) ?? now) - now;
+    if (now - (lastPing ?? since) < 60 * MINUTE + 2 * every) return { ...none, again: null };
     return { ...none, problem: "Counting the events took too long. Choose fewer minutes" };
   }
 }
@@ -184,6 +199,7 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   const most = 1 + Math.round(((job.config.failures - 1) * every) / size);
   const alerts: Preview["alerts"] = [];
   let bad = 0;
+  let last: string | undefined;
   for (let index = first; index >= 0; index--) {
     const until = end - index * size;
     if (isClosed(index)) continue;
@@ -192,7 +208,10 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
       gone: gone - index,
       isClosed: (before: number) => isClosed(index + before),
     };
-    const reason = judge(site, job.config, counted, until)?.reason;
+    const found = judge(site, job.config, counted, until, bad >= most ? last : undefined);
+    if (found && !found.reason) continue;
+    const reason = found?.reason;
+    last = reason;
     bad = reason ? bad + 1 : 0;
     if (reason && bad === most) alerts.unshift({ time: until, reason });
   }

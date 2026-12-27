@@ -1726,8 +1726,10 @@ export class Store {
     // The clock was ahead, and is right again.
     const isBack = now < alive;
     if (isBack) {
-      for (const name of ["outage", "pruned"])
-        if (Number(this.meta(name)) > now) this.meta(name, String(now));
+      this.run(
+        "UPDATE meta SET value = ?1 WHERE (name IN ('outage', 'pruned') OR name LIKE 'cut %') AND CAST(value AS REAL) > ?1",
+        String(now),
+      );
       this.#correctDeploys(now);
       this.#past.clear();
     }
@@ -1937,7 +1939,8 @@ export class Store {
     if (!project) return;
     const which = `project = ${project} AND seq <= ${last}`;
     const [until = 0] = await one(`SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`);
-    const cut = Math.max(this.cutUntil(project), until);
+    // The clock may have been ahead.
+    const cut = Math.min(Date.now(), Math.max(this.cutUntil(project), until));
     // A full disk can refuse this, and then the deletion is needed most.
     await this.write(() => {
       this.meta(`cut ${project}`, String(cut));
