@@ -216,7 +216,14 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 	if found == nil {
 		return false
 	}
-	subject, key, is, value := found[1], found[2], found[3], strings.Trim(found[4], `"`)
+	subject, key, is, value := found[1], found[2], found[3], found[4]
+	if len(value) > 1 && value[0] == '"' && strings.HasSuffix(value, `"`) {
+		inner, err := strconv.Unquote(value)
+		if err != nil { // Which quotes belong to the text?
+			return false
+		}
+		value = inner
+	}
 	seconds, isSpan := secondsOf(value)
 	number, err := strconv.ParseFloat(value, 64)
 	isMost, how := is == "<" || is == "<=", map[string]string{"=": "equals", "contains": "contains"}[is]
@@ -277,7 +284,8 @@ func (m *monitor) compare(start, field, key, how, value string) bool {
 func (m *monitor) port(address string) {
 	host := address[strings.LastIndex(address, "/")+1:]
 	m.kind = "check"
-	if _, _, err := net.SplitHostPort(host); err != nil || host[0] == ':' || strings.ContainsAny(host, "@?") || !m.setText("url", host) {
+	_, port, err := net.SplitHostPort(host)
+	if number, _ := strconv.Atoi(port); err != nil || number < 1 || number > 65_535 || host[0] == ':' || strings.ContainsAny(host, "@?") || !m.setText("url", host) {
 		m.leaveOut("its address isn't a host and a port")
 	}
 	m.set("kind", "tcp")
@@ -353,7 +361,9 @@ func fromUptimeRobot(from map[string]any) *monitor {
 		m.dns(address)
 	case "HEARTBEAT":
 		m.kind = "job"
-		m.setNumber("grace", m.number("gracePeriod"))
+		if _, isGiven := m.from["gracePeriod"].(json.Number); isGiven {
+			m.setNumber("grace", m.number("gracePeriod"))
+		}
 	default:
 		m.leaveOut("Hoofbeat has nothing like the type " + what)
 	}
@@ -385,8 +395,17 @@ func (m *monitor) webPage(isSecure bool) {
 	checks, _ := assertions["checks"].([]any)
 	for _, one := range checks {
 		check, _ := one.(map[string]any)
-		path, how, target := strings.TrimPrefix(fmt.Sprint(check["property"]), "$."), describe(check["comparison"]), fmt.Sprint(check["target"])
-		isSame := slices.Contains([]string{"equals", "contains", "exists"}, how) && (assertions["logic"] == "AND" || len(checks) == 1)
+		path, how, target := strings.TrimPrefix(fmt.Sprint(check["property"]), "$."), describe(check["comparison"]), ""
+		value, isGiven := check["target"]
+		switch value.(type) {
+		case string, json.Number, bool:
+			target = fmt.Sprint(value)
+		case nil:
+			target = "null"
+		default:
+			isGiven = false
+		}
+		isSame := (how == "exists" || isGiven && (how == "equals" || how == "contains")) && (assertions["logic"] == "AND" || len(checks) == 1)
 		if !isSame || !jsonPath.MatchString(path) || !m.compare("json", "jsonPath", path, how, target) {
 			m.lost("the assertion", path+" "+how+" "+target)
 		}

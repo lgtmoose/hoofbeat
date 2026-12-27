@@ -167,7 +167,7 @@ Without `-o` it prints the file. It never overwrites one. `--url` is the address
 - **What isn't is listed,** with the monitor's name, on the terminal and as comments in the file. That is who is alerted, tags, groups, regions, further schedules, and rules that Hoofbeat doesn't have. Monitors that Hoofbeat has nothing for, such as ping, UDP and real users, are left out and listed too.
 - **Secrets aren't written.** Headers, bodies, cookies and sign-ins are only named. Add them with `${NAME}`. An address stays as it is, also after its `?`, so look for keys there before you commit the file.
 - **Names** are those that pings use: Cronitor's key, and the slug of Healthchecks and Sentry. A name that was there twice or isn't possible gets another one, and a note says so. Change it in your pings too.
-- **A paused monitor is a comment in the file.** Take the `#` away to use it.
+- **A paused monitor is a comment in the file.** Take the `#` and the space after it away to use it.
 - **Two files need two sources.** For a second project, use `--source` with another name, or `sync` thinks that it is the same file.
 
 Where the other tool names no value, the defaults of Hoofbeat count, such as a warning 14 days before a certificate expires. A few things mean something else here. Cronitor adds the grace time to the longest time of a run, so the file has the sum. Healthchecks uses its grace time for both. A run that didn't start counts like one that failed.

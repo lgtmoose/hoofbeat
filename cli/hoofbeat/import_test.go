@@ -105,7 +105,7 @@ jobs:
     limit: 2100
     rules: error_count = 0
   # queue: it runs every 1 minute here, because every 30 seconds isn't possible
-  # queue: it is paused there, so it is only a comment here. Take the # away to use it
+  # queue: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
   # - name: queue
   #   schedule: every 1 minute
   #   grace: 0
@@ -230,7 +230,7 @@ jobs:
   # database-backup: its title there is Database Backup
   # database-backup: the setting desc (Runs ~/db-backup.sh) isn't carried over
   # database-backup: the setting tags (production db) isn't carried over
-  # database-backup: it is paused there, so it is only a comment here. Take the # away to use it
+  # database-backup: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
   # - name: database-backup
   #   schedule: 15 5 * * *
   #   timezone: Europe/Riga
@@ -296,7 +296,7 @@ checks:
   # API: the assertion (data.count greater_than 0) isn't carried over
   # API: it doesn't follow redirects there, and does here
   # API: it runs every 30 seconds here, because every 15 seconds isn't possible
-  # API: it is paused there, so it is only a comment here. Take the # away to use it
+  # API: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
   # - name: API
   #   url: http://api.example.com/
   #   jsonPath: data.status
@@ -533,4 +533,46 @@ func TestImportThenSync(t *testing.T) {
 	}
 	backup := real.jobs()["daily-backup"].Config
 	equal(t, "config", fmt.Sprintf("%v %v %v %v", backup["grace"], backup["limit"], backup["failures"], backup["rules"]), "300 2100 2 error_count = 0")
+}
+
+func TestImportDoubts(t *testing.T) {
+	made := func(from func(map[string]any) *monitor, all ...string) string {
+		t.Helper()
+		var monitors []*monitor
+		for _, text := range all {
+			one, err := decodeJSON([]byte(text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			monitors = append(monitors, from(one.(map[string]any)))
+		}
+		file, _ := settingsFile("x", "x", nil, monitors)
+		return file
+	}
+	// Cron wants both of these days, and Hoofbeat either.
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "schedule": "0 9 */2 * 1"}`), "the schedule (0 9 */2 * 1) isn't carried over")
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "schedule": "0 9 1 * 1"}`), "schedule: 0 9 1 * 1")
+
+	page := `{"type": "check", "key": "a", "request": {"url": "https://example.com"}, "assertions": [%q]}`
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.body contains "\"ok\": 1"`)), `contains: '"ok": 1'`)
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.body contains say "ok"`)), `contains: say "ok"`)
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.body contains "a":"b"`)), `the assertion (response.body contains "a":"b") isn't carried over`)
+
+	// Whatever pings a job keeps its name.
+	names := made(fromCronitor, `{"type": "check", "name": "queue", "request": {"url": "https://example.com"}}`,
+		`{"type": "job", "key": "queue"}`, `{"type": "job", "key": "queue"}`, `{"type": "job", "key": "queue-2"}`)
+	for _, part := range []string{"jobs:\n  - name: queue\n", `queue-4: it is called "queue" there`, "  - name: queue-2\n", "  - name: queue-3\n    url: https://example.com"} {
+		contains(t, names, part)
+	}
+
+	if text := made(fromUptimeRobot, `{"type": "HEARTBEAT", "friendlyName": "a", "interval": 300, "gracePeriod": null}`); strings.Contains(text, "grace") {
+		t.Error(text)
+	}
+	for _, port := range []string{"null", "0", "70000"} {
+		contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", "url": "example.com", "port": `+port+`}`), "left out: its address isn't a host and a port")
+	}
+	value := `{"type": "API", "friendlyName": "a", "url": "https://example.com", "config": {"apiAssertions": {"logic": "AND", "checks": [{"property": "$.error", "comparison": "equals"%s}]}}}`
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": null`)), `jsonValue: "null"`)
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, "")), "the assertion (error equals")
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": {"a": 1}`)), "the assertion (error equals")
 }

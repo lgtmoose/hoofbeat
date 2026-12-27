@@ -358,7 +358,7 @@ func (m *monitor) cron(schedule, zone string) {
 	if word := cronWords[strings.ToLower(schedule)]; word != "" {
 		schedule = word
 	}
-	if !fiveFields.MatchString(schedule) || !m.setText("schedule", schedule) {
+	if !fiveFields.MatchString(schedule) || needsBothDays(schedule) || !m.setText("schedule", schedule) {
 		m.lost("the schedule", schedule)
 	} else if zone != "" && !m.setText("timezone", zone) {
 		m.lost("the time zone", zone)
@@ -450,25 +450,43 @@ func oneLine(text string) string { return strings.Join(strings.Fields(printable(
 // size is how the server counts characters.
 func size(text string) int { return len(utf16.Encode([]rune(text))) }
 
+// label is its name as Hoofbeat takes it.
+func (m *monitor) label() string {
+	// ${NAME} would be filled in, and the end is for a number.
+	name := []rune(strings.ReplaceAll(oneLine(m.name), "${", "$("))
+	for size(string(name)) > 190 {
+		name = name[:len(name)-1]
+	}
+	if label := strings.TrimSpace(string(name)); label != "" {
+		return label
+	}
+	return "unnamed"
+}
+
 // settingsFile also returns the notes that are in its comments.
 func settingsFile(tool, source string, general []string, monitors []*monitor) (file, notes string) {
 	names, parts := namer{}, map[string]string{}
+	// Pings use the names of jobs, so those come first.
+	labels := map[*monitor]string{}
 	for _, m := range monitors {
-		// ${NAME} would be filled in, and the end is for a number.
-		name := []rune(strings.ReplaceAll(oneLine(m.name), "${", "$("))
-		for size(string(name)) > 190 {
-			name = name[:len(name)-1]
+		if label := m.label(); m.kind == "job" && !names[label] {
+			labels[m] = names.unique(label)
 		}
-		label := strings.TrimSpace(string(name))
+	}
+	for _, m := range monitors {
+		label := labels[m]
 		if label == "" {
-			label = "unnamed"
+			label = m.label()
 		}
 		if m.kind != "" {
-			if label = names.unique(label); label != m.name {
+			if labels[m] == "" {
+				label = names.unique(label)
+			}
+			if label != m.name {
 				m.note("it is called %q there. Whatever pings it must use the new name", describe(m.name))
 			}
 			if m.paused {
-				m.note("it is paused there, so it is only a comment here. Take the # away to use it")
+				m.note("it is paused there, so it is only a comment here. Take the # and the space after it away to use it")
 			}
 		}
 		for _, note := range m.notes {

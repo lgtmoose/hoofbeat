@@ -85,11 +85,8 @@ func parseCrontab(text string, hasUser bool, names namer) (jobs []cronJob, unkno
 		if job.schedule[0] == '@' {
 			job.cron = cronWords[strings.ToLower(job.schedule)]
 		}
-		days := strings.Fields(job.cron + " * * * * *")
-		day, weekday := days[2], days[4]
-		// A random time, or two rules for the day: with a * in front of one, cron needs both to
-		// match, and Hoofbeat either.
-		if strings.Contains(job.cron, "~") || day != "*" && weekday != "*" && (day[0] == '*' || weekday[0] == '*') {
+		// A random time is unknown.
+		if strings.Contains(job.cron, "~") || needsBothDays(job.cron) {
 			job.cron = ""
 		}
 		if job.name = watchedAs(job.command); job.name != "" {
@@ -196,6 +193,14 @@ func alwaysQuote(text string) string {
 
 // namer holds the names in use, because two jobs with one name would count as one.
 type namer map[string]bool
+
+// needsBothDays is for two rules for the day: with a * in front of one, cron needs both to match,
+// and Hoofbeat either.
+func needsBothDays(cron string) bool {
+	parts := strings.Fields(cron + " * * * * *")
+	day, weekday := parts[2], parts[4]
+	return day != "*" && weekday != "*" && (day[0] == '*' || weekday[0] == '*')
+}
 
 var (
 	// cd /app && …, test -x /usr/sbin/anacron || …
