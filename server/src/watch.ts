@@ -135,20 +135,29 @@ export function nextRoom(config: JobConfig, minutes: number, start: number): num
   return undefined;
 }
 
-/** Runs such a check. `slow` keeps since when one takes too long. */
+/** Runs such a check. `slow` keeps since when one can't be counted, and when it was last tried. */
 export async function countEvents(
   store: Store,
   job: Job,
-  slow: Map<number, number>,
+  slow: Map<number, [since: number, last: number]>,
 ): Promise<Result> {
   const site = job.site as Site;
   const now = Date.now();
   const end = now - DELAY;
   const none = { seconds: 0, certificates: [], hasSent: false };
-  // Without those that still wait for the event database, there would be too few.
-  if (!(await store.isCaughtUp())) return { ...none, again: now + MINUTE };
   const { status, reason } = job.state;
   const before = status === "failing" ? reason : undefined;
+  // A backup or another query can be the reason, so only what goes on is told.
+  const wait = (problem: string): Result => {
+    const [first, last] = slow.get(job.id) ?? [now, now];
+    const since = now - last > 15 * MINUTE ? now : first;
+    slow.set(job.id, [since, now]);
+    if (isStop(before) || now - since < 60 * MINUTE) return { ...none, again: now + MINUTE };
+    return { ...none, problem };
+  };
+  // Without those that still wait for the event database, there would be too few.
+  if (!(await store.isCaughtUp()))
+    return wait("The newest events can't be counted: more arrive than Hoofbeat can store in time");
   const { minutes = 60 } = site;
   const near = nearOf(minutes);
   const past = Array.from({ length: WEEKS }, (_, week): [number, number] => {
@@ -177,11 +186,7 @@ export async function countEvents(
     };
   } catch (error) {
     if (!isTooMuch(error)) throw error;
-    // Another query or a backup can be the reason, unless it goes on.
-    const since = slow.get(job.id) ?? now;
-    slow.set(job.id, since);
-    if (isStop(before) || now - since < 60 * MINUTE) return { ...none, again: null };
-    return { ...none, problem: "Counting the events took too long. Choose fewer minutes" };
+    return wait("Counting the events took too long. Choose fewer minutes");
   }
 }
 
@@ -195,7 +200,8 @@ export interface Preview {
   alerts: { time: number; reason: string }[];
 }
 
-/** When this check would have alerted in the last 30 days, looking once at each window. */
+/** When this check would have alerted in the last 30 days, looking once at each window. Undefined
+ * when there is too little to say it. */
 export async function preview(store: Store, job: Job, now: number): Promise<Preview | undefined> {
   const site = job.site as Site;
   const end = now - DELAY;
@@ -213,6 +219,7 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   const alerts: Preview["alerts"] = [];
   let bad = 0;
   let last: string | undefined;
+  let since: number | undefined;
   for (let index = first; index >= 0; index--) {
     const until = end - index * size;
     if (isClosed(index)) continue;
@@ -221,6 +228,8 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
       gone: gone - index,
       isClosed: (before: number) => isClosed(index + before),
     };
+    if (!since && site.expect === "usual" && !usual(counted, size / MINUTE)) continue;
+    since ??= until - size;
     const found = judge(site, job.config, counted, until, bad >= most ? last : undefined);
     if (found && !found.reason) continue;
     const reason = found?.reason;
@@ -228,5 +237,5 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
     bad = reason ? bad + 1 : 0;
     if (reason && bad === most) alerts.unshift({ time: until, reason });
   }
-  return { since: end - (first + 1) * size, alerts };
+  return since ? { since, alerts } : undefined;
 }

@@ -662,7 +662,7 @@ export class Checker {
   #slow = new Set<number>();
   /** Events are counted for one check at a time, and those that wait take no place. */
   #isCounting = false;
-  #interrupted = new Map<number, number>();
+  #interrupted = new Map<number, [number, number]>();
   /** Set when Hoofbeat stops. Results that come after that are dropped. */
   isStopped = false;
   #registries: Registries | undefined;

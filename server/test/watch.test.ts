@@ -277,15 +277,27 @@ test("a slow count alerts only when it goes on", async (t) => {
   store.tally = () => Promise.reject(new Error("INTERRUPT Error: Interrupted!"));
   assert.equal((await look(id))[0], "new");
   const job = store.job(id)!;
-  // An hour later. What is known to have stopped stays so.
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * HOUR });
-  const slow = store.job(id)!;
-  const stopped = { ...slow.state, status: "failing" as const, reason: "No events in 1 hour" };
-  await store.write(() => store.update(slow, slow.config, stopped, Date.now()));
-  assert.deepEqual(await look(id), ["failing", "No events in 1 hour"]);
-  await store.write(() => store.update(slow, slow.config, job.state, Date.now()));
+  let now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  /** Tries again after so many minutes. */
+  const later = (minutes: number) => {
+    t.mock.timers.setTime((now += minutes * MINUTE));
+    return look(id);
+  };
+  // Another one a day later has nothing to do with it.
+  assert.equal((await later(1440))[0], "new");
+  for (let tries = 0; tries < 5; tries++) assert.equal((await later(10))[0], "new");
+  assert.equal(store.job(id)?.state.due, now + MINUTE);
+  // What is known to have stopped stays so.
+  const stopped = { ...job.state, status: "failing" as const, reason: "No events in 1 hour" };
+  await store.write(() => store.update(job, job.config, stopped, now));
+  assert.deepEqual(await later(10), ["failing", "No events in 1 hour"]);
+  await store.write(() => store.update(job, job.config, job.state, now));
   store.tally = () => Promise.reject(new Error("Out of Memory Error: failed to allocate"));
-  assert.match((await look(id)).join(), /^failing,Counting the events took too long/);
+  assert.match((await later(1)).join(), /^failing,Counting the events took too long/);
+  await store.write(() => store.update(job, job.config, job.state, now));
+  store.isCaughtUp = () => Promise.resolve(false);
+  assert.match((await later(1)).join(), /^failing,The newest events can't be counted/);
 });
 
 test("counts errors, and an environment with a line break", async (t) => {
@@ -337,6 +349,10 @@ test("shows before it is saved when it would have alerted", async (t) => {
   const id = await add({ name: "closed" });
   const job = store.job(id)!;
   assert.equal((await preview(store, job, now))?.alerts.length, 1);
+  // What is usual is known after two weeks, not since the first event.
+  const usual = { ...job, site: { ...job.site!, expect: "usual" as const } };
+  const { since = 0 } = (await preview(store, usual, now)) ?? {};
+  assert.ok(Math.abs(now - 6 * DAY - since) < 3 * HOUR);
   // Three in a row, every 5 minutes, are within one hour.
   const failures = { ...job.config, failures: 3 };
   assert.equal((await preview(store, { ...job, config: failures }, now))?.alerts.length, 1);

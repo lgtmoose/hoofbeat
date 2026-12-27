@@ -232,7 +232,8 @@ async function previewOf(store: Store, job: Job, now: number): Promise<Html> {
       throw new BadInput("This took too long. Search for something rarer.");
     })
     .finally(() => (isPreviewing = false));
-  if (!found) return html`<p role="status">There was no such event in the last weeks.</p>`;
+  if (!found)
+    return html`<p role="status">There are too few such events in the last weeks to say it.</p>`;
   const { since, alerts } = found;
   return html`<section role="status">
     <h2>
