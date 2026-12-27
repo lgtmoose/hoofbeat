@@ -291,7 +291,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, ...state }: JobState,
+  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, badOdd: _4, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -512,11 +512,11 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
+  delete state.badOdd;
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
     delete state.odd;
-    delete state.badOdd;
     delete state.seen;
     Object.assign(state, learn(config, before, ping, !broke));
     if (config.rules || before.sent)

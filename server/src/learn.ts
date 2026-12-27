@@ -42,8 +42,8 @@ function clocksIn(timezone: string, times: number[]) {
   });
 }
 
-/** How often it can have stopped for a while in this time, such as for an update. */
-const pausesIn = (span: number) => (span < 8 * DAY ? 0 : 2);
+/** How often it can have stopped for a while in this time, such as for an update, and not each night. */
+const pausesIn = (span: number) => Math.min(2, Math.floor(span / (4 * DAY)));
 
 /** Did a run start at nearly every time of the schedule until now, and hardly one at another time? */
 function fits(

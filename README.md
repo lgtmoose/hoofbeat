@@ -223,7 +223,7 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 
 A job that only sends pings has no schedule, so nobody hears when it stops. Once its runs show one, its page suggests it, and one click takes it: every so many minutes or hours, every day, every weekday, every week or every month, in the time zone of the job. Nothing alerts before that. If its pings or a file bring its schedule, set it there: they would replace it.
 
-At least 95% of the last 2,000 runs must fit it, without a pause every night or weekend. Hoofbeat waits for a day of runs at least, 8 days for a daily job, 3 weeks for a weekly one and 2 months for a monthly one. It can't know what it hasn't seen: a job that ran every 5 minutes from Monday to Wednesday may not run on Saturday.
+At least 95% of the last 2,000 runs must fit it, and the job can have paused once in 4 days, or twice in 8 days or more. Hoofbeat waits for a day of runs at least, 8 days for a daily job, 3 weeks for a weekly one and 2 months for a monthly one. It can't know what it hasn't seen: a job that ran every 5 minutes from Monday to Wednesday may not run on Saturday.
 
 Not covered: several times a day that aren't evenly spread, such as 9:00 and 17:00, and guessing the time zone.
 

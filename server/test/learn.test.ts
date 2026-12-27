@@ -12,6 +12,8 @@ import {
   onPing,
   onTick,
   parseRules,
+  pause,
+  resume,
   usualOf,
   type JobConfig,
 } from "../src/rules.ts";
@@ -59,6 +61,12 @@ test("a run by hand, one that was missed and a clock that is behind don't matter
   assert.equal(learn([...daily, begin + 5.6 * DAY], 40), "0 3 * * *");
   assert.equal(learn(daily.toSpliced(20, 1), 40), "0 3 * * *");
   assert.equal(learn(starts("0 3 * * *", 40).map((time) => time - 5 * SECOND), 40), "0 3 * * *"); // prettier-ignore
+});
+
+test("one short pause is fine after some days", () => {
+  const often = starts("*/5 * * * *", 7).toSpliced(900, 3);
+  assert.equal(learn(often, 7), "*/5 * * * *");
+  assert.equal(learn(often.slice(880), 7, "UTC"), undefined, "too soon to say");
 });
 
 test("a program that waits between two runs gets an interval", () => {
@@ -172,8 +180,8 @@ test("somebody can say that an odd number is fine", () => {
   assert.deepEqual([state.status, next.status, next.last?.[0]?.ok], ["failing", "ok", true]);
   assert.equal(next.odd, undefined);
   const config = { ...DEFAULTS, rules: "rows usual" };
-  const again = onPing(config, next, { state: "ok", metrics: { rows: 9100 } }, begin + 90 * DAY);
-  assert.equal(again.status, "ok");
+  const good = onPing(config, next, { state: "ok", metrics: { rows: 9100 } }, begin + 90 * DAY);
+  assert.equal(good.status, "ok");
   // Not when something else was wrong with it, or is since.
   const both = { ...DEFAULTS, rules: "rows usual, rows < 5000" };
   const wrong = runs(both, [...usualRows, 9000]).state;
@@ -181,6 +189,9 @@ test("somebody can say that an odd number is fine", () => {
   const failed = onPing(config, state, { state: "run" }, begin + 40 * DAY);
   const stuck = onTick(config, failed, begin + 50 * DAY);
   assert.equal(accept(config, stuck, begin + 50 * DAY).status, "failing");
+  const again = resume(config, pause(config, state, "Sam", begin + 40 * DAY), begin + 41 * DAY);
+  const worse = onPing(config, again, { state: "fail" }, begin + 42 * DAY);
+  assert.equal(accept(config, worse, begin + 43 * DAY).status, "failing");
   // It doesn't make everything fine.
   assert.ok(usualOf(next, "rows")!.low > 2000);
 });
