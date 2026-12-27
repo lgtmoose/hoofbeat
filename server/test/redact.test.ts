@@ -464,7 +464,13 @@ test("names with brackets, as forms have them, count by the word in them", () =>
     for (const name of [plain, encodeURIComponent(plain)])
       for (const value of [{ [name]: secret }, [name, secret], { name, value: secret }])
         assert.doesNotMatch(JSON.stringify(clean(value)), /Hunter2/, name);
-  for (const line of ["user[password]=", "user%5Bssh_key%5D=", "token[0]=", "u%5Bpass%5D="])
+  for (const line of [
+    "user[password]=",
+    "user%5Bssh_key%5D=",
+    "token[0]=",
+    "session[id]=",
+    "u%5Bpass%5D=",
+  ])
     assert.equal(text(`${line}${secret}&a=1`), `${line}[secret removed]&a=1`);
   // A secret in what isn't one itself
   for (const line of [
@@ -476,7 +482,7 @@ test("names with brackets, as forms have them, count by the word in them", () =>
   for (const line of [
     `{"user[password]":"${secret}"}`,
     `{ 'user[password]': '${secret}' }`,
-    `{"name":"user[password]","value":"${secret}"}`,
+    `{"name":"user[account][password]","value":"${secret}"}`,
     `access_tokens=abc123,${"k".repeat(60)}${secret}=&a=1`,
     JSON.stringify(clean({ "pass[pass1]": secret, "password[again]": secret })),
   ])
@@ -508,8 +514,13 @@ test("what is set for a whole name with brackets counts more than its word", () 
   const encoded = redactor("salt", { remove: ["guest%5Broom%5D", "address"] });
   assert.equal(encoded.text("guest%5Broom%5D=12"), "guest%5Broom%5D=[secret removed]");
   assert.equal(encoded.text("user[address][zip]=12"), "user[address][zip]=[secret removed]");
-  const session = { "session[user]": "Kim" };
-  assert.deepEqual(redactor("salt", { keep: ["session"] }).clean(session), session);
+  const session = redactor("salt", { keep: ["session"] });
+  assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
+  assert.doesNotMatch(JSON.stringify(session.clean({ "session[id]": "Hunter2" })), /Hunter2/);
+  assert.deepEqual(own.clean({ "form[room][0]": 4, "guest[pin][0]": 5 }), {
+    "form[room][0]": 4,
+    "guest[pin][0]": "[guest pin 0 removed]",
+  });
   // The word is fine, but not what it is in.
   assert.doesNotMatch(JSON.stringify(own.clean({ "password[pin]": "Hunter2" })), /Hunter2/);
 });

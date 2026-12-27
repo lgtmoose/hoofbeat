@@ -29,7 +29,7 @@ const LONG = String.raw`(?:passw(?:or)?d|secret)\w{1,30}`;
 /** Everything that stands between a name and its value: "a": 1, a=1, [a] => 1. Not a::b, which is code. */
 const IS = String.raw`(?:\\?["'])?(?:\]|%5D)?(?:\\?["'])?[ \t]{0,20}(?:=>|=|:(?!:))[ \t]{0,20}`;
 const VALUE = String.raw`(?!\[[\w ]{1,30} removed)[^\s"'&;]{4,}`;
-const LABEL = `(?:name|key)${IS}(?:\\\\?["'])?[\\w.[-]{0,100}`;
+const LABEL = `(?:name|key)${IS}(?:\\\\?["'])?[\\w.[\\]-]{0,100}`;
 const PAIR = `${LABEL}${NAME}\\]?(?:\\\\?["'])?[,\\s]\\s{0,20}(?:\\\\?["'])?value${IS}`;
 /** Up to the closing quote, which the pattern's second group has opened. In JSON inside a string, that is \". */
 const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){3,}`;
@@ -138,16 +138,23 @@ export interface RedactOptions {
 
 const decode = (name: string) => name.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
 const plain = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+/** One word, or more in brackets as forms have them: user[password], token[0] */
+const NAMED = /^[\w.-]+(?:\[[\w.-]*\])*$/;
+/** The words in a name, without numbers in brackets: user and password */
+function wordsOf(given: string): string[] {
+  const name = decode(given);
+  const words = NAMED.test(name) ? name.split(/[[\]]+/).filter((word) => /\D/.test(word)) : [];
+  return words.length ? words : [name];
+}
+const joined = (name: string) => wordsOf(name).map(plain).join("");
 // Without empty names: the whole event has no name.
-const plainSet = (names: string[]) =>
-  new Set(names.map((name) => plain(decode(name))).filter(Boolean));
+const plainSet = (names: string[]) => new Set(names.map(joined).filter(Boolean));
 
 /** The first three groups of an IPv6 address */
 const network = (address: string) =>
   `${address.split("::")[0]?.split(":").slice(0, 3).join(":")}::`;
 
-/** One word, or more in brackets as forms have them: user[password], token[0] */
-const NAMED = /^[\w.-]+(?:\[[\w.-]*\])*$/;
+/** As in NAMED, also encoded */
 const IN_BRACKETS = String.raw`(?:(?:\[|%5[Bb])[\w.-]{0,50}(?:\]|%5[Dd])){0,9}`;
 
 /** Any `name=`, with the quote before its value */
@@ -215,30 +222,24 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
   const shared = new WeakMap<object, unknown>();
 
   /** Worked out once for a list, because its name can be long and it can have many items. */
-  const judge = (given: string) => {
-    const name = decode(given);
-    const parts = NAMED.test(name) ? name.split(/[[\]]+/) : [name];
-    // The last one that isn't a number says what it is.
-    const last = parts.findLastIndex((part) => /\D/.test(part));
-    const word = parts[last] ?? name;
-    const [whole, short] = [plain(name), plain(word)];
-    const secrets = parts.filter(isSecret);
-    const sure = isSecret(name);
+  const judge = (name: string) => {
+    const words = wordsOf(name);
+    const word = words.at(-1) as string;
+    const [whole, secrets] = [words.map(plain).join(""), words.filter(isSecret)];
+    // Such as api[key], where neither word is one
+    const found = SECRET_NAME.exec(whole)?.[0];
+    const isJoint = found !== undefined && !words.some((one) => plain(one).includes(found));
     // What is set for the whole name counts more than what is set for a word in it.
-    const isKept = kept.has(whole);
-    const isGone =
-      removed.has(whole) || (!isKept && parts.some((part) => removed.has(plain(part))));
-    // Keeping key or pin doesn't keep api[key] or password[pin].
-    const isFine = secrets.length
-      ? secrets.every((part) => kept.has(plain(part)))
-      : kept.has(short) && !sure;
+    const isWhole = kept.has(whole);
+    const isGone = removed.has(whole) || (!isWhole && words.some((one) => removed.has(plain(one))));
+    const isFine = (secrets.length ? secrets : [word]).every((one) => kept.has(plain(one)));
     return {
       name,
       word,
-      isKept: isKept || (isFine && !isGone),
+      isKept: isWhole || (isFine && !isGone && !isJoint),
       isGone,
-      isSecret: sure || secrets.length > 0,
-      isCommon: (secrets.length ? secrets : [name]).every((part) => COMMON.test(plain(part))),
+      isSecret: isJoint || secrets.length > 0,
+      isCommon: !isJoint && secrets.every((one) => COMMON.test(plain(one))),
     };
   };
 
