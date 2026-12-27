@@ -40,9 +40,6 @@ const MORE = String.raw`@{1,3}[\w!$%*+.^~-]{1,100}`;
 /** Long ones, such as tokens. Without quotes, as the next @ can be in another field. Not a port. */
 const LONGER = String.raw`(?!\d{1,5}[^\w@!$%*+.^~-])[^\s/@"'<>]{1,3000}`;
 
-/** In an address of a database or a mail server, a password can also have a / in it, or follow a user such as joe@corp. */
-const SERVICE = String.raw`(\b(?:postgres(?:ql)?|mysql|mariadb|rediss?|mongodb|amqps?|smtps?)(?:\+\w{1,20})?://(?!\[)[^\s:/@?#,;&="']{0,100}(?:@[^\s:/@?#,;&="']{1,100})?:)(?!\d{1,5}(?:[/?#,;&|)}\]]|$))(?:[^\s@"'<>:]|:(?!//)){1,3000}(?:@{1,3}[\w!$%*+.^~/-]{1,100}){0,3}(?=@)`;
-
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
   [
@@ -59,7 +56,6 @@ const PATTERNS: [string, RegExp][] = [
   // curl -u user:password, <password>...</password>
   ["password", /(\s(?:-u|--user)[ =]["']?[^\s:"']{1,100}:)[^\s"']+/g],
   ["secret", new RegExp(`(<[\\w:-]{0,40}${NAME}>)[^<\\r\\n]+`, "gi")],
-  ["password", new RegExp(SERVICE, "gi")],
   // The password in https://user:password@host, also with a few plain @ in it
   [
     "password",
@@ -178,19 +174,21 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     `[email ${createHmac("sha256", salt).update(address.toLowerCase().replace("%40", "@")).digest("hex").slice(0, 10)}]`;
 
   function assigned(value: string): string {
-    let [done, end] = ["", 0];
+    let [done, end, next] = ["", 0, 0];
     // A long text can have the same name very often.
     const known = new Map<string, ReturnType<typeof judge>>();
     for (const { 0: all, 1: name = "", index } of value.matchAll(ASSIGNED)) {
-      if (index < end) continue;
+      if (index < next) continue;
       const found = known.get(name) ?? judge(name);
       known.set(name, found);
       const { isKept, isGone, isSecret, isCommon } = found;
-      if (!isGone && (!isSecret || isCommon || isKept)) continue;
+      if (!isKept && !isGone && (!isSecret || isCommon)) continue;
       const from = (ITS_VALUE.lastIndex = index + all.length);
       if (!ITS_VALUE.test(value)) continue;
+      next = ITS_VALUE.lastIndex;
+      if (isKept) continue;
       done += `${value.slice(end, from)}[secret removed]`;
-      end = ITS_VALUE.lastIndex;
+      end = next;
     }
     return done + value.slice(end);
   }
@@ -226,15 +224,16 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     // Such as api[key], where neither word is one. Each is looked for once, as a name can be long.
     const found = new Set([...whole.matchAll(SECRET_NAMES)].map(([one]) => one));
     const isJoint = [...found].some((one) => !parts.some((part) => part.includes(one)));
-    // What is set for the whole name counts more than what is set for a word in it.
-    const isIn = (names: Set<string>) => names.has(whole) || names.has(plain(decode(name)));
-    const isWhole = isIn(kept);
-    const isGone = isIn(removed) || (!isWhole && parts.some((part) => removed.has(part)));
+    // What is set for the whole name counts more than what is set for a word in it, and with its
+    // numbers even more.
+    const exact = plain(decode(name));
+    const isKept = kept.has(exact) || (kept.has(whole) && !removed.has(exact));
+    const isGone = !isKept && [exact, whole, ...parts].some((part) => removed.has(part));
     const isFine = !isJoint && secrets.every((one) => kept.has(plain(one)));
     return {
       name,
       word,
-      isKept: isWhole,
+      isKept,
       isGone,
       isSecret: !isFine,
       isCommon: !isJoint && secrets.every((one) => COMMON.test(plain(one))),
@@ -272,16 +271,11 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
         // Also ["cvv", 123] and ["password", ["..."]], but not ["auth", 401] or ["pass", 12].
         const isSure =
           own.isGone ||
-          /^(?:(?:(?:new|old|current)[_-]?)?passw(?:or)?d|passphrase|cv[vc]2?|ssn)$/i.test(
+          /^(?:(?:(?:new|old|current)[_-]?)?passw(?:or)?d|passphrase|cv[vc]2?|ssn|(?:set-)?cookie)$/i.test(
             own.word,
           );
         const isPlain = typeof second === "number" || Array.isArray(second);
-        // And ["access_token", ["..."]], but not ["access_token", ["must be set"]].
-        const isList = Array.isArray(second) && own.isSecret && !own.isCommon;
-        const isOne = (item: unknown) =>
-          typeof item === "string" &&
-          (/cookies?$/i.test(own.word) || /^(?![A-Z]?[a-z]{1,15}[.!]?$)\S+$/.test(item));
-        if (typeof second === "string" || (isSure && isPlain) || (isList && second.some(isOne)))
+        if (typeof second === "string" || (isSure && isPlain))
           return [text(first), clean(second, own, depth + 1)] as T;
       }
       // So do command lines, "--password" and then its value, and Node's raw headers.
