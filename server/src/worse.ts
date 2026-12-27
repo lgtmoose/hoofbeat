@@ -115,11 +115,11 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   const [first] = isNew
     ? await store.query(
         `SELECT min(epoch_ms(time))::DOUBLE AS time FROM events WHERE project = $1 AND release = $2
-           AND lower(trim(coalesce(env, 'production'))) = lower(trim($3))
+           AND lower(trim(coalesce(env, 'production'), $7)) = lower(trim($3, $7))
            AND time BETWEEN epoch_ms($4::BIGINT - ${2 * PART}) AND epoch_ms($4::BIGINT)
            AND ($5 = '' OR service = $5 OR $6 <> '[]' AND (service IS NULL
              OR service NOT IN (SELECT unnest(from_json($6::JSON, '["VARCHAR"]')))))`,
-        [project, release, env, time, service, others],
+        [project, release, env, time, service, others, " \t\r\n"],
       )
     : [];
   const start = Number(first?.["time"] ?? time);
