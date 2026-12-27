@@ -103,6 +103,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -116,8 +118,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: echo "VERSION=${TAG#v}" >>"$GITHUB_ENV"
       - uses: docker/build-push-action@v7
+        id: push
         with:
           context: .
+          sbom: true # A list of the software in the image
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: VERSION=${{ env.VERSION }}
@@ -149,6 +153,29 @@ jobs:
           else
             gh release create "$TAG" files/* --verify-tag --generate-notes "${options[@]}"
           fi
+
+  # Signs a note that says which commit and workflow made the files and the image. SECURITY.md says
+  # how to check it. No other job waits for this one.
+  sign:
+    needs: [image, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: files
+          path: files
+      - uses: actions/attest@v4
+        with:
+          subject-path: files/*
+      - uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/lgtmoose/hoofbeat
+          subject-digest: ${{ needs.image.outputs.digest }}
 
   # No other job waits for this one. npm trusts this file by its name, so there is no token.
   npm:
