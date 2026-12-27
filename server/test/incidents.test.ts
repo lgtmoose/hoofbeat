@@ -369,8 +369,8 @@ test("the same words later are an update, and the same form at once is one incid
 
 test("an old page takes nothing back, and a hidden job stays with its incident", async (t) => {
   const { call, ping, person, store, time } = await start(t);
-  await ping("a", "ok", "Payouts");
   await ping("b", "ok", "Shop");
+  await ping("a", "ok", "Payouts");
   const { act, see } = await person("member");
   await act("/incidents", [
     ...Object.entries(INCIDENT),
@@ -401,6 +401,8 @@ test("an old page takes nothing back, and a hidden job stays with its incident",
   await store.write(() => store.publish(job!, "Payouts"));
   assert.deepEqual((await read()).affects.toSorted(), ["Payouts", "Shop"]);
 
+  const both: Form = [["title", "Late payouts"], ["affects", "Payouts"], ["affects", "Shop"], ["seen", "old"]]; // prettier-ignore
+  assert.equal((await act("/incidents/1", both))[0], 303, "in any order");
   // The same problem again is a new incident, but only one.
   time.now += DAY;
   await act("/incidents", { ...INCIDENT, title: "Late payouts", affects: "Shop" });

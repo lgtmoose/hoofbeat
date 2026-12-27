@@ -153,7 +153,8 @@ export const save = (store: Store, given: Fields, now: number, id?: number, seen
     // Sent twice, it is done already.
     const isDone = old
       ? isDeepStrictEqual([old.text, old.state], [text, state])
-      : before && isDeepStrictEqual([before.title, before.affects], [title, affects ?? []]);
+      : before &&
+        isDeepStrictEqual([before.title, new Set(before.affects)], [title, new Set(affects ?? [])]);
     if (seen && before && isDone) return before;
     if (seen && before && seen !== seenOf(before, update))
       throw new BadInput("Somebody else has changed this meanwhile. Look at it again first.", 409);
