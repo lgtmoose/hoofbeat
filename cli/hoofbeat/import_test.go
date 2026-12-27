@@ -100,6 +100,7 @@ jobs:
   # daily-backup: the setting brand_new isn't carried over
   # daily-backup: the setting notify (devops-team) isn't carried over
   # daily-backup: a number that breaks a rule alerts at once there. Here it is one of the 2 failures
+  # daily-backup: a run that doesn't send a number of its rules is skipped there. Here it has failed, if an earlier one sent it
   - name: daily-backup
     schedule: 0 2 * * *
     timezone: America/New_York
@@ -108,6 +109,7 @@ jobs:
     limit: 2100
     rules: error_count = 0
   # queue: it runs every 1 minute here, because every 30 seconds isn't possible
+  # queue: a run that doesn't send a number of its rules is skipped there. Here it has failed, if an earlier one sent it
   # queue: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
   # - name: queue
   #   schedule: every 1 minute
@@ -612,6 +614,8 @@ func TestImportDoubts(t *testing.T) {
 		contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", `+text+`}`), want)
 	}
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 1.0`)), `jsonValue: "1"`)
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b contains 2.0`)), `jsonValue: "2.0"`)
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 007`)), `jsonValue: "007"`)
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.body contains 'ok'`)), "isn't carried over")
 	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "failure_tolerance": 2, "assertions": ["metric.errors = 0"]}`), "alerts at once there. Here it is one of the 3 failures")
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, "")), "the assertion ($.error equals")
@@ -625,7 +629,7 @@ func TestImportCron(t *testing.T) {
 	} {
 		equal(t, given, cronOf(given), want)
 	}
-	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2", "0 0 31 2 *", "0 0 30 FEB *", "0 0 31 4-6/2 *", "*-5 * * * *"} {
+	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2", "0 0 31 2 *", "0 0 31 2 ?", "0 0 30 FEB *", "0 0 31 4-6/2 *", "*-5 * * * *"} {
 		equal(t, bad, cronOf(bad), "")
 	}
 }

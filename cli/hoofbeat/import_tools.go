@@ -46,7 +46,10 @@ func cronOf(schedule string) string {
 				continue
 			}
 			if part == "?" && (i == 2 || i == 4) && len(parts) == 1 {
-				parts[j], earliest = "*", 1
+				parts[j] = "*"
+				if i == 2 {
+					earliest = 1
+				}
 				continue
 			}
 			span, step, hasStep := strings.Cut(part, "/")
@@ -242,6 +245,11 @@ func fromCronitor(from map[string]any) *monitor {
 			m.note("it tolerates %v missed runs there. Here they count like failures, of which it tolerates %v", missed, tolerated)
 		}
 	}
+	defer func() {
+		if len(m.rules) > 0 {
+			m.note("a run that doesn't send a number of its rules is skipped there. Here it has failed, if an earlier one sent it")
+		}
+	}()
 	if tolerated > 0 {
 		m.setNumber("failures", tolerated+1)
 		defer func() {
@@ -297,7 +305,7 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 		value = inner
 	} else if strings.HasPrefix(value, "'") { // The documentation doesn't say what this is.
 		return false
-	} else if subject == "response.json" {
+	} else if subject == "response.json" && is == "=" && json.Valid([]byte(value)) {
 		value = asJSON(json.Number(value))
 	}
 	seconds, isSpan := secondsOf(value)
@@ -494,7 +502,10 @@ func (m *monitor) webPage(isSecure bool) {
 		value, isGiven := check["target"]
 		switch value.(type) {
 		case string, json.Number, bool:
-			target = asJSON(value)
+			target = fmt.Sprint(value)
+			if how == "equals" {
+				target = asJSON(value)
+			}
 		case nil:
 			target = "null"
 		default:

@@ -69,7 +69,10 @@ func runImport(args []string) int {
 	}
 	text, notes := settingsFile(name, *source, from.notes, monitors)
 	if *output == "" {
-		fmt.Print(from.clean(text))
+		if _, err := fmt.Print(from.clean(text)); err != nil {
+			fmt.Fprintln(os.Stderr, "hoofbeat: don't use the output, as it isn't complete: "+oneLine(err.Error()))
+			return 2
+		}
 	} else {
 		// Without O_EXCL, a file that appeared in the meantime would be lost.
 		written, err := os.OpenFile(*output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
