@@ -298,11 +298,17 @@ test("names the deploy that can have stopped them", async (t) => {
   const alerts = new Alerts(store, []);
   await store.write(() => alerts.group(Date.now()));
   assert.match(alerts.open()[0]?.jobs[0]?.deployed?.[0]?.text ?? "", /: v2/);
-  // Half of what is needed arrived, so they stopped about halfway.
-  await send(now - 200 * MINUTE, 5);
-  const half = await add({ name: "half", minutes: 360, expect: "limits", least: 10 });
-  await look(half);
-  assert.ok(Math.abs(now - 181 * MINUTE - Number(store.job(half)?.state.broke)) < MINUTE);
+  // A fifth of the usual ones arrived, so they stopped after about a fifth of the time.
+  for (const week of [1, 2]) await send(now - week * 7 * DAY - 5 * MINUTE, 100);
+  await send(now - 300 * MINUTE, 20);
+  const part = await add({ name: "part", minutes: 360, expect: "usual" });
+  await look(part);
+  assert.ok(Math.abs(now - 289 * MINUTE - Number(store.job(part)?.state.broke)) < MINUTE);
+  // Some more arrive, but by far not as many as usual.
+  await send(now - 5 * MINUTE, 50);
+  assert.equal((await look(part))[0], "failing");
+  await send(now - 5 * MINUTE, 30);
+  assert.equal((await look(part))[0], "ok");
 });
 
 test("a slow count alerts only when it goes on", async (t) => {

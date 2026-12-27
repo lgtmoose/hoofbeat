@@ -51,9 +51,9 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
 const isStop = (reason = "") => /^(No|Only) /.test(reason);
 
 /**
- * What is wrong with the count of the last window. Without a reason, nobody
- * can say: `before` is what was wrong until now. `part` is how much of the window went by before
- * they can have stopped.
+ * What is wrong with the count of the last window. Without a reason, nobody can say: `before` is
+ * what was wrong until now. `part` is about how much of the window went by before they stopped. With
+ * limits, nobody knows how many are usual, so that is its start.
  */
 function judge(
   { expect = "some", least = 0, most = Infinity, minutes = 60 }: Site,
@@ -65,22 +65,23 @@ function judge(
   const few = count ? `Only ${start}` : start;
   if (expect === "some") return count ? undefined : { reason: start, part: 0 };
   if (expect === "limits") {
-    if (count < least) return { reason: `${few}, expected at least ${least}`, part: count / least };
+    if (count < least) return { reason: `${few}, expected at least ${least}`, part: 0 };
     return count > most ? { reason: `${start}, expected at most ${most}` } : undefined;
   }
   const known = usual(counted, minutes);
+  if (known && (count < known.low || count > known.high)) {
+    const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
+    return {
+      reason: `${count < known.low ? few : start}, usually ${range} at this time of the week`,
+      ...(count < known.low && { part: count / known.from }),
+    };
+  }
   // It isn't over because the night or closed hours began, but when as many as usual arrive. What was
   // wrong by another rule, such as "some", doesn't count.
   const was = isStop(before) && /( in .*), usually (\d+)/.exec(before ?? "");
   // That number is only right for as many minutes.
   const old = was && start.endsWith(was[1] as string) ? Number(was[2]) : 1;
-  if (was && !(known && known.low > 0) && count < Math.max(1, known?.from ?? old)) return {};
-  if (!known || (count >= known.low && count <= known.high)) return undefined;
-  const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
-  return {
-    reason: `${count < known.low ? few : start}, usually ${range} at this time of the week`,
-    ...(count < known.low && { part: count / known.from }),
-  };
+  return was && count < Math.max(1, known?.from ?? old) ? {} : undefined;
 }
 
 /** What the address of such a check looks for. */
@@ -153,7 +154,9 @@ export async function countEvents(
   // A backup or another query can be the reason, so only what goes on is told.
   const wait = (problem: string): Result => {
     const [first, last] = slow.get(job.id) ?? [now, now];
-    const since = now - last > 15 * MINUTE ? now : first;
+    // After a pause or a change, it is something new.
+    const every = (nextDue(job.config, now) ?? now) - now;
+    const since = now - last > every + 15 * MINUTE ? now : first;
     slow.set(job.id, [since, now]);
     if (isStop(before) || now - since < 60 * MINUTE) return { ...none, again: now + MINUTE };
     return { ...none, problem };
