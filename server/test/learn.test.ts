@@ -91,6 +91,11 @@ test("nothing is suggested when the runs don't say enough", () => {
   assert.equal(learn(late, 20), "0 3 * * *");
   const strict = { timezone: "UTC", grace: 60 };
   assert.equal(learnSchedule(late, strict, begin + 20 * DAY), undefined, "it would alert");
+  const early = starts("* * * * *", 2).map((time) => time - (time % MINUTE) - 25 * SECOND);
+  const short = learnSchedule(early, { timezone: "UTC", grace: 10 }, begin + 2 * DAY);
+  assert.equal(short?.schedule, "every 1 minutes", "each would count for the minute before");
+  const week = starts("0 * * * 1-5", 5);
+  assert.equal(learnSchedule(week, { timezone: "UTC", grace: 300 }, begin + 5.23 * DAY), undefined);
   assert.equal(learn(starts("0 3 * * *", 20), 30), undefined, "it stopped");
   assert.equal(learn(starts("0 9,17 * * *", 20), 20), undefined);
   const random = Array.from({ length: 300 }, (_, index) => begin + ((index * 7919) % 9000) * 100_000 / 3); // prettier-ignore
@@ -178,6 +183,7 @@ test("somebody can say that an odd number is fine", () => {
   const { state } = runs({ rules: "rows usual" }, [...usualRows, 9000]);
   const next = accept({ ...DEFAULTS, rules: "rows usual" }, state, begin + 40 * DAY);
   assert.deepEqual([state.status, next.status, next.last?.[0]?.ok], ["failing", "ok", true]);
+  assert.equal(next.lastGood, begin + 30 * DAY, "when it finished, not when somebody looked");
   assert.equal(next.odd, undefined);
   const config = { ...DEFAULTS, rules: "rows usual" };
   const good = onPing(config, next, { state: "ok", metrics: { rows: 9100 } }, begin + 90 * DAY);
@@ -192,6 +198,7 @@ test("somebody can say that an odd number is fine", () => {
   assert.deepEqual([still.status, still.last?.[0]?.ok, still.fine?.length], ["failing", true, 1]);
   const again = resume(config, pause(config, state, "Sam", begin + 40 * DAY), begin + 41 * DAY);
   const worse = onPing(config, again, { state: "fail" }, begin + 42 * DAY);
+  assert.equal(worse.odd, undefined, "only that of the last run is asked about");
   assert.equal(accept(config, worse, begin + 43 * DAY).status, "failing");
   // It doesn't make everything fine.
   assert.ok(usualOf(next, "rows")!.low > 2000);

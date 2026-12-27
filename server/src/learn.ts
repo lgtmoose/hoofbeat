@@ -50,6 +50,7 @@ function fits(
   schedule: string,
   timezone: string,
   starts: number[],
+  gap: number,
   slack: number,
   now: number,
 ): boolean {
@@ -61,6 +62,8 @@ function fits(
   let isPaused = false;
   let behind = 0;
   let rises = 0;
+  // A clock can be a bit behind. Earlier than this, a ping counts for the time before.
+  const early = Math.min(MINUTE / 2, gap / 10);
   let met = 0;
   let missed = 0;
   let index = 0;
@@ -68,7 +71,7 @@ function fits(
   // The last one may still start.
   while (slot && slot.getTime() < now - 5 * MINUTE && missed <= most && pauses <= mostPauses) {
     const time = slot.getTime();
-    while ((starts[index] ?? Infinity) < time - MINUTE / 2) index++;
+    while ((starts[index] ?? Infinity) < time - early) index++;
     if ((starts[index] ?? Infinity) <= time + slack) {
       const offset = (starts[index++] as number) - time;
       if (offset > behind) rises++;
@@ -85,7 +88,7 @@ function fits(
   // A program that waits between two runs is a bit later each time, until it no longer fits.
   const isDrifting = rises > met * 0.9;
   const isMet = met / (met + missed) >= FITS && met / starts.length >= FITS;
-  return isMet && !isDrifting && pauses <= mostPauses;
+  return isMet && !isDrifting && !isPaused && pauses <= mostPauses;
 }
 
 /** A schedule that the starts of a job fit, if they say enough. */
@@ -128,7 +131,7 @@ export function learnSchedule(
     tries.push(`${step(minutes, most("minute", minutes), 59)} * * * *`);
   // Later than its grace would be an alert.
   const slack = Math.min(5 * MINUTE, Math.max(gap / 4, 0.75 * MINUTE), grace * 1000);
-  const cron = tries.find((schedule) => fits(schedule, timezone, starts, slack, now));
+  const cron = tries.find((schedule) => fits(schedule, timezone, starts, gap, slack, now));
   if (cron) return { schedule: cron, runs: starts.length, since };
 
   const isSteady = (one: number) => Math.abs(one - gap) < Math.max(gap / 10, MINUTE / 2);

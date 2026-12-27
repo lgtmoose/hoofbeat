@@ -632,6 +632,11 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   await act("/jobs/1", { action: "accept", numbers: '{"rows":3}' });
   assert.match(await see("/jobs/1"), /0 of the last 60/);
   assert.doesNotMatch(await see("/jobs/1"), /It finished, but/);
+  // Two people who add one at the same time both get the history.
+  await Promise.all([
+    act("/jobs/1", { action: "learn", number: "other" }),
+    act("/jobs/1", { action: "learn", number: "rows" }),
+  ]);
   // Also when the rule is taken away and comes back.
   await act("/jobs/1", { action: "settings", rules: "" });
   // A run that finishes at the same time takes nothing from what was before.
@@ -656,7 +661,7 @@ test("a job that runs often shows a schedule only when it doesn't rest in the we
   time.now = now + 30_000;
   const pinged = (job: string, at: number, level = "ok") =>
     event({ kind: "ping", type: job, level, time: at });
-  for (const job of ["busy", "rests", "tried"])
+  for (const job of ["busy", "rests", "tried", "hourly", "lost"])
     await store.write(() => store.ping(1, { job, env: "production", state: "ok" }, now));
   const minutes = Array.from({ length: 2100 }, (_, index) => now - (index + 1) * 60_000);
   const days = Array.from({ length: 30 }, (_, index) => now - (index + 1) * 24 * HOUR);
@@ -666,6 +671,15 @@ test("a job that runs often shows a schedule only when it doesn't rest in the we
       // Two days of nothing, three days ago.
       ...[0, 1, 2].map((one) => pinged("rests", now - 85 * HOUR - one * 60_000)),
       ...days.map((at) => pinged("tried", at)),
+      // An hour and a bit apart, for longer than 2,000 runs.
+      ...Array.from({ length: 4100 }, (_, index) =>
+        pinged("hourly", now - (index + 1) * HOUR + (index % 9) * 1000),
+      ),
+      ...minutes.flatMap((at, index) => [
+        ...(index === 50 ? [] : [pinged("lost", at, "run")]),
+        pinged("lost", at + 20_000),
+      ]),
+      ...[0, 1, 2].map((one) => pinged("lost", now - 85 * HOUR - one * 60_000, "run")),
       ...[0, 1].map((one) => pinged("tried", now - 30.5 * 24 * HOUR - one * 60_000, "run")),
     ]),
   );
@@ -673,6 +687,8 @@ test("a job that runs often shows a schedule only when it doesn't rest in the we
   assert.match(await see("/jobs/1"), /<code>\* \* \* \* \*<\/code>/);
   assert.doesNotMatch(await see("/jobs/2"), /Use this schedule/);
   assert.match(await see("/jobs/3"), /Its last 31 runs[^]*Use this schedule/);
+  assert.match(await see("/jobs/4"), /Its last 2000 runs[^]*Use this schedule/);
+  assert.doesNotMatch(await see("/jobs/5"), /Use this schedule/);
 });
 
 test("nothing is suggested that the next ping would take away, or that would alert at once", async (t) => {

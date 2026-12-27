@@ -541,21 +541,31 @@ async function learnFrom(store: Store, { id }: Job, names: string[]) {
   await store.write(() => {
     const now = store.job(id);
     // A run that has finished meanwhile is one of them.
-    if (!now || !isDeepStrictEqual(now.config, job.config)) return;
-    const state = { ...now.state, seen: { ...now.state.seen, ...Object.fromEntries(before) } };
+    if (!now) return;
+    // Somebody else can have changed its rules too.
+    const still = usualIn(now.config);
+    const learned = Object.fromEntries(before.filter(([name]) => still.includes(name)));
+    const state = { ...now.state, seen: { ...now.state.seen, ...learned } };
     store.update(now, now.config, state, Date.now());
   });
 }
 
 /** The numbers of the last run, which weren't usual, are fine. `shown` is what the person saw. */
-export const acceptNumbers = (store: Store, id: number, shown: string | null, who: Who) =>
-  store.write(() => {
+export async function acceptNumbers(store: Store, id: number, shown: string | null, who: Who) {
+  const runs = await store.runs(jobOf(store, "job", id), 10);
+  const { time } =
+    runs.find(({ broke, numbers, seconds }) => {
+      const odd = Object.entries(JSON.parse(shown ?? "{}") as Record<string, number>);
+      return broke && odd.every(([name, value]) => (name === "duration" ? seconds : numbers.get(name)) === value); // prettier-ignore
+    }) ?? {};
+  await store.write(() => {
     const job = jobOf(store, "job", id);
     if (!job.state.odd || JSON.stringify(job.state.odd) !== shown)
       throw new BadInput("The job has run again meanwhile, so look at its numbers first.");
-    store.update(job, job.config, accept(job.config, job.state, who.now), who.now);
+    store.update(job, job.config, accept(job.config, job.state, who.now, time), who.now);
     record(store, job, "accepted the numbers of", who, job.state.odd);
   });
+}
 
 export function pauseJob(store: Store, kind: Kind, id: number, who: Who, until?: number) {
   if (until !== undefined && !(until > who.now && until <= who.now + YEAR))

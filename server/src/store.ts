@@ -1056,17 +1056,21 @@ export class Store {
     const all = isStarted
       ? rows.filter(({ level }) => level === "run")
       : rows.slice(0, first === -1 ? rows.length : first);
-    if (all.length >= limit) {
+    // Not all of them are looked at, and those that are can lie between two weekends.
+    const latest = all.slice(0, limit).map(({ time }) => Number(time));
+    const [newest = 0, oldest = 0] = [latest[0], latest.at(-1)];
+    const isCut = all.length > limit || rows.length === limit * 2;
+    if (isCut && newest - oldest < 8 * 86_400_000) {
       const [rest] = await this.query(
         `SELECT max(gap)::DOUBLE AS longest FROM (
            SELECT epoch_ms(time) - lag(epoch_ms(time)) OVER (ORDER BY time) AS gap
            ${pings} AND level IN (${isStarted ? "'run'" : "'ok', 'fail'"})
              AND time > epoch_ms($4::BIGINT))`,
-        [...names, Number(all[0]?.["time"]) - 8 * 86_400_000],
+        [...names, newest - 8 * 86_400_000],
       );
       if (Number(rest?.["longest"]) > 3_600_000) return [];
     }
-    return all.slice(0, limit).map(({ time }) => Number(time));
+    return latest;
   }
 
   /** The latest finished runs of a job, newest first. */

@@ -186,15 +186,24 @@ function learn(
   return odd.length ? { ...next, odd: Object.fromEntries(odd) } : next;
 }
 
-/** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. */
-export function accept(config: JobConfig, { badOdd, ...before }: JobState, now: number): JobState {
+/** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. It is
+ * stored with this `time`, which can differ a bit for a late report. */
+export function accept(
+  config: JobConfig,
+  { badOdd, ...before }: JobState,
+  now: number,
+  time?: number,
+): JobState {
   const state = withOdd(before);
   const [run, ...older] = state.last ?? [];
   if (!run || badOdd === undefined) return state;
-  const fine = [run.time, ...(state.fine ?? [])].slice(0, USUAL_RUNS);
-  const next = { ...state, fine, last: [{ ...run, ok: true }, ...older] };
+  const fine = [time ?? run.time, ...(state.fine ?? [])].slice(0, USUAL_RUNS);
+  const lastGood = Math.max(run.time, state.lastGood ?? 0);
+  const next = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
   // Something else can have gone wrong since.
-  return badOdd === state.bad && state.status !== "paused" ? good(config, next, now) : next;
+  return badOdd === state.bad && state.status !== "paused"
+    ? { ...good(config, next, now), lastGood }
+    : next;
 }
 
 function withOdd({ odd = {}, ...state }: JobState): JobState {
@@ -520,11 +529,11 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const broke = ping.state === "ok" ? broken(config, before, ping) : undefined;
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
+  delete state.odd;
   delete state.badOdd;
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
-    delete state.odd;
     delete state.seen;
     Object.assign(state, learn(config, before, ping, !broke));
     if (config.rules || before.sent)
