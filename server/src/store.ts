@@ -479,6 +479,12 @@ const MIGRATIONS = [
   `CREATE TABLE activity (
      id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, who TEXT NOT NULL,
      what TEXT NOT NULL);`,
+  // What people write for the status page. `affects` has the numbers of jobs, and both are JSON.
+  // AUTOINCREMENT: a feed reader knows an incident by its number.
+  `CREATE TABLE incidents (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, affects TEXT NOT NULL,
+     updates TEXT NOT NULL, resolved INTEGER);
+   CREATE INDEX incidents_resolved ON incidents (resolved);`,
 ];
 
 /**
@@ -1718,6 +1724,7 @@ export class Store {
       );
       this.maps.prune(before);
       this.run("DELETE FROM activity WHERE time < ?", before);
+      this.run("DELETE FROM incidents WHERE resolved < ?", history);
       // An ignored issue is kept, or it would come back as a new one.
       this.run("DELETE FROM issues WHERE last < ? AND status <> 'ignored'", before);
       this.#closeAlerts(now);

@@ -10,6 +10,7 @@ import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
+import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
 import { passkeys } from "./passkeys.ts";
@@ -103,7 +104,7 @@ interface Layout {
   heading: string;
   body: Html;
   /** Seconds between automatic reloads. Never on a page where someone types. */
-  refresh?: number;
+  refresh?: number | string;
   user?: User | undefined;
   at?: string;
   status?: number;
@@ -148,6 +149,7 @@ export function page(layout: Layout): Page {
         <title>${heading.slice(0, 100)} · Hoofbeat</title>
         <link rel="icon" href="/icon.svg" />
         <link rel="stylesheet" href="/style.css" />
+        ${at === "/status" && html`<link rel="alternate" type="application/atom+xml" href="/status.xml" />`}
         ${script && html`<script src="/passkey.js" defer></script>`}
       </head>
       <body>
@@ -681,6 +683,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </p>
       ${answered(alert)}
       ${!alert.closed && (key || may(user, "member")) && answer(alert, user, key)}
+      ${
+        may(user, "member") &&
+        affectedBy(store, alert.id).length > 0 &&
+        html`<p>
+          <a href="/incidents?alert=${alert.id}">Write an incident for the status page</a>
+        </p>`
+      }
       <h2>What happened</h2>
       <ul>
         ${
@@ -1104,13 +1113,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return redirect(`/projects?done=${action?.startsWith("delete") ? "deleted" : "saved"}`);
   }
 
-  /** Public. It shows only the names chosen for it: no reasons, errors or environments. */
+  /** Public. It shows only the names chosen for it and what people wrote: no reasons, errors or
+   * environments. */
   function status(user: User | undefined): Page {
     const now = clock();
     const jobs = store.jobs().filter((job) => job.public);
     const broken = jobs.filter((job) => isBroken(job.state.status)).length;
     const today = Math.floor(now / DAY) * DAY;
-    const body = html`${
+    const { open, past } = shown(store, now);
+    const canWrite = may(user, "member");
+    const cards = (all: typeof open) => all.map((one) => card(one, ago, canWrite));
+    const uptime = html`${
       !jobs.length &&
       html`<p>
         ${user ? "Give a job a public name on its page to show it here." : "Nothing is shown here yet."}
@@ -1151,15 +1164,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <small>${share}% without problems in the last ${span === 1 ? "day" : `${span} days`}</small>
       </section>`;
     })}`;
-    const heading = broken
-      ? `${broken} of ${jobs.length} having problems`
-      : "Everything is working";
+    const body = html`${canWrite && html`<a href="/incidents">Write an incident</a>`} ${cards(open)}
+      ${uptime} ${past.length > 0 && html`<h2>Resolved in the last ${PAST_DAYS} days</h2>`}
+      ${cards(past)}
+      <p><a href="/status.xml">Feed of incidents</a></p>`;
+    let heading = jobs.length ? "Everything is working" : "Status";
+    if (open.length)
+      heading = open.length > 1 ? `${open.length} open incidents` : "An open incident";
+    if (broken) heading = `${broken} of ${jobs.length} having problems`;
     return page({
-      heading: jobs.length ? heading : "Status",
+      heading,
       body,
       user,
       at: "/status",
-      refresh: 60,
+      // With its address, as the feed links to a #fragment, and a browser doesn't load that again.
+      refresh: "60; url=/status",
     });
   }
 
@@ -1197,7 +1216,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/style.css") return asset("text/css; charset=utf-8", STYLE);
     if (pathname === "/icon.svg") return asset("image/svg+xml", ICON);
     if (pathname === "/passkey.js") return asset("text/javascript; charset=utf-8", SCRIPT);
-    const [, kind, id] = /^\/(jobs|alerts|errors|events|checks)\/(\d{1,15})$/.exec(pathname) ?? [];
+    if (pathname === "/status.xml")
+      return asset("application/atom+xml; charset=utf-8", feed(store, base, clock()));
+    const [, kind, id] =
+      /^\/(jobs|alerts|errors|events|checks|incidents)\/(\d{1,15})$/.exec(pathname) ?? [];
     if (
       !kind &&
       ![
@@ -1220,6 +1242,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         "/projects",
         "/releases",
         "/status",
+        "/incidents",
       ].includes(pathname)
     )
       return undefined;
@@ -1272,6 +1295,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/errors") return errors(user, searchParams);
     if (kind === "checks" || pathname === "/checks") {
       const found = await checksPage(store, user, Number(id), form, clock());
+      if (found) return found;
+    }
+    if (kind === "incidents" || pathname === "/incidents") {
+      const cause = Number(searchParams.get("alert"));
+      const found = await incidentPage(
+        store,
+        user,
+        id ? Number(id) : undefined,
+        cause,
+        form,
+        clock(),
+      );
       if (found) return found;
     }
     if (pathname === "/alerts") return history.list(user, searchParams);
