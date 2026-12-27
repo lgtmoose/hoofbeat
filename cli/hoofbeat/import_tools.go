@@ -670,7 +670,7 @@ func fromSentryCron(from map[string]any) *monitor {
 	m.carry("config.failure_issue_threshold", "failures", 1)
 	m.carry("config.recovery_threshold", "recoveries", 1)
 	environments := m.list("environments")
-	// Those that are active first, as two that differ only in capital letters are one here.
+	// Those that are active first, in case one is there twice.
 	for _, isDisabled := range []bool{false, true} {
 		for _, one := range environments {
 			environment, _ := one.(map[string]any)
@@ -697,12 +697,7 @@ func fromSentryCron(from map[string]any) *monitor {
 
 func (m *monitor) environment(value any) {
 	name := describe(value)
-	// A job's pings must have the same capital letters, but there can't be two that differ only in them.
-	same := slices.IndexFunc(m.envs, func(env string) bool { return strings.EqualFold(env, name) })
-	if same >= 0 && m.envs[same] != name {
-		m.note("its environments %s and %s are one here, so its pings must all say %s", m.envs[same], name, m.envs[same])
-	}
-	if name == "" || same >= 0 {
+	if name == "" || slices.Contains(m.envs, name) { // Jobs tell capital letters apart.
 		return
 	}
 	if !new(monitor).setText("env", name) {

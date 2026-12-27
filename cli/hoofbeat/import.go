@@ -462,11 +462,14 @@ func (m *monitor) label() string {
 // settingsFile also returns the notes that are in its comments.
 func settingsFile(tool, source string, general []string, monitors []*monitor) (file, notes string) {
 	names, parts := namer{}, map[string]string{}
-	// Pings use the names of jobs, so those come first.
+	// Pings use the names of jobs, so those come first, and before them those that run.
 	labels := map[*monitor]string{}
-	for _, m := range monitors {
-		if label := m.label(); m.kind == "job" && !names[label] {
-			labels[m] = names.unique(label)
+	for _, isPaused := range []bool{false, true} {
+		for _, m := range monitors {
+			isOff := m.paused || len(m.envs) > 0 && len(m.pausedEnvs) == len(m.envs)
+			if label := m.label(); m.kind == "job" && isOff == isPaused && !names[label] {
+				labels[m] = names.unique(label)
+			}
 		}
 	}
 	for _, m := range monitors {

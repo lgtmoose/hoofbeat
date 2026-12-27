@@ -546,6 +546,11 @@ func TestImportThenSync(t *testing.T) {
 		got = finish(t, hoofbeat(real.settings, "sync", "--check", "--file", real.file))
 		equal(t, "nothing differs afterwards: "+got.stdout, got.code, 0)
 	}
+	real.write("source: capitals\njobs:\n  - name: twice\n    schedule: every 1 day\n  - name: twice\n    env: Production\n    schedule: every 1 day\n")
+	for _, one := range [][]string{{"sync"}, {"sync", "--check"}} {
+		got := finish(t, hoofbeat(real.settings, append(one, "--file", real.file)...))
+		equal(t, "two that differ in a capital letter: "+got.stdout+got.stderr, got.code, 0)
+	}
 	backup := real.jobs()["daily-backup"].Config
 	equal(t, "config", fmt.Sprintf("%v %v %v %v", backup["grace"], backup["limit"], backup["failures"], backup["rules"]), "300 2100 2 error_count = 0")
 }
@@ -589,11 +594,12 @@ func TestImportDoubts(t *testing.T) {
 	value := `{"type": "API", "friendlyName": "a", "url": "https://example.com", "config": {"apiAssertions": {"logic": "AND", "checks": [{"property": "$.error", "comparison": "equals"%s}]}}}`
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": null`)), `jsonValue: "null"`)
 	contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", "url": "2001:db8::1", "port": 25}`), "url: '[2001:db8::1]:25'")
-	twice := `{"slug": "a", "environments": [{"name": "Production", "status": "disabled"}, {"name": "production", "status": "ok"}]}`
-	contains(t, made(fromSentryCron, twice), "\n  - name: a\n")
+	twice := made(fromSentryCron, `{"slug": "a", "environments": [{"name": "Production", "status": "disabled"}, {"name": "production", "status": "ok"}]}`)
+	contains(t, twice, "\n  - name: a\n")
+	contains(t, twice, "\n  # - name: a\n  #   env: Production\n")
+	contains(t, made(fromSentryCron, `{"slug": "a", "status": "disabled"}`, `{"slug": "a"}`), "\n  - name: a\n")
 	was := made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", "keywordValue": "hi", "keywordType": "ALERT_NOT_EXISTS"}`)
 	equal(t, "a keyword from when it had another type", strings.Contains(was, "contains"), false)
-	contains(t, made(fromSentryCron, twice), "so its pings must all say production")
 
 	for text, want := range map[string]string{
 		`"responseTimeThreshold": 2000, "responseTimeThresholdMode": "manual", "regionalData": {"REGION": ["eu"]}`: "slowest: 2\n",
