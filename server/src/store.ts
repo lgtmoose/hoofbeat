@@ -1744,13 +1744,18 @@ export class Store {
         // Hoofbeat starts checks itself, so a late one says nothing about the site. See health.ts.
         if (job.site) {
           if (isFar) state = { ...state, due: now };
+          if (isBack && (state.calm ?? 0) > now) state = { ...state, calm: now };
           const { quiet, ...rest } = state;
           const window = maintenanceOf(job.config, now);
           const isOpen = window && window.from <= now;
           if (isOpen && !quiet) state = { ...state, quiet: window.until };
           // What it found didn't count, so it runs again when the work is done.
           if (!isOpen && quiet)
-            state = { ...rest, due: rest.due && canRepeat(job.site) ? now : rest.due };
+            state = {
+              ...rest,
+              calm: Math.min(quiet, now),
+              due: rest.due && canRepeat(job.site) ? now : rest.due,
+            };
         } else {
           const skip = (one: JobState) => (isFirst ? onRestart(job.config, one, alive, now) : one);
           state = outage ? onOutage(job.config, state, alive, now) : skip(state);

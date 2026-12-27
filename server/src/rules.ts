@@ -63,6 +63,8 @@ export interface JobState {
   until?: number;
   /** A maintenance goes on, and is planned until then. */
   quiet?: number;
+  /** When a maintenance or a pause of a check was over. The first can end earlier than planned. */
+  calm?: number;
   /** Its interval began again after a maintenance, and no run has started since. */
   isAgain?: true;
   /** Was a run excused that was due during a restart? Only once, or a dead job would never be late. */
@@ -329,6 +331,7 @@ export function resume(
     ...state,
     ...(stays && isAgain && { isAgain }),
     ...(undo && { undo: { bad: 0 } }),
+    ...(atOnce && { calm: end }),
   };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));

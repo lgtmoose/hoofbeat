@@ -8,7 +8,7 @@ import { Alerts } from "../src/alerts.ts";
 import { Checker } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
-import { DEFAULTS } from "../src/rules.ts";
+import { DEFAULTS, pause, resume } from "../src/rules.ts";
 import { save, SHAPES, check, type Fields } from "../src/setup.ts";
 import { Store } from "../src/store.ts";
 import { nextRoom, preview } from "../src/watch.ts";
@@ -144,6 +144,24 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   // It counts again as soon as 20 minutes are over, also when its schedule is slower.
   const opened = Date.parse(`${time}Z`) + HOUR;
   assert.equal(store.job(closed)?.state.due, opened + 21 * MINUTE);
+  // Somebody ended the planned work early.
+  const early = await add({ name: "early", minutes: 20, maintenance: `${time} for 3 hours` });
+  await store.write(() => store.tick(Date.now()));
+  await add({ name: "early", maintenance: null });
+  assert.equal((await look(early))[0], "new");
+  await store.write(() => store.tick(Date.now()));
+  assert.equal((await look(early))[0], "new");
+  // Somebody paused it, as the shop was closed.
+  const paused = await add({ name: "paused", minutes: 20 });
+  const before = store.job(paused)!;
+  const again = resume(
+    before.config,
+    pause(before.config, before.state, "Sam", Date.now()),
+    Date.now(),
+    true,
+  );
+  await store.write(() => store.update(before, before.config, again, Date.now()));
+  assert.equal((await look(paused))[0], "new");
   // Hoofbeat had to delete what came before.
   const cut = await add({ name: "three", minutes: 20 });
   await store.write(() => store.meta(`cut ${project}`, String(Date.now() - 5 * MINUTE)));
@@ -152,11 +170,20 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   await send(Date.now() - 2 * MINUTE, 3, "checkout", 0);
   const most = await add({ name: "four", minutes: 20, expect: "limits", most: 2 });
   assert.equal((await look(most))[0], "failing");
+  // Another trouble before that is over, so this one gets an alert of its own.
+  const slow = store.job(most)!;
+  const reason = "Counting the events took too long. Choose fewer minutes.";
+  await store.write(() => store.update(slow, slow.config, { ...slow.state, reason }, Date.now()));
+  assert.equal((await look(most))[0], "ok");
+  assert.equal((await look(most))[0], "failing");
   // Notices itself that it was down.
   await store.write(() => store.meta("alive", String(Date.now() - 10 * MINUTE)));
   await store.write(() => store.tick(Date.now()));
   assert.ok(Date.now() - Number(store.meta("outage")) < MINUTE);
   // The clock was ahead, which looked like an outage.
+  const ahead = store.job(id)!;
+  const calm = Date.now() + DAY;
+  await store.write(() => store.update(ahead, ahead.config, { ...ahead.state, calm }, Date.now()));
   await store.write(() => store.meta("outage", String(Date.now() + DAY)));
   await store.write(() => store.meta("pruned", String(Date.now() + DAY)));
   await store.write(() => store.meta(`cut ${project}`, String(Date.now() + DAY)));
@@ -165,6 +192,7 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   assert.ok(Number(store.meta("outage")) <= Date.now());
   assert.ok(Number(store.meta("pruned")) <= Date.now());
   assert.ok(store.cutUntil(project) <= Date.now());
+  assert.ok(Number(store.job(id)?.state.calm) <= Date.now());
 });
 
 test("compares with the same time in the last weeks", async (t) => {
@@ -198,6 +226,7 @@ test("compares with the same time in the last weeks", async (t) => {
   assert.equal((await look(id))[0], "ok");
   assert.ok(Number(store.job(id)?.state.due) < Date.now() + 6000);
   assert.equal(store.job(id)?.state.lastGood, job.state.lastGood);
+  assert.equal(store.job(id)?.state.broke, undefined);
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
 });
 
@@ -358,10 +387,13 @@ test("a slow count alerts only when it goes on", async (t) => {
   assert.equal((await later(1440))[0], "new");
   for (let tries = 0; tries < 5; tries++) assert.equal((await later(10))[0], "new");
   assert.equal(store.job(id)?.state.due, now + MINUTE);
-  // What is known to have stopped stays so.
+  // What is known to have stopped stays so, and so does what was too much.
   const stopped = { ...job.state, status: "failing" as const, reason: "No events in 1 hour" };
   await store.write(() => store.update(job, job.config, stopped, now));
   assert.deepEqual(await later(10), ["failing", "No events in 1 hour"]);
+  const many = { ...stopped, reason: "9 events in 1 hour, expected at most 4" };
+  await store.write(() => store.update(job, job.config, many, now));
+  assert.deepEqual(await later(1), ["failing", many.reason]);
   await store.write(() => store.update(job, job.config, job.state, now));
   store.tally = () => Promise.reject(new Error("Out of Memory Error: failed to allocate"));
   assert.match((await later(1)).join(), /^failing,Counting the events took too long/);

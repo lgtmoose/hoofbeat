@@ -47,8 +47,12 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
   return { from, to, low: from - spread, high: to + spread };
 }
 
-/** Did it say that there were too few? */
-const isStop = (reason = "") => /^(No|Only) /.test(reason);
+/** What a reason told about: too few, too many, or something else. */
+function kindOf(reason = "") {
+  if (/^(No|Only) /.test(reason)) return "few";
+  return /^\d/.test(reason) ? "many" : "other";
+}
+const isStop = (reason?: string) => kindOf(reason) === "few";
 
 /**
  * What is wrong with the count of the last window. Without a reason, nobody can say: `before` is
@@ -163,7 +167,8 @@ export async function countEvents(
     const every = (nextDue(job.config, now) ?? now) - now;
     const since = now - last > every + 15 * MINUTE ? now : first;
     slow.set(job.id, [since, now]);
-    if (isStop(before) || now - since < 60 * MINUTE) return { ...none, again: now + MINUTE };
+    if (kindOf(before) !== "other" || now - since < 60 * MINUTE)
+      return { ...none, again: now + MINUTE };
     return { ...none, problem };
   };
   // Without those that still wait for the event database, there would be too few.
@@ -187,10 +192,13 @@ export async function countEvents(
     if (!found.reason) return { ...none, again: null };
     const start = end - counted.size;
     // Hoofbeat was down, or has deleted some to make room.
+    const { calm = 0, quiet } = job.state;
+    const over = quiet ? Math.min(quiet, now) : calm;
     const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
-    const isExplained = (lost > start && isStop(found.reason)) || isPlanned(job.config, start, now);
+    const isExplained =
+      (lost > start && isStop(found.reason)) || over > start || isPlanned(job.config, start, now);
     // Too many are over when they stop. It counts again soon, and that alerts, as it is another trouble.
-    if (!isExplained && before && isStop(before) !== isStop(found.reason))
+    if (!isExplained && before && kindOf(before) !== kindOf(found.reason))
       return { ...none, metrics, isOther: true };
     if (!isExplained)
       return {
@@ -202,7 +210,7 @@ export async function countEvents(
     return {
       ...none,
       metrics,
-      again: nextRoom(job.config, minutes, Math.max(lost, start)) ?? null,
+      again: nextRoom(job.config, minutes, Math.max(lost, over, start)) ?? null,
     };
   } catch (error) {
     if (!isTooMuch(error)) throw error;
@@ -256,7 +264,7 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
     if (found && !found.reason) continue;
     const reason = found?.reason;
     // Too many that turn into too few are another alert. See `isOther`.
-    if (reason && bad >= most && isStop(last) !== isStop(reason)) bad = most - 1;
+    if (reason && bad >= most && kindOf(last) !== kindOf(reason)) bad = most - 1;
     last = reason;
     bad = reason ? bad + 1 : 0;
     if (reason && bad === most) alerts.unshift({ time: until, reason });
