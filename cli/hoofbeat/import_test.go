@@ -651,6 +651,7 @@ func TestImportDoubts(t *testing.T) {
 	}
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 1.0`)), `jsonValue: "1"`)
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b contains 2.0`)), `jsonValue: "2.0"`)
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.duration < 90"]}`), "    limit: 150\n")
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = []`)), "isn't carried over")
 	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.queue.mean < 100"]}`), "(metric.queue.mean < 100) isn't carried over")
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 007`)), `jsonValue: "007"`)

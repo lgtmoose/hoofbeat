@@ -329,6 +329,9 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 	}
 	seconds, isSpan := secondsOf(value)
 	number, err := strconv.ParseFloat(value, 64)
+	if subject == "metric.duration" && !isSpan && err == nil { // Durations are in seconds.
+		seconds, isSpan = number, true
+	}
 	isMost, how := is == "<" || is == "<=", map[string]string{"=": "equals", "contains": "contains"}[is]
 	if (key != "") != (subject == "response.json" || subject == "response.header") {
 		return false
