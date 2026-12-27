@@ -21,7 +21,7 @@ import {
   type JobConfig,
 } from "./rules.ts";
 import { type Run, sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
-import { hasRoom } from "./watch.ts";
+import { nextRoom } from "./watch.ts";
 
 export type Fields = Record<string, unknown>;
 export interface Field {
@@ -473,7 +473,7 @@ export async function save(
     } catch (error) {
       throw new BadInput((error as Error).message);
     }
-    if (site?.kind === "events" && !hasRoom(config, site.minutes ?? 60, who.now))
+    if (site?.kind === "events" && !nextRoom(config, site.minutes ?? 60, who.now))
       throw new BadInput(
         "The maintenance leaves no time that is long enough to count. Choose fewer minutes.",
       );

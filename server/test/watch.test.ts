@@ -54,9 +54,10 @@ async function start(t: TestContext) {
     await store.write(() =>
       store.update(before, before.config, { ...before.state, due: Date.now() - 1 }, Date.now()),
     );
-    await checker.run(Date.now());
     for (let tries = 0; (store.job(id)?.state.due ?? 0) <= Date.now(); tries++) {
       if (tries > 1000) assert.fail("It never ran.");
+      // One is counted at a time, and another one may be due too.
+      await checker.run(Date.now());
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     const { status, reason } = store.job(id)!.state;
@@ -123,7 +124,7 @@ test("tells when events stop, and counts none that Hoofbeat or a job wrote", asy
 });
 
 test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
-  const { store, add, look } = await start(t);
+  const { store, project, add, look } = await start(t);
   const id = await add({ name: "one", minutes: 20 });
   await store.write(() => store.meta("outage", String(Date.now() - 5 * MINUTE)));
   assert.equal((await look(id))[0], "new");
@@ -133,6 +134,13 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   const time = new Date(Date.now() - 65 * MINUTE).toISOString().slice(0, 16);
   const closed = await add({ name: "two", minutes: 20, maintenance: `${time} for 1 hour` });
   assert.equal((await look(closed))[0], "new");
+  // It counts again as soon as 20 minutes are over, whatever its schedule says.
+  const opened = Date.parse(`${time}Z`) + HOUR;
+  assert.equal(store.job(closed)?.state.due, opened + 21 * MINUTE);
+  // Hoofbeat had to delete what came before.
+  const cut = await add({ name: "three", minutes: 20 });
+  await store.write(() => store.meta(`cut ${project}`, String(Date.now() - 5 * MINUTE)));
+  assert.equal((await look(cut))[0], "new");
   // Notices itself that it was down.
   await store.write(() => store.meta("alive", String(Date.now() - 10 * MINUTE)));
   await store.write(() => store.tick(Date.now()));
@@ -171,6 +179,22 @@ test("compares with the same time in the last weeks", async (t) => {
   ]);
   await send(now - 5 * MINUTE, 90);
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
+});
+
+test("compares a day with the same weekday, and says nothing when there are usually none", async (t) => {
+  const { send, add, look } = await start(t);
+  const now = Date.now();
+  const day = await add({ name: "day", expect: "usual", minutes: 1440 });
+  const night = await add({ name: "night", expect: "usual", url: "night" });
+  for (let week = 1; week <= 4; week++) {
+    await send(now - week * 7 * DAY - 5 * MINUTE, 90);
+    // The day after has none.
+    await send(now - week * 7 * DAY - DAY - 5 * MINUTE, 1);
+  }
+  await send(now - 21 * DAY - 5 * MINUTE, 1, "night");
+  await send(now - 5 * MINUTE, 9, "night");
+  assert.equal((await look(night))[0], "ok");
+  assert.match(String((await look(day))[1]), /^No events in 1 day, usually 90 at this time/);
 });
 
 test("shows before it is saved when it would have alerted", async (t) => {
@@ -257,5 +281,6 @@ test("refuses a search or limits that can't be right", async (t) => {
   // It would never find a day without closed hours.
   const maintenance = "0 20 * * * for 12 hours";
   await wrong({ minutes: 1440, maintenance }, /leaves no time that is long enough/);
-  assert.ok(await add({ name: "nights", minutes: 720, maintenance }));
+  assert.ok(await add({ name: "nights", minutes: 360, maintenance }));
+  await wrong({ minutes: 720, maintenance }, /leaves no time that is long enough/);
 });

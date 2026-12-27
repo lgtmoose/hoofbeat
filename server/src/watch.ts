@@ -14,37 +14,51 @@ const SHOWN = 30 * DAY;
 /** The share of the numbers, on each side, that is left out: one bad week must not count. */
 const CUT = 0.25;
 
-/** What is usual, from the same time on the same weekday, and an hour or so around it. */
-function usual(countAt: (index: number) => number, perWeek: number) {
-  const weeks = Array.from({ length: WEEKS }, (_, week) =>
-    [-1, 0, 1].map((near) => countAt((week + 1) * perWeek + near)),
-  );
-  // Before the first of them, nothing was sent yet, or it is deleted.
-  const known = weeks.slice(0, weeks.findLastIndex((all) => all.some(Boolean)) + 1).flat();
-  if (known.length < 6) return undefined;
+/** The windows of one check: how many events each has, 0 being the last. */
+interface Counted {
+  countAt: (index: number) => number;
+  /** From here on, events are deleted already. */
+  gone: number;
+}
+/** Around a day or half of one, it is another part of the week. */
+const nearOf = (minutes: number) => (minutes <= 120 ? [-1, 0, 1] : [0]);
+
+/** What is usual, from the same time on the same weekday, and shortly before and after it. */
+function usual({ countAt, gone }: Counted, minutes: number) {
+  const perWeek = (7 * DAY) / (minutes * MINUTE);
+  const near = nearOf(minutes);
+  const weeks = Array.from({ length: WEEKS }, (_, week) => (week + 1) * perWeek)
+    .filter((same) => same + (near.at(-1) as number) < gone)
+    .map((same) => near.map((step) => countAt(same + step)));
+  // Before the first of them, nothing was sent yet.
+  const first = weeks.findLastIndex((all) => all.some(Boolean));
+  if (first < 1) return undefined;
+  const known = weeks.slice(0, first + 1).flat();
   known.sort((a, b) => a - b);
   const cut = Math.round((known.length - 1) * CUT);
   const [from, to] = [known[cut] as number, known[known.length - 1 - cut] as number];
+  // Hardly ever any, as at night.
+  if (!to) return undefined;
   // By chance alone, a number is rarely further off than four times its square root.
   const spread = Math.max(to - from, 4 * Math.sqrt(to + 1), to / 3);
   return { from, to, low: from - spread, high: to + spread };
 }
 
-/** What is wrong with the count of a window that ends at `end`. `countAt(1)` is the one before it. */
+/** What is wrong with the count of the last window, which ends at `end`. */
 function judge(
   { expect = "some", least = 0, most = Infinity, minutes = 60 }: Site,
   { timezone }: JobConfig,
-  countAt: (index: number) => number,
+  counted: Counted,
   end: number,
 ): string | undefined {
-  const count = countAt(0);
+  const count = counted.countAt(0);
   const start = `${count || "No"} event${count === 1 ? "" : "s"} in ${duration(minutes * 60)}`;
   if (expect === "some") return count ? undefined : start;
   if (expect === "limits") {
     if (count < least) return `${start}, expected at least ${least}`;
     return count > most ? `${start}, expected at most ${most}` : undefined;
   }
-  const known = usual(countAt, (7 * DAY) / (minutes * MINUTE));
+  const known = usual(counted, minutes);
   if (!known || (count >= known.low && count <= known.high)) return undefined;
   const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
   const day = new Intl.DateTimeFormat("en", { timeZone: timezone, weekday: "long" }).format(end);
@@ -69,22 +83,25 @@ async function tally(
   );
   const wanted = { ...search, kind: kind as Event["kind"] | undefined, project, env };
   const counts = await store.tally(wanted, size, end, ranges);
-  return { counts, countAt: (index: number) => counts.get(index) ?? 0, size };
+  const gone = Math.floor((end - store.cutUntil(project, env)) / size);
+  return { counts, countAt: (index: number) => counts.get(index) ?? 0, gone, size };
 }
 
 /** Planned work, or a time when Hoofbeat was down, explains why some are missing. */
 const isPlanned = (config: JobConfig, from: number, to: number) =>
   (maintenanceOf(config, from)?.from ?? Infinity) < to;
 
-/** Does a planned time that comes back leave enough for one count? */
-export function hasRoom(config: JobConfig, minutes: number, now: number): boolean {
-  let start = now;
-  while (start < now + 15 * DAY) {
-    const next = maintenanceOf(config, start);
-    if (!next || next.from >= start + minutes * MINUTE) return true;
-    start = next.until;
+/** When a window that begins at `start` or later can be counted, without any planned time in it. */
+export function nextRoom(config: JobConfig, minutes: number, start: number): number | undefined {
+  const last = start + 15 * DAY;
+  // A moment more, as a count takes some time.
+  const length = (minutes + 1) * MINUTE + DELAY;
+  for (let from = start; from < last;) {
+    const next = maintenanceOf(config, from);
+    if (!next || next.from >= from + length) return from + minutes * MINUTE + DELAY;
+    from = next.until;
   }
-  return false;
+  return undefined;
 }
 
 /** Runs such a check. */
@@ -95,23 +112,29 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
   const none = { seconds: 0, certificates: [], hasSent: false };
   // Without those that still wait for the event database, there would be too few.
   if (!(await store.isCaughtUp())) throw new Error("The newest events can't be counted yet.");
-  const perWeek = (7 * DAY) / ((site.minutes ?? 60) * MINUTE);
+  const { minutes = 60 } = site;
+  const near = nearOf(minutes);
   const past = Array.from({ length: WEEKS }, (_, week): [number, number] => {
-    const same = (week + 1) * perWeek;
-    return [same - 1, same + 1];
+    const same = ((week + 1) * 7 * DAY) / (minutes * MINUTE);
+    return [same + (near[0] as number), same + (near.at(-1) as number)];
   });
   try {
-    const { countAt, size } = await tally(store, job, end, [
+    const counted = await tally(store, job, end, [
       [0, 0],
       ...(site.expect === "usual" ? past : []),
     ]);
-    const problem = judge(site, job.config, countAt, end);
-    const isExplained =
-      Number(store.meta("outage") ?? 0) > end - size || isPlanned(job.config, end - size, now);
+    const metrics = { events: counted.countAt(0) };
+    const problem = judge(site, job.config, counted, end);
+    if (!problem) return { ...none, metrics };
+    const start = end - counted.size;
+    // Hoofbeat was down, or has deleted some to make room.
+    const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
+    const isExplained = lost > start || isPlanned(job.config, start, now);
+    if (!isExplained) return { ...none, metrics, problem };
     return {
       ...none,
-      metrics: { events: countAt(0) },
-      ...(problem && (isExplained ? { isUnsure: true } : { problem })),
+      metrics,
+      again: nextRoom(job.config, minutes, Math.max(lost, start)) ?? null,
     };
   } catch (error) {
     if (!String(error).includes("INTERRUPT")) throw error;
@@ -133,16 +156,17 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   const size = (site.minutes ?? 60) * MINUTE;
   await store.flushSoon();
   const all = (SHOWN + WEEKS * 7 * DAY) / size;
-  const { counts, countAt } = await tally(store, job, end, [[0, all]]);
+  const { counts, countAt, gone } = await tally(store, job, end, [[0, all]]);
   if (!counts.size) return undefined;
   // Before the first event, it would only say that there is none.
-  const first = Math.min(SHOWN / size - 1, Math.max(...counts.keys()));
+  const first = Math.min(SHOWN / size, gone, Math.max(...counts.keys()) + 1) - 1;
   const alerts: Preview["alerts"] = [];
   let bad = 0;
   for (let index = first; index >= 0; index--) {
     const until = end - index * size;
     if (isPlanned(job.config, until - size, until)) continue;
-    const reason = judge(site, job.config, (before) => countAt(index + before), until);
+    const counted = { countAt: (before: number) => countAt(index + before), gone: gone - index };
+    const reason = judge(site, job.config, counted, until);
     bad = reason ? bad + 1 : 0;
     if (reason && bad === job.config.failures) alerts.unshift({ time: until, reason });
   }

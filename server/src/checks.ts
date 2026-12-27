@@ -360,8 +360,8 @@ export interface Result {
   tools?: [string, string][];
   /** What was counted, instead of the time that it took. */
   metrics?: Record<string, number>;
-  /** Something else can be the reason, so this says nothing. */
-  isUnsure?: true;
+  /** Something else can be the reason, so this says nothing. It is when to count again. */
+  again?: number | null;
 }
 
 export interface CheckOptions {
@@ -826,8 +826,10 @@ export class Checker {
     const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     if (job.created !== created || !isSame(job.site, asked) || !isSame(store.secrets(id), sent))
       return;
-    if (result.isUnsure)
-      return store.update(job, job.config, { ...job.state, due: nextDue(job.config, now) }, now);
+    if (result.again !== undefined) {
+      const due = Math.max(now + 1000, result.again ?? nextDue(job.config, now) ?? 0);
+      return store.update(job, job.config, { ...job.state, due }, now);
+    }
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     // Under the setting that it began with too: the work may have been cut short since.
