@@ -124,7 +124,7 @@ test("tells when events stop, and counts none that Hoofbeat or a job wrote", asy
 });
 
 test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
-  const { store, project, add, look } = await start(t);
+  const { store, project, send, add, look } = await start(t);
   const id = await add({ name: "one", minutes: 20 });
   await store.write(() => store.meta("outage", String(Date.now() - 5 * MINUTE)));
   assert.equal((await look(id))[0], "new");
@@ -132,15 +132,24 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   assert.equal((await look(id))[0], "failing");
   // Closed until a moment ago.
   const time = new Date(Date.now() - 65 * MINUTE).toISOString().slice(0, 16);
-  const closed = await add({ name: "two", minutes: 20, maintenance: `${time} for 1 hour` });
+  const closed = await add({
+    name: "two",
+    minutes: 20,
+    schedule: "every 1 hour",
+    maintenance: `${time} for 1 hour`,
+  });
   assert.equal((await look(closed))[0], "new");
-  // It counts again as soon as 20 minutes are over, whatever its schedule says.
+  // It counts again as soon as 20 minutes are over, also when its schedule is slower.
   const opened = Date.parse(`${time}Z`) + HOUR;
   assert.equal(store.job(closed)?.state.due, opened + 21 * MINUTE);
   // Hoofbeat had to delete what came before.
   const cut = await add({ name: "three", minutes: 20 });
   await store.write(() => store.meta(`cut ${project}`, String(Date.now() - 5 * MINUTE)));
   assert.equal((await look(cut))[0], "new");
+  // What is gone can't be the reason for too many.
+  await send(Date.now() - 2 * MINUTE, 3, "checkout", 0);
+  const most = await add({ name: "four", minutes: 20, expect: "limits", most: 2 });
+  assert.equal((await look(most))[0], "failing");
   // Notices itself that it was down.
   await store.write(() => store.meta("alive", String(Date.now() - 10 * MINUTE)));
   await store.write(() => store.tick(Date.now()));
@@ -218,6 +227,9 @@ test("shows before it is saved when it would have alerted", async (t) => {
   const id = await add({ name: "closed" });
   const job = store.job(id)!;
   assert.equal((await preview(store, job, now))?.alerts.length, 1);
+  // Three in a row, every 5 minutes, are within one hour.
+  const failures = { ...job.config, failures: 3 };
+  assert.equal((await preview(store, { ...job, config: failures }, now))?.alerts.length, 1);
   const from = new Date(now - 79 * HOUR).toISOString().slice(0, 16);
   const config = { ...job.config, maintenance: `${from} for 9 hours` };
   assert.equal((await preview(store, { ...job, config }, now))?.alerts.length, 0);
@@ -265,6 +277,10 @@ test("an agent can change such a check, and still can't reach a private address 
       .site;
   assert.equal((await change({ kind: "events", url: "checkout" }))?.publicOnly, undefined);
   assert.equal((await change({ minutes: 20 }))?.minutes, 20);
+  // The address of a site can have a secret in it, which a search would show.
+  const other = { name: "b", url: "https://a.example/?key=1" };
+  await change(other);
+  await assert.rejects(change({ name: "b", kind: "events" }), /needs its url too/);
   assert.equal((await change({ kind: "http", url: "http://10.0.0.1/" }))?.publicOnly, true);
 });
 
@@ -282,5 +298,6 @@ test("refuses a search or limits that can't be right", async (t) => {
   const maintenance = "0 20 * * * for 12 hours";
   await wrong({ minutes: 1440, maintenance }, /leaves no time that is long enough/);
   assert.ok(await add({ name: "nights", minutes: 360, maintenance }));
+  await wrong({ minutes: 5, maintenance: "* * * * * for 1 minute" }, /leaves no time/);
   await wrong({ minutes: 720, maintenance }, /leaves no time that is long enough/);
 });

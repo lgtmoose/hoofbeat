@@ -463,6 +463,10 @@ export async function save(
           403,
         );
       const isNew = site.url !== old?.site?.url;
+      // An address can have a secret in it, and what is searched for is shown to everybody.
+      const isOther = old?.site && (old.site.kind === "events") !== (site.kind === "events");
+      if (isOther && settings["url"] === undefined)
+        throw new BadInput("Another kind of check needs its url too.");
       if (site.kind !== "events" && (isNew ? who.isAgent : old.site?.publicOnly))
         site.publicOnly = true;
     }

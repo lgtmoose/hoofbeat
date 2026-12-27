@@ -1,6 +1,6 @@
 // Checks that count events: tells when they stop, or when there are more or fewer than usual.
 import type { Result, Site } from "./checks.ts";
-import { duration, maintenanceOf, type JobConfig } from "./rules.ts";
+import { duration, maintenanceOf, nextDue, type JobConfig } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
 const MINUTE = 60_000;
@@ -10,9 +10,6 @@ const DELAY = MINUTE;
 /** How many weeks say what is usual. With the 30 days of a preview, all are within the usual 90. */
 const WEEKS = 4;
 const SHOWN = 30 * DAY;
-
-/** The share of the numbers, on each side, that is left out: one bad week must not count. */
-const CUT = 0.25;
 
 /** The windows of one check: how many events each has, 0 being the last. */
 interface Counted {
@@ -35,7 +32,8 @@ function usual({ countAt, gone }: Counted, minutes: number) {
   if (first < 1) return undefined;
   const known = weeks.slice(0, first + 1).flat();
   known.sort((a, b) => a - b);
-  const cut = Math.round((known.length - 1) * CUT);
+  // As many on each side as a week has, so that one bad week doesn't count.
+  const cut = first > 1 ? near.length : 0;
   const [from, to] = [known[cut] as number, known[known.length - 1 - cut] as number];
   // Hardly ever any, as at night.
   if (!to) return undefined;
@@ -50,19 +48,22 @@ function judge(
   { timezone }: JobConfig,
   counted: Counted,
   end: number,
-): string | undefined {
+): { reason: string; isLow: boolean } | undefined {
   const count = counted.countAt(0);
   const start = `${count || "No"} event${count === 1 ? "" : "s"} in ${duration(minutes * 60)}`;
-  if (expect === "some") return count ? undefined : start;
+  if (expect === "some") return count ? undefined : { reason: start, isLow: true };
   if (expect === "limits") {
-    if (count < least) return `${start}, expected at least ${least}`;
-    return count > most ? `${start}, expected at most ${most}` : undefined;
+    if (count < least) return { reason: `${start}, expected at least ${least}`, isLow: true };
+    return count > most
+      ? { reason: `${start}, expected at most ${most}`, isLow: false }
+      : undefined;
   }
   const known = usual(counted, minutes);
   if (!known || (count >= known.low && count <= known.high)) return undefined;
   const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
   const day = new Intl.DateTimeFormat("en", { timeZone: timezone, weekday: "long" }).format(end);
-  return `${start}, usually ${range} at this time on a ${day}`;
+  const reason = `${start}, usually ${range} at this time on a ${day}`;
+  return { reason, isLow: count < known.low };
 }
 
 /** What the address of such a check looks for. */
@@ -93,10 +94,10 @@ const isPlanned = (config: JobConfig, from: number, to: number) =>
 
 /** When a window that begins at `start` or later can be counted, without any planned time in it. */
 export function nextRoom(config: JobConfig, minutes: number, start: number): number | undefined {
-  const last = start + 15 * DAY;
   // A moment more, as a count takes some time.
   const length = (minutes + 1) * MINUTE + DELAY;
-  for (let from = start; from < last;) {
+  // Each step reads the whole setting, and hourly work may leave only the weekend.
+  for (let [from, tries] = [start, 0]; tries < 200; tries++) {
     const next = maintenanceOf(config, from);
     if (!next || next.from >= from + length) return from + minutes * MINUTE + DELAY;
     from = next.until;
@@ -124,13 +125,13 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
       ...(site.expect === "usual" ? past : []),
     ]);
     const metrics = { events: counted.countAt(0) };
-    const problem = judge(site, job.config, counted, end);
-    if (!problem) return { ...none, metrics };
+    const found = judge(site, job.config, counted, end);
+    if (!found) return { ...none, metrics };
     const start = end - counted.size;
     // Hoofbeat was down, or has deleted some to make room.
     const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
-    const isExplained = lost > start || isPlanned(job.config, start, now);
-    if (!isExplained) return { ...none, metrics, problem };
+    const isExplained = (lost > start && found.isLow) || isPlanned(job.config, start, now);
+    if (!isExplained) return { ...none, metrics, problem: found.reason };
     return {
       ...none,
       metrics,
@@ -160,15 +161,19 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   if (!counts.size) return undefined;
   // Before the first event, it would only say that there is none.
   const first = Math.min(SHOWN / size, gone, Math.max(...counts.keys()) + 1) - 1;
+  // The check itself looks more often, so its failures in a row can be within one of these.
+  const next = nextDue(job.config, now) ?? 0;
+  const every = (nextDue(job.config, next) ?? next) - next;
+  const most = 1 + Math.round(((job.config.failures - 1) * every) / size);
   const alerts: Preview["alerts"] = [];
   let bad = 0;
   for (let index = first; index >= 0; index--) {
     const until = end - index * size;
     if (isPlanned(job.config, until - size, until)) continue;
     const counted = { countAt: (before: number) => countAt(index + before), gone: gone - index };
-    const reason = judge(site, job.config, counted, until);
+    const reason = judge(site, job.config, counted, until)?.reason;
     bad = reason ? bad + 1 : 0;
-    if (reason && bad === job.config.failures) alerts.unshift({ time: until, reason });
+    if (reason && bad === most) alerts.unshift({ time: until, reason });
   }
   return { since: end - (first + 1) * size, alerts };
 }

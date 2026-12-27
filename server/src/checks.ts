@@ -827,7 +827,8 @@ export class Checker {
     if (job.created !== created || !isSame(job.site, asked) || !isSame(store.secrets(id), sent))
       return;
     if (result.again !== undefined) {
-      const due = Math.max(now + 1000, result.again ?? nextDue(job.config, now) ?? 0);
+      const next = nextDue(job.config, now);
+      const due = next && Math.min(next, Math.max(now + 1000, result.again ?? next));
       return store.update(job, job.config, { ...job.state, due }, now);
     }
     const { project, name, env, site } = job;
