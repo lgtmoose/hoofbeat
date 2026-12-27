@@ -176,9 +176,14 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
 
   function assigned(value: string): string {
     let [done, end] = ["", 0];
+    // A long text can have the same name very often.
+    const known = new Map<string, ReturnType<typeof judge>>();
     for (const { 0: all, 1: name = "", index } of value.matchAll(ASSIGNED)) {
-      const { isKept, isGone, isSecret, isCommon } = judge(name);
-      if (index < end || !(isGone || (isSecret && !isCommon && !isKept))) continue;
+      if (index < end) continue;
+      const found = known.get(name) ?? judge(name);
+      known.set(name, found);
+      const { isKept, isGone, isSecret, isCommon } = found;
+      if (!isGone && (!isSecret || isCommon || isKept)) continue;
       const from = (ITS_VALUE.lastIndex = index + all.length);
       if (!ITS_VALUE.test(value)) continue;
       done += `${value.slice(end, from)}[secret removed]`;
@@ -223,13 +228,14 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     const isKept = kept.has(whole);
     const isGone =
       removed.has(whole) || (!isKept && parts.some((part) => removed.has(plain(part))));
-    // A word that may be kept isn't what makes api[key] or password[pin] a secret.
-    const isFine =
-      kept.has(short) && !isGone && secrets.every((part) => part === word) && (!sure || secrets[0]);
+    // Keeping key or pin doesn't keep api[key] or password[pin].
+    const isFine = secrets.length
+      ? secrets.every((part) => kept.has(plain(part)))
+      : kept.has(short) && !sure;
     return {
       name,
       word,
-      isKept: isKept || Boolean(isFine),
+      isKept: isKept || (isFine && !isGone),
       isGone,
       isSecret: sure || secrets.length > 0,
       isCommon: (secrets.length ? secrets : [name]).every((part) => COMMON.test(plain(part))),
