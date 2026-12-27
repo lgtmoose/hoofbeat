@@ -110,10 +110,12 @@ var tools = map[string]tool{
 }
 
 var (
-	jsonPath   = regexp.MustCompile(`^[\w-]+(\[\d+\])*(\.[\w-]+(\[\d+\])*)*$`)
-	timeSpan   = regexp.MustCompile(`^(\d+(?:\.\d+)?|)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)$`)
-	timeOfDay  = regexp.MustCompile(`^at (\d\d?):(\d\d)$`)
-	assertion  = regexp.MustCompile(`^(\S+)(?:\s+(.+?))??\s+(!contains|contains|!=|<=|>=|=|<|>)\s+(.+)$`)
+	jsonPath  = regexp.MustCompile(`^[\w-]+(\[\d+\])*(\.[\w-]+(\[\d+\])*)*$`)
+	timeSpan  = regexp.MustCompile(`^(\d+(?:\.\d+)?|)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)$`)
+	timeOfDay = regexp.MustCompile(`^at (\d\d?):(\d\d)$`)
+	assertion = regexp.MustCompile(`^(\S+)(?:\s+(.+?))??\s+(!contains|contains|!=|<=|>=|=|<|>)\s+(.+)$`)
+	// Of several runs, which nothing sends.
+	aggregate  = regexp.MustCompile(`^metric\..+\.(mean|avg|min|max|sum|count|p\d+)$`)
 	metric     = regexp.MustCompile(`^metric\.([\p{L}\p{N}_.-]{1,50})$`)
 	nextCursor = regexp.MustCompile(`rel="next";\s*results="true";\s*cursor="([^"]+)"`)
 )
@@ -242,6 +244,9 @@ func fromCronitor(from map[string]any) *monitor {
 	if isGiven {
 		delete(m.from, "grace_seconds")
 	}
+	if isGiven && m.kind != "job" && amount(grace) > 0 {
+		m.lost("the setting grace_seconds", grace)
+	}
 	tolerated, missed := m.number("failure_tolerance"), m.number("schedule_tolerance")
 	if m.kind == "job" {
 		m.setNumber("grace", amount(grace))
@@ -309,8 +314,8 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 			return false
 		}
 		value = inner
-	} else if strings.HasPrefix(value, "'") { // The documentation doesn't say what this is.
-		return false
+	} else if strings.HasPrefix(value, "'") || subject == "response.json" && strings.ContainsAny(value[:min(1, len(value))], "[{") {
+		return false // The documentation doesn't say what the first is, and only plain values can be compared.
 	} else if subject == "response.json" && is == "=" && json.Valid([]byte(value)) {
 		value = asJSON(json.Number(value))
 	}
@@ -323,7 +328,7 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 	switch {
 	case subject == "metric.duration" && isJob && isMost && isSpan && !m.has("limit"):
 		m.setNumber("limit", seconds+grace) // Their grace counts for this too.
-	case m.kind == "job" && metric.MatchString(subject) && !strings.Contains(is, "contains") && is != "!=" && len(m.rules) < 20:
+	case m.kind == "job" && metric.MatchString(subject) && !aggregate.MatchString(subject) && !strings.Contains(is, "contains") && is != "!=" && len(m.rules) < 20:
 		name := metric.FindStringSubmatch(subject)[1]
 		if name == "duration" && isSpan {
 			number, err = seconds, nil
@@ -456,7 +461,7 @@ func fromUptimeRobot(from map[string]any) *monitor {
 	switch what := strings.ToUpper(describe(m.take("type"))); what {
 	case "HTTP", "KEYWORD", "API":
 		if m.address(address); m.kind != "" {
-			m.webPage(strings.HasPrefix(address, "https:"))
+			m.webPage(strings.HasPrefix(strings.ToLower(address), "https:"))
 		}
 	case "PORT":
 		if when := m.text("portAlertCondition"); when != "" && when != "CLOSED" {
@@ -550,20 +555,16 @@ func (m *monitor) webPage(isSecure bool) {
 	}
 	m.unlike("checkSSLErrors", "followRedirections")
 	days, _ := m.from["config.sslExpirationPeriodDays"].([]any)
-	if !isSecure {
-		if m.take("domainExpirationReminder") == true {
-			m.lost("the reminder about its domain, which needs https here,", "")
-		}
-		return
-	}
 	if remind := m.take("sslExpirationReminder"); remind == false {
 		m.set("certificateDays", 0)
 	} else if len(days) > 0 {
 		first := slices.MaxFunc(days, func(a, b any) int { return int(amount(a) - amount(b)) })
 		m.setNumber("certificateDays", amount(first))
 	}
-	if m.take("domainExpirationReminder") == false {
+	if remind := m.take("domainExpirationReminder"); remind == false {
 		m.set("domainDays", 0)
+	} else if remind == true && !isSecure {
+		m.lost("the reminder about its domain, which needs https here,", "")
 	}
 }
 
@@ -601,8 +602,8 @@ func readSentry(r *remote) (all []*monitor, err error) {
 		return append(nextCursor.FindStringSubmatch(header.Get("Link")), "", "")[1]
 	}
 	start := "/api/0/organizations/" + url.PathEscape(r.org)
-	// https://docs.sentry.io/api/crons/retrieve-monitors-for-an-organization/
-	found, err := r.list(start+"/monitors/", url.Values{}, "", "cursor", next)
+	// https://docs.sentry.io/api/crons/retrieve-monitors-for-an-organization/ where -1 is every project.
+	found, err := r.list(start+"/monitors/", url.Values{"project": {"-1"}}, "", "cursor", next)
 	if err != nil {
 		return nil, err
 	}
@@ -610,7 +611,7 @@ func readSentry(r *remote) (all []*monitor, err error) {
 		all = append(all, fromSentryCron(one))
 	}
 	// https://docs.sentry.io/api/monitors/fetch-an-organizations-monitors/
-	found, err = r.list(start+"/detectors/", url.Values{"type": {"uptime_domain_failure"}, "per_page": {"100"}}, "", "cursor", next)
+	found, err = r.list(start+"/detectors/", url.Values{"type": {"uptime_domain_failure"}, "per_page": {"100"}, "project": {"-1"}}, "", "cursor", next)
 	if err == errNotFound {
 		r.notes = []string{"This Sentry has no list of uptime monitors, so only cron monitors are here."}
 		return all, nil
@@ -659,27 +660,24 @@ func fromSentryCron(from map[string]any) *monitor {
 	m.carry("config.max_runtime", "limit", 60)
 	m.carry("config.failure_issue_threshold", "failures", 1)
 	m.carry("config.recovery_threshold", "recoveries", 1)
-	var active []string
 	environments := m.list("environments")
-	for _, one := range environments {
-		environment, _ := one.(map[string]any)
-		name, status := describe(environment["name"]), describe(environment["status"])
-		if strings.Contains(status, "deletion") {
-			continue
+	// Those that are active first, as two that differ only in capital letters are one here.
+	for _, isDisabled := range []bool{false, true} {
+		for _, one := range environments {
+			environment, _ := one.(map[string]any)
+			name, status := describe(environment["name"]), describe(environment["status"])
+			if strings.Contains(status, "deletion") || (status == "disabled") != isDisabled {
+				continue
+			}
+			known := len(m.envs)
+			m.environment(name)
+			if isDisabled && len(m.envs) > known {
+				m.pausedEnvs = append(m.pausedEnvs, m.envs[known])
+				m.note("it is disabled in the environment %s there, so that is only a comment here", name)
+			} else if environment["isMuted"] == true {
+				m.note("it is muted in the environment %s there", name)
+			}
 		}
-		m.environment(name)
-		if status == "disabled" {
-			m.pausedEnvs = append(m.pausedEnvs, strings.ToLower(name))
-			continue
-		}
-		active = append(active, strings.ToLower(name))
-		if environment["isMuted"] == true {
-			m.note("it is muted in the environment %s there", name)
-		}
-	}
-	m.pausedEnvs = slices.DeleteFunc(m.pausedEnvs, func(name string) bool { return slices.Contains(active, name) })
-	for _, name := range m.pausedEnvs {
-		m.note("it is disabled in the environment %s there, so that is only a comment here", name)
 	}
 	if len(environments) > 0 && len(m.envs) == 0 {
 		m.leaveOut("it has no environment that Hoofbeat can use")
@@ -689,9 +687,13 @@ func fromSentryCron(from map[string]any) *monitor {
 }
 
 func (m *monitor) environment(value any) {
-	// The server doesn't tell capital letters apart.
-	name := strings.ToLower(describe(value))
-	if name == "" || slices.Contains(m.envs, name) {
+	name := describe(value)
+	// A job's pings must have the same capital letters, but there can't be two that differ only in them.
+	same := slices.IndexFunc(m.envs, func(env string) bool { return strings.EqualFold(env, name) })
+	if same >= 0 && m.envs[same] != name {
+		m.note("its environments %s and %s are one here, so its pings must all say %s", m.envs[same], name, m.envs[same])
+	}
+	if name == "" || same >= 0 {
 		return
 	}
 	if !new(monitor).setText("env", name) {

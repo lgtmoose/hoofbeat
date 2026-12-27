@@ -347,12 +347,12 @@ const sentryUptime = `[{"id": "123", "name": "Error Monitor", "type": "error", "
 	"config": {"mode": 1, "environment": "us", "downtimeThreshold": 3, "recoveryThreshold": 1}, "enabled": true, "latestGroup": null}]`
 
 func TestImportSentry(t *testing.T) {
-	crons, uptime := "/api/0/organizations/acme/monitors/?", "/api/0/organizations/acme/detectors/?per_page=100&type=uptime_domain_failure"
+	crons, uptime := "/api/0/organizations/acme/monitors/?project=-1", "/api/0/organizations/acme/detectors/?per_page=100&project=-1&type=uptime_domain_failure"
 	link := `<https://other.example.com/?cursor=0:0:1>; rel="previous"; results="false"; cursor="0:0:1", <https://other.example.com/?cursor=0:100:0>; rel="next"; results="%t"; cursor="0:100:0"`
 	answers := map[string]string{
-		crons:                        fmt.Sprintf(link, true) + "\n\n" + sentryCrons,
-		crons + "cursor=0%3A100%3A0": fmt.Sprintf(link, false) + "\n\n" + strings.NewReplacer("nightly-import", "yearly", `"@daily"`, `[2, "month"]`).Replace(sentryCrons),
-		uptime:                       sentryUptime,
+		crons: fmt.Sprintf(link, true) + "\n\n" + sentryCrons,
+		"/api/0/organizations/acme/monitors/?cursor=0%3A100%3A0&project=-1": fmt.Sprintf(link, false) + "\n\n" + strings.NewReplacer("nightly-import", "yearly", `"@daily"`, `[2, "month"]`).Replace(sentryCrons),
+		uptime: sentryUptime,
 	}
 	s := otherTool(t, answers)
 	got := imports(t, s, `
@@ -371,7 +371,7 @@ jobs:
     failures: 2
     recoveries: 3
   - name: nightly-import
-    env: staging
+    env: Staging
     schedule: 0 0 * * *
     timezone: Europe/Vienna
     grace: 300
@@ -390,7 +390,7 @@ jobs:
     failures: 2
     recoveries: 3
   - name: yearly
-    env: staging
+    env: Staging
     schedule: every 60 days
     grace: 300
     limit: 1800
@@ -531,10 +531,10 @@ func TestImportThenSync(t *testing.T) {
 	real := startServer(t)
 	page := cronitorPage1[:strings.LastIndex(cronitorPage1, "]}")] + "," + cronitorPage2[strings.Index(cronitorPage2, "[")+1:]
 	other := otherTool(t, map[string]string{
-		"/api/monitors?pageSize=1000&withStatus=false":                                 page,
-		"/v3/monitors?limit=200":                                                       hostile(),
-		"/api/0/organizations/acme/monitors/?":                                         sentryCrons,
-		"/api/0/organizations/acme/detectors/?per_page=100&type=uptime_domain_failure": sentryUptime,
+		"/api/monitors?pageSize=1000&withStatus=false":                                            page,
+		"/v3/monitors?limit=200":                                                                  hostile(),
+		"/api/0/organizations/acme/monitors/?project=-1":                                          sentryCrons,
+		"/api/0/organizations/acme/detectors/?per_page=100&project=-1&type=uptime_domain_failure": sentryUptime,
 	})
 	for _, one := range []struct {
 		count int
@@ -593,6 +593,7 @@ func TestImportDoubts(t *testing.T) {
 	contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", "url": "2001:db8::1", "port": 25}`), "url: '[2001:db8::1]:25'")
 	twice := `{"slug": "a", "environments": [{"name": "Production", "status": "disabled"}, {"name": "production", "status": "ok"}]}`
 	contains(t, made(fromSentryCron, twice), "\n  - name: a\n")
+	contains(t, made(fromSentryCron, twice), "so its pings must all say production")
 
 	for text, want := range map[string]string{
 		`"responseTimeThreshold": 2000, "responseTimeThresholdMode": "manual", "regionalData": {"REGION": ["eu"]}`: "slowest: 2\n",
@@ -603,7 +604,9 @@ func TestImportDoubts(t *testing.T) {
 		contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", `+text+`}`), want)
 	}
 	contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "http://example.com", "domainExpirationReminder": true}`), "the reminder about its domain")
-	contains(t, made(fromCronitor, `{"type": "check", "key": "a", "schedule_tolerance": 2, "request": {"url": "https://example.com"}}`), "schedule_tolerance (2) isn't carried over")
+	check := made(fromCronitor, `{"type": "check", "key": "a", "grace_seconds": 300, "schedule_tolerance": 2, "request": {"url": "https://example.com"}}`)
+	contains(t, check, "schedule_tolerance (2) isn't carried over")
+	contains(t, check, "grace_seconds (300) isn't carried over")
 	contains(t, made(fromSentryCron, `{"slug": "a", "config": {"schedule": {"value": "0 2 * * *"}}}`), "the schedule (")
 
 	records := `{"type": "DNS", "friendlyName": "a", "url": "example.com", "config": {"dnsRecords": {%s}}}`
@@ -636,6 +639,8 @@ func TestImportDoubts(t *testing.T) {
 	}
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 1.0`)), `jsonValue: "1"`)
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b contains 2.0`)), `jsonValue: "2.0"`)
+	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = []`)), "isn't carried over")
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.queue.mean < 100"]}`), "(metric.queue.mean < 100) isn't carried over")
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.json a.b = 007`)), `jsonValue: "007"`)
 	contains(t, made(fromCronitor, fmt.Sprintf(page, `response.body contains 'ok'`)), "isn't carried over")
 	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "failure_tolerance": 2, "assertions": ["metric.errors = 0"]}`), "alerts at once there. Here it is one of the 3 failures")
