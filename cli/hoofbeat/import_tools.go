@@ -239,13 +239,17 @@ func fromCronitor(from map[string]any) *monitor {
 	if !isGiven && what == "job" {
 		grace = "60"
 	}
-	delete(m.from, "grace_seconds")
+	if isGiven {
+		delete(m.from, "grace_seconds")
+	}
 	tolerated, missed := m.number("failure_tolerance"), m.number("schedule_tolerance")
 	if m.kind == "job" {
 		m.setNumber("grace", amount(grace))
 		if missed != tolerated {
 			m.note("it tolerates %v missed runs there. Here they count like failures, of which it tolerates %v", missed, tolerated)
 		}
+	} else if missed > 0 {
+		m.lost("the setting schedule_tolerance", missed)
 	}
 	defer func() {
 		if len(m.rules) > 0 {
@@ -278,7 +282,7 @@ func fromCronitor(from map[string]any) *monitor {
 	m.secret("the request's cookies", m.take("request.cookies"))
 	m.unlike("request.verify_ssl", "request.follow_redirects")
 	m.finish("key attributes created initialized latest_event latest_events latest_issue latest_invocations metric_names badges next_expected_at passing running deleted_environments last_fired open_issue open_issue_count",
-		"notify tags group environments statuspages note realert_interval request.regions consecutive_alert_threshold")
+		"notify tags group environments statuspages realert_interval request.regions consecutive_alert_threshold")
 	return m
 }
 
@@ -409,13 +413,15 @@ func readHealthchecks(r *remote) (all []*monitor, err error) {
 		} else if seconds := m.number("timeout"); seconds > 0 {
 			m.every(seconds)
 		}
-		// It is also the longest time of a run: https://healthchecks.io/docs/measuring_script_run_time/
+		// It is also the longest time of a run that says when it starts, and nothing shows which do:
+		// https://healthchecks.io/docs/measuring_script_run_time/
 		if grace := m.number("grace"); grace > 0 {
 			m.setNumber("grace", grace)
 			m.setNumber("limit", grace)
+			m.note("its limit is the grace time. Raise it if its runs take longer and don't say there when they start")
 		}
 		m.finish("n_pings started last_ping next_ping last_duration badge_url uuid unique_key ping_url update_url pause_url resume_url",
-			"tags desc channels methods manual_resume start_kw success_kw failure_kw filter_subject filter_body filter_http_body filter_default_fail")
+			"tags channels methods manual_resume start_kw success_kw failure_kw filter_subject filter_body filter_http_body filter_default_fail")
 		all = append(all, m)
 	}
 	return all, err
@@ -545,6 +551,9 @@ func (m *monitor) webPage(isSecure bool) {
 	m.unlike("checkSSLErrors", "followRedirections")
 	days, _ := m.from["config.sslExpirationPeriodDays"].([]any)
 	if !isSecure {
+		if m.take("domainExpirationReminder") == true {
+			m.lost("the reminder about its domain, which needs https here,", "")
+		}
 		return
 	}
 	if remind := m.take("sslExpirationReminder"); remind == false {
@@ -721,6 +730,6 @@ func fromSentryUptime(from map[string]any) *monitor {
 	}
 	m.secret("the request's headers", headers)
 	m.finish("id type createdBy dateCreated dateUpdated latestGroup conditionGroup config.mode request.traceSampling request.responseCaptureEnabled",
-		"owner description workflowIds projectId")
+		"owner workflowIds projectId")
 	return m
 }

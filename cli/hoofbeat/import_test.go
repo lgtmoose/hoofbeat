@@ -222,7 +222,8 @@ func TestImportHealthchecks(t *testing.T) {
 source: imported-from-healthchecks
 jobs:
   # filesystem-backup: its title there is Filesystem Backup
-  # filesystem-backup: the setting desc (Runs incremental backup every hour) isn't carried over
+  # filesystem-backup: its limit is the grace time. Raise it if its runs take longer and don't say there when they start
+  # filesystem-backup: the setting desc isn't carried over
   # filesystem-backup: the setting failure_kw (ERROR) isn't carried over
   # filesystem-backup: the setting filter_subject (true) isn't carried over
   # filesystem-backup: the setting start_kw (START) isn't carried over
@@ -233,7 +234,8 @@ jobs:
     grace: 600
     limit: 600
   # database-backup: its title there is Database Backup
-  # database-backup: the setting desc (Runs ~/db-backup.sh) isn't carried over
+  # database-backup: its limit is the grace time. Raise it if its runs take longer and don't say there when they start
+  # database-backup: the setting desc isn't carried over
   # database-backup: the setting tags (production db) isn't carried over
   # database-backup: it is paused there, so it is only a comment here. Take the # and the space after it away to use it
   # - name: database-backup
@@ -242,6 +244,7 @@ jobs:
   #   grace: 1200
   #   limit: 1200
   # unnamed: the schedule (*-*~1 12:00) isn't carried over
+  # unnamed: its limit is the grace time. Raise it if its runs take longer and don't say there when they start
   # unnamed: the setting channels (4ec5a071,746a083e) isn't carried over
   # unnamed: it is called "" there. Whatever pings it must use the new name
   - name: unnamed
@@ -599,6 +602,8 @@ func TestImportDoubts(t *testing.T) {
 	} {
 		contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", `+text+`}`), want)
 	}
+	contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "http://example.com", "domainExpirationReminder": true}`), "the reminder about its domain")
+	contains(t, made(fromCronitor, `{"type": "check", "key": "a", "schedule_tolerance": 2, "request": {"url": "https://example.com"}}`), "schedule_tolerance (2) isn't carried over")
 	contains(t, made(fromSentryCron, `{"slug": "a", "config": {"schedule": {"value": "0 2 * * *"}}}`), "the schedule (")
 
 	records := `{"type": "DNS", "friendlyName": "a", "url": "example.com", "config": {"dnsRecords": {%s}}}`
