@@ -80,11 +80,14 @@ export interface JobState {
   odd?: Record<string, number>;
   /** When the runs finished that somebody accepted, as they aren't bad ones any more. */
   fine?: number[];
-  /** Nothing else was wrong with that run, and how many were bad then. -1 after a pause. */
-  badOdd?: number;
-  /** How many good runs in a row were before it. */
-  goodOdd?: number;
+  /**
+   * Set when nothing else was wrong with that run: how the job was before it, how many were bad with
+   * it, and when something went wrong since. A job that was paused since starts again anyway.
+   */
+  undo?: { was?: Before; bad: number; next?: number };
 }
+
+type Before = Pick<JobState, "status" | "reason" | "since" | "bad" | "good" | "broke">;
 
 export const DEFAULTS: JobConfig = {
   timezone: "UTC",
@@ -191,23 +194,23 @@ function learn(
 }
 
 /** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. */
-export function accept(
-  config: JobConfig,
-  { badOdd, goodOdd = 0, ...before }: JobState,
-  now: number,
-): JobState {
+export function accept(config: JobConfig, { undo, ...before }: JobState, now: number): JobState {
   const state = withOdd(before);
   const [run, ...older] = state.last ?? [];
-  if (!run || badOdd === undefined) return state;
+  if (!run || !undo) return state;
   const fine = [Math.floor(run.time), ...(state.fine ?? [])].slice(0, USUAL_RUNS);
   const lastGood = Math.max(run.time, state.lastGood ?? 0);
   const next: JobState = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
-  if (badOdd === state.bad && state.status !== "paused")
-    return { ...good(config, { ...next, good: goodOdd }, now), lastGood };
-  // Something else has gone wrong since, and only that still counts.
-  if (state.bad > badOdd && badOdd > 0) next.bad = state.bad - badOdd;
-  if (!isBroken(state.status)) delete next.broke;
-  return next;
+  if (!undo.was || state.status === "paused") return next;
+  const past: JobState = { ...next, ...undo.was };
+  if (!undo.was.broke) delete past.broke;
+  const ok = { ...good(config, past, now), lastGood };
+  // What has gone wrong since still counts, and can be too little for an alert.
+  const count = state.bad - undo.bad;
+  if (count <= 0) return ok;
+  const since = { bad: count, good: 0, broke: undo.next ?? now };
+  if (isBroken(ok.status)) return { ...next, bad: ok.bad + count };
+  return { ...(count < config.failures ? ok : next), ...since };
 }
 
 function withOdd({ odd = {}, ...state }: JobState): JobState {
@@ -308,7 +311,7 @@ export function pause(
  */
 export function resume(
   config: JobConfig,
-  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, badOdd, ...state }: JobState,
+  { until, planned, isAgain, isExcused: _, owed: _2, broke: _3, undo, ...state }: JobState,
   now: number,
   atOnce = false,
 ): JobState {
@@ -324,7 +327,7 @@ export function resume(
   const kept = {
     ...state,
     ...(stays && isAgain && { isAgain }),
-    ...(badOdd !== undefined && { badOdd: -1 }),
+    ...(undo && { undo: { bad: 0 } }),
   };
   // Nobody watched the open runs, so one that never finishes says nothing.
   const runs = state.runs.map((run) => ({ ...run, unsure: true as const }));
@@ -446,7 +449,8 @@ function bad(
   // A run that hangs can be noticed after a later one that didn't start.
   const known = (state.bad && state.broke) || (isBroken(state.status) ? state.since : at);
   const broke = Math.min(known, at);
-  const next = { ...state, bad: state.bad + 1, good: 0, broke };
+  const next: JobState = { ...state, bad: state.bad + 1, good: 0, broke };
+  if (state.undo) next.undo = { ...state.undo, next: Math.min(state.undo.next ?? at, at) };
   if (next.bad < config.failures && !isBroken(state.status)) return next;
   if (state.lastGood) reason += ` Last good run: ${clock(config, state.lastGood).slice(3)}.`;
   return { ...next, status, reason, since: state.status === status ? state.since : now };
@@ -534,8 +538,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   const run = { time: now, ok: ping.state === "ok" && !broke, seconds: ping.duration ?? null };
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   delete state.odd;
-  delete state.badOdd;
-  delete state.goodOdd;
+  delete state.undo;
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
@@ -550,7 +553,10 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
       // It stays a bad one, so nobody is asked.
       if (!isOnlyOdd) delete state.odd;
       state = bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
-      return isOnlyOdd ? { ...state, badOdd: state.bad, goodOdd: before.good } : state;
+      if (!isOnlyOdd) return state;
+      const { status, reason, since, bad: count, good: row, broke: from } = before;
+      const was = { status, reason, since, bad: count, good: row, ...(from && { broke: from }) };
+      return { ...state, undo: { was, bad: state.bad } };
     }
     return good(config, state, now);
   }

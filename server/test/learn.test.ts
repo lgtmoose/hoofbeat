@@ -204,7 +204,7 @@ test("somebody can say that an odd number is fine", () => {
   assert.equal(accept(both, wrong, begin + 40 * DAY).status, "failing");
   const failed = onPing(config, state, { state: "run" }, begin + 40 * DAY);
   const stuck = onTick(config, failed, begin + 50 * DAY);
-  const still = accept(config, { ...stuck, badOdd: state.badOdd! }, begin + 50 * DAY);
+  const still = accept(config, { ...stuck, undo: state.undo! }, begin + 50 * DAY);
   assert.deepEqual([still.status, still.last?.[0]?.ok, still.fine?.length], ["failing", true, 1]);
   const again = resume(config, pause(config, state, "Sam", begin + 40 * DAY), begin + 41 * DAY);
   const worse = onPing(config, again, { state: "fail" }, begin + 42 * DAY);
@@ -251,4 +251,31 @@ test("an accepted run no longer counts toward the next alert", () => {
   assert.equal(missed(21).bad, 2);
   state = accept(config, state, begin + 21.6 * 60 * MINUTE);
   assert.deepEqual([state.bad, missed(22).status, missed(23).status], [1, "ok", "late"]);
+});
+
+test("a job is as if an accepted run had been a good one", () => {
+  const config = { ...DEFAULTS, rules: "rows usual", schedule: "0 * * * *" };
+  const at = (hour: number) => begin + hour * 60 * MINUTE;
+  let state = newJob(config, begin);
+  for (let hour = 0; hour < 20; hour++)
+    state = onPing(config, state, { state: "ok", metrics: { rows: 4000 + hour } }, at(hour));
+  // It started again, so it hasn't had many good ones in a row.
+  const slow = { ...config, recoveries: 3 };
+  const fresh = resume(slow, pause(slow, state, "a test", at(19.1)), at(19.2));
+  const once = onPing(slow, fresh, { state: "ok", metrics: { rows: 4000 } }, at(20));
+  const odd = onPing(slow, once, { state: "ok", metrics: { rows: 9000 } }, at(21));
+  assert.equal(odd.status, "failing");
+  assert.equal(accept(slow, odd, at(21.1)).status, "ok");
+  // One missed run since is too little for an alert.
+  const calm = { ...config, failures: 2 };
+  const strange = onPing(calm, state, { state: "ok", metrics: { rows: 9000 } }, at(20));
+  const late = onTick(calm, strange, at(21.5));
+  assert.equal(late.status, "late");
+  const after = accept(calm, late, at(21.6));
+  assert.deepEqual([after.status, after.bad, after.broke], ["ok", 1, at(21)]);
+  assert.equal(onTick(calm, after, at(22.5)).broke, at(21));
+  // With an alert for each, it stays late since then.
+  const strict = onTick(config, onPing(config, state, { state: "ok", metrics: { rows: 9000 } }, at(20)), at(21.5)); // prettier-ignore
+  const still = accept(config, strict, at(21.6));
+  assert.deepEqual([still.status, still.bad, still.broke], ["late", 1, at(21)]);
 });
