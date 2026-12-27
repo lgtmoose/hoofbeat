@@ -150,6 +150,32 @@ jobs:
 
 Not covered: alert channels and who is responsible for a job, which can't be set over the API yet. `env` is `production` unless the entry says something else, whatever `HOOFBEAT_ENV` is. The server must be at least as new as the command line. `sync` asks once for each entry, one after the other. There is no command that writes a file from what the server has: `GET /api/v1/jobs` lists it.
 
+### Move from another tool
+
+`hoofbeat import` reads your monitors from Cronitor (now Monitor.io), Healthchecks, UptimeRobot or Sentry, and writes such a file. It only reads: nothing changes in the other tool or in Hoofbeat.
+
+```bash
+CRONITOR_API_KEY=...     hoofbeat import cronitor -o .hoofbeat.yaml
+HEALTHCHECKS_API_KEY=... hoofbeat import healthchecks -o .hoofbeat.yaml   # one project for each key
+UPTIMEROBOT_API_KEY=...  hoofbeat import uptimerobot -o .hoofbeat.yaml
+SENTRY_AUTH_TOKEN=...    hoofbeat import sentry --org acme -o .hoofbeat.yaml
+```
+
+Without `-o` it prints the file. It never overwrites one. `--url` is the address of your own Healthchecks or Sentry. `--file monitors.yaml` reads the YAML that Cronitor exports, without a key. For Cronitor, a key with the scope `monitor:read` is enough, for Sentry one with `org:read`, and for the others a read-only one. A read-only key of Healthchecks doesn't show who is alerted, so the notes can't say it.
+
+- **What is carried over:** the schedule and its time zone, the grace time, the longest time of a run, how many failures count, and rules for numbers. For a check also the address, the method, the timeout, and what the answer must be: a status, a text, a time, and one value in the JSON or a header. From Sentry, one job for each environment.
+- **What isn't is listed,** with the monitor's name, on the terminal and as comments in the file. That is who is alerted, tags, groups, regions, further schedules, and rules that Hoofbeat doesn't have. Monitors that Hoofbeat has nothing for, such as ping, UDP and real users, are left out and listed too.
+- **Secrets aren't written.** Headers, bodies, cookies and sign-ins are only named. Add them with `${NAME}`. An address stays as it is, also after its `?`, so look for keys there before you commit the file.
+- **Names** are those that pings use: Cronitor's key, and the slug of Healthchecks and Sentry. A name that was there twice or isn't possible gets another one, and a note says so. Change it in your pings too.
+- **A paused monitor is a comment in the file.** Take the `#` away to use it.
+- **Two files need two sources.** For a second project, use `--source` with another name, or `sync` thinks that it is the same file.
+
+Where the other tool names no value, the defaults of Hoofbeat count, such as a warning 14 days before a certificate expires. A few things mean something else here. Cronitor adds the grace time to the longest time of a run, so the file has the sum. Healthchecks uses its grace time for both. A run that didn't start counts like one that failed.
+
+**Use both for a while.** Read the notes, then `hoofbeat sync --check` and `hoofbeat sync`. Website checks can run in both tools at once. For jobs, leave the old pings, and put `hoofbeat exec <job> --` in front of the command or add a second ping. A new job is late if nothing pings it, so add the pings before you sync. When both have said the same for as long as your slowest schedule takes, take the old pings out and pause the monitors in the other tool.
+
+Not covered: past runs, status pages, maintenance windows, and pings by UUID from Healthchecks. The four were written from the public documentation and tested with a local stand-in. None was tried with a real account yet.
+
 ## Releases
 
 Say what you deployed, and the Releases page shows who brought what: the commits since the deploy before, and the errors that are new or came back with it. Coding agents see the same in `recent_changes`, and deploys are on the Events page, next to what happened around them.
