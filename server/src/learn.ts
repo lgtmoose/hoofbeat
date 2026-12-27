@@ -61,6 +61,7 @@ function fits(
   let pauses = 0;
   let isPaused = false;
   let behind = 0;
+  let drift = 0;
   let rises = 0;
   // A clock can be a bit behind. Earlier than this, a ping counts for the time before.
   const early = Math.min(MINUTE / 2, gap / 10);
@@ -75,6 +76,7 @@ function fits(
     if ((starts[index] ?? Infinity) <= time + slack) {
       const offset = (starts[index++] as number) - time;
       if (offset > behind) rises++;
+      if (met) drift += offset - behind;
       behind = offset;
       met++;
       isPaused = false;
@@ -86,7 +88,8 @@ function fits(
     slot = cron.nextRun(slot);
   }
   // A program that waits between two runs is a bit later each time, until it no longer fits.
-  const isDrifting = rises > met * 0.9;
+  // A few runs can do that by chance, but not by much.
+  const isDrifting = rises > met * 0.9 && (met >= 10 || drift > slack / 10);
   const isMet = met / (met + missed) >= FITS && met / starts.length >= FITS;
   return isMet && !isDrifting && !isPaused && pauses <= mostPauses;
 }

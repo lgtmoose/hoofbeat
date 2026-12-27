@@ -667,7 +667,10 @@ test("a number that a run left out isn't offered as a rule", async (t) => {
   await store.flush();
   const text = await see("/jobs/1");
   const offered = [...text.matchAll(/name="number" value="(\w+)"/g)].map(([, name]) => name);
-  assert.deepEqual(offered.toSorted(), ["fresh", "rows"]);
+  assert.deepEqual(
+    offered.toSorted((a = "", b = "") => a.localeCompare(b)),
+    ["fresh", "rows"],
+  );
 });
 
 test("a job that runs often shows a schedule only when it doesn't rest in the weekend", async (t) => {
@@ -726,7 +729,7 @@ test("nothing is suggested that the next ping would take away, or that would ale
     await send("own", at, { state: "run", config: { schedule: undefined, rules: undefined } });
     await send("own", at + 60_000, { metrics });
   }
-  await send("ends", time.now - HOUR / 60, { duration: 1e300 });
+  await send("ends", time.now - HOUR / 60, { duration: 1e300, metrics: { rows: 4000 } });
   await store.flush();
   const ends = await see("/jobs/1");
   assert.match(ends, /<code>30 \* \* \* \*<\/code>/);

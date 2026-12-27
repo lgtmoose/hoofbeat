@@ -97,6 +97,10 @@ test("nothing is suggested when the runs don't say enough", () => {
   const week = starts("0 * * * 1-5", 5);
   assert.equal(learnSchedule(week, { timezone: "UTC", grace: 300 }, begin + 5.23 * DAY), undefined);
   assert.equal(learn(starts("0 3 * * *", 20), 30), undefined, "it stopped");
+  const monthly = ["02-15T04:00:02", "03-15T04:00:05", "04-15T04:00:09"];
+  const times = monthly.map((time) => Date.parse(`2026-${time}Z`));
+  const april = learnSchedule(times, { timezone: "UTC", grace: 300 }, times[2]! + 5 * DAY);
+  assert.equal(april?.schedule, "0 4 15 * *", "a few seconds later by chance");
   assert.equal(learn(starts("0 9,17 * * *", 20), 20), undefined);
   const random = Array.from({ length: 300 }, (_, index) => begin + ((index * 7919) % 9000) * 100_000 / 3); // prettier-ignore
   assert.equal(learn(random, 4), undefined);
@@ -171,6 +175,8 @@ test("only the numbers of good runs are learned", () => {
   const { state } = runs({ rules }, [0, 0, 0, ...usualRows]);
   assert.ok(!state.seen!["rows"]!.includes(0));
   assert.equal(runs({ rules }, [0, 0, 0, ...usualRows, 5]).found.at(-1), "rows is 5 and is usually 3800 to 4190"); // prettier-ignore
+  const errors = usualOf({ ...state, seen: { rows: usualRows.map((_, index) => (index < 3 ? index * 2 : 0)) } }, "rows"); // prettier-ignore
+  assert.deepEqual([errors!.to, errors!.high], [4, 8], "nearly always 0");
   assert.equal(usualOf({ ...state, seen: { duration: usualRows.map((_, index) => index % 5) } }, "duration")!.low, 0); // prettier-ignore
 });
 

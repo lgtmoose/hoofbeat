@@ -156,7 +156,9 @@ export function usualOf(state: JobState, name: string) {
   const [from, to] = [at(0), at(1)];
   // One that was far off once doesn't make everything usual.
   const isTime = name === "duration";
-  const spread = Math.max(at(0.9) - at(0.1), Math.abs(at(0.5)) / 5, isTime ? 10 : 0);
+  // Nearly always 0, and a few times up to 5: then 6 isn't far off.
+  const spread =
+    Math.max(at(0.9) - at(0.1), Math.abs(at(0.5)) / 5, isTime ? 10 : 0) || Math.max(-from, to);
   const low = from - spread;
   return { from, to, low: isTime ? Math.max(0, low) : low, high: to + spread };
 }

@@ -687,6 +687,7 @@ test("every route says the role that it needs, and holds everybody to it", async
   assert.deepEqual(admins.sort(), [
     "DELETE /channels/{id}",
     "DELETE /checks/{id}",
+    "DELETE /incidents/{id}",
     "DELETE /jobs/{id}",
     "DELETE /projects/{id}",
     "DELETE /projects/{id}/environments",
