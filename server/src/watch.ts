@@ -102,8 +102,11 @@ async function tally(
   const closed = new Set<number>();
   // From the oldest on, as the next planned time is known until it is over.
   for (const [from, to] of config.maintenance ? indexes : [])
-    for (let index = to; index >= from; index--)
+    for (let index = to; index >= from; index--) {
+      // Working out the next planned time takes long, and a preview needs thousands of them.
+      if (index % 10 === 0) await new Promise((resolve) => setImmediate(resolve));
       if (isPlanned(config, end - (index + 1) * size, end - index * size)) closed.add(index);
+    }
   return {
     counts,
     countAt: (index: number) => counts.get(index) ?? 0,
@@ -131,14 +134,20 @@ export function nextRoom(config: JobConfig, minutes: number, start: number): num
   return undefined;
 }
 
-/** Runs such a check. */
-export async function countEvents(store: Store, job: Job): Promise<Result> {
+/** Runs such a check. `slow` keeps since when one takes too long. */
+export async function countEvents(
+  store: Store,
+  job: Job,
+  slow: Map<number, number>,
+): Promise<Result> {
   const site = job.site as Site;
   const now = Date.now();
   const end = now - DELAY;
   const none = { seconds: 0, certificates: [], hasSent: false };
   // Without those that still wait for the event database, there would be too few.
   if (!(await store.isCaughtUp())) return { ...none, again: now + MINUTE };
+  const { status, reason } = job.state;
+  const before = status === "failing" ? reason : undefined;
   const { minutes = 60 } = site;
   const near = nearOf(minutes);
   const past = Array.from({ length: WEEKS }, (_, week): [number, number] => {
@@ -150,9 +159,9 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
       [0, 0],
       ...(site.expect === "usual" ? past : []),
     ]);
+    slow.delete(job.id);
     const metrics = { events: counted.countAt(0) };
-    const { status, reason: before } = job.state;
-    const found = judge(site, job.config, counted, end, status === "failing" ? before : undefined);
+    const found = judge(site, job.config, counted, end, before);
     if (!found) return { ...none, metrics };
     if (!found.reason) return { ...none, again: null };
     const start = end - counted.size;
@@ -166,14 +175,17 @@ export async function countEvents(store: Store, job: Job): Promise<Result> {
       again: nextRoom(job.config, minutes, Math.max(lost, start)) ?? null,
     };
   } catch (error) {
-    if (!String(error).includes("INTERRUPT")) throw error;
+    if (!isTooMuch(error)) throw error;
     // Another query or a backup can be the reason, unless it goes on.
-    const { lastPing, since } = job.state;
-    const every = (nextDue(job.config, now) ?? now) - now;
-    if (now - (lastPing ?? since) < 60 * MINUTE + 2 * every) return { ...none, again: null };
+    const since = slow.get(job.id) ?? now;
+    slow.set(job.id, since);
+    if (isStop(before) || now - since < 60 * MINUTE) return { ...none, again: null };
     return { ...none, problem: "Counting the events took too long. Choose fewer minutes" };
   }
 }
+
+/** Did the event database need too long, or too much memory? */
+export const isTooMuch = (error: unknown) => /INTERRUPT|Out of Memory/.test(String(error));
 
 export interface Preview {
   /** The first window that was looked at. */

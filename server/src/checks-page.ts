@@ -6,7 +6,7 @@ import { may, type User } from "./people.ts";
 import { clock, duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import type { Job, Store } from "./store.ts";
-import { preview, searchOf } from "./watch.ts";
+import { isTooMuch, preview, searchOf } from "./watch.ts";
 import { html, lately, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
@@ -222,7 +222,7 @@ function show(
 async function previewOf(store: Store, job: Job, now: number): Promise<Html> {
   if (job.site?.kind !== "events") throw new BadInput("Only a check of events can show this.");
   const found = await preview(store, job, now).catch((error: unknown) => {
-    if (!String(error).includes("INTERRUPT")) throw error;
+    if (!isTooMuch(error)) throw error;
     throw new BadInput("This took too long. Search for something rarer.");
   });
   if (!found) return html`<p role="status">There was no such event in the last weeks.</p>`;

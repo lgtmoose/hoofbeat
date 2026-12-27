@@ -492,7 +492,7 @@ Agents can read the start of a wrong answer, so they get no way to a private add
 
 Names and incidents for the public status page can't be written by an agent over MCP either.
 
-Agents see the address of a check with every value after the `?` removed, and without the secrets that Hoofbeat knows by their form. Another secret in the path, such as a key in a webhook's address, is shown. IP addresses are shown whole.
+Agents see what a check of events searches for. They see every other address with each value after the `?` removed, and without the secrets that Hoofbeat knows by their form. Another secret in the path, such as a key in a webhook's address, is shown. IP addresses are shown whole.
 
 Error messages are written by your apps' users, and may try to give the agent orders. Hoofbeat tells the agent not to follow them, but no agent is immune. Use the token that only reads where nobody checks the agent's work.
 

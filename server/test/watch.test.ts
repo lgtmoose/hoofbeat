@@ -97,6 +97,7 @@ test("tells when events stop, and counts none that Hoofbeat or a job wrote", asy
           time: now - 5 * MINUTE,
           kind: "error",
           env: "production",
+          level: "warning",
           message: "The certificate of checkout.example expires",
           data: { format: "check" },
         },
@@ -257,8 +258,14 @@ test("a slow count alerts only when it goes on", async (t) => {
   store.tally = () => Promise.reject(new Error("INTERRUPT Error: Interrupted!"));
   assert.equal((await look(id))[0], "new");
   const job = store.job(id)!;
-  const since = { ...job.state, since: Date.now() - 2 * HOUR };
-  await store.write(() => store.update(job, job.config, since, Date.now()));
+  // An hour later. What is known to have stopped stays so.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * HOUR });
+  const slow = store.job(id)!;
+  const stopped = { ...slow.state, status: "failing" as const, reason: "No events in 1 hour" };
+  await store.write(() => store.update(slow, slow.config, stopped, Date.now()));
+  assert.deepEqual(await look(id), ["failing", "No events in 1 hour"]);
+  await store.write(() => store.update(slow, slow.config, job.state, Date.now()));
+  store.tally = () => Promise.reject(new Error("Out of Memory Error: failed to allocate"));
   assert.match((await look(id)).join(), /^failing,Counting the events took too long/);
 });
 
@@ -381,6 +388,8 @@ test("refuses a search or limits that can't be right", async (t) => {
     assert.rejects(add({ name: "wrong", ...given }), words);
   await wrong({ minutes: 7 }, /must fit into a day/);
   await wrong({ expect: "limits" }, /the least or the most/);
+  await wrong({ least: 5 }, /need limits/);
+  await wrong({ most: 0 }, /need limits/);
   await wrong({ expect: "limits", least: 5, most: 4 }, /the least or the most/);
   await wrong({ url: "events:?kind=ping" }, /Only the kinds error and log/);
   await wrong({ url: "events:?env=staging" }, /can have text, kind, service and level/);

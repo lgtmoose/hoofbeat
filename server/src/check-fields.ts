@@ -110,6 +110,9 @@ export function readSite(merged: Site, given: Record<string, unknown>, old?: Kno
     Object.assign(site, { minutes, expect });
     if (1440 % minutes)
       throw new BadInput("The minutes must fit into a day, such as 5, 20, 60 or 1440.");
+    const hasLimit = Boolean(given["least"]) || (given["most"] ?? "") !== "";
+    if (expect !== "limits" && hasLimit)
+      throw new BadInput("The fewest and the most events need limits as what is right.");
     if (expect !== "limits") drop("least", "most");
     else if (least > most || (!least && most === Infinity))
       throw new BadInput("Give the least or the most events that are right, or both.");

@@ -662,6 +662,7 @@ export class Checker {
   #slow = new Set<number>();
   /** Events are counted for one check at a time, and those that wait take no place. */
   #isCounting = false;
+  #interrupted = new Map<number, number>();
   /** Set when Hoofbeat stops. Results that come after that are dropped. */
   isStopped = false;
   #registries: Registries | undefined;
@@ -674,8 +675,11 @@ export class Checker {
     this.#options = options;
   }
 
-  /** Called every second. Starts a few at a time, so that a restart causes no burst. */
-  async run(now: number) {
+  /**
+   * Called every second. Starts a few at a time, so that a restart causes no burst. After one that
+   * counted events, `isNext` starts only the next one that does.
+   */
+  async run(now: number, isNext = false) {
     if (now >= this.#next) {
       this.#next = Infinity;
       void this.#lookUpDomains()
@@ -688,12 +692,18 @@ export class Checker {
     for (const job of due.jobs) {
       if (!left || this.#running.size >= MAX_RUNNING) return;
       const isSlow = this.#slow.has(job.id);
-      if (job.site?.kind === "events" && this.#isCounting) continue;
+      const isEvents = job.site?.kind === "events";
+      if (isEvents ? this.#isCounting : isNext) continue;
       if (this.#running.has(job.id) || (isSlow && slow >= MAX_RUNNING / 2)) continue;
       this.#running.set(job.id, isSlow);
       if (isSlow) slow++;
       left--;
-      void this.#check(job).finally(() => this.#running.delete(job.id));
+      void this.#check(job).finally(() => {
+        this.#running.delete(job.id);
+        // Without waiting for the second to end, or many of them would fall behind. If it fails, that
+        // second tells.
+        if (isEvents && !this.isStopped) this.run(Date.now(), true).catch(() => undefined);
+      });
     }
   }
 
@@ -705,7 +715,9 @@ export class Checker {
       const ask = () => {
         if (site.kind !== "events") return attempt(site, this.#options, secrets);
         this.#isCounting = true;
-        return countEvents(this.#store, job).finally(() => (this.#isCounting = false));
+        return countEvents(this.#store, job, this.#interrupted).finally(
+          () => (this.#isCounting = false),
+        );
       };
       let result = await ask();
       // One lost packet must not wake anybody.

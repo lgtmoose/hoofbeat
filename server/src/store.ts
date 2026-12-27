@@ -1167,13 +1167,16 @@ export class Store {
     ranges: (readonly [from: number, to: number])[],
   ): Promise<Map<number, number>> {
     const { where, values } = this.#matching(wanted, ranges);
-    // Not what Hoofbeat wrote itself, as a warning or a change can name what is looked for.
-    where.push(
-      "kind IN ('error', 'log') AND service IS DISTINCT FROM 'hoofbeat' AND (kind = 'log' OR (data ->> '$.format') IS DISTINCT FROM 'check')",
-    );
+    where.push("kind IN ('error', 'log') AND service IS DISTINCT FROM 'hoofbeat'");
+    const which = where.join(") AND (");
     const rows = await this.count(
       `SELECT ((${end} - epoch_ms(time)) // ${size})::DOUBLE AS place, count(*)::DOUBLE AS n
-       FROM events WHERE (${where.join(") AND (")}) GROUP BY place`,
+       FROM events WHERE (${which}) AND seq NOT IN (
+         -- What Hoofbeat wrote itself, as a warning can name what is looked for. The rest comes
+         -- first: the data of other errors is long, and reading it all would take the memory.
+         SELECT seq FROM events WHERE (${which}) AND kind = 'error' AND level = 'warning'
+           AND type IS NULL AND bytes < 4000 AND (data ->> '$.format') = 'check')
+       GROUP BY place`,
       values,
     );
     return new Map(rows.map(({ place, n }) => [Number(place), Number(n)]));
