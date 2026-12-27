@@ -466,6 +466,13 @@ test("names with brackets, as forms have them, count by the word in them", () =>
         assert.doesNotMatch(JSON.stringify(clean(value)), /Hunter2/, name);
   for (const line of ["user[password]=", "user%5Bssh_key%5D=", "a%5bcvv%5d=", "token[0]="])
     assert.equal(text(`${line}${secret}&a=1`), `${line}[secret removed]&a=1`);
+  // A secret in what isn't one itself
+  for (const line of [
+    "to[url]=https://x.example/?csrf=",
+    "argv[2]=--ssh-key=",
+    "a[b]=c,a[ssh_key]=",
+  ])
+    assert.equal(text(`${line}abc123`), `${line}[secret removed]`);
   const pair = ["user[password]", "[user password removed]"];
   assert.deepEqual(clean(["user[password]", secret]), pair);
   const kept = { "user[name]": "Kim", "tokens[used]": 12 };
@@ -487,6 +494,9 @@ test("what is set for a whole name with brackets counts more than its word", () 
     own.text("form[room]=4 form%5Broom%5D=4 guest%5Bpin%5D=12"),
     "form[room]=4 form%5Broom%5D=4 guest%5Bpin%5D=[secret removed]",
   );
+  const key = redactor("salt", { keep: ["key"] }).clean({ "api[key]": "Hunter2" });
+  assert.doesNotMatch(JSON.stringify(key), /Hunter2/);
+  assert.equal(own.text("password[pin]=Hunter2"), "password[pin]=[secret removed]");
   // The word is fine, but not what it is in.
   assert.doesNotMatch(JSON.stringify(own.clean({ "password[pin]": "Hunter2" })), /Hunter2/);
 });
@@ -519,6 +529,7 @@ test("a password in an address may hold what should have been encoded", () => {
       text(`smtp://${user}:${password}@mail.example/x failed`).replace(/\[email \w+\]/, "joe@corp"),
       `smtp://${user}:[password removed]@mail.example/x failed`,
     );
+  assert.equal(text("redis://:ab/cdEF@cache:6379"), "redis://:[password removed]@cache:6379");
   for (const line of [
     "https://shop.example:8080/users/joe@mail",
     "http://localhost:3000?next=/u/joe@mail",

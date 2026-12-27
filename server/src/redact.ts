@@ -66,7 +66,7 @@ const PATTERNS: [string, RegExp][] = [
   // With a / in it, but not a port and a path
   [
     "password",
-    /(:\/\/[^\s:/@[]{1,100}:)(?!\d{1,5}(?!\w))[\w+.~!$%^*=-][\w+/.~!$%^*=-]{1,500}(?=@)/g,
+    /(:\/\/[^\s:/@[]{0,100}:)(?!\d{1,5}(?!\w))[\w+.~!$%^*=-][\w+/.~!$%^*=-]{1,500}(?=@)/g,
   ],
   // smtp://joe@corp:password@mail, but not a port
   [
@@ -152,11 +152,13 @@ const network = (address: string) =>
 const NAMED = /^[\w.-]+(?:\[[\w.-]*\])*$/;
 const decode = (name: string) => name.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
 
-/** Any `name=value`. The value ends before the next name, an escape, and a stack frame's position. */
-const ASSIGNED = new RegExp(
-  String.raw`(?<![\w.-])(([\w.-]{1,100}(?:(?:\[|%5[Bb])[\w.-]{0,50}(?:\]|%5[Dd])){0,4})=(?:\\?["'])?)(?!\[(?:email \w{10}|[\w ]{1,30} removed)\])` +
-    String.raw`(?:[^\s"'&;,|\\):]|[,|](?![\w.-]{1,50}=)|\\(?![nrt"'\\])|\)(?=\S)|:(?!\d{1,9}:\d{1,9}(?:\)|$)))+`,
-  "gm",
+/** Any `name=`, with the quote before its value */
+const ASSIGNED =
+  /(?<![\w.-])([\w.-]{1,100}(?:(?:\[|%5[Bb])[\w.-]{0,50}(?:\]|%5[Dd])){0,9})=(?:\\?["'])?(?!\[(?:email \w{10}|[\w ]{1,30} removed)\])/g;
+/** Its value ends before the next name, an escape, and a stack frame's position. */
+const ITS_VALUE = new RegExp(
+  String.raw`(?:[^\s"'&;,|\\):]|[,|](?![\w.%[\]-]{1,100}=)|\\(?![nrt"'\\])|\)(?=\S)|:(?!\d{1,9}:\d{1,9}(?:\)|$)))+`,
+  "my",
 );
 /** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
 const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
@@ -172,6 +174,19 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
   const person = (address: string) =>
     `[email ${createHmac("sha256", salt).update(address.toLowerCase().replace("%40", "@")).digest("hex").slice(0, 10)}]`;
 
+  function assigned(value: string): string {
+    let [done, end] = ["", 0];
+    for (const { 0: all, 1: name = "", index } of value.matchAll(ASSIGNED)) {
+      const { isKept, isGone, isSecret, isCommon } = judge(name);
+      if (index < end || !(isGone || (isSecret && !isCommon && !isKept))) continue;
+      const from = (ITS_VALUE.lastIndex = index + all.length);
+      if (!ITS_VALUE.test(value)) continue;
+      done += `${value.slice(end, from)}[secret removed]`;
+      end = ITS_VALUE.lastIndex;
+    }
+    return done + value.slice(end);
+  }
+
   function text(value: string): string {
     // Most strings are short names, which can't hold any of these.
     if (value.length < 13 && !/[@=:.-]/.test(value)) return value;
@@ -183,13 +198,8 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
       );
     clean = clean
       .replace(EMAIL, person)
-      .replace(CARD, (number) => (isCard(number) ? "[card number removed]" : number))
-      .replace(ASSIGNED, (all, before: string, name: string) => {
-        const { word, isKept, isGone, isSecret } = judge(name);
-        return isGone || (isSecret && !COMMON.test(plain(word)) && !isKept)
-          ? `${before}[secret removed]`
-          : all;
-      });
+      .replace(CARD, (number) => (isCard(number) ? "[card number removed]" : number));
+    clean = assigned(clean);
     if (keepIps) return clean;
     return clean
       .replace(IPV4, "$1.0")
@@ -210,8 +220,17 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     // What is set for the whole name counts more than what is set for a word in it.
     const isGone = removed.has(whole) || (removed.has(short) && !kept.has(whole));
     const isOther = parts.slice(0, last).some(isSecret);
-    const isKept = kept.has(whole) || (kept.has(short) && !isGone && !isOther);
-    return { name, word, isKept, isGone, isSecret: isSecret(name) || isSecret(word) };
+    const sure = isSecret(name);
+    // A word that may be kept isn't what makes api[key] or password[pin] a secret.
+    const isFine = kept.has(short) && !isGone && !isOther && (!sure || isSecret(word));
+    return {
+      name,
+      word,
+      isKept: kept.has(whole) || isFine,
+      isGone,
+      isSecret: sure || isSecret(word),
+      isCommon: COMMON.test(short) && !isOther,
+    };
   };
 
   function clean<T>(value: T, name = judge(""), depth = 0): T {
@@ -246,7 +265,7 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
         const isSure = own.isGone || /^(?:passw(?:or)?d|cv[vc]2?|ssn)$/i.test(own.word);
         const isPlain = typeof second === "number" || Array.isArray(second);
         // And ["access_token", ["..."]], but not ["access_token", ["must be set"]].
-        const isList = Array.isArray(second) && own.isSecret && !COMMON.test(plain(own.word));
+        const isList = Array.isArray(second) && own.isSecret && !own.isCommon;
         const isOne = (item: unknown) =>
           typeof item === "string" && (/cookies?$/i.test(own.word) || /^\S+$/.test(item));
         if (typeof second === "string" || (isSure && isPlain) || (isList && second.some(isOne)))
