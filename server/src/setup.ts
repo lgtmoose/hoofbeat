@@ -514,11 +514,7 @@ export async function save(
       const kept = Object.entries(old.state.seen ?? {}).filter(([one]) => !learns.includes(one));
       const state = { ...old.state, due, seen: Object.fromEntries(kept) };
       // What stopped was another search. See `isStop`.
-      if (
-        site?.kind === "events" &&
-        !isDeepStrictEqual(old.site, site) &&
-        state.status === "failing"
-      )
+      if (site?.kind === "events" && old.site?.url !== site.url && state.status === "failing")
         state.reason = `Before a change: ${state.reason.replace("Before a change: ", "")}`;
       store.update(old, config, state, now);
     }

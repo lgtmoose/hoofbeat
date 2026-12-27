@@ -251,6 +251,8 @@ test("a stop isn't over because there are usually none now", async (t) => {
   await send(now - 5 * MINUTE, 90);
   assert.equal((await look(ids[0]!))[0], "ok");
   // Another search didn't stop.
+  await add({ name: "night", expect: "usual", url: "night", minutes: 30 });
+  assert.equal((await look(ids[1]!))[0], "failing");
   await add({ name: "night", expect: "usual", url: "other" });
   assert.equal((await look(ids[1]!))[0], "ok");
   // One open week isn't enough.
@@ -269,6 +271,18 @@ test("a stop isn't over because there are usually none now", async (t) => {
     maintenance,
   });
   assert.equal((await look(closed))[0], "ok");
+});
+
+test("names the deploy that can have stopped them", async (t) => {
+  const { store, project, add, look } = await start(t);
+  const now = Date.now();
+  const time = now - 65 * MINUTE;
+  const sent = { release: "v2", env: "production", time, commits: [] };
+  await store.write(() => store.deploy(project, sent, now));
+  await look(await add({ name: "one" }));
+  const alerts = new Alerts(store, []);
+  await store.write(() => alerts.group(Date.now()));
+  assert.match(alerts.open()[0]?.jobs[0]?.deployed?.[0]?.text ?? "", /: v2/);
 });
 
 test("a slow count alerts only when it goes on", async (t) => {

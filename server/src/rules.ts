@@ -484,6 +484,8 @@ export interface PingInput {
   duration?: number;
   /** Hoofbeat itself sends this, as the result of a website check. */
   isCheck?: true;
+  /** When it can have begun to fail, if that was before the run. */
+  broke?: number | undefined;
   /** It began during a maintenance that is over, so how it went doesn't count. */
   isExcused?: boolean;
   /** The other numbers that the job sent. */
@@ -561,7 +563,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     }
     return good(config, state, now);
   }
-  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);
+  if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at ?? ping.broke);
   const message = ping.message?.trim().slice(0, 300);
   const detail = message ? `: ${message}${/[.!?]$/.test(message) ? "" : "."}` : ".";
   return bad(config, state, "failing", `The run reported a failure${detail}`, now, open?.at);

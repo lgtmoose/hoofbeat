@@ -360,6 +360,8 @@ export interface Result {
   tools?: [string, string][];
   /** What was counted, instead of the time that it took. */
   metrics?: Record<string, number>;
+  /** When it can have begun to fail, for what only shows later. */
+  broke?: number;
   /** Something else can be the reason, so this says nothing. It is when to count again. */
   again?: number | null;
 }
@@ -829,7 +831,7 @@ export class Checker {
   }
 
   #record({ id, created, site: asked, config }: Job, sent: Secrets, result: Result, began: number) {
-    const { problem, output, seconds, metrics, certificates, tools, hasSent } = result;
+    const { problem, broke, output, seconds, metrics, certificates, tools, hasSent } = result;
     const now = Date.now();
     const store = this.#store;
     const job = store.job(id);
@@ -854,6 +856,7 @@ export class Checker {
       output,
       ...(metrics ? { metrics } : { duration: seconds }),
       isCheck: true as const,
+      broke,
     };
     const isExcused = isOver && Boolean(problem);
     store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);

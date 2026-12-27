@@ -178,7 +178,7 @@ export async function countEvents(
     // Hoofbeat was down, or has deleted some to make room.
     const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
     const isExplained = (lost > start && isStop(found.reason)) || isPlanned(job.config, start, now);
-    if (!isExplained) return { ...none, metrics, problem: found.reason };
+    if (!isExplained) return { ...none, metrics, problem: found.reason, broke: start };
     return {
       ...none,
       metrics,
