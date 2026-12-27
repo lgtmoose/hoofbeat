@@ -468,6 +468,9 @@ func TestImportFails(t *testing.T) {
 			_, _ = fmt.Fprintf(w, `{"data": [{"type": "PING"}], "nextLink": "?cursor=1"}`)
 		} else if r.URL.Path == "/short/api/monitors" {
 			_, _ = fmt.Fprint(w, `{"monitors": [], "total_monitor_count": 3}`)
+		} else if r.URL.Path == "/uncounted/api/monitors" {
+			page := map[string]string{"": `{"key": "one", "type": "job"}`, "2": `{"key": "two", "type": "job"}`}[r.URL.Query().Get("page")]
+			_, _ = fmt.Fprintf(w, `{"monitors": [%s], "total_monitor_count": "2"}`, page)
 		} else if strings.HasPrefix(r.URL.Path, "/busy") {
 			w.WriteHeader(429)
 		} else {
@@ -515,6 +518,9 @@ func TestImportFails(t *testing.T) {
 	}
 	text, _ := os.ReadFile(there)
 	equal(t, "file", string(text), "mine")
+
+	got := finish(t, hoofbeat(importKeys, "import", "cronitor", "--url", s.URL+"/uncounted"))
+	contains(t, got.stdout, "- name: two\n")
 }
 
 // A real server accepts what was imported, also what was paused.
@@ -584,6 +590,16 @@ func TestImportDoubts(t *testing.T) {
 	contains(t, made(fromUptimeRobot, `{"type": "PORT", "friendlyName": "a", "url": "2001:db8::1", "port": 25}`), "url: '[2001:db8::1]:25'")
 	twice := `{"slug": "a", "environments": [{"name": "Production", "status": "disabled"}, {"name": "production", "status": "ok"}]}`
 	contains(t, made(fromSentryCron, twice), "\n  - name: a\n")
+
+	for text, want := range map[string]string{
+		`"responseTimeThreshold": 2000, "responseTimeThresholdMode": "manual", "regionalData": {"REGION": ["eu"]}`: "slowest: 2\n",
+		`"responseTimeThreshold": 2000, "regionalData": {"THRESHOLD": {"eu": 1500}}`:                               "slowest: 1.5\n",
+		`"regionalData": {"THRESHOLD": 1500}`:                                                                      "regionalData.THRESHOLD isn't carried over",
+		`"config": {"apiAssertions": "status 200"}`:                                                                "config.apiAssertions isn't carried over",
+	} {
+		contains(t, made(fromUptimeRobot, `{"type": "HTTP", "friendlyName": "a", "url": "https://example.com", `+text+`}`), want)
+	}
+	contains(t, made(fromSentryCron, `{"slug": "a", "config": {"schedule": {"value": "0 2 * * *"}}}`), "the schedule (")
 
 	records := `{"type": "DNS", "friendlyName": "a", "url": "example.com", "config": {"dnsRecords": {%s}}}`
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(records, `"SRV": ["x"]`)), "left out: Hoofbeat can't look up any of its records")

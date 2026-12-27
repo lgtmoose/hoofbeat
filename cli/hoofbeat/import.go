@@ -218,35 +218,26 @@ type monitor struct {
 	pausedEnvs []string
 }
 
+// takeAs leaves a value of another type where it is, so that it is named at the end.
+func takeAs[T any](m *monitor, name string) T {
+	value, isRight := m.from[name].(T)
+	if isRight {
+		delete(m.from, name)
+	}
+	return value
+}
+
 func (m *monitor) take(name string) any {
 	value := m.from[name]
 	delete(m.from, name)
 	return value
 }
 
-// text leaves a value of another type where it is, so that it is named at the end.
-func (m *monitor) text(name string) string {
-	text, isText := m.from[name].(string)
-	if isText {
-		delete(m.from, name)
-	}
-	return strings.TrimSpace(text)
-}
+func (m *monitor) text(name string) string { return strings.TrimSpace(takeAs[string](m, name)) }
 
-func (m *monitor) list(name string) []any {
-	list, isList := m.from[name].([]any)
-	if isList {
-		delete(m.from, name)
-	}
-	return list
-}
+func (m *monitor) list(name string) []any { return takeAs[[]any](m, name) }
 
-func (m *monitor) number(name string) float64 {
-	if _, isNumber := m.from[name].(json.Number); !isNumber {
-		return 0
-	}
-	return amount(m.take(name))
-}
+func (m *monitor) number(name string) float64 { return amount(takeAs[json.Number](m, name)) }
 
 func amount(value any) float64 {
 	number, _ := value.(json.Number)

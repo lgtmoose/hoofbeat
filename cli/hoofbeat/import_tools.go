@@ -136,11 +136,13 @@ func secondsOf(text string) (seconds float64, ok bool) {
 
 // https://monitor.io/docs/monitors-api.md and https://monitor.io/api/openapi.json
 func readCronitor(r *remote) (all []*monitor, err error) {
-	page, query := 1, url.Values{"pageSize": {"1000"}, "withStatus": {"false"}}
+	page, before, query := 1, 0, url.Values{"pageSize": {"1000"}, "withStatus": {"false"}}
 	found, err := r.list("/api/monitors", query, "monitors", "page", func(answer map[string]any, _ http.Header, got int) string {
-		if float64(got) >= amount(answer["total_monitor_count"]) {
+		total, isCounted := answer["total_monitor_count"].(json.Number)
+		if isCounted && float64(got) >= amount(total) || !isCounted && got == before { // The page was empty.
 			return ""
 		}
+		before = got
 		page++
 		return strconv.Itoa(page)
 	})
@@ -494,7 +496,7 @@ func (m *monitor) webPage(isSecure bool) {
 			m.note("the page must contain the keyword with the same capital letters here")
 		}
 	}
-	assertions, _ := m.take("config.apiAssertions").(map[string]any)
+	assertions := takeAs[map[string]any](m, "config.apiAssertions")
 	checks, _ := assertions["checks"].([]any)
 	for _, one := range checks {
 		check, _ := one.(map[string]any)
@@ -521,10 +523,12 @@ func (m *monitor) webPage(isSecure bool) {
 	if codes := describe(m.take("successHttpResponseCodes")); !m.status(codes) && codes != "" && codes != "2xx" && codes != "2xx, 3xx" {
 		m.lost("the setting successHttpResponseCodes", codes)
 	}
-	slowest := 0.0
-	thresholds, _ := m.take("regionalData.THRESHOLD").(map[string]any)
-	for _, one := range thresholds {
-		slowest = max(slowest, amount(one))
+	slowest, highest := m.number("responseTimeThreshold"), 0.0
+	for _, one := range takeAs[map[string]any](m, "regionalData.THRESHOLD") {
+		highest = max(highest, amount(one))
+	}
+	if highest > 0 { // Those of the regions count there.
+		slowest = highest
 	}
 	if mode := m.text("responseTimeThresholdMode"); mode == "auto" {
 		m.lost("the setting responseTimeThresholdMode", mode)
@@ -561,7 +565,7 @@ func (m *monitor) dns(host string) {
 		return
 	}
 	m.set("kind", "dns")
-	records, _ := m.take("config.dnsRecords").(map[string]any)
+	records := takeAs[map[string]any](m, "config.dnsRecords")
 	defer func() {
 		if !m.has("record") { // It would be looked up as an A record.
 			m.leaveOut("Hoofbeat can't look up any of its records")
@@ -638,6 +642,9 @@ func fromSentryCron(from map[string]any) *monitor {
 		} else {
 			m.lost("the schedule", text)
 		}
+	case nil:
+	default:
+		m.lost("the schedule", schedule)
 	}
 	m.carry("config.checkin_margin", "grace", 60)
 	m.carry("config.max_runtime", "limit", 60)
