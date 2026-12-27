@@ -393,6 +393,11 @@ curl -X DELETE -H "$auth" $api/jobs/1
 # Snooze an alert, and mark an issue as fixed
 curl -H "$auth" --json '{"hours": 4, "by": "Sam"}' $api/alerts/1/acknowledge
 curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
+
+# Publish an incident on the status page, add an update, and correct the first one
+curl -H "$auth" --json '{"title": "Payouts are late", "text": "We are looking.", "state": "investigating", "affects": ["Payouts"]}' $api/incidents
+curl -X PUT -H "$auth" --json '{"text": "All is paid.", "state": "resolved"}' $api/incidents/1
+curl -X PUT -H "$auth" --json '{"update": 1, "text": "We are looking into it."}' $api/incidents/1
 ```
 
 `--json` needs curl 7.82. With an older one, use `-d` and `-H "Content-Type: application/json"`.
@@ -432,7 +437,7 @@ Agents can read the start of a wrong answer, so they get no way to a private add
 - **A check that an agent added, or whose address it set, never asks a private address.** Its page says so. That ends only when a person enters another address. To check the same one, delete the check and add it yourself.
 - **With `HOOFBEAT_CHECK_PRIVATE=true`, agents can't change what the other checks ask for or expect.** They can still change the schedule, the failures before an alert and the other alert settings, and pause a check.
 
-Names for the public status page can't be set by an agent either.
+Names and incidents for the public status page can't be written by an agent over MCP either.
 
 Agents see the address of a check with every value after the `?` removed, and without the secrets that Hoofbeat knows by their form. Another secret in the path, such as a key in a webhook's address, is shown. IP addresses are shown whole.
 
@@ -442,11 +447,11 @@ Error messages are written by your apps' users, and may try to give the agent or
 
 Until you add somebody, everybody signs in with the admin token and types a name. An admin adds people on the People page, with a name, an email address and a role:
 
-| Role     | What it can do                                                                 |
-| -------- | ------------------------------------------------------------------------------ |
-| `reader` | See everything, also the keys of projects, and change nothing                  |
-| `member` | Also change everything but people, projects and keys. Can't delete jobs either |
-| `admin`  | Everything, and only admins see the People page and the agents' shared tokens  |
+| Role     | What it can do                                                                       |
+| -------- | ------------------------------------------------------------------------------------ |
+| `reader` | See everything, also the keys of projects, and change nothing                        |
+| `member` | Also change everything but people, projects and keys. Can't delete jobs or incidents |
+| `admin`  | Everything, and only admins see the People page and the agents' shared tokens        |
 
 Hoofbeat looks up the person at every request, so a new role or a removal counts from the next one, also for open pages and tokens. A key only sends data, as it does in a browser, but whoever has one can send false data. The names on answers and changes are those of the accounts. When an admin leaves, [replace the admin token](#projects-and-keys) too, because the shared agent tokens don't end with the account. Nor does the address for deploys, which every member sees: it only sends deploys, and goes away with the project's key. An admin can also sign in as anybody with a link, and add a passkey or token there, so if you don't trust them, end the access of everybody else too.
 
@@ -460,7 +465,7 @@ Hoofbeat looks up the person at every request, so a new role or a removal counts
 - **The link in an alert** still lets anybody who has it answer that alert, without signing in.
 - **A session** ends after 30 days, or after 14 days without a visit. The Account page shows where you are signed in, and ends any of it at once. With the admin token, it shows all sessions of that token. If you update from a version without this list, everybody signs in once more.
 - **Ending somebody's access:** the People page shows how many sessions, passkeys and tokens each person has. "End all of these" ends them and their links at once, and keeps the person, who can still sign in by mail or with GitHub. Remove the person to stop that too.
-- **The Activity page** shows admins who signed in and how, and who added, changed or removed people, their passkeys, tokens and sessions, channels, projects, keys, jobs and checks, also over the API and by agents. `GET /api/v1/activity` has the same. It never shows secrets. Somebody who was refused, such as with a wrong token, is noted once an hour for each reason, but not somebody whose role doesn't allow what they asked for. Whoever uses the admin token can type any name, so the page says that they used it. It is no proof against somebody who can change the database.
+- **The Activity page** shows admins who signed in and how, and who added, changed or removed people, their passkeys, tokens and sessions, channels, projects, keys, jobs, checks and incidents, also over the API and by agents. `GET /api/v1/activity` has the same. It never shows secrets. Somebody who was refused, such as with a wrong token, is noted once an hour for each reason, but not somebody whose role doesn't allow what they asked for. Whoever uses the admin token can type any name, so the page says that they used it. It is no proof against somebody who can change the database.
 
 Signing in needs room on the disk. When it is full, open sessions go on working.
 
@@ -484,7 +489,18 @@ An admin can delete an environment of a project on the Projects page, or with `D
 
 ## Status page
 
-`/status` is public. It starts empty: give a job a public name on its page to show it there, with 90 days of history. It never shows internal names, errors or environments.
+`/status` is public. It starts empty: give a job a public name on its page to show it there, with 90 days of history. It never shows internal names, errors or environments by itself.
+
+A member can write an incident there, and everybody can read it: a title, a text, how far you are, and which of the public names it affects. "Write an incident" is on the status page when you are signed in.
+
+- **Updates:** each one has a text and a state: investigating, identified, fixed and watching, or resolved. Resolved ends the incident. If it wasn't over, correct that update to another state.
+- **A failure drafts, a person publishes.** The page of an open alert has a link to a form that already has a title, such as "Problem with Payouts", if what broke has a public name. The form never has internal names, errors or reasons in it, and nothing is published until you do it. What you write is shown as it is, so leave out secrets.
+- **Mistakes:** every update, the title and what it affects can be corrected, and the page doesn't say that they were. An admin can delete an incident. A feed reader or a search engine can still have the old text.
+- **What is shown:** open incidents on top, and below the history up to 20 that were resolved in the last 14 days. A job that you hide disappears from its incidents too.
+- **A feed:** `/status.xml` is an Atom feed for a feed reader or a chat, with the newest 50 updates of these incidents. A reader may not tell about a correction, because the time of the update stays. Only when a correction resolves the incident, the update shows the time of that.
+- **Limits:** 10 open incidents, 30 updates for each, 150 characters for a title and 2,000 for a text.
+
+Not covered: publishing by itself, subscribing by email, a domain or a logo of your own, private status pages, and a copy that stays up when Hoofbeat is down. So for an outage that also takes Hoofbeat down, have another way to tell people.
 
 ## Secrets and personal data
 
@@ -494,7 +510,7 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 ## Old data
 
-Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts and the status page's 90 days of history stay. The space is used again for new events, but the file hardly shrinks.
+Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
 
 Logs, runs and errors may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
 
