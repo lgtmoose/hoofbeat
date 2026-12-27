@@ -536,7 +536,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
     ALTER TABLE issues DROP COLUMN came;
-    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents;
+    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; ALTER TABLE issues DROP COLUMN back;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [

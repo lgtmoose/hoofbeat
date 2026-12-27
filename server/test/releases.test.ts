@@ -10,6 +10,7 @@ import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
 import { DEFAULTS, clock, newJob, onPing, onTick } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
+import { compareDeploys } from "../src/worse.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -740,4 +741,286 @@ test("old deploys are deleted apart from the last ones, and the busiest places d
   assert.equal(store.deploys(9999).length, 2000);
   await store.removeProject(project);
   assert.equal(store.deploys(10).length, 0);
+});
+
+test("errors that come much more often after a deploy are told once", async (t) => {
+  const { store, time, fail, project, brought, alerts } = await start(t);
+  const now = time.now;
+  const at = async (ago: number, count: number, message: string, release?: string) => {
+    time.now = now - ago;
+    for (let n = 0; n < count; n++) await fail(message, release);
+  };
+  const deploy = (release: string, ago: number, service = "") =>
+    store.write(() =>
+      store.deploy(
+        project,
+        { release, service, env: "production", commits: [], by: "Kim" },
+        now - ago,
+      ),
+    );
+  const compare = async () => {
+    await store.flush();
+    await compareDeploys(store, now);
+    return store.rows("SELECT title FROM issues WHERE title LIKE '% does worse%'").map((row) => row["title"]); // prettier-ignore
+  };
+  // What is usual: some each hour, and more on this day of the week.
+  await at(6.5 * DAY, 40, "Weekly");
+  for (let hour = 2; hour < 20; hour++) {
+    await at(hour * HOUR, 4, "Refused");
+    await at(hour * HOUR, 1, "Weekly");
+    await at(hour * HOUR, 1, "Old version");
+    await at(hour * HOUR, 1, "Ignored");
+  }
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  store.run("UPDATE issues SET status = 'ignored' WHERE title = 'Ignored'");
+  await deploy("1.0", 5 * HOUR);
+  await deploy("1.1", 20 * MINUTE);
+  await at(10 * MINUTE, 17, "Refused", "1.1");
+  await at(10 * MINUTE, 60, "Weekly", "1.1");
+  await at(10 * MINUTE, 60, "Old version", "1.0");
+  await at(10 * MINUTE, 60, "Ignored", "1.1");
+  await at(10 * MINUTE, 60, "New", "1.1");
+  assert.deepEqual(await compare(), []);
+  // It ran already before its deploy was over.
+  await at(25 * MINUTE, 30, "Refused", "1.1");
+  await at(8 * MINUTE, 1, "Refused");
+  const said =
+    "1.1 does worse: 18 times in 20 minutes, and at most 4 in half an hour before: Refused";
+  assert.deepEqual(await compare(), [said]);
+  await at(8 * MINUTE, 30, "Refused", "1.1");
+  assert.deepEqual(await compare(), [said]);
+  assert.deepEqual(brought()[0], [said, "New"]);
+  await store.write(() => alerts.group(now + HOUR));
+  const [alert] = alerts.open();
+  const told = alert?.jobs.find(({ job }) => job === said);
+  assert.equal(told?.reason, "New from 1.1");
+  assert.match(told?.deployed?.[0]?.text ?? "", /: 1\.1 by Kim\.$/);
+  // Another service has errors of its own, and one that was replaced isn't compared.
+  await deploy("7", 12 * MINUTE, "api");
+  await deploy("1.2", 11 * MINUTE, "web");
+  await deploy("1.3", 10 * MINUTE, "web");
+  await at(9 * MINUTE, 30, "Weekly", "1.2");
+  await at(9 * MINUTE, 100, "Refused", "7");
+  assert.deepEqual(await compare(), [said]);
+});
+
+test("a release is only said to do worse when what was usual is known", async (t) => {
+  // A setting can remove what the message is found by.
+  const { store, time, fail, project } = await start(t, { remove: ["fingerprint"] });
+  const now = time.now;
+  const send = async (ago: number, count: number, message: string, release?: string) => {
+    time.now = now - ago;
+    for (let n = 0; n < count; n++) await fail(message, release);
+  };
+  const deploy = (release: string, ago: number, service = "") =>
+    store.write(() => {
+      store.run("DELETE FROM deploys WHERE time >= ?", now - 20 * MINUTE);
+      store.deploy(project, { release, service, env: "production", commits: [] }, now - ago);
+    });
+  const compare = async () => {
+    await store.flush();
+    await compareDeploys(store, now);
+    const sql = "SELECT title, count FROM issues WHERE title LIKE '% does worse%' ORDER BY id";
+    return store.rows(sql).map(({ title, count }) => `${String(title)} ${Number(count)}`);
+  };
+  await send(22 * HOUR, 1, "Refused");
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  await send(40 * MINUTE, 30, "Refused", "latest");
+  await send(10 * MINUTE, 30, "Refused", "latest");
+  await send(10 * MINUTE, 30, "Refused", "10.0.3.17");
+  await send(10 * MINUTE, 30, "Refused", "10.0.3.18");
+  // The version before had the same name.
+  await store.write(() =>
+    store.deploy(project, { release: "latest", env: "production", commits: [] }, now - DAY),
+  );
+  await store.write(() =>
+    store.deploy(
+      project,
+      { release: "latest", env: "production", commits: [commit("b")] },
+      now - 15 * MINUTE,
+    ),
+  );
+  assert.deepEqual(await compare(), []);
+  store.run("UPDATE issues SET back = ?", now - HOUR);
+  await deploy("10.0.3.17", 12 * MINUTE);
+  assert.deepEqual(await compare(), []); // It came back an hour ago.
+  store.run("UPDATE issues SET back = NULL");
+  await store.write(() => store.meta(`cut ${project}`, String(now - 6 * DAY)));
+  assert.deepEqual(await compare(), []); // What was a week ago is deleted.
+  await store.write(() => store.meta(`cut ${project}`, "0"));
+  await deploy("10.0.3.17", 12 * MINUTE);
+  await store.write(() =>
+    store.deploy(
+      project,
+      { release: "2", service: "api", env: "production", commits: [] },
+      now - 11 * MINUTE,
+    ),
+  );
+  assert.deepEqual(await compare(), []); // It can also be the other service.
+  await store.query("DELETE FROM events WHERE release = 'latest'");
+  await deploy("10.0.3.17", 12 * MINUTE);
+  // The service only got another name.
+  await store.write(() =>
+    store.addEvents(
+      project,
+      Array.from({ length: 30 }, () => ({
+        time: now - 5 * HOUR,
+        kind: "error" as const,
+        env: "production",
+        service: "shop",
+        message: "Of the service before",
+      })),
+    ),
+  );
+  store.run("UPDATE issues SET created = ? WHERE title LIKE 'Of %'", now - 2 * DAY);
+  await send(10 * MINUTE, 35, "Of the service before");
+  // It began a few minutes before the deploy.
+  await send(13 * MINUTE, 8, "Began before");
+  store.run("UPDATE issues SET created = ? WHERE title = 'Began before'", now - 2 * DAY);
+  await send(10 * MINUTE, 27, "Began before");
+  const said = (release: string) =>
+    `${release} does worse: 30 times in 12 minutes, and at most 1 in half an hour before: Refused 1`;
+  assert.deepEqual(await compare(), [said("10.0.3.17")]);
+  assert.deepEqual(await compare(), [said("10.0.3.17")]);
+  // It ran before its deploy was over, and other services have the same release.
+  await send(20 * MINUTE, 30, "Refused", "10.0.3.18");
+  const everywhere = (service: string, ago: number) =>
+    store.write(() =>
+      store.deploy(
+        project,
+        { release: "10.0.3.18", service, env: "production", commits: [commit(service)] },
+        now - ago,
+      ),
+    );
+  store.run("DELETE FROM deploys");
+  await everywhere("api", 3 * HOUR);
+  await everywhere("web", 12 * MINUTE);
+  assert.deepEqual(await compare(), [said("10.0.3.17"), said("10.0.3.18")]);
+  // Sentry's SDKs say the machine as the service. One of another deployed service doesn't count.
+  store.run("DELETE FROM deploys");
+  await everywhere("web", 3 * HOUR);
+  await store.write(() =>
+    store.deploy(
+      project,
+      { release: "9", service: "api", env: "production", commits: [] },
+      now - 12 * MINUTE,
+    ),
+  );
+  time.now = now - 10 * MINUTE;
+  for (let n = 0; n < 70; n++) await fail("Refused", "9", "web");
+  assert.equal((await compare()).length, 2);
+  for (let n = 0; n < 40; n++) await fail("Refused", "9", "web-7f9c");
+  for (let n = 0; n < 30; n++) await fail("Refused", "9", null);
+  // It can also be the other service that has this release.
+  store.run("UPDATE deploys SET release = '9'");
+  assert.equal((await compare()).length, 2);
+  store.run("UPDATE deploys SET release = '8' WHERE service = 'web'");
+  // One that can't be compared doesn't stop the others.
+  store.run(
+    `INSERT INTO deploys (project, env, service, release, time, head)
+     VALUES (?, 'production', 'broken', 'broken', ?, 'x')`,
+    project,
+    now - 14 * MINUTE,
+  );
+  const real = store.secret;
+  const [first] = store.rows("SELECT id FROM deploys WHERE release = 'broken'");
+  store.secret = (text) => {
+    if (text === `worse ${Number(first?.["id"])}`) throw new Error("This one is broken.");
+    return real(text);
+  };
+  const log = t.mock.method(console, "error", () => undefined);
+  assert.match((await compare())[2] ?? "", /^9 does worse: 70 times/);
+  assert.equal(log.mock.callCount(), 1);
+  log.mock.restore();
+  store.secret = real;
+  // Its environment is written like that of the app.
+  assert.equal(store.rows("SELECT DISTINCT env FROM issues").length, 1);
+  store.run("UPDATE issues SET env = 'Production'");
+  assert.equal((await compare()).length, 3);
+  store.run("DELETE FROM issues WHERE title LIKE '9 does worse%'");
+  assert.equal((await compare()).length, 3);
+  assert.deepEqual(store.rows("SELECT DISTINCT env FROM issues").map((row) => row["env"]), ["Production"]); // prettier-ignore
+  store.run("UPDATE issues SET env = 'production'");
+  // Something else broke before the new version ran, which was before its deploy was over.
+  store.run("DELETE FROM deploys");
+  await send(18 * MINUTE, 30, "Began before", "old");
+  await send(16 * MINUTE, 50, "Began before", "newer");
+  await send(8 * MINUTE, 80, "Began before", "newer");
+  await deploy("newer", 11 * MINUTE);
+  assert.equal((await compare()).length, 3);
+  // The other service of this release did the same before.
+  store.run("DELETE FROM deploys");
+  time.now = now - 20 * MINUTE;
+  for (let n = 0; n < 60; n++) await fail("Refused", "both", "machine-1");
+  time.now = now - 9 * MINUTE;
+  for (let n = 0; n < 100; n++) await fail("Refused", "both", "web");
+  for (const [service, ago] of [
+    ["api", 40],
+    ["web", 11],
+  ] as const)
+    await store.write(() =>
+      store.deploy(
+        project,
+        { release: "both", service, env: "production", commits: [] },
+        now - ago * MINUTE,
+      ),
+    );
+  assert.equal((await compare()).length, 3);
+  // Three times as often as in the old version is told, also after a slow rollout.
+  store.run("DELETE FROM deploys");
+  await send(19 * MINUTE, 6, "Slow", "old");
+  await send(18 * MINUTE, 1, "Other", "slow");
+  await send(13 * MINUTE, 6, "Slow", "old");
+  await send(5 * MINUTE, 90, "Slow", "slow");
+  store.run("UPDATE issues SET created = ? WHERE title = 'Slow'", now - 2 * DAY);
+  await deploy("slow", 12 * MINUTE);
+  assert.match((await compare())[3] ?? "", /^slow does worse: 90 times/);
+  // What comes each day came a little earlier the day before, or an hour when the clocks change.
+  await send(DAY + 80 * MINUTE, 50, "Daily");
+  await send(9 * MINUTE, 50, "Daily", "daily");
+  store.run("UPDATE issues SET created = ? WHERE title = 'Daily'", now - 2 * DAY);
+  await deploy("daily", 10 * MINUTE);
+  assert.equal((await compare()).length, 4);
+  // Other code with the same name can't be the reason for what came before it.
+  store.run("DELETE FROM deploys");
+  await send(25 * MINUTE, 30, "Refused", "new");
+  await send(10 * MINUTE, 50, "Refused", "new");
+  for (const [ago, id] of [
+    [50, "c"],
+    [12, "d"],
+  ] as const)
+    await store.write(() =>
+      store.deploy(
+        project,
+        { release: "new", env: "production", commits: [commit(id)] },
+        now - ago * MINUTE,
+      ),
+    );
+  assert.equal((await compare()).length, 4);
+  // An environment that is being deleted has no events before a deploy, for a while. When that is
+  // interrupted, it can stay so.
+  await send(5 * MINUTE, 200, "Refused", "new");
+  const query = store.query.bind(store);
+  store.query = () => Promise.reject(new Error("The disk is broken."));
+  await assert.rejects(store.removeEnvironment(project, "production"), /broken/);
+  store.query = query;
+  assert.equal((await compare()).length, 4);
+  store.run("DELETE FROM meta WHERE name LIKE 'cut % production'");
+  // Somebody ignores the error while it is counted.
+  const count = store.count.bind(store);
+  store.count = async (...given) => {
+    const rows = await count(...given);
+    store.run("UPDATE issues SET status = 'ignored' WHERE title = 'Refused'");
+    return rows;
+  };
+  assert.equal((await compare()).length, 4);
+  store.count = count;
+  store.run("UPDATE issues SET status = 'open' WHERE title = 'Refused'");
+  // It was replaced, by a script that writes the environment in another way.
+  store.run("INSERT INTO deploys (project, env, service, release, time, head) VALUES (?, 'production\n', '', 'x', ?, '')", project, now - MINUTE); // prettier-ignore
+  assert.equal((await compare()).length, 4);
+  store.run("DELETE FROM deploys WHERE release = 'x'");
+  assert.equal((await compare()).length, 5);
+  await store.removeEnvironment(project, "production");
+  assert.equal(store.cutUntil(project, "production"), 0);
 });

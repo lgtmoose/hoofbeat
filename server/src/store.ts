@@ -486,6 +486,8 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, affects TEXT NOT NULL,
      updates TEXT NOT NULL, resolved INTEGER);
    CREATE INDEX incidents_resolved ON incidents (resolved);`,
+  // When an error last came back after it was fixed.
+  "ALTER TABLE issues ADD COLUMN back INTEGER;",
 ];
 
 /**
@@ -547,7 +549,8 @@ export class Store {
   #instance: DuckDBInstance;
   #cleaners = new Set<DuckDBConnection>();
   #cleaning?: Promise<void>;
-  #isClosing = false;
+  /** It is about to end, so nothing long may begin. */
+  isClosing = false;
   #triedAt = -Infinity;
   #tries = 0;
   #removing = 0;
@@ -701,9 +704,11 @@ export class Store {
     return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
-  /** The newest event of a project that was deleted early, or 0. */
-  cutUntil(project: number): number {
-    return Number(this.meta(`cut ${project}`) ?? 0);
+  /** The newest event of a project that was deleted early, or 0. With an environment, also when
+   * somebody began to delete that one. */
+  cutUntil(project: number, env?: string): number {
+    const own = env === undefined ? 0 : (this.meta(`cut ${project} ${sameEnv(env)}`) ?? 0);
+    return Math.max(Number(this.meta(`cut ${project}`) ?? 0), Number(own));
   }
 
   /** The name of a project, when there is more than one to tell apart. */
@@ -743,12 +748,15 @@ export class Store {
     return found && Number(found["project"]);
   }
 
+  /** What only this server can work out from a text. */
+  secret = (text: string) => createHmac("sha256", this.#salt).update(text).digest("hex");
+
   /**
    * The secret that a project reports deploys with. A browser shows the project's own key to
    * everybody, who could then say that anything was deployed. This one goes away with that key.
    */
   deployKey(key: string) {
-    const hash = createHmac("sha256", this.#salt).update(`deploy ${key}`).digest("hex");
+    const hash = this.secret(`deploy ${key}`);
     // By its start, it is recognised as a secret where it is in the output of a job.
     return `hoof_deploy_${hash.slice(0, 32)}`;
   }
@@ -795,7 +803,7 @@ export class Store {
       this.run("DELETE FROM keys WHERE project = ?", id);
       this.run("DELETE FROM map_files WHERE project = ?", id);
       this.run("DELETE FROM projects WHERE id = ?", id);
-      this.run("DELETE FROM meta WHERE name = ?", `cut ${id}`);
+      this.run("DELETE FROM meta WHERE name = ?1 OR instr(name, ?1 || ' ') = 1", `cut ${id}`);
       this.maps.dropUnused();
     });
     await this.flush();
@@ -806,6 +814,12 @@ export class Store {
   removeEnvironment(id: number, env: string) {
     // The events go first. If this is interrupted, the rest is still there, to be deleted again.
     return this.#alone(async () => {
+      // Until all is gone, what is left doesn't say what was usual. A full disk can refuse this, and
+      // then the deletion is needed most.
+      const mark = () => this.meta(`cut ${id} ${env}`, String(Date.now()));
+      await this.write(mark).catch((error: unknown) =>
+        console.error("It can't be noted that an environment is deleted:", error),
+      );
       // What DuckDB refused was stored without one, and goes when it is old.
       const all = await this.query(
         `SELECT DISTINCT env FROM events WHERE project = ${id} AND env IS NOT NULL`,
@@ -814,6 +828,7 @@ export class Store {
         if (sameEnv(one) === env) await this.#removeAll(`project = ${id} AND env = $1`, [one]);
       await this.write(() => {
         this.#erase(id, env);
+        this.run("DELETE FROM meta WHERE name = ?", `cut ${id} ${env}`);
         const project = this.projects().find((one) => one.id === id)?.name;
         this.note(`deleted the environment ${env} of the project ${project}`);
       });
@@ -861,7 +876,7 @@ export class Store {
     await this.#apart(async (own) => {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
-        if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+        if (this.isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
     });
@@ -871,6 +886,8 @@ export class Store {
   addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
     return events.map((sent) => {
       const event = this.#clean(sent);
+      // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
+      if (counts.isOwn) event.data = sent.data;
       const issue =
         event.kind === "error"
           ? this.#issue(
@@ -981,9 +998,10 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?,
-           came_from = ?, came = ?, sure = ?
+        `UPDATE issues SET status = 'open', told = 0, cause = NULL, back = ?, reason = ?, deploy = ?,
+           came_in = ?, came_from = ?, came = ?, sure = ?
          WHERE id = ?`,
+        Date.now(),
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         ...cause(),
         found.id,
@@ -1160,6 +1178,21 @@ export class Store {
     if (!row) return undefined;
     const data: unknown = JSON.parse((row["data"] as string | null) ?? "null");
     return { ...(row as unknown as Found), data };
+  }
+
+  /** For what nobody waits for. No page and no event waits for it either. */
+  async count(sql: string, values: (string | number)[]): Promise<Record<string, unknown>[]> {
+    let rows: Record<string, unknown>[] = [];
+    await this.#apart(async (own) => {
+      const end = Date.now() + 2 * this.searchMs;
+      // Again and again: one that arrives before the query has started does nothing.
+      const timer = setInterval(() => {
+        if (this.isClosing || Date.now() > end) own.interrupt();
+      }, 50);
+      const found = own.runAndReadAll(sql, values).finally(() => clearInterval(timer));
+      rows = (await found).getRowObjectsJson();
+    });
+    return rows;
   }
 
   /** Reads one after the other. One that takes too long is stopped. */
@@ -1902,7 +1935,7 @@ export class Store {
     try {
       for (; next !== undefined; next = await this.#unsized(own, next + 200_000)) {
         const these = `bytes IS NULL AND seq >= ${next} AND seq < ${next + 200_000}`;
-        if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+        if (this.isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => {
           await own.run(`UPDATE events SET bytes = ${SIZE} WHERE ${these}`);
         });
@@ -1918,7 +1951,7 @@ export class Store {
 
   /** Deletes some that start at `seq` or later. Returns where to go on. */
   async #removeNext(own: DuckDBConnection, seq: number, where: string, values: string[] = []) {
-    if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+    if (this.isClosing) throw new Error("Hoofbeat is stopping.");
     const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
     const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
     if (typeof next?.["seq"] !== "number") return undefined;
@@ -1945,7 +1978,7 @@ export class Store {
     const message =
       "Events take more of Hoofbeat's disk than they may, so the oldest are deleted early. Give it a bigger disk, send less, or set HOOFBEAT_MAX_GB.";
     // Nobody else can know it, and send an error that this one would be counted under.
-    const print = createHmac("sha256", this.#salt).update("disk").digest("hex");
+    const print = this.secret("disk");
     const data = { format: "check", fingerprint: [print] };
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
     const [issue] = this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });
@@ -2025,7 +2058,7 @@ export class Store {
 
   /** Long deletions end at their next step, and go on after the start. */
   stop() {
-    this.#isClosing = true;
+    this.isClosing = true;
   }
 
   async close() {
