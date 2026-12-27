@@ -99,6 +99,7 @@ jobs:
   # daily-backup: the assertion (metric.queue_depth.mean < 100 over 24 hours) isn't carried over
   # daily-backup: the setting brand_new isn't carried over
   # daily-backup: the setting notify (devops-team) isn't carried over
+  # daily-backup: a number that breaks a rule alerts at once there. Here it is one of the 2 failures
   - name: daily-backup
     schedule: 0 2 * * *
     timezone: America/New_York
