@@ -88,7 +88,8 @@ async function tally(
   );
   const wanted = { ...search, kind: kind as Event["kind"] | undefined, project, env };
   const counts = await store.tally(wanted, size, end, ranges);
-  const gone = Math.floor((end - store.cutUntil(project, env)) / size);
+  const old = Math.max(store.cutUntil(project, env), Number(store.meta("pruned") ?? 0));
+  const gone = Math.floor((end - old) / size);
   const closed = new Set<number>();
   // From the oldest on, as the next planned time is known until it is over.
   for (const [from, to] of config.maintenance ? indexes : [])
@@ -111,8 +112,9 @@ const isPlanned = (config: JobConfig, from: number, to: number) =>
 export function nextRoom(config: JobConfig, minutes: number, start: number): number | undefined {
   // A moment more, as a count takes some time.
   const length = (minutes + 1) * MINUTE + DELAY;
-  // Each step reads the whole setting, and hourly work may leave only the weekend.
-  for (let [from, tries] = [start, 0]; tries < 200; tries++) {
+  // Each step reads every part of the setting, in 0.1 ms. Frequent work may leave only the weekend.
+  const most = 4000 / (config.maintenance ?? "").split(/[;\n]/).length;
+  for (let [from, tries] = [start, 0]; tries < most; tries++) {
     const next = maintenanceOf(config, from);
     if (!next || next.from >= from + length) return from + minutes * MINUTE + DELAY;
     from = next.until;

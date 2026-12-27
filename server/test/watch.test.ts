@@ -8,9 +8,10 @@ import { Alerts } from "../src/alerts.ts";
 import { Checker } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
 import { agentToken } from "../src/mcp.ts";
+import { DEFAULTS } from "../src/rules.ts";
 import { save, SHAPES, check, type Fields } from "../src/setup.ts";
 import { Store } from "../src/store.ts";
-import { preview } from "../src/watch.ts";
+import { nextRoom, preview } from "../src/watch.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -156,9 +157,11 @@ test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
   assert.ok(Date.now() - Number(store.meta("outage")) < MINUTE);
   // The clock was ahead, which looked like an outage.
   await store.write(() => store.meta("outage", String(Date.now() + DAY)));
+  await store.write(() => store.meta("pruned", String(Date.now() + DAY)));
   await store.write(() => store.meta("alive", String(Date.now() + DAY)));
   await store.write(() => store.tick(Date.now()));
   assert.ok(Number(store.meta("outage")) <= Date.now());
+  assert.ok(Number(store.meta("pruned")) <= Date.now());
 });
 
 test("compares with the same time in the last weeks", async (t) => {
@@ -222,7 +225,7 @@ test("leaves out closed hours and deleted weeks from what is usual", async (t) =
   // What is left of the second week can't say what is usual.
   await store.prune(14, now);
   assert.equal((await look(known))[0], "ok");
-  assert.equal(store.cutUntil(1), now - 14 * DAY);
+  assert.equal(store.meta("pruned"), String(now - 14 * DAY));
 });
 
 test("counts errors, and an environment with a line break", async (t) => {
@@ -325,6 +328,13 @@ test("an agent can change such a check, and still can't reach a private address 
   await change(other);
   await assert.rejects(change({ name: "b", kind: "events" }), /needs its url too/);
   assert.equal((await change({ kind: "http", url: "http://10.0.0.1/" }))?.publicOnly, true);
+});
+
+test("finds the weekend, whatever the day is", () => {
+  const maintenance = "*/15 * * * 1-5 for 10 minutes";
+  const config = { ...DEFAULTS, maintenance, timezone: "UTC" };
+  const monday = Date.parse("2026-12-28T00:00Z");
+  assert.equal(nextRoom(config, 60, monday), monday + 5 * DAY - 5 * MINUTE + 61 * MINUTE);
 });
 
 test("refuses a search or limits that can't be right", async (t) => {

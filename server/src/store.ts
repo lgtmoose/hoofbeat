@@ -704,12 +704,11 @@ export class Store {
     return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
-  /** Until when the events of a project are deleted, by age or early, or 0. With an environment, also when
+  /** The newest event of a project that was deleted early, or 0. With an environment, also when
    * somebody began to delete that one. */
   cutUntil(project: number, env?: string): number {
     const own = env === undefined ? 0 : (this.meta(`cut ${project} ${sameEnv(env)}`) ?? 0);
-    const old = Number(this.meta("pruned") ?? 0);
-    return Math.max(old, Number(this.meta(`cut ${project}`) ?? 0), Number(own));
+    return Math.max(Number(this.meta(`cut ${project}`) ?? 0), Number(own));
   }
 
   /** The name of a project, when there is more than one to tell apart. */
@@ -1727,7 +1726,8 @@ export class Store {
     // The clock was ahead, and is right again.
     const isBack = now < alive;
     if (isBack) {
-      if (Number(this.meta("outage")) > now) this.meta("outage", String(now));
+      for (const name of ["outage", "pruned"])
+        if (Number(this.meta(name)) > now) this.meta(name, String(now));
       this.#correctDeploys(now);
       this.#past.clear();
     }
