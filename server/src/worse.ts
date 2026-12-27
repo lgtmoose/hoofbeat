@@ -5,6 +5,9 @@ const MINUTE = 60_000;
 const DAY = 86_400_000;
 /** An error is counted in parts of this length, beginning with the deploy. */
 const PART = 30 * MINUTE;
+/** What came at the same time of the day can have come a little earlier, or an hour when the clocks
+ * change. */
+const EARLY = 3 * PART;
 
 /** An error that comes much more often since a deploy. */
 interface Risen {
@@ -50,8 +53,12 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   const name = /^[0-9a-f]{40,}$/.test(release) ? release.slice(0, 7) : release.slice(0, 50);
   await store.write(() => {
     const known = store.issue(worst.issue);
-    // Its project can be gone by now.
-    if (!known || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length) return;
+    // Its project or environment can be gone by now, or about to go.
+    if (
+      !known ||
+      !store.rows("SELECT 1 FROM deploys WHERE id = ? AND time = ?", id, deploy.time).length
+    )
+      return;
     // Its environment is spelled as the app does, and that decides who hears of it.
     // The event itself is redacted, and 10.0.3.17 can also be an address.
     const others = more.length ? `, and ${more.length} more` : "";
@@ -68,7 +75,7 @@ async function compare(store: Store, deploy: Deploy, now: number) {
 async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]> {
   const { id, project, env, service, release, time } = deploy;
   // Without all of them, nobody knows what is usual.
-  const isCut = () => store.cutUntil(project) > time - 7 * DAY;
+  const isCut = () => store.cutUntil(project) > time - 7 * DAY - EARLY;
   if (isCut()) return [];
   // The same goes for an error that is new, or came back, since then.
   const known = store.rows(
@@ -134,8 +141,8 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
                OR $8 <> '[]' AND release = $5 AND (service IS NULL
                  OR service NOT IN (SELECT unnest(from_json($8::JSON, '["VARCHAR"]')))))
            ELSE release IS DISTINCT FROM $5 OR epoch_ms(time) < $7 END
-         AND (time >= epoch_ms($2::BIGINT - ${DAY})
-           OR time BETWEEN epoch_ms($2::BIGINT - ${7 * DAY}) AND epoch_ms($2::BIGINT - ${6 * DAY}))
+         AND (time >= epoch_ms($2::BIGINT - ${DAY + EARLY})
+           OR time BETWEEN epoch_ms($2::BIGINT - ${7 * DAY + EARLY}) AND epoch_ms($2::BIGINT - ${6 * DAY}))
        GROUP BY ALL)
      SELECT issue, sum(n) FILTER (part >= 0)::DOUBLE AS since,
        coalesce(max(n) FILTER (part < 0), 0)::DOUBLE AS before

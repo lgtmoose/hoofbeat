@@ -812,6 +812,10 @@ export class Store {
   removeEnvironment(id: number, env: string) {
     // The events go first. If this is interrupted, the rest is still there, to be deleted again.
     return this.#alone(async () => {
+      // Without the events before them, the last deploys would look like the cause of every error.
+      await this.write(() =>
+        this.run("UPDATE deploys SET time = 0 WHERE project = ? AND same_env(env) = ?", id, env),
+      );
       // What DuckDB refused was stored without one, and goes when it is old.
       const all = await this.query(
         `SELECT DISTINCT env FROM events WHERE project = ${id} AND env IS NOT NULL`,

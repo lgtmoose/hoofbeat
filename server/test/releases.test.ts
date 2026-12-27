@@ -975,6 +975,12 @@ test("a release is only said to do worse when what was usual is known", async (t
   store.run("UPDATE issues SET created = ? WHERE title = 'Slow'", now - 2 * DAY);
   await deploy("slow", 12 * MINUTE);
   assert.match((await compare())[3] ?? "", /^slow does worse: 90 times/);
+  // What comes each day came a little earlier the day before, or an hour when the clocks change.
+  await send(DAY + 80 * MINUTE, 50, "Daily");
+  await send(9 * MINUTE, 50, "Daily", "daily");
+  store.run("UPDATE issues SET created = ? WHERE title = 'Daily'", now - 2 * DAY);
+  await deploy("daily", 10 * MINUTE);
+  assert.equal((await compare()).length, 4);
   // Other code with the same name can't be the reason for what came before it.
   store.run("DELETE FROM deploys");
   await send(25 * MINUTE, 30, "Refused", "new");
@@ -991,4 +997,13 @@ test("a release is only said to do worse when what was usual is known", async (t
       ),
     );
   assert.equal((await compare()).length, 4);
+  // An environment that is being deleted has no events before a deploy, for a while.
+  const query = store.query.bind(store);
+  const times: unknown[] = [];
+  store.query = (...given) => {
+    if (given[0].includes("DISTINCT env")) times.push(...store.rows("SELECT time FROM deploys"));
+    return query(...given);
+  };
+  await store.removeEnvironment(project, "production");
+  assert.ok(times.length > 0 && times.every((row) => (row as { time: number }).time === 0));
 });
