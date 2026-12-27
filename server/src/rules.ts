@@ -72,12 +72,14 @@ export interface JobState {
   owed?: number;
   /** The numbers with a rule that a finished run has sent. Only those are missed. */
   sent?: string[];
-  /** The settings that its pings bring, which replace what somebody sets by hand. */
-  brings?: string[];
+  /** When its pings last brought a setting, which replaces what somebody sets by hand. */
+  brings?: Record<string, number>;
   /** The latest numbers of good runs that must be as usual, newest first. */
   seen?: Record<string, number[]>;
   /** The numbers of the last run that weren't, until somebody says that they are fine. */
   odd?: Record<string, number>;
+  /** Nothing else was wrong with that run, and how many were bad then. */
+  badOdd?: number;
 }
 
 export const DEFAULTS: JobConfig = {
@@ -182,8 +184,16 @@ function learn(
   return odd.length ? { ...next, odd: Object.fromEntries(odd) } : next;
 }
 
-/** Somebody says that the odd numbers of the last run are fine. */
-export function accept({ odd = {}, ...state }: JobState): JobState {
+/** Somebody says that the odd numbers of the last run are fine, so it was a good one after all. */
+export function accept(config: JobConfig, { badOdd, ...before }: JobState, now: number): JobState {
+  const state = withOdd(before);
+  const [run, ...older] = state.last ?? [];
+  // Something else can have gone wrong since.
+  if (!run || badOdd !== state.bad || state.status === "paused") return state;
+  return good(config, { ...state, last: [{ ...run, ok: true }, ...older] }, now);
+}
+
+function withOdd({ odd = {}, ...state }: JobState): JobState {
   const added = Object.entries(odd).map(
     ([name, value]) => [name, [value, ...seenOf(state, name)].slice(0, USUAL_RUNS)] as const,
   );
@@ -506,14 +516,18 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
     delete state.odd;
+    delete state.badOdd;
     delete state.seen;
     Object.assign(state, learn(config, before, ping, !broke));
     if (config.rules || before.sent)
       state.sent = parseRules(config.rules)
         .map(({ name }) => name)
         .filter((name) => before.sent?.includes(name) || numberOf(ping, name) !== undefined);
-    if (broke)
-      return bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
+    if (broke) {
+      const isOnlyOdd = state.odd && !broken(config, withOdd({ ...before, ...state }), ping);
+      state = bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
+      return isOnlyOdd ? { ...state, badOdd: state.bad } : state;
+    }
     return good(config, state, now);
   }
   if (ping.why) return bad(config, state, "failing", `${ping.why}.`, now, open?.at);

@@ -7,6 +7,8 @@ import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
 import {
+  newJob,
+  broken,
   accept,
   DEFAULTS,
   MAX_RULE_TEXT,
@@ -17,7 +19,7 @@ import {
   windowsOf,
   type JobConfig,
 } from "./rules.ts";
-import { sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
+import { type Run, sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
 
 export type Fields = Record<string, unknown>;
 export interface Field {
@@ -387,7 +389,7 @@ export async function save(
   kind: Kind,
   given: Fields,
   who: Who,
-  { id, isNew }: { id?: number; isNew?: boolean } = {},
+  { id, isNew, usual }: { id?: number; isNew?: boolean; usual?: string | undefined } = {},
 ): Promise<Saved> {
   const { now } = who;
   let dry: Saved | undefined;
@@ -413,6 +415,10 @@ export async function save(
         ? old?.source
         : file && { name: file, settings: Object.keys(settings).sort() }
     ) as Job["source"];
+    // Somebody else can have added another one since this page was opened.
+    const rules = old?.config.rules;
+    if (usual && !parseRules(rules).some((rule) => rule.name === usual && rule.is === "usual"))
+      settings["rules"] = [rules, `${usual} usual`].filter(Boolean).join(", ");
     if (file) for (const gone of old?.source?.settings ?? []) settings[gone] ??= null;
 
     // Agents are shown a check without its secrets. Sent back like that, it would break.
@@ -498,7 +504,11 @@ export async function save(
     if (dry) return dry;
     throw error;
   });
-  if (!dry && saved.changed.includes("rules")) await learnFrom(store, saved.job);
+  // Without its history, a rule learns from the next runs.
+  if (!dry && saved.changed.includes("rules"))
+    await learnFrom(store, saved.job).catch((error: unknown) =>
+      console.error("could not learn from earlier runs:", error),
+    );
   return saved;
 }
 
@@ -509,9 +519,16 @@ async function learnFrom(store: Store, { id }: Job) {
     is === "usual" && !job?.state.seen?.[name] ? name : [],
   );
   if (!job || !names.length) return;
-  const runs = (await store.runs(job, USUAL_RUNS)).filter(
-    (run) => run.level === "ok" && !run.broke,
-  );
+  const plain = newJob(job.config, 0);
+  const isGood = ({ level, broke, seconds, numbers }: Run) =>
+    level === "ok" &&
+    !broke &&
+    !broken(job.config, plain, {
+      state: "ok",
+      metrics: Object.fromEntries(numbers),
+      ...(seconds !== null && { duration: seconds }),
+    });
+  const runs = (await store.runs(job, USUAL_RUNS)).filter(isGood);
   const before = names.map((name) => {
     const values = runs.map((run) =>
       name === "duration" ? run.seconds : (run.numbers.get(name) ?? null),
@@ -533,7 +550,7 @@ export const acceptNumbers = (store: Store, id: number, shown: string | null, wh
     const job = jobOf(store, "job", id);
     if (!job.state.odd || JSON.stringify(job.state.odd) !== shown)
       throw new BadInput("The job has run again meanwhile, so look at its numbers first.");
-    store.update(job, job.config, accept(job.state), who.now);
+    store.update(job, job.config, accept(job.config, job.state, who.now), who.now);
     record(store, job, "accepted the numbers of", who, job.state.odd);
   });
 

@@ -283,8 +283,8 @@ If you don't know the limits, let Hoofbeat learn them: `rows usual` is a rule to
 It alerts when a number is far outside that of the last 50 good runs: "The run finished, but rows is 3 and is usually 3800 to 4200."
 
 - **Far outside** is lower than the lowest or higher than the highest, by more than most of them differ, and by at least a fifth of the middle one. For `duration` it is at least 10 seconds.
-- **It learns from the runs before the rule,** or else needs 10 runs first. The job's page says so meanwhile. A rule that comes with a ping learns only from the runs after it.
-- **An unusual number isn't learned,** so the next one alerts too. If it is fine, press **This is fine** on the job's page, and it counts as usual.
+- **It learns from the runs before the rule,** if they broke no other, or else needs 10 runs first. The job's page says so meanwhile. A rule that comes with a ping learns only from the runs after it.
+- **An unusual number isn't learned,** so the next one alerts too. If it is fine, press **This is fine** on the job's page: it counts as usual, and the run as a good one.
 - **A quiet weekend is usual** once there was one. So a job that finds nothing on Saturdays can also find nothing on a Tuesday without an alert. Add a plain rule if that matters.
 
 Not covered: what is usual at a time of the day or week, rules that compare with the run before, and numbers from the command line tool or from the wrappers for node-cron, node-schedule, BullMQ and Agenda.

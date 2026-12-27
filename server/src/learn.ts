@@ -138,7 +138,7 @@ export function learnSchedule(
     return undefined;
   const count = Math.ceil(gap / MINUTE - 0.1);
   const pauses = gaps.filter((one) => one > count * MINUTE + slack).length;
-  if (pauses > pausesIn(span)) return undefined;
+  if (pauses > pausesIn(span) || starts.length * gap < FITS * span) return undefined;
   const schedule = count % 60 ? `every ${count} minutes` : `every ${count / 60} hours`;
   return intervalSeconds(schedule) ? { schedule, runs: starts.length, since } : undefined;
 }

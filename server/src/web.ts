@@ -508,8 +508,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     );
     const [newest] = runs;
     // Its next ping, or the next sync of its file, would take a change here away again.
+    const lately = runs[9]?.time ?? 0;
     const isKept = (name: string) =>
-      state.brings?.includes(name) || job.source?.settings.includes(name) || false;
+      (state.brings?.[name] ?? 0) > lately || job.source?.settings.includes(name) || false;
     const isUnplanned = canChange && !config.schedule && runs.length > 2;
     const starts = isUnplanned ? await store.starts(job, LEARNED) : [];
     const learned = learnSchedule(starts, config, clock());
@@ -695,6 +696,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       }
       if (action === "resume") await setup.resumeJob(store, kind, id, who);
       if (action === "accept") await setup.acceptNumbers(store, id, form.get("numbers"), who);
+      if (action === "learn")
+        await setup.save(store, kind, {}, who, { id, usual: form.get("number") ?? undefined });
       if (action === "settings" || action === "publish") {
         const shape = setup.SHAPES[kind];
         const given = setup.check(shape, [], setup.fromText(shape, form));

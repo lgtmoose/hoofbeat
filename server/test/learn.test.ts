@@ -76,6 +76,8 @@ test("nothing is suggested when the runs don't say enough", () => {
   assert.equal(learn(starts("*/5 * * * *", 0.5), 0.5), undefined, "it may not run at night");
   assert.equal(learn(starts("*/5 8-17 * * *", 6), 6), undefined, "it doesn't run at night");
   assert.equal(learn(starts("*/5 8-17 * * *", 6), 5.5), undefined, "also when asked at noon");
+  for (const schedule of ["*/5 * * * 1-5", "0 * * * 1-5"])
+    assert.equal(learn(starts(schedule, 9.5), 9.5), undefined, "it rests in the weekend");
   assert.equal(learn(starts("*/5 0-3,5-23 * * *", 6), 5.5), undefined, "it rests an hour a night");
   const late = starts("0 3 * * *", 20).map((time, index) => time + (index % 4 ? 0 : 3 * MINUTE));
   assert.equal(learn(late, 20), "0 3 * * *");
@@ -166,11 +168,19 @@ test("a quiet weekend is usual when it was one before", () => {
 
 test("somebody can say that an odd number is fine", () => {
   const { state } = runs({ rules: "rows usual" }, [...usualRows, 9000]);
-  const next = accept(state);
+  const next = accept({ ...DEFAULTS, rules: "rows usual" }, state, begin + 40 * DAY);
+  assert.deepEqual([state.status, next.status, next.last?.[0]?.ok], ["failing", "ok", true]);
   assert.equal(next.odd, undefined);
   const config = { ...DEFAULTS, rules: "rows usual" };
   const again = onPing(config, next, { state: "ok", metrics: { rows: 9100 } }, begin + 90 * DAY);
   assert.equal(again.status, "ok");
+  // Not when something else was wrong with it, or is since.
+  const both = { ...DEFAULTS, rules: "rows usual, rows < 5000" };
+  const wrong = runs(both, [...usualRows, 9000]).state;
+  assert.equal(accept(both, wrong, begin + 40 * DAY).status, "failing");
+  const failed = onPing(config, state, { state: "run" }, begin + 40 * DAY);
+  const stuck = onTick(config, failed, begin + 50 * DAY);
+  assert.equal(accept(config, stuck, begin + 50 * DAY).status, "failing");
   // It doesn't make everything fine.
   assert.ok(usualOf(next, "rows")!.low > 2000);
 });

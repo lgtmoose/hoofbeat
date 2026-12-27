@@ -609,9 +609,12 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   const value = (name: string) =>
     new RegExp(`type="hidden"\\s+name="${name}"\\s+value="([^"]*)"`).exec(text)?.[1] as string;
   await act("/jobs/1", { action: "settings", schedule: value("schedule") });
-  await act("/jobs/1", { action: "settings", rules: value("rules") });
+  // Somebody else adds one while this page is open.
+  await act("/jobs/1", { action: "settings", rules: "rows > 0" });
+  await act("/jobs/1", { action: "learn", number: value("number") });
+  await act("/jobs/1", { action: "learn", number: "rows" });
   const { config, state } = store.job(1)!;
-  assert.deepEqual([config.schedule, config.rules], ["0 * * * *", "rows usual"]);
+  assert.deepEqual([config.schedule, config.rules], ["0 * * * *", "rows > 0, rows usual"]);
   assert.equal(state.seen?.["rows"]?.length, 50, "it learned from the runs before");
   const next = await see("/jobs/1");
   assert.match(next, /Usually 4,010 to 4,059\. Alerts below about 3,\d+/);
@@ -628,6 +631,7 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   assert.match(await late.text(), /The job has run again meanwhile/);
   await act("/jobs/1", { action: "accept", numbers: '{"rows":3}' });
   assert.equal(store.job(1)?.state.odd, undefined);
+  assert.equal(store.job(1)?.state.status, "ok");
   await send(4, time.now + 1);
   assert.equal(store.job(1)?.state.status, "ok");
   await act("/jobs/1", { action: "settings", rules: "" });
@@ -654,7 +658,7 @@ test("nothing is suggested that the next ping would take away, or that would ale
   await store.flush();
   const ends = await see("/jobs/1");
   assert.match(ends, /<code>30 \* \* \* \*<\/code>/);
-  const learned = [...ends.matchAll(/value="(\w+) usual"/g)].map(([, name]) => name);
+  const learned = [...ends.matchAll(/name="number" value="(\w+)"/g)].map(([, name]) => name);
   assert.deepEqual(learned, ["duration", "rows"]);
   const own = await see("/jobs/2");
   assert.match(own, /<code>0 \* \* \* \*<\/code>[^]*Set it in the code/);

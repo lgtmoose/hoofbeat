@@ -177,12 +177,8 @@ export function numberCharts({ config, state }: Job, runs: Run[], canLearn: bool
         isSteady &&
         !own.length &&
         html`<form method="post">
-          <input
-            type="hidden"
-            name="rules"
-            value="${[config.rules, `${name} usual`].filter(Boolean).join(", ")}"
-          />
-          <button name="action" value="settings" class="quiet">Tell me when it is unusual</button>
+          <input type="hidden" name="number" value="${name}" />
+          <button name="action" value="learn" class="quiet">Tell me when it is unusual</button>
         </form>`
       }
       ${draw({ words: `${name} of the last ${runs.length} runs. ${words}.`, runs, valueOf, rules: [...fixed, ...limits], isTime })}
