@@ -1006,6 +1006,20 @@ test("a release is only said to do worse when what was usual is known", async (t
   store.query = query;
   assert.equal((await compare()).length, 4);
   store.run("DELETE FROM meta WHERE name LIKE 'cut % production'");
+  // Somebody ignores the error while it is counted.
+  const count = store.count.bind(store);
+  store.count = async (...given) => {
+    const rows = await count(...given);
+    store.run("UPDATE issues SET status = 'ignored' WHERE title = 'Refused'");
+    return rows;
+  };
+  assert.equal((await compare()).length, 4);
+  store.count = count;
+  store.run("UPDATE issues SET status = 'open' WHERE title = 'Refused'");
+  // It was replaced, by a script that writes the environment in another way.
+  store.run("INSERT INTO deploys (project, env, service, release, time, head) VALUES (?, 'production\n', '', 'x', ?, '')", project, now - MINUTE); // prettier-ignore
+  assert.equal((await compare()).length, 4);
+  store.run("DELETE FROM deploys WHERE release = 'x'");
   assert.equal((await compare()).length, 5);
   await store.removeEnvironment(project, "production");
   assert.equal(store.cutUntil(project, "production"), 0);

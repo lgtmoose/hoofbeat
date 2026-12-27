@@ -24,7 +24,7 @@ interface Risen {
 export async function compareDeploys(store: Store, now: number): Promise<void> {
   const deploys = store.rows(
     `SELECT * FROM deploys WHERE time BETWEEN ?1 AND ?2 AND NOT EXISTS (
-       SELECT 1 FROM deploys AS other WHERE other.project = deploys.project AND other.env = deploys.env
+       SELECT 1 FROM deploys AS other WHERE other.project = deploys.project AND same_env(other.env) = same_env(deploys.env)
          AND (other.service IN ('', deploys.service) OR deploys.service = '')
          AND (other.time, other.id) > (deploys.time, deploys.id))`,
     now - PART,
@@ -53,8 +53,9 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   const name = /^[0-9a-f]{40,}$/.test(release) ? release.slice(0, 7) : release.slice(0, 50);
   await store.write(() => {
     const known = store.issue(worst.issue);
-    // Its project or environment can be gone by now.
-    if (!known || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length) return;
+    // Its project or environment can be gone by now, and somebody can have dealt with the error.
+    if (known?.status !== "open" || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length)
+      return;
     // Its environment is spelled as the app does, and that decides who hears of it.
     // The event itself is redacted, and 10.0.3.17 can also be an address.
     const others = more.length ? `, and ${more.length} more` : "";
@@ -86,7 +87,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   // A name such as "latest" is that of the version before too. One of another service that is an
   // hour old at most can be from the same rollout.
   const isNew = !store.rows(
-    `SELECT 1 FROM deploys WHERE project = ?1 AND env = ?2 AND release = ?3 AND id < ?6
+    `SELECT 1 FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND release = ?3 AND id < ?6
        AND (service = ?5 OR time < ?4 AND (service = '' OR ?5 = ''))`,
     project,
     env,
@@ -100,7 +101,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     .map((row) => row["service"]);
   // When several services have this release, nobody knows which of them a machine runs.
   const isAlone = !store.rows(
-    "SELECT 1 FROM deploys WHERE project = ? AND env = ? AND release = ? AND service <> ? LIMIT 1",
+    "SELECT 1 FROM deploys WHERE project = ? AND same_env(env) = same_env(?) AND release = ? AND service <> ? LIMIT 1",
     project,
     env,
     release,
