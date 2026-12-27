@@ -41,7 +41,7 @@ const MORE = String.raw`@{1,3}[\w!$%*+.^~-]{1,100}`;
 const LONGER = String.raw`(?!\d{1,5}[^\w@!$%*+.^~-])[^\s/@"'<>]{1,3000}`;
 
 /** In an address of a database or a mail server, a password can also have a / in it, or follow a user such as joe@corp. */
-const SERVICE = String.raw`(\b(?:postgres(?:ql)?|mysql|mariadb|rediss?|mongodb|amqps?|smtps?)(?:\+\w{1,20})?://[^\s:/@?#,;&="']{0,100}(?:@[^\s:/@?#,;&="']{1,100})?:)(?!\d{1,5}(?:[/?#,;&|)}\]]|$))(?:[^\s@"'<>:]|:(?!//)){1,3000}(?:@{1,3}[\w!$%*+.^~/-]{1,100}){0,3}(?=@)`;
+const SERVICE = String.raw`(\b(?:postgres(?:ql)?|mysql|mariadb|rediss?|mongodb|amqps?|smtps?)(?:\+\w{1,20})?://(?!\[)[^\s:/@?#,;&="']{0,100}(?:@[^\s:/@?#,;&="']{1,100})?:)(?!\d{1,5}(?:[/?#,;&|)}\]]|$))(?:[^\s@"'<>:]|:(?!//)){1,3000}(?:@{1,3}[\w!$%*+.^~/-]{1,100}){0,3}(?=@)`;
 
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
@@ -292,10 +292,12 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     }
     // So do settings of containers, as {name, value}.
     const all = Object.entries(value) as [string, unknown][];
-    const label = all
+    const labels = all
       .filter(([key, item]) => /^(?:name|key)$/i.test(key) && typeof item === "string")
-      .map(([, item]) => judge(item as string))
-      .find((one) => one.isSecret || one.isGone || one.isKept);
+      .map(([, item]) => judge(item as string));
+    const label =
+      labels.find((one) => !one.isKept && (one.isSecret || one.isGone)) ??
+      labels.find((one) => one.isKept);
     // Two names can look the same after this, such as addresses in one network.
     const seen = new Map<string, number>();
     const entries = all.map(([key, item]) => {

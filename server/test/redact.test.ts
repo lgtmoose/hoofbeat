@@ -518,6 +518,12 @@ test("what is set for a whole name with brackets counts more than its word", () 
   assert.equal(encoded.text("user[address][zip]=12"), "user[address][zip]=[secret removed]");
   const field = { name: "csrf", value: "joe@corp.example" };
   assert.deepEqual(redactor("salt", { keep: ["csrf"] }).clean(field), field);
+  const both = redactor("salt", { keep: ["form"] }).clean({
+    key: "form",
+    name: "password",
+    value: "Hunter2",
+  });
+  assert.doesNotMatch(JSON.stringify(both), /Hunter2/);
   const session = redactor("salt", { keep: ["session"] });
   assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
   assert.match(JSON.stringify(session.clean({ "session[by]": "joe@corp.example" })), /\[email/);
@@ -586,6 +592,7 @@ test("a password in an address may hold what should have been encoded", () => {
     "http://localhost:$PORT/node_modules/react@18.2.0/index.js",
     "git+ssh://git@host:repo@v1",
     "redis://cache:6379/0?by=joe@mail",
+    "redis://[::1]:6379/0?by=joe@mail",
     "ssh://git@host:22|by=joe@mail",
     "[ssh://git@host:22][joe@mail]",
     `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
