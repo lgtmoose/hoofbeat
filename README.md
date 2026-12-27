@@ -186,15 +186,18 @@ Deploys have an address of their own, on the Releases page of anyone who can cha
   hoofbeat deploy 1.4.2 --service checkout  # or a name of your own
   ```
 
-  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. The tag says which release you get, from 0.4.0 on. `@main` is the latest one, and an input `version: 0.4.0` chooses another. If you pin the action to a commit, add the `version` too. Install it before you deploy, so that a failed download can't make a finished deploy look broken:
+  In GitHub Actions, the whole job is this. `lgtmoose/hoofbeat` installs the command on Linux, macOS and Windows, for all that it can do. The tag says which release you get, from 0.4.0 on. `@main` is the latest one, and an input `version: 0.4.0` chooses another. If you pin the action to a commit, add the `version` too. The checksums that it compares are from that release too, so they find a broken download, not a file that somebody replaced. If the download fails, this deploy still succeeds:
 
   ```yaml
   - uses: actions/checkout@v7
     with:
       fetch-depth: 200
-  - uses: lgtmoose/hoofbeat@v0.4.0
   - run: ./deploy.sh # What you have already.
-  - run: hoofbeat deploy --env production
+  - uses: lgtmoose/hoofbeat@v0.4.0
+    id: hoofbeat
+    continue-on-error: true
+  - if: steps.hoofbeat.outcome == 'success'
+    run: hoofbeat deploy --env production
     env:
       HOOFBEAT_DEPLOY_DSN: ${{ secrets.HOOFBEAT_DEPLOY_DSN }}
   ```
