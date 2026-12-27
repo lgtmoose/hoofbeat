@@ -1,0 +1,568 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// tool is another monitoring service that import can read.
+type tool struct {
+	keyName, origin string
+	sign            func(request *http.Request, key string)
+	read            func(*remote) ([]*monitor, error)
+}
+
+func bearer(request *http.Request, key string) { request.Header.Set("Authorization", "Bearer "+key) }
+
+var tools = map[string]tool{
+	"cronitor": {"CRONITOR_API_KEY", "https://monitor.io", func(request *http.Request, key string) {
+		request.SetBasicAuth(key, "")
+		request.Header.Set("Cronitor-Version", "2025-11-28")
+	}, readCronitor},
+	"healthchecks": {"HEALTHCHECKS_API_KEY", "https://healthchecks.io", func(request *http.Request, key string) {
+		request.Header.Set("X-Api-Key", key)
+	}, readHealthchecks},
+	"uptimerobot": {"UPTIMEROBOT_API_KEY", "https://api.uptimerobot.com", bearer, readUptimeRobot},
+	"sentry":      {"SENTRY_AUTH_TOKEN", "https://sentry.io", bearer, readSentry},
+}
+
+var (
+	fiveFields = regexp.MustCompile(`^[\w*/,#?-]+( [\w*/,#?-]+){4}$`)
+	jsonPath   = regexp.MustCompile(`^[\w-]+(\[\d+\])*(\.[\w-]+(\[\d+\])*)*$`)
+	timeSpan   = regexp.MustCompile(`^(\d+(?:\.\d+)?|)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)$`)
+	timeOfDay  = regexp.MustCompile(`^at (\d\d?):(\d\d)$`)
+	assertion  = regexp.MustCompile(`^(\S+)(?:\s+(.+?))??\s+(!contains|contains|!=|<=|>=|=|<|>)\s+(.+)$`)
+	metric     = regexp.MustCompile(`^metric\.([\p{L}\p{N}_.-]{1,50})$`)
+	nextCursor = regexp.MustCompile(`rel="next";\s*results="true";\s*cursor="([^"]+)"`)
+)
+
+// secondsOf reads "15min" and "1.2s". Without a number, as in "every minute", it is one.
+func secondsOf(text string) (seconds float64, ok bool) {
+	found := timeSpan.FindStringSubmatch(text)
+	if found == nil {
+		return 0, false
+	}
+	count := 1.0
+	if found[1] != "" {
+		count, _ = strconv.ParseFloat(found[1], 64)
+	}
+	if strings.HasPrefix(found[2], "ms") || strings.HasPrefix(found[2], "mil") {
+		return count / 1000, true
+	}
+	return count * map[byte]float64{'s': 1, 'm': 60, 'h': 3600, 'd': 86_400, 'w': 604_800}[found[2][0]], true
+}
+
+// https://monitor.io/docs/monitors-api.md and https://monitor.io/api/openapi.json
+func readCronitor(r *remote) (all []*monitor, err error) {
+	page, query := 1, url.Values{"pageSize": {"1000"}, "withStatus": {"false"}}
+	found, err := r.list("/api/monitors", query, "monitors", "page", func(answer map[string]any, _ http.Header, got int) string {
+		if float64(got) >= amount(answer["total_monitor_count"]) {
+			return ""
+		}
+		page++
+		return strconv.Itoa(page)
+	})
+	for _, one := range found {
+		all = append(all, fromCronitor(one))
+	}
+	return all, err
+}
+
+// https://monitor.io/docs/monitors-api.md#yaml-configuration
+func readCronitorFile(path string) (all []*monitor, err error) {
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var groups map[string]map[string]map[string]any
+	problem := fmt.Errorf("%s isn't YAML as Cronitor exports it", path)
+	if yaml.Unmarshal(text, &groups) != nil {
+		return nil, problem
+	}
+	for _, group := range slices.Sorted(maps.Keys(groups)) {
+		for _, key := range slices.Sorted(maps.Keys(groups[group])) {
+			one := groups[group][key]
+			if one == nil {
+				one = map[string]any{}
+			}
+			one["key"], one["type"] = key, strings.TrimSuffix(group, "s")
+			// Its values are of the same types as those of the API then.
+			text, err := json.Marshal(one)
+			if err != nil {
+				return nil, problem
+			}
+			same, _ := decodeJSON(text)
+			all = append(all, fromCronitor(same.(map[string]any)))
+		}
+	}
+	return all, nil
+}
+
+func fromCronitor(from map[string]any) *monitor {
+	m := &monitor{from: from, kind: "job"}
+	m.open("request")
+	what, platform, title := m.text("type"), m.text("platform"), m.text("name")
+	if m.name = m.text("key"); what == "check" && title != "" {
+		m.name = title // Nothing pings it, so its key doesn't matter.
+	} else if title != "" && title != m.name {
+		m.note("its title there is %s", title)
+	}
+	isWeb := false
+	switch {
+	case what == "job" || what == "heartbeat":
+	case what == "check" && platform == "tcp":
+		m.port(m.text("request.url"))
+	case what == "check" && platform != "udp":
+		m.kind, isWeb = "check", platform != "mcp"
+		if m.address(m.text("request.url")); !isWeb {
+			m.set("kind", "mcp")
+		} else if platform == "browser" {
+			m.note("it runs a browser there. Here the page's scripts don't run")
+		}
+	default:
+		m.leaveOut(fmt.Sprintf("Hoofbeat has nothing like this %s %s", platform, what))
+	}
+	if m.kind == "" {
+		return m
+	}
+	m.paused = m.take("paused") == true
+	m.paused = m.take("disabled") == true || m.paused
+
+	schedules := m.list("schedules")
+	if one := m.text("schedule"); one != "" { // The older API and the YAML have only this one.
+		schedules = append(schedules, one)
+	}
+	zone := m.text("timezone")
+	for i, one := range schedules {
+		schedule := oneLine(fmt.Sprint(one))
+		if at := timeOfDay.FindStringSubmatch(schedule); at != nil {
+			hour, _ := strconv.Atoi(at[1])
+			minute, _ := strconv.Atoi(at[2])
+			schedule = fmt.Sprintf("%d %d * * *", minute, hour)
+		}
+		span, _ := strings.CutPrefix(schedule, "every ")
+		if seconds, isSpan := secondsOf(span); i > 0 {
+			m.lost("a further schedule", schedule)
+		} else if isSpan {
+			m.every(seconds)
+		} else if m.cron(schedule, zone); zone == "" {
+			m.note("it has the time zone of the account there. Add a timezone, or it is UTC")
+		}
+	}
+
+	// Without a value, these are the documented defaults.
+	grace, isGiven := m.from["grace_seconds"].(json.Number)
+	if !isGiven && what == "job" {
+		grace = "60"
+	}
+	delete(m.from, "grace_seconds")
+	tolerated, missed := m.number("failure_tolerance"), m.number("schedule_tolerance")
+	if m.kind == "job" {
+		m.setNumber("grace", amount(grace))
+		if missed != tolerated {
+			m.note("it tolerates %v missed runs there. Here they count like failures, of which it tolerates %v", missed, tolerated)
+		}
+	}
+	if tolerated > 0 {
+		m.setNumber("failures", tolerated+1)
+	}
+	m.carry("request.timeout_seconds", "timeout", 1)
+	assertions := m.list("assertions")
+	for _, one := range assertions {
+		if !m.assert(fmt.Sprint(one), what == "job", isWeb, amount(grace)) {
+			m.lost("the assertion", one)
+		}
+	}
+	if len(m.rules) > 0 {
+		m.set("rules", strings.Join(m.rules, ", "))
+	}
+	if method := m.text("request.method"); isWeb {
+		m.method(method)
+	}
+	m.secret("the request's body", m.take("request.body"))
+	m.secret("the request's headers", m.take("request.headers"))
+	m.secret("the request's cookies", m.take("request.cookies"))
+	m.unlike("request.verify_ssl", "request.follow_redirects")
+	m.finish("key attributes created initialized latest_event latest_events latest_issue latest_invocations metric_names badges next_expected_at passing running deleted_environments last_fired open_issue open_issue_count",
+		"notify tags group environments statuspages note realert_interval request.regions consecutive_alert_threshold")
+	return m
+}
+
+// unlike says what Hoofbeat always does and the other tool can leave out.
+func (m *monitor) unlike(certificates, redirects string) {
+	if m.take(certificates) == false {
+		m.note("it accepts a bad certificate there, and fails here")
+	}
+	if m.take(redirects) == false {
+		m.note("it doesn't follow redirects there, and does here")
+	}
+}
+
+// assert carries over one of Cronitor's assertions, if Hoofbeat has something that does the same.
+func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
+	found := assertion.FindStringSubmatch(text)
+	if found == nil {
+		return false
+	}
+	subject, key, is, value := found[1], found[2], found[3], strings.Trim(found[4], `"`)
+	seconds, isSpan := secondsOf(value)
+	number, err := strconv.ParseFloat(value, 64)
+	isMost, how := is == "<" || is == "<=", map[string]string{"=": "equals", "contains": "contains"}[is]
+	if (key != "") != (subject == "response.json" || subject == "response.header") {
+		return false
+	}
+	switch {
+	case subject == "metric.duration" && isJob && isMost && isSpan && !m.has("limit"):
+		m.setNumber("limit", seconds+grace) // Their grace counts for this too.
+	case m.kind == "job" && metric.MatchString(subject) && !strings.Contains(is, "contains") && is != "!=" && len(m.rules) < 20:
+		name := metric.FindStringSubmatch(subject)[1]
+		if name == "duration" && isSpan {
+			number, err = seconds, nil
+		}
+		if err != nil || math.IsInf(number, 0) || math.IsNaN(number) || slices.Contains([]string{"run", "seconds", "broke"}, name) {
+			return false
+		}
+		m.rules = append(m.rules, name+" "+is+" "+strconv.FormatFloat(number, 'f', -1, 64))
+	case !isWeb:
+		return false
+	case subject == "response.time" && isMost && isSpan && !m.has("slowest"):
+		m.setNumber("slowest", seconds)
+	case subject == "ssl_certificate.expires_in" && strings.ContainsAny(is, ">=") && !isMost && isSpan && !m.has("certificateDays"):
+		m.setNumber("certificateDays", seconds/86_400)
+	case subject == "response.code" && is == "=":
+		return m.status(value)
+	case subject == "response.body" && is == "contains":
+		return m.setText("contains", value)
+	case subject == "response.json" && how != "" && jsonPath.MatchString(key):
+		return m.compare("json", "jsonPath", key, how, value)
+	case subject == "response.header" && how != "":
+		return m.compare("header", "headerName", key, how, value)
+	default:
+		return false
+	}
+	return true
+}
+
+func (m *monitor) status(code string) bool {
+	status, err := strconv.Atoi(code)
+	if err != nil || status < 200 || status > 599 || m.has("status") {
+		return false
+	}
+	m.set("status", status)
+	return true
+}
+
+func (m *monitor) compare(start, field, key, how, value string) bool {
+	before := m.fields
+	if !m.setText(field, key) || how != "exists" && !m.setText(start+"Value", value) {
+		m.fields = before
+		return false
+	}
+	m.set(start+"Is", how)
+	return true
+}
+
+func (m *monitor) port(address string) {
+	host := address[strings.LastIndex(address, "/")+1:]
+	m.kind = "check"
+	if _, _, err := net.SplitHostPort(host); err != nil || host[0] == ':' || strings.ContainsAny(host, "@?") || !m.setText("url", host) {
+		m.leaveOut("its address isn't a host and a port")
+	}
+	m.set("kind", "tcp")
+}
+
+// https://healthchecks.io/docs/api/
+func readHealthchecks(r *remote) (all []*monitor, err error) {
+	found, err := r.list("/api/v3/checks/", url.Values{}, "checks", "", func(map[string]any, http.Header, int) string { return "" })
+	for _, one := range found {
+		if one["unique_key"] != nil {
+			r.notes = []string{"A read-only key doesn't show who is alerted, so that is missing in these notes."}
+		}
+		m := &monitor{from: one, kind: "job"}
+		title := m.text("name")
+		if m.name = m.text("slug"); m.name == "" { // Pings by name use the slug.
+			m.name = title
+		} else if title != "" && title != m.name {
+			m.note("its title there is %s", title)
+		}
+		m.paused = m.text("status") == "paused"
+		zone := m.text("tz")
+		if schedule := m.text("schedule"); schedule != "" {
+			m.cron(schedule, zone)
+		} else if seconds := m.number("timeout"); seconds > 0 {
+			m.every(seconds)
+		}
+		// It is also the longest time of a run: https://healthchecks.io/docs/measuring_script_run_time/
+		if grace := m.number("grace"); grace > 0 {
+			m.setNumber("grace", grace)
+			m.setNumber("limit", grace)
+		}
+		m.finish("n_pings started last_ping next_ping last_duration badge_url uuid unique_key ping_url update_url pause_url resume_url",
+			"tags desc channels methods manual_resume start_kw success_kw failure_kw filter_subject filter_body filter_http_body filter_default_fail")
+		all = append(all, m)
+	}
+	return all, err
+}
+
+// https://uptimerobot.com/api/v3/ and https://cdn.uptimerobot.com/api/openapi.yaml
+func readUptimeRobot(r *remote) (all []*monitor, err error) {
+	found, err := r.list("/v3/monitors", url.Values{"limit": {"200"}}, "data", "cursor", func(answer map[string]any, _ http.Header, _ int) string {
+		link, _ := answer["nextLink"].(string)
+		if link == "" {
+			return ""
+		}
+		// Only its cursor is used, because the link could lead to another server.
+		if next, err := url.Parse(link); err == nil && next.Query().Get("cursor") != "" {
+			return next.Query().Get("cursor")
+		}
+		return "unknown"
+	})
+	for _, one := range found {
+		all = append(all, fromUptimeRobot(one))
+	}
+	return all, err
+}
+
+func fromUptimeRobot(from map[string]any) *monitor {
+	m := &monitor{from: from, kind: "check"}
+	m.name = m.text("friendlyName")
+	m.open("config")
+	m.open("regionalData")
+	m.paused = strings.EqualFold(m.text("status"), "paused")
+	address, port := m.text("url"), m.number("port")
+	switch what := strings.ToUpper(describe(m.take("type"))); what {
+	case "HTTP", "KEYWORD", "API":
+		if m.address(address); m.kind != "" {
+			m.webPage(strings.HasPrefix(address, "https:"))
+		}
+	case "PORT":
+		m.port(fmt.Sprintf("%s:%.0f", address, port))
+	case "DNS":
+		m.dns(address)
+	case "HEARTBEAT":
+		m.kind = "job"
+		m.setNumber("grace", m.number("gracePeriod"))
+	default:
+		m.leaveOut("Hoofbeat has nothing like the type " + what)
+	}
+	if m.kind == "" {
+		return m
+	}
+	if seconds := m.number("interval"); seconds > 0 {
+		m.every(seconds)
+	}
+	if m.kind == "check" {
+		m.carry("timeout", "timeout", 1)
+	}
+	m.finish("id userId currentStateDuration lastIncidentId lastIncident lastDayUptimes createDateTime sslBrand sslExpiryDateTime domainExpireDate heartbeatUrl apiKey autoThresholds regionalData.MANUAL_SELECTED regionalData.INFRASTRUCTURE "+
+		// Those that count only for another type.
+		"timeout gracePeriod successHttpResponseCodes checkSSLErrors followRedirections sslExpirationReminder domainExpirationReminder httpMethodType authType postValueType keywordType keywordCaseType responseTimeThresholdMode",
+		"tags assignedAlertContacts groupId maintenanceWindows psps regionalData.REGION config.ipVersion config.applicationErrorRetries config.sslExpirationPeriodDays")
+	return m
+}
+
+func (m *monitor) webPage(isSecure bool) {
+	if keyword := m.text("keywordValue"); keyword != "" {
+		if when := m.text("keywordType"); when != "ALERT_NOT_EXISTS" || !m.setText("contains", keyword) {
+			m.lost("the keyword", keyword+", "+when)
+		} else if how := describe(m.take("keywordCaseType")); how != "0" && how != "CaseSensitive" {
+			m.note("the page must contain the keyword with the same capital letters here")
+		}
+	}
+	assertions, _ := m.take("config.apiAssertions").(map[string]any)
+	checks, _ := assertions["checks"].([]any)
+	for _, one := range checks {
+		check, _ := one.(map[string]any)
+		path, how, target := strings.TrimPrefix(fmt.Sprint(check["property"]), "$."), describe(check["comparison"]), fmt.Sprint(check["target"])
+		isSame := slices.Contains([]string{"equals", "contains", "exists"}, how) && (assertions["logic"] == "AND" || len(checks) == 1)
+		if !isSame || !jsonPath.MatchString(path) || !m.compare("json", "jsonPath", path, how, target) {
+			m.lost("the assertion", path+" "+how+" "+target)
+		}
+	}
+	if codes := describe(m.take("successHttpResponseCodes")); !m.status(codes) && codes != "" && codes != "2xx" && codes != "2xx, 3xx" {
+		m.lost("the setting successHttpResponseCodes", codes)
+	}
+	slowest := 0.0
+	thresholds, _ := m.take("regionalData.THRESHOLD").(map[string]any)
+	for _, one := range thresholds {
+		slowest = max(slowest, amount(one))
+	}
+	if mode := m.text("responseTimeThresholdMode"); mode == "auto" {
+		m.lost("the setting responseTimeThresholdMode", mode)
+	} else if slowest > 0 && mode != "off" {
+		m.setNumber("slowest", slowest/1000)
+	}
+	m.method(m.text("httpMethodType"))
+	m.secret("the request's body", m.take("postValueData"))
+	m.secret("the request's headers", m.take("customHttpHeaders"))
+	user, password := m.take("httpUsername"), m.take("httpPassword")
+	if how := describe(m.take("authType")); how != "" && how != "NONE" || !isEmpty(user) || !isEmpty(password) {
+		m.secret("the sign-in", "yes")
+	}
+	m.unlike("checkSSLErrors", "followRedirections")
+	days, _ := m.from["config.sslExpirationPeriodDays"].([]any)
+	if !isSecure {
+		return
+	}
+	if remind := m.take("sslExpirationReminder"); remind == false {
+		m.set("certificateDays", 0)
+	} else if len(days) > 0 {
+		first := slices.MaxFunc(days, func(a, b any) int { return int(amount(a) - amount(b)) })
+		m.setNumber("certificateDays", amount(first))
+	}
+	if m.take("domainExpirationReminder") == false {
+		m.set("domainDays", 0)
+	}
+}
+
+// dns carries over one record, because a check looks at one.
+func (m *monitor) dns(host string) {
+	if strings.ContainsAny(host, "/@?:") || !m.setText("url", host) {
+		m.leaveOut("its address isn't a name")
+		return
+	}
+	m.set("kind", "dns")
+	records, _ := m.take("config.dnsRecords").(map[string]any)
+	for _, record := range slices.Sorted(maps.Keys(records)) {
+		values, _ := records[record].([]any)
+		for _, value := range values {
+			isKnown := slices.Contains([]string{"A", "AAAA", "CNAME", "MX", "TXT", "NS"}, record)
+			if isKnown && m.setText("recordValue", fmt.Sprint(value)) {
+				m.set("record", record)
+			} else {
+				m.lost("the "+record+" record", value)
+			}
+		}
+	}
+}
+
+func readSentry(r *remote) (all []*monitor, err error) {
+	// https://docs.sentry.io/api/pagination/
+	next := func(_ map[string]any, header http.Header, _ int) string {
+		return append(nextCursor.FindStringSubmatch(header.Get("Link")), "", "")[1]
+	}
+	start := "/api/0/organizations/" + url.PathEscape(r.org)
+	// https://docs.sentry.io/api/crons/retrieve-monitors-for-an-organization/
+	found, err := r.list(start+"/monitors/", url.Values{}, "", "cursor", next)
+	if err != nil {
+		return nil, err
+	}
+	for _, one := range found {
+		all = append(all, fromSentryCron(one))
+	}
+	// https://docs.sentry.io/api/monitors/fetch-an-organizations-monitors/
+	found, err = r.list(start+"/detectors/", url.Values{"type": {"uptime_domain_failure"}, "per_page": {"100"}}, "", "cursor", next)
+	if err == errNotFound {
+		r.notes = []string{"This Sentry has no list of uptime monitors, so only cron monitors are here."}
+		return all, nil
+	}
+	for _, one := range found {
+		if one["type"] == "uptime_domain_failure" {
+			all = append(all, fromSentryUptime(one))
+		}
+	}
+	return all, err
+}
+
+func fromSentryCron(from map[string]any) *monitor {
+	m := &monitor{from: from, kind: "job"}
+	m.name = m.text("slug")
+	if title := m.text("name"); title != m.name {
+		m.note("its title there is %s", title)
+	}
+	status := m.text("status")
+	if m.paused = status == "disabled"; strings.Contains(status, "deletion") {
+		m.leaveOut("it is being deleted there")
+		return m
+	}
+	m.open("config")
+	zone := m.text("config.timezone")
+	switch schedule := m.take("config.schedule").(type) {
+	case string:
+		m.cron(oneLine(schedule), zone)
+	case []any:
+		text := describe(schedule)
+		count, unit, _ := strings.Cut(text, ", ")
+		if days := map[string]int{"month": 30, "year": 365}[unit]; days > 0 {
+			m.note("a %s is %d days here", unit, days)
+			seconds, _ := secondsOf(count + "d")
+			m.every(seconds * float64(days))
+		} else if seconds, isSpan := secondsOf(count + unit); isSpan {
+			m.every(seconds)
+		} else {
+			m.lost("the schedule", text)
+		}
+	}
+	m.carry("config.checkin_margin", "grace", 60)
+	m.carry("config.max_runtime", "limit", 60)
+	m.carry("config.failure_issue_threshold", "failures", 1)
+	m.carry("config.recovery_threshold", "recoveries", 1)
+	environments := m.list("environments")
+	for _, one := range environments {
+		environment, _ := one.(map[string]any)
+		m.environment(environment["name"])
+		if environment["isMuted"] == true || environment["status"] == "disabled" {
+			m.note("it is muted in the environment %s there", describe(environment["name"]))
+		}
+	}
+	m.finish("id isUpserting dateCreated config.schedule_type", "owner project isMuted config.alert_rule_id")
+	return m
+}
+
+func (m *monitor) environment(value any) {
+	// The server doesn't tell capital letters apart.
+	name := strings.ToLower(describe(value))
+	if name == "" || slices.Contains(m.envs, name) {
+		return
+	}
+	if !new(monitor).setText("env", name) {
+		m.lost("the environment", name)
+		return
+	}
+	m.envs = append(m.envs, name)
+}
+
+func fromSentryUptime(from map[string]any) *monitor {
+	m := &monitor{from: from, kind: "check"}
+	m.name = m.text("name")
+	m.paused = m.take("enabled") == false
+	m.open("config")
+	sources := m.list("dataSources")
+	first, _ := append(sources, nil)[0].(map[string]any)
+	m.from["request"] = first["queryObj"]
+	m.open("request")
+	if m.address(m.text("request.url")); m.kind == "" {
+		return m
+	}
+	m.environment(m.take("config.environment"))
+	if seconds := m.number("request.intervalSeconds"); seconds > 0 {
+		m.every(seconds)
+	}
+	m.carry("request.timeoutMs", "timeout", 0.001)
+	m.carry("config.downtimeThreshold", "failures", 1)
+	m.carry("config.recoveryThreshold", "recoveries", 1)
+	m.method(m.text("request.method"))
+	m.secret("the request's body", m.take("request.body"))
+	headers := map[string]any{}
+	pairs := m.list("request.headers")
+	for _, one := range pairs {
+		pair, _ := one.([]any)
+		headers[describe(append(pair, "")[0])] = true
+	}
+	m.secret("the request's headers", headers)
+	m.finish("id type createdBy dateCreated dateUpdated latestGroup conditionGroup config.mode request.traceSampling request.responseCaptureEnabled",
+		"owner description workflowIds projectId")
+	return m
+}

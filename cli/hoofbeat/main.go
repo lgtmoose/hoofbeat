@@ -23,6 +23,7 @@ const help = `Hoofbeat tells you when a job didn't run, ran too long or failed.
   hoofbeat ping <job> [state] [options]         Send one signal by hand
   hoofbeat discover [--apply [job…] | --undo]   Find this machine's scheduled jobs
   hoofbeat sync [--check] [--file <path>]       Set up the jobs and checks of .hoofbeat.yaml
+  hoofbeat import <tool> [-o <path>]            Write that file from the monitors of another tool
   hoofbeat deploy [release] [options]           Say what was deployed, with its commits
   hoofbeat sourcemaps <folder> [options]        Send source maps, to read minified errors
   hoofbeat version
@@ -59,6 +60,15 @@ Sync makes the server match the file, and pauses what was taken out of it. It al
 server's token in HOOFBEAT_TOKEN. --check changes nothing, and exits with 1 when something differs.
 Errors exit with 2. --pause-all is needed when nothing that the server has is in the file any more.
 
+Import reads cronitor, healthchecks, uptimerobot or sentry and prints a file for sync. It changes
+nothing there or in Hoofbeat, and says what isn't carried over. The key comes from CRONITOR_API_KEY,
+HEALTHCHECKS_API_KEY, UPTIMEROBOT_API_KEY or SENTRY_AUTH_TOKEN. A read-only one is enough.
+  -o          Write to this new file instead
+  --url       The address of your own Healthchecks or Sentry
+  --org       Sentry only, and needed: the organization, as in its addresses
+  --file      Cronitor only: read the YAML that it exported, without a key
+  --source    The name for the file's source (imported-from-<tool>)
+
 Set HOOFBEAT_DSN to the address from Hoofbeat's Projects page, and for deploy and sourcemaps HOOFBEAT_DEPLOY_DSN
 to the one from its Releases page, which is a secret. If it is missing or Hoofbeat is
 down, exec still runs the command and exits with its code, and ping and deploy exit with 0. All
@@ -86,6 +96,8 @@ func run(args []string) int {
 		return runDiscover(args[1:])
 	case "sync":
 		return runSync(args[1:])
+	case "import":
+		return runImport(args[1:])
 	case "version", "--version", "-v":
 		fmt.Println(currentVersion())
 		return 0
