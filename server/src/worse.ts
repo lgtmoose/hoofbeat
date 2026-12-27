@@ -113,7 +113,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   const others = JSON.stringify(isAlone ? names : []);
   // A new version runs already before its deploy is over. What came before began before that.
   const [first] = isNew
-    ? await store.query(
+    ? await store.count(
         `SELECT min(epoch_ms(time))::DOUBLE AS time FROM events WHERE project = $1 AND release = $2
            AND lower(trim(coalesce(env, 'production'), $7)) = lower(trim($3, $7))
            AND time BETWEEN epoch_ms($4::BIGINT - ${2 * PART}) AND epoch_ms($4::BIGINT)
@@ -124,14 +124,15 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     : [];
   const start = Number(first?.["time"] ?? time);
   // The day before says what is usual, and the same day a week ago what is after a weekend.
-  const rows = await store.query(
+  const rows = await store.count(
     `WITH parts AS (
        SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
          -- How often it came just before the version ran, and in the others before the deploy.
          count(*) FILTER (epoch_ms(time) >= $7 - ${2 * MINUTE} AND epoch_ms(time) < $7) AS early,
          count(*) FILTER (epoch_ms(time) >= $2 - ${2 * MINUTE} AND epoch_ms(time) < $2) AS late
        FROM events
-       WHERE kind = 'error' AND project = $1 AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
+       WHERE time >= epoch_ms($2::BIGINT - ${7 * DAY + EARLY}) AND kind = 'error' AND project = $1
+         AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
          AND CASE WHEN time >= epoch_ms($2::BIGINT)
            -- The version before can still run somewhere, such as in open pages.
            THEN time <= epoch_ms($6::BIGINT) AND (release IS NULL OR release = $5)

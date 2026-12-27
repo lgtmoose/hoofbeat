@@ -1175,6 +1175,11 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
+  /** For what isn't urgent and can take long. No event waits for it. */
+  count(sql: string, values: (string | number)[]): Promise<Record<string, unknown>[]> {
+    return this.#read(sql, values) as Promise<object[]> as Promise<Record<string, unknown>[]>;
+  }
+
   /** Reads one after the other. One that takes too long is stopped. */
   async #read(sql: string, values: (string | number | null)[]): Promise<Found[]> {
     if (this.#searches >= MAX_SEARCHES)
