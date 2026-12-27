@@ -453,6 +453,7 @@ test("the feed is for everybody, and what people wrote can't break it or the pag
   assert.doesNotMatch(feed, /[\0-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/);
   assert.ok(feed.indexOf("Later") < feed.indexOf("Hi "), "newest first");
   assert.ok(feed.includes("<id>https://hoof.example/status#incident-1-2</id>"));
+  assert.match(await see("/status"), /http-equiv="refresh" content="60; url=\/status"/);
   assert.ok(feed.includes(`<updated>${new Date(time.now).toISOString()}</updated>`));
   assert.ok(page.includes(`<h2>T${safe}`) && page.includes('href="/status.xml"'));
   for (const text of [feed, page]) assert.doesNotMatch(text, /<script|internal-name|secret/);
@@ -471,4 +472,16 @@ test("a form of another site can't publish an incident", async (t) => {
     body: new URLSearchParams(INCIDENT),
   });
   assert.equal(answer.status, 403);
+});
+
+test("an older update isn't saved from an old page, also when it says the same as the latest", async (t) => {
+  const { person } = await start(t);
+  const { act, call } = await person("member");
+  await act("/incidents", INCIDENT);
+  await act("/incidents/1", { ...INCIDENT, text: "On it." });
+  await call("PUT", "/incidents/1", { update: 1, text: "We looked." });
+  const late = { ...INCIDENT, text: "On it.", update: "1", seen: "old" };
+  assert.match(String((await act("/incidents/1", late))[1]), /Somebody else has changed this/);
+  const [first] = (await call("GET", "/incidents"))[1].incidents[0].updates;
+  assert.equal(first.text, "We looked.");
 });

@@ -136,7 +136,7 @@ export const save = (store: Store, given: Fields, now: number, id?: number, seen
     // A form that is sent twice adds one update, or one incident.
     const isSame = (one: Update | undefined) =>
       one?.text === text && one?.state === state && (one?.time ?? 0) > now - 60_000;
-    const isAgain = isSame(latest);
+    const isAgain = !update && isSame(latest);
     const jobs = affects === undefined ? null : idsOf(store, affects ?? [], id);
     const [twin] = before
       ? []
@@ -159,7 +159,7 @@ export const save = (store: Store, given: Fields, now: number, id?: number, seen
     const about = text === undefined ? 0 : (update ?? updates.length);
     if (seen && before && !isAgain && seen !== seenOf(before, about))
       throw new BadInput("Somebody else has changed this meanwhile. Look at it again first.", 409);
-    if ((text ?? state) !== undefined && (old || !isAgain)) {
+    if ((text ?? state) !== undefined && !isAgain) {
       // When it ended is when somebody says so.
       const isEnd = old && old.state !== "resolved" && state === "resolved";
       const next = { time: now, ...old, ...(text && { text }), ...(state && { state }) };

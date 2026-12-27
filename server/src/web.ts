@@ -104,7 +104,7 @@ interface Layout {
   heading: string;
   body: Html;
   /** Seconds between automatic reloads. Never on a page where someone types. */
-  refresh?: number;
+  refresh?: number | string;
   user?: User | undefined;
   at?: string;
   status?: number;
@@ -1177,7 +1177,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       body,
       user,
       at: "/status",
-      refresh: 60,
+      // With its address, as the feed links to a #fragment, and a browser doesn't load that again.
+      refresh: "60; url=/status",
     });
   }
 
