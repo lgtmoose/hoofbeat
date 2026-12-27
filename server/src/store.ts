@@ -743,12 +743,15 @@ export class Store {
     return found && Number(found["project"]);
   }
 
+  /** What only this server can work out from a text. */
+  secret = (text: string) => createHmac("sha256", this.#salt).update(text).digest("hex");
+
   /**
    * The secret that a project reports deploys with. A browser shows the project's own key to
    * everybody, who could then say that anything was deployed. This one goes away with that key.
    */
   deployKey(key: string) {
-    const hash = createHmac("sha256", this.#salt).update(`deploy ${key}`).digest("hex");
+    const hash = this.secret(`deploy ${key}`);
     // By its start, it is recognised as a secret where it is in the output of a job.
     return `hoof_deploy_${hash.slice(0, 32)}`;
   }
@@ -1945,7 +1948,7 @@ export class Store {
     const message =
       "Events take more of Hoofbeat's disk than they may, so the oldest are deleted early. Give it a bigger disk, send less, or set HOOFBEAT_MAX_GB.";
     // Nobody else can know it, and send an error that this one would be counted under.
-    const print = createHmac("sha256", this.#salt).update("disk").digest("hex");
+    const print = this.secret("disk");
     const data = { format: "check", fingerprint: [print] };
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
     const [issue] = this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });

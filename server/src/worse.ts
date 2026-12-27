@@ -1,0 +1,86 @@
+import { describe } from "./grouping.ts";
+import type { Deploy, Event, Store } from "./store.ts";
+
+const MINUTE = 60_000;
+const DAY = 86_400_000;
+/** An error is counted in parts of this length, beginning with the deploy. */
+const PART = 30 * MINUTE;
+
+/** An error that comes much more often since a deploy. */
+interface Risen {
+  issue: number;
+  /** How often since the deploy, and at most in one part before it. */
+  since: number;
+  before: number;
+}
+
+/**
+ * Tells once when errors that were there before a deploy come much more often in its first half
+ * hour. New ones and those that came back are told anyway.
+ */
+export async function compareDeploys(store: Store, now: number): Promise<void> {
+  const deploys = store.rows(
+    `SELECT * FROM deploys WHERE time BETWEEN ?1 AND ?2 AND NOT EXISTS (
+       SELECT 1 FROM deploys AS other WHERE other.project = deploys.project AND other.env = deploys.env
+         AND other.service IN ('', deploys.service) AND (other.time, other.id) > (deploys.time, deploys.id))`,
+    now - PART,
+    now - 5 * MINUTE,
+  ) as unknown as Deploy[];
+  for (const deploy of deploys) {
+    const { id, project, env, service, release } = deploy;
+    const data = { format: "check", fingerprint: [store.secret(`worse ${id}`)] };
+    const event: Event = { time: now, kind: "error", env, release, level: "warning", data };
+    if (service) event.service = service;
+    const { hash } = describe(event);
+    const find = "SELECT id FROM issues WHERE project = ? AND env = ? AND hash = ?";
+    if (store.rows(find, project, env, hash).length) continue;
+    const [worst, ...more] = await risen(store, deploy, now);
+    if (!worst) continue;
+    const minutes = Math.round((now - deploy.time) / MINUTE);
+    const name = /^[0-9a-f]{40,}$/.test(release) ? release.slice(0, 7) : release.slice(0, 50);
+    await store.write(() => {
+      const title = store.issue(worst.issue)?.title;
+      // Its project can be gone by now.
+      if (!title || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length) return;
+      const others = more.length ? `, and ${more.length} more` : "";
+      const message = `${name} does worse: ${worst.since} times in ${minutes} minutes, and at most ${worst.before} in half an hour before: ${title.slice(0, 70)}${others}`;
+      const [issue = 0] = store.addEvents(project, [{ ...event, message }], { isOwn: true });
+      store.run("UPDATE issues SET deploy = ?, sure = 1 WHERE id = ?", id, issue);
+    });
+  }
+}
+
+/** Those that rose, the one with the most first. */
+async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]> {
+  const { id, project, env, service, release, time } = deploy;
+  // A younger one was told a moment ago, and nobody knows yet how often it comes.
+  const known = store.rows(
+    `SELECT id FROM issues WHERE project = ? AND lower(env) = ? AND status = 'open' AND created < ?
+       AND deploy IS NOT ? AND owner IS NULL`,
+    project,
+    env,
+    time - DAY,
+    id,
+  );
+  if (!known.length) return [];
+  // The day before says what is usual, and the same day a week ago what is after a weekend.
+  const rows = await store.query(
+    `WITH parts AS (
+       SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n FROM events
+       WHERE kind = 'error' AND project = $1 AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
+         AND ($4 = '' OR service = $4)
+         AND CASE WHEN time >= epoch_ms($2::BIGINT)
+           -- The version before can still run somewhere, such as in open pages.
+           THEN time <= epoch_ms($6::BIGINT) AND (release IS NULL OR release = $5)
+           -- And this one runs already before its deploy is over.
+           ELSE release IS DISTINCT FROM $5 OR time < epoch_ms($2::BIGINT - ${2 * PART}) END
+         AND (time >= epoch_ms($2::BIGINT - ${DAY})
+           OR time BETWEEN epoch_ms($2::BIGINT - ${7 * DAY}) AND epoch_ms($2::BIGINT - ${6 * DAY}))
+       GROUP BY ALL)
+     SELECT issue, sum(n) FILTER (part >= 0)::DOUBLE AS since,
+       coalesce(max(n) FILTER (part < 0), 0)::DOUBLE AS before
+     FROM parts GROUP BY issue HAVING since >= 2 * before + 10 ORDER BY since DESC`,
+    [project, time, JSON.stringify(known.map((row) => row["id"])), service, release, now],
+  );
+  return rows as unknown as Risen[];
+}

@@ -10,6 +10,7 @@ import { agentToken } from "../src/mcp.ts";
 import { parseDeploy } from "../src/ingest.ts";
 import { DEFAULTS, clock, newJob, onPing, onTick } from "../src/rules.ts";
 import { Store } from "../src/store.ts";
+import { compareDeploys } from "../src/worse.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -740,4 +741,65 @@ test("old deploys are deleted apart from the last ones, and the busiest places d
   assert.equal(store.deploys(9999).length, 2000);
   await store.removeProject(project);
   assert.equal(store.deploys(10).length, 0);
+});
+
+test("errors that come much more often after a deploy are told once", async (t) => {
+  const { store, time, fail, project, brought, alerts } = await start(t);
+  const now = time.now;
+  const at = async (ago: number, count: number, message: string, release?: string) => {
+    time.now = now - ago;
+    for (let n = 0; n < count; n++) await fail(message, release);
+  };
+  const deploy = (release: string, ago: number, service = "") =>
+    store.write(() =>
+      store.deploy(
+        project,
+        { release, service, env: "production", commits: [], by: "Kim" },
+        now - ago,
+      ),
+    );
+  const compare = async () => {
+    await store.flush();
+    await compareDeploys(store, now);
+    return store.rows("SELECT title FROM issues WHERE title LIKE '% does worse%'").map((row) => row["title"]); // prettier-ignore
+  };
+  // What is usual: some each hour, and more on this day of the week.
+  await at(6.5 * DAY, 40, "Weekly");
+  for (let hour = 2; hour < 20; hour++) {
+    await at(hour * HOUR, 4, "Refused");
+    await at(hour * HOUR, 1, "Weekly");
+    await at(hour * HOUR, 1, "Old version");
+    await at(hour * HOUR, 1, "Ignored");
+  }
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  store.run("UPDATE issues SET status = 'ignored' WHERE title = 'Ignored'");
+  await deploy("1.0", 5 * HOUR);
+  await deploy("1.1", 20 * MINUTE);
+  await at(10 * MINUTE, 17, "Refused", "1.1");
+  await at(10 * MINUTE, 60, "Weekly", "1.1");
+  await at(10 * MINUTE, 60, "Old version", "1.0");
+  await at(10 * MINUTE, 60, "Ignored", "1.1");
+  await at(10 * MINUTE, 60, "New", "1.1");
+  assert.deepEqual(await compare(), []);
+  // It ran already before its deploy was over.
+  await at(25 * MINUTE, 30, "Refused", "1.1");
+  await at(8 * MINUTE, 1, "Refused");
+  const said =
+    "1.1 does worse: 18 times in 20 minutes, and at most 4 in half an hour before: Refused";
+  assert.deepEqual(await compare(), [said]);
+  await at(8 * MINUTE, 30, "Refused", "1.1");
+  assert.deepEqual(await compare(), [said]);
+  assert.deepEqual(brought()[0], [said, "New"]);
+  await store.write(() => alerts.group(now + HOUR));
+  const [alert] = alerts.open();
+  const told = alert?.jobs.find(({ job }) => job === said);
+  assert.equal(told?.reason, "New from 1.1");
+  assert.match(told?.deployed?.[0]?.text ?? "", /: 1\.1 by Kim\.$/);
+  // Another service has errors of its own, and one that was replaced isn't compared.
+  await deploy("7", 12 * MINUTE, "api");
+  await deploy("1.2", 11 * MINUTE, "web");
+  await deploy("1.3", 10 * MINUTE, "web");
+  await at(9 * MINUTE, 30, "Weekly", "1.2");
+  await at(9 * MINUTE, 100, "Refused", "7");
+  assert.deepEqual(await compare(), [said]);
 });

@@ -6,6 +6,7 @@ import { Checker, safeFetch } from "./checks.ts";
 import { heartbeat, VERSION } from "./health.ts";
 import { serve } from "./http.ts";
 import { waysFrom } from "./people.ts";
+import { compareDeploys } from "./worse.ts";
 import { dsnOf } from "./setup.ts";
 import { alertKey } from "./web.ts";
 import { Store } from "./store.ts";
@@ -99,6 +100,14 @@ const maker = setInterval(() => {
     .catch((error: unknown) => console.error("No room can be made on the disk:", error))
     .finally(() => (isMaking = false));
 }, 10_000);
+let isComparing = false;
+const comparer = setInterval(() => {
+  if (isComparing) return;
+  isComparing = true;
+  void compareDeploys(store, Date.now())
+    .catch((error: unknown) => console.error("The last deploys can't be compared:", error))
+    .finally(() => (isComparing = false));
+}, 60_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
 if (!alerts.channels.length)
@@ -109,6 +118,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     clearInterval(timer);
     clearInterval(cleaner);
     clearInterval(maker);
+    clearInterval(comparer);
     checker.isStopped = true;
     store.stop();
     server.close(() => void store.close().then(() => process.exit(0)));
