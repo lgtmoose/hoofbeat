@@ -484,7 +484,9 @@ export async function save(
         [{ ...config, maintenance: "" }, site, secrets],
       );
       const due = site && old.state.status !== "paused" && !isSame ? now : old.state.due;
-      store.update(old, config, { ...old.state, due }, now);
+      // What a new rule learns starts with the runs before, not with those of an earlier rule.
+      const kept = Object.entries(old.state.seen ?? {}).filter(([one]) => !learns.includes(one));
+      store.update(old, config, { ...old.state, due, seen: Object.fromEntries(kept) }, now);
     }
     const { id: number } = saved as Job;
     if (shown !== undefined) store.publish(saved as Job, shown);
@@ -509,7 +511,7 @@ export async function save(
   });
   // Without its history, a rule learns from the next runs.
   if (!dry && learns.length)
-    await learnFrom(store, saved.job, learns).catch((error: unknown) =>
+    await learnFrom(store, saved.job, learns, now).catch((error: unknown) =>
       console.error("could not learn from earlier runs:", error),
     );
   return saved;
@@ -519,11 +521,13 @@ const usualIn = (config?: JobConfig) =>
   parseRules(config?.rules).flatMap(({ name, is }) => (is === "usual" ? name : []));
 
 /** The runs before a new rule already say what is usual. */
-async function learnFrom(store: Store, { id }: Job, names: string[]) {
+async function learnFrom(store: Store, { id }: Job, names: string[], since: number) {
   const job = store.job(id);
   if (!job || !names.length) return;
   const plain = newJob(job.config, 0);
-  const isGood = ({ level, broke, seconds, numbers }: Run) =>
+  // The rule has seen the later ones itself.
+  const isGood = ({ time, level, broke, seconds, numbers }: Run) =>
+    time <= since &&
     level === "ok" &&
     !broke &&
     !broken(job.config, plain, {
@@ -531,6 +535,7 @@ async function learnFrom(store: Store, { id }: Job, names: string[]) {
       metrics: Object.fromEntries(numbers),
       ...(seconds !== null && { duration: seconds }),
     });
+  await store.flush();
   const runs = (await store.runs(job, USUAL_RUNS)).filter(isGood);
   const before = names.map((name) => {
     const values = runs.map((run) =>
@@ -540,11 +545,17 @@ async function learnFrom(store: Store, { id }: Job, names: string[]) {
   });
   await store.write(() => {
     const now = store.job(id);
-    // A run that has finished meanwhile is one of them.
     if (!now) return;
     // Somebody else can have changed its rules too.
     const still = usualIn(now.config);
-    const learned = Object.fromEntries(before.filter(([name]) => still.includes(name)));
+    const learned = Object.fromEntries(
+      before
+        .filter(([name]) => still.includes(name))
+        .map(([name, values]) => {
+          const later = now.state.seen?.[name] ?? [];
+          return [name, [...later, ...values].slice(0, USUAL_RUNS)];
+        }),
+    );
     const state = { ...now.state, seen: { ...now.state.seen, ...learned } };
     store.update(now, now.config, state, Date.now());
   });
@@ -552,6 +563,7 @@ async function learnFrom(store: Store, { id }: Job, names: string[]) {
 
 /** The numbers of the last run, which weren't usual, are fine. `shown` is what the person saw. */
 export async function acceptNumbers(store: Store, id: number, shown: string | null, who: Who) {
+  await store.flush();
   const runs = await store.runs(jobOf(store, "job", id), 10);
   const { time } =
     runs.find(({ broke, numbers, seconds }) => {

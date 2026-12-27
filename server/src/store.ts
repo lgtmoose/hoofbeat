@@ -1063,9 +1063,9 @@ export class Store {
     if (isCut && newest - oldest < 8 * 86_400_000) {
       const [rest] = await this.query(
         `SELECT max(gap)::DOUBLE AS longest FROM (
-           SELECT epoch_ms(time) - lag(epoch_ms(time)) OVER (ORDER BY time) AS gap
-           ${pings} AND level IN (${isStarted ? "'run'" : "'ok', 'fail'"})
-             AND time > epoch_ms($4::BIGINT))`,
+           SELECT time, epoch_ms(time) - lag(epoch_ms(time)) OVER (ORDER BY time) AS gap
+           ${pings} AND level IN (${isStarted ? "'run'" : "'ok', 'fail'"}))
+         WHERE time > epoch_ms($4::BIGINT)`,
         [...names, newest - 8 * 86_400_000],
       );
       if (Number(rest?.["longest"]) > 3_600_000) return [];

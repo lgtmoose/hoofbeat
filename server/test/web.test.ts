@@ -661,13 +661,15 @@ test("a job that runs often shows a schedule only when it doesn't rest in the we
   time.now = now + 30_000;
   const pinged = (job: string, at: number, level = "ok") =>
     event({ kind: "ping", type: job, level, time: at });
-  for (const job of ["busy", "rests", "tried", "hourly", "lost"])
+  for (const job of ["busy", "rests", "tried", "hourly", "lost", "again"])
     await store.write(() => store.ping(1, { job, env: "production", state: "ok" }, now));
   const minutes = Array.from({ length: 2100 }, (_, index) => now - (index + 1) * 60_000);
   const days = Array.from({ length: 30 }, (_, index) => now - (index + 1) * 24 * HOUR);
   await store.write(() =>
     store.addEvents(1, [
-      ...minutes.flatMap((at) => [pinged("busy", at), pinged("rests", at)]),
+      ...minutes.flatMap((at) => [pinged("busy", at), pinged("rests", at), pinged("again", at)]),
+      // It stood still for longer than a week.
+      pinged("again", now - 12 * 24 * HOUR),
       // Two days of nothing, three days ago.
       ...[0, 1, 2].map((one) => pinged("rests", now - 85 * HOUR - one * 60_000)),
       ...days.map((at) => pinged("tried", at)),
@@ -689,6 +691,7 @@ test("a job that runs often shows a schedule only when it doesn't rest in the we
   assert.match(await see("/jobs/3"), /Its last 31 runs[^]*Use this schedule/);
   assert.match(await see("/jobs/4"), /Its last 2000 runs[^]*Use this schedule/);
   assert.doesNotMatch(await see("/jobs/5"), /Use this schedule/);
+  assert.doesNotMatch(await see("/jobs/6"), /Use this schedule/);
 });
 
 test("nothing is suggested that the next ping would take away, or that would alert at once", async (t) => {
