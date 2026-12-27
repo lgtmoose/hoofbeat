@@ -859,6 +859,21 @@ test("a release is only said to do worse when what was usual is known", async (t
   assert.deepEqual(await compare(), []); // It can also be the other service.
   await store.query("DELETE FROM events WHERE release = 'latest'");
   await deploy("10.0.3.17", 12 * MINUTE);
+  // The service only got another name.
+  await store.write(() =>
+    store.addEvents(
+      project,
+      Array.from({ length: 30 }, () => ({
+        time: now - 5 * HOUR,
+        kind: "error" as const,
+        env: "production",
+        service: "shop",
+        message: "Of the service before",
+      })),
+    ),
+  );
+  store.run("UPDATE issues SET created = ? WHERE title LIKE 'Of %'", now - 2 * DAY);
+  await send(10 * MINUTE, 35, "Of the service before");
   // It began a few minutes before the deploy.
   await send(13 * MINUTE, 8, "Began before");
   store.run("UPDATE issues SET created = ? WHERE title = 'Began before'", now - 2 * DAY);
