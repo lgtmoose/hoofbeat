@@ -704,11 +704,12 @@ export class Store {
     return this.rows("SELECT value FROM meta WHERE name = ?", name)[0]?.["value"] as string;
   }
 
-  /** The newest event of a project that was deleted early, or 0. With an environment, also when
+  /** Until when the events of a project are deleted, by age or early, or 0. With an environment, also when
    * somebody began to delete that one. */
   cutUntil(project: number, env?: string): number {
     const own = env === undefined ? 0 : (this.meta(`cut ${project} ${sameEnv(env)}`) ?? 0);
-    return Math.max(Number(this.meta(`cut ${project}`) ?? 0), Number(own));
+    const old = Number(this.meta("pruned") ?? 0);
+    return Math.max(old, Number(this.meta(`cut ${project}`) ?? 0), Number(own));
   }
 
   /** The name of a project, when there is more than one to tell apart. */
@@ -1149,8 +1150,8 @@ export class Store {
     add(before, (value) => `seq < ${value}::BIGINT`);
     add(project, (value) => `project = ${value}::BIGINT`);
     add(kind, (value) => `kind = ${value}`);
-    // Whatever their case, as a host and an SDK can write the same name in two ways.
-    add(env, (value) => `lower(env) = lower(${value})`);
+    // Whatever their case, and as `sameEnv` does, without a line break from a file.
+    add(env && sameEnv(env), (value) => `lower(trim(env, E' \\t\\r\\n')) = lower(${value})`);
     add(service, (value) => `service = ${value}`);
     add(level, (value) => `starts_with(lower(level), lower(${value}))`);
     add(text, (value) =>
@@ -1169,7 +1170,7 @@ export class Store {
     const { where, values } = this.#matching(wanted, ranges);
     // Not what Hoofbeat wrote itself, as a warning or a change can name what is looked for.
     where.push(
-      "kind IN ('error', 'log') AND service IS DISTINCT FROM 'hoofbeat' AND (kind = 'log' OR data ->> '$.format' IS DISTINCT FROM 'check')",
+      "kind IN ('error', 'log') AND service IS DISTINCT FROM 'hoofbeat' AND (kind = 'log' OR (data ->> '$.format') IS DISTINCT FROM 'check')",
     );
     const rows = await this.count(
       `SELECT ((${end} - epoch_ms(time)) // ${size})::DOUBLE AS place, count(*)::DOUBLE AS n
@@ -1848,6 +1849,7 @@ export class Store {
         now - 366 * 86_400_000,
       );
       this.maps.prune(before);
+      this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
       this.run("DELETE FROM incidents WHERE resolved < ?", history);
       // An ignored issue is kept, or it would come back as a new one.

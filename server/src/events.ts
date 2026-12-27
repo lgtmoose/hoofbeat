@@ -1,6 +1,6 @@
 // The pages that search what was sent: errors, logs and job runs.
 import { may, type User } from "./people.ts";
-import { StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
+import { sameEnv, StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
 import { html, page, type Html, type Page } from "./web.ts";
 
 const MINUTE = 60_000;
@@ -127,12 +127,24 @@ export function eventPages(
         return value ? [[key, value] as [string, string]] : [];
       }),
     );
+    const projects = store.projects();
+    const counts = found.filter(({ kind: one }) => one === "error" || one === "log");
+    const only = <T>(all: T[]) => (new Set(all).size === 1 ? all[0] : undefined);
+    const inProject =
+      wanted.project ??
+      only(counts[0] ? counts.map((one) => one.project) : projects.map((one) => one.id));
+    const inEnv =
+      wanted.env ?? (counts[0] ? only(counts.map((one) => sameEnv(one.env ?? ""))) : "production");
     const check = new URLSearchParams({
       kind: "events",
       url: `events:?${watched.toString()}`,
-      env: wanted.env ?? "production",
-      project: String(wanted.project ?? ""),
+      env: inEnv ?? "",
+      project: String(inProject),
     });
+    const watch =
+      inProject && inEnv
+        ? html`<a href="/checks?${check.toString()}">Tell me when these stop</a>`
+        : "To be told when these stop, choose one project and environment.";
     const canWatch = may(user, "member") && kind !== "ping" && kind !== "deploy";
     const envs = store.rows("SELECT env FROM jobs UNION SELECT env FROM issues ORDER BY env");
     const choose = (key: string, words: string, options: [string, string][], chosen: unknown) =>
@@ -155,7 +167,6 @@ export function eventPages(
             ${options.length > 0 && html`list="${key}s"`}
         /></label>
         <datalist id="${key}s">${options.map((one) => html`<option>${one}</option>`)}</datalist>`;
-    const projects = store.projects();
     const more = ["project", "env", "service", "level", "to"].some(get);
     const body = html`<form class="fields" role="search">
         ${type("text", "Text")}
@@ -204,7 +215,7 @@ export function eventPages(
           ${before && !shown.length && "more"} ${shown.length === 1 ? "event" : "events"} in
           ${span}${get("to") && ` until ${get("to")?.replace("T", " ")}`}. Times are in UTC.
           ${params.size > 0 && html`<a href="/events">Clear the search</a>`}
-          ${watched.size > 0 && canWatch && html`<a href="/checks?${check.toString()}">Tell me when these stop</a>`}
+          ${watched.size > 0 && canWatch && watch}
         </p>`
       }
       <ul>

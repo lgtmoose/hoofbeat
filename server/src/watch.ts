@@ -16,24 +16,28 @@ interface Counted {
   countAt: (index: number) => number;
   /** From here on, events are deleted already. */
   gone: number;
+  /** Was it planned that some would be missing then? */
+  isClosed: (index: number) => boolean;
 }
 /** Around a day or half of one, it is another part of the week. */
 const nearOf = (minutes: number) => (minutes <= 120 ? [-1, 0, 1] : [0]);
 
 /** What is usual, from the same time on the same weekday, and shortly before and after it. */
-function usual({ countAt, gone }: Counted, minutes: number) {
+function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
   const perWeek = (7 * DAY) / (minutes * MINUTE);
   const near = nearOf(minutes);
   const weeks = Array.from({ length: WEEKS }, (_, week) => (week + 1) * perWeek)
     .filter((same) => same + (near.at(-1) as number) < gone)
-    .map((same) => near.map((step) => countAt(same + step)));
+    .map((same) => near.map((step) => same + step).filter((index) => !isClosed(index)))
+    .map((open) => open.map(countAt));
   // Before the first of them, nothing was sent yet.
   const first = weeks.findLastIndex((all) => all.some(Boolean));
   if (first < 1) return undefined;
   const known = weeks.slice(0, first + 1).flat();
   known.sort((a, b) => a - b);
   // As many on each side as a week has, so that one bad week doesn't count.
-  const cut = first > 1 ? near.length : 0;
+  const most = Math.max(...weeks.map((all) => all.length));
+  const cut = first > 1 ? Math.min(most, Math.floor((known.length - 1) / 2)) : 0;
   const [from, to] = [known[cut] as number, known[known.length - 1 - cut] as number];
   // Hardly ever any, as at night.
   if (!to) return undefined;
@@ -72,7 +76,7 @@ export const searchOf = (url: string) => Object.fromEntries(new URL(url).searchP
 /** Counts the events in windows before `end`, of which 0 is the last. */
 async function tally(
   store: Store,
-  { project, env, site }: Job,
+  { project, env, site, config }: Job,
   end: number,
   indexes: [from: number, to: number][],
 ) {
@@ -85,7 +89,18 @@ async function tally(
   const wanted = { ...search, kind: kind as Event["kind"] | undefined, project, env };
   const counts = await store.tally(wanted, size, end, ranges);
   const gone = Math.floor((end - store.cutUntil(project, env)) / size);
-  return { counts, countAt: (index: number) => counts.get(index) ?? 0, gone, size };
+  const closed = new Set<number>();
+  // From the oldest on, as the next planned time is known until it is over.
+  for (const [from, to] of config.maintenance ? indexes : [])
+    for (let index = to; index >= from; index--)
+      if (isPlanned(config, end - (index + 1) * size, end - index * size)) closed.add(index);
+  return {
+    counts,
+    countAt: (index: number) => counts.get(index) ?? 0,
+    gone,
+    isClosed: (index: number) => closed.has(index),
+    size,
+  };
 }
 
 /** Planned work, or a time when Hoofbeat was down, explains why some are missing. */
@@ -157,7 +172,7 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   const size = (site.minutes ?? 60) * MINUTE;
   await store.flushSoon();
   const all = (SHOWN + WEEKS * 7 * DAY) / size;
-  const { counts, countAt, gone } = await tally(store, job, end, [[0, all]]);
+  const { counts, countAt, gone, isClosed } = await tally(store, job, end, [[0, all]]);
   if (!counts.size) return undefined;
   // Before the first event, it would only say that there is none.
   const first = Math.min(SHOWN / size, gone, Math.max(...counts.keys()) + 1) - 1;
@@ -169,8 +184,12 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   let bad = 0;
   for (let index = first; index >= 0; index--) {
     const until = end - index * size;
-    if (isPlanned(job.config, until - size, until)) continue;
-    const counted = { countAt: (before: number) => countAt(index + before), gone: gone - index };
+    if (isClosed(index)) continue;
+    const counted = {
+      countAt: (before: number) => countAt(index + before),
+      gone: gone - index,
+      isClosed: (before: number) => isClosed(index + before),
+    };
     const reason = judge(site, job.config, counted, until)?.reason;
     bad = reason ? bad + 1 : 0;
     if (reason && bad === most) alerts.unshift({ time: until, reason });

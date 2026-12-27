@@ -206,6 +206,49 @@ test("compares a day with the same weekday, and says nothing when there are usua
   assert.match(String((await look(day))[1]), /^No events in 1 day, usually 90 at this time/);
 });
 
+test("leaves out closed hours and deleted weeks from what is usual", async (t) => {
+  const { store, send, add, look } = await start(t);
+  const now = Date.now();
+  // Closed until an hour ago, each day. The windows just before are empty for that reason.
+  const time = new Date(now - 13 * HOUR - 30 * MINUTE);
+  const maintenance = `${time.getUTCMinutes()} ${time.getUTCHours()} * * * for 12 hours`;
+  const id = await add({ name: "opening", expect: "usual", maintenance });
+  const known = await add({ name: "kept", expect: "usual" });
+  for (let week = 1; week <= 4; week++) {
+    await send(now - week * 7 * DAY - 2 * MINUTE, 100);
+    await send(now - week * 7 * DAY + 58 * MINUTE, 100);
+  }
+  assert.match(String((await look(id))[1]), /^No events in 1 hour, usually 100 at this time/);
+  // What is left of the second week can't say what is usual.
+  await store.prune(14, now);
+  assert.equal((await look(known))[0], "ok");
+  assert.equal(store.cutUntil(1), now - 14 * DAY);
+});
+
+test("counts errors, and an environment with a line break", async (t) => {
+  const { store, project, add, look, ask } = await start(t);
+  const send = (env: string, to = project) =>
+    store.write(() =>
+      store.addEvents(to, [
+        { time: Date.now() - 5 * MINUTE, kind: "error", env, message: "timeout", data: { a: 1 } },
+      ]),
+    );
+  await send("Production\n");
+  const id = await add({ name: "errors", url: "events:?kind=error&text=timeout" });
+  assert.equal((await look(id))[0], "ok");
+  // Another project and environment are never guessed.
+  await ask("/login", { name: "Sam", token: "admin" });
+  const other = await store.write(() => store.addProject("api"));
+  const link = async (query: string) => (await ask(`/events?${query}`)).text;
+  await store.flush();
+  assert.match(await link("text=timeout"), new RegExp(`env=production&(amp;)?project=${project}"`));
+  assert.match(await link("text=nothing"), /choose one project and environment/);
+  await send("production", other);
+  await store.flush();
+  assert.match(await link("text=timeout"), /choose one project and environment/);
+  assert.match(await link(`text=timeout&project=${other}`), /Tell me when these stop/);
+});
+
 test("shows before it is saved when it would have alerted", async (t) => {
   const { store, send, add, ask, port } = await start(t);
   const now = Date.now();
