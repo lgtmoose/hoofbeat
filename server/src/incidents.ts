@@ -20,6 +20,8 @@ export const PAST_DAYS = 14;
 
 interface Update {
   time: number;
+  /** When a correction said that this one ended it. */
+  ended?: number | undefined;
   state: keyof typeof STATES;
   text: string;
 }
@@ -100,7 +102,7 @@ export const affectedBy = (store: Store, alert: number) =>
     .map((row) => String(row["public"]));
 
 /** The numbers of the jobs with these public names, which can get other names later. */
-function idsOf(store: Store, names: string[]) {
+function idsOf(store: Store, names: string[], id = 0) {
   if (names.length > MAX_AFFECTED)
     throw new BadInput(`An incident can affect ${MAX_AFFECTED} jobs at most.`);
   const ids = names.flatMap((name) => {
@@ -108,11 +110,21 @@ function idsOf(store: Store, names: string[]) {
     if (!found.length) throw new BadInput(`Nothing has the public name "${name}".`);
     return found.map((row) => row["id"]);
   });
-  return JSON.stringify(ids);
+  // Whoever chose these didn't see the ones that are hidden now.
+  const hidden = store.rows(
+    `SELECT value AS id FROM incidents, json_each(affects) JOIN jobs ON jobs.id = value
+     WHERE incidents.id = ? AND public IS NULL`,
+    id,
+  );
+  return JSON.stringify([...ids, ...hidden.map((row) => row["id"])]);
 }
 
+/** What a form shows. Saved from an old page, it would take back what somebody else did meanwhile. */
+const seenOf = ({ title, affects, updates }: Incident, update = 0) =>
+  JSON.stringify(updates[update - 1] ?? [title, affects]);
+
 /** Adds an incident, or changes the one with this `id`. `given` went through `check()`. */
-export const save = (store: Store, given: Fields, now: number, id?: number) =>
+export const save = (store: Store, given: Fields, now: number, id?: number, seen?: string | null) =>
   store.write(() => {
     const { title, affects, update, text, state } = given as Partial<
       Omit<Incident, "updates"> & Update & { update: number }
@@ -124,19 +136,27 @@ export const save = (store: Store, given: Fields, now: number, id?: number) =>
     const isSame = (one: Update | undefined) =>
       one?.text === text && one?.state === state && (one?.time ?? 0) > now - 60_000;
     const isAgain = isSame(latest);
-    const jobs = affects === undefined ? null : idsOf(store, affects ?? []);
+    const jobs = affects === undefined ? null : idsOf(store, affects ?? [], id);
     const [twin] = before
       ? []
-      : find(store, "WHERE title = ? AND affects = coalesce(?, '[]')", String(title), jobs);
+      : find(
+          store,
+          "WHERE title = ? AND affects = coalesce(?, '[]') ORDER BY id DESC LIMIT 1",
+          String(title),
+          jobs,
+        );
     if (twin?.updates.length === 1 && isSame(twin.updates[0])) return twin;
     const at = update ? update - 1 : updates.length;
     const old = updates[at];
     if (update && !old) throw new BadInput(`There is no update ${update}.`, 404);
+    if (seen && before && seen !== seenOf(before, update))
+      throw new BadInput("Somebody else has changed this meanwhile. Look at it again first.", 409);
     if ((text ?? state) !== undefined && (old || !isAgain)) {
       // When it ended is when somebody says so.
-      const isEnd = state === "resolved" && old?.state !== state;
-      const time = isEnd ? now : (old?.time ?? now);
-      const next = { ...old, time, ...(text && { text }), ...(state && { state }) };
+      const isEnd = old && old.state !== "resolved" && state === "resolved";
+      const next = { time: now, ...old, ...(text && { text }), ...(state && { state }) };
+      if (isEnd) next.ended = now;
+      else if (next.state !== "resolved") delete next.ended;
       if (!next.text || !next.state) throw new BadInput("A new update needs a text and a state.");
       updates[at] = next as Update;
     }
@@ -157,7 +177,7 @@ export const save = (store: Store, given: Fields, now: number, id?: number) =>
       title ?? null,
       jobs,
       JSON.stringify(updates),
-      last?.state === "resolved" ? last.time : null,
+      last?.state === "resolved" ? (last.ended ?? last.time) : null,
       id ?? null,
     );
     return incidentOf(store, id ?? Number(lastInsertRowid));
@@ -179,9 +199,9 @@ export const card = (one: Incident, ago: (time: number) => Html, canChange: bool
     ${one.affects.length > 0 && html`<small>Affects ${one.affects.join(", ")}</small>`}
     <ul>
       ${one.updates.toReversed().map(
-        ({ time, state, text }) =>
+        ({ time, ended = time, state, text }) =>
           html`<li>
-            <strong>${STATES[state]}</strong> <small>${ago(time)}</small>
+            <strong>${STATES[state]}</strong> <small>${ago(ended)}</small>
             <p class="written">${text}</p>
           </li>`,
       )}
@@ -192,7 +212,11 @@ export const card = (one: Incident, ago: (time: number) => Html, canChange: bool
 export function feed(store: Store, { origin, host }: URL, now: number): string {
   const { open, past } = shown(store, now);
   const entries = [...open, ...past]
-    .flatMap((one) => one.updates.map((update, index) => ({ ...one, ...update, index })).reverse())
+    .flatMap((one) =>
+      one.updates
+        .map((update, index) => ({ ...one, ...update, time: update.ended ?? update.time, index }))
+        .reverse(),
+    )
     .sort((a, b) => b.time - a.time)
     .slice(0, 50);
   const iso = (time = 0) => new Date(time).toISOString();
@@ -238,7 +262,13 @@ export async function incidentPage(
       // A browser sends two characters for a new line, but counts one.
       if (typeof sent["text"] === "string") sent["text"] = sent["text"].replaceAll("\r\n", "\n");
       const needed = incident ? [] : ["title", "text", "state"];
-      await save(store, check(incident ? CHANGE : INCIDENT, needed, sent), now, id);
+      await save(
+        store,
+        check(incident ? CHANGE : INCIDENT, needed, sent),
+        now,
+        id,
+        form.get("seen"),
+      );
       return redirect("/status?done=saved");
     } catch (error) {
       const body = html`<p role="alert" class="bad">${refusal(error)}</p>
@@ -289,6 +319,8 @@ export async function incidentPage(
       ${parts}
       <div class="all"><button>${words}</button></div>
     </form>`;
+  const seen = (number = 0) =>
+    incident && html`<input type="hidden" name="seen" value="${seenOf(incident, number)}" />`;
   const fold = (name: string, parts: Html) =>
     html`<details class="part">
       <summary>${name}</summary>
@@ -303,14 +335,15 @@ export async function incidentPage(
     ${
       last &&
       html`<h2>Correct it</h2>
-        ${fold("Title and what it affects", write(about(), "Save"))}`
+        ${fold("Title and what it affects", write(html`${seen()} ${about()}`, "Save"))}`
     }
     ${incident?.updates
       .map(({ time, state, text }, index) =>
         fold(
           `${STATES[state]}, ${new Date(time).toISOString().slice(0, 16).replace("T", " ")} UTC`,
           write(
-            html`<input type="hidden" name="update" value="${index + 1}" /> ${update(text, state)}`,
+            html`<input type="hidden" name="update" value="${index + 1}" /> ${seen(index + 1)}
+              ${update(text, state)}`,
             "Save",
           ),
         ),

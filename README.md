@@ -471,7 +471,7 @@ A member can write an incident there, and everybody can read it: a title, a text
 - **A failure drafts, a person publishes.** The page of an open alert has a link to a form that already has a title, such as "Problem with Payouts", if what broke has a public name. The form never has internal names, errors or reasons in it, and nothing is published until you do it. What you write is shown as it is, so leave out secrets.
 - **Mistakes:** every update, the title and what it affects can be corrected, and the page doesn't say that they were. An admin can delete an incident. A feed reader or a search engine can still have the old text.
 - **What is shown:** open incidents on top, and below the history up to 20 that were resolved in the last 14 days. A job that you hide disappears from its incidents too.
-- **A feed:** `/status.xml` is an Atom feed for a feed reader or a chat, with the newest 50 updates of these incidents. A reader may not tell about a correction, because the time of the update stays.
+- **A feed:** `/status.xml` is an Atom feed for a feed reader or a chat, with the newest 50 updates of these incidents. A reader may not tell about a correction, because the time of the update stays. Only when a correction resolves the incident, the update shows the time of that.
 - **Limits:** 10 open incidents, 30 updates for each, 150 characters for a title and 2,000 for a text.
 
 Not covered: publishing by itself, subscribing by email, a domain or a logo of your own, private status pages, and a copy that stays up when Hoofbeat is down. So for an outage that also takes Hoofbeat down, have another way to tell people.

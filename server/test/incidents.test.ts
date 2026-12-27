@@ -161,6 +161,7 @@ test("any update, the title and what it affects can be corrected", async (t) => 
   assert.equal((await read()).resolved, time.now);
   await act("/incidents/1", { update: "2", text: "Not over.", state: "identified" });
   assert.equal((await read()).resolved, null, "it is open again");
+  assert.equal((await read()).updates[1].time, before.updates[1].time, "its own time is not lost");
   for (const update of ["3", "0", "-1", "1.5", "x", ""])
     assert.equal((await act("/incidents/1", { update, text: "x", state: "identified" }))[0], 400);
   assert.equal((await read()).updates.length, 2);
@@ -364,6 +365,43 @@ test("the same words later are an update, and the same form at once is one incid
   time.now += HOUR;
   await call("PUT", "/incidents/1", { update: 2, text: "Over." });
   assert.equal((await call("GET", "/incidents"))[1].incidents.at(-1).resolved, time.now - HOUR);
+});
+
+test("an old page takes nothing back, and a hidden job stays with its incident", async (t) => {
+  const { call, ping, person, store, time } = await start(t);
+  await ping("a", "ok", "Payouts");
+  await ping("b", "ok", "Shop");
+  const { act, see } = await person("member");
+  await act("/incidents", [
+    ...Object.entries(INCIDENT),
+    ["affects", "Payouts"],
+    ["affects", "Shop"],
+  ]);
+  const old = await see("/incidents/1");
+  const [about, first] = [...old.matchAll(/name="seen" value="([^"]*)"/g)].map(([, text]) =>
+    String(text).replaceAll("&quot;", '"'),
+  ) as [string, string];
+  await call("PUT", "/incidents/1", { update: 1, state: "resolved" });
+  const typo = { update: "1", text: "We look.", state: "investigating", seen: first };
+  assert.match(String((await act("/incidents/1", typo))[1]), /Somebody else has changed this/);
+  const read = async () => (await call("GET", "/incidents"))[1].incidents[0];
+  assert.equal((await read()).updates[0].state, "resolved");
+
+  const [job] = store.jobs().filter(({ name }) => name === "a");
+  await store.write(() => store.publish(job!, null));
+  const title = { title: "Late payouts", affects: "Shop" };
+  assert.equal((await act("/incidents/1", { ...title, seen: about }))[0], 400);
+  const now = JSON.stringify([INCIDENT.title, ["Shop"]]);
+  assert.equal((await act("/incidents/1", { ...title, seen: now }))[0], 303);
+  assert.deepEqual((await read()).affects, ["Shop"]);
+  await store.write(() => store.publish(job!, "Payouts"));
+  assert.deepEqual((await read()).affects.toSorted(), ["Payouts", "Shop"]);
+
+  // The same problem again is a new incident, but only one.
+  time.now += DAY;
+  await act("/incidents", { ...INCIDENT, title: "Late payouts", affects: "Shop" });
+  await act("/incidents", { ...INCIDENT, title: "Late payouts", affects: "Shop" });
+  assert.equal((await call("GET", "/incidents"))[1].incidents.length, 2);
 });
 
 test("only the newest resolved incidents are shown, and old ones are deleted", async (t) => {
