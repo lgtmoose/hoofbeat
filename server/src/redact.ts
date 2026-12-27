@@ -37,8 +37,8 @@ const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){3,}`;
 
 /** A raw @ in a password, and what follows it. No :, ? or comma, as those can follow the host. */
 const MORE = String.raw`@{1,3}[\w!$%*+.^~-]{1,100}`;
-/** Long ones, such as tokens. Without quotes, as the next @ can be in another field. Not a port. */
-const LONGER = String.raw`(?!\d{1,5}[^\w@!$%*+.^~-])[^\s/@"'<>]{1,3000}`;
+/** Long ones, such as tokens. Without quotes, as the next @ can be in another field. Not a port, and not in a query. */
+const LONGER = String.raw`(?<=://(?!\[)[^\s:/@?#]{0,100}:)(?!\d{1,5}[^\w@!$%*+.^~-])[^\s/@"'<>]{1,3000}`;
 
 /** What each pattern's first group matches is kept. Each pattern takes time in proportion to the text, so a long text can't hold up the server. */
 const PATTERNS: [string, RegExp][] = [
@@ -82,7 +82,7 @@ const PATTERNS: [string, RegExp][] = [
   [
     "secret",
     new RegExp(
-      `(value${IS}\\\\?["'])[^"'\\\\\\n]{3,1000}(?=\\\\?["'],?\\s{0,20}\\\\?["']?${LABEL}${NAME})`,
+      `(value${IS}\\\\?["'])[^"'\\\\\\n]{3,1000}(?=\\\\?["'],?\\s{0,20}\\\\?["']?${LABEL}${NAME}(?<!\\[[\\w.-]{0,100}token(?=s\\])))`,
       "gi",
     ),
   ],
@@ -219,7 +219,11 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
   const judge = (name: string) => {
     const words = wordsOf(name);
     const word = words.at(-1) as string;
-    const [parts, secrets] = [words.map(plain), words.filter(isSecret)];
+    const parts = words.map(plain);
+    // A session in front of other fields is only their group: session[email], but not pass[pass1]
+    const secrets = words.filter(
+      (one) => isSecret(one) && (!COMMON.test(plain(one)) || plain(word).startsWith(plain(one))),
+    );
     const whole = parts.join("");
     // Such as api[key], where neither word is one. Each is looked for once, as a name can be long.
     const found = new Set([...whole.matchAll(SECRET_NAMES)].map(([one]) => one));

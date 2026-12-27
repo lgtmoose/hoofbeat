@@ -533,6 +533,9 @@ test("what is set for a whole name with brackets counts more than its word", () 
   assert.doesNotMatch(JSON.stringify(both), /Hunter2/);
   const session = redactor("salt", { keep: ["session"] });
   assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
+  const group = { "session[locale]": "en", "auth[method]": "form", "pass[count]": 2 };
+  assert.deepEqual(clean(group), group);
+  assert.match(JSON.stringify(clean({ "session[email]": "joe@corp.example" })), /\[email/);
   assert.match(JSON.stringify(session.clean({ "session[by]": "joe@corp.example" })), /\[email/);
   assert.doesNotMatch(JSON.stringify(session.clean({ "session[id]": "Hunter2" })), /Hunter2/);
   assert.deepEqual(own.clean({ "form[room][0]": 4, "guest[pin][0]": 5 }), {
@@ -590,6 +593,9 @@ test("a password in an address may hold what should have been encoded", () => {
     "redis://[::1]:6379/0?by=joe@mail",
     "ssh://git@host:22|by=joe@mail",
     "[ssh://git@host:22][joe@mail]",
+    `https://login.example?scope=read:user&state=${"x".repeat(300)}&by=joe@mail`,
+    `http://[::1]:5173?state=${"x".repeat(300)}&by=joe@mail`,
+    `{"value":"1234","name":"usage[tokens]"}`,
     `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
     "git+ssh://git@host:org/repo@v1",
     "https://ci@build:8080 by @joe",
