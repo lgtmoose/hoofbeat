@@ -15,6 +15,7 @@ import {
   parseRules,
   pause,
   resume,
+  seenOf,
   USUAL_RUNS,
   windowsOf,
   type JobConfig,
@@ -535,7 +536,7 @@ async function learnFrom(store: Store, { id }: Job, names: string[], since: numb
       metrics: Object.fromEntries(numbers),
       ...(seconds !== null && { duration: seconds }),
     });
-  await store.flushed();
+  await store.flushSoon();
   const runs = (await store.runs(job, USUAL_RUNS)).filter(isGood);
   const before = names.map((name) => {
     const values = runs.map((run) =>
@@ -552,7 +553,7 @@ async function learnFrom(store: Store, { id }: Job, names: string[], since: numb
       before
         .filter(([name]) => still.includes(name))
         .map(([name, values]) => {
-          const later = now.state.seen?.[name] ?? [];
+          const later = seenOf(now.state, name);
           return [name, [...later, ...values].slice(0, USUAL_RUNS)];
         }),
     );
@@ -563,7 +564,7 @@ async function learnFrom(store: Store, { id }: Job, names: string[], since: numb
 
 /** The numbers of the last run, which weren't usual, are fine. `shown` is what the person saw. */
 export async function acceptNumbers(store: Store, id: number, shown: string | null, who: Who) {
-  await store.flushed();
+  await store.flushSoon();
   const runs = await store.runs(jobOf(store, "job", id), 10);
   const { time } =
     runs.find(({ broke, numbers, seconds }) => {

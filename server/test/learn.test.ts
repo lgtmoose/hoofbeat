@@ -15,6 +15,7 @@ import {
   pause,
   resume,
   usualOf,
+  type JobState,
   type JobConfig,
 } from "../src/rules.ts";
 
@@ -221,4 +222,17 @@ test("names and values can be anything", () => {
   }
   assert.equal(Object.keys(state.seen!).length, 3);
   assert.equal(state.seen!["rows"]!.length, 50);
+});
+
+test("an accepted run counts with the good ones before it", () => {
+  const config = { ...DEFAULTS, rules: "rows usual", recoveries: 3 };
+  const run = (state: JobState, rows: number, at: number, how: "ok" | "fail" = "ok") =>
+    onPing(config, state, { state: how, metrics: { rows } }, begin + at * MINUTE);
+  let state = newJob(config, begin);
+  for (let index = 0; index < 20; index++) state = run(state, 4000 + index, index);
+  state = run(state, 4000, 20, "fail");
+  for (const at of [21, 22]) state = run(state, 4000, at);
+  state = run(state, 9000, 23);
+  assert.equal(state.status, "failing");
+  assert.equal(accept(config, state, begin + 24 * MINUTE).status, "ok", "the third in a row");
 });

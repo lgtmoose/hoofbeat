@@ -637,6 +637,9 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
     act("/jobs/1", { action: "learn", number: "other" }),
     act("/jobs/1", { action: "learn", number: "rows" }),
   ]);
+  // Such a name takes the history of no other.
+  await act("/jobs/1", { action: "settings", rules: "constructor usual, rows usual" });
+  assert.ok(Number(store.job(1)?.state.seen?.["rows"]?.length) > 40);
   // Also when the rule is taken away and comes back.
   await act("/jobs/1", { action: "settings", rules: "" });
   // A run that finishes at the same time takes nothing from what was before.

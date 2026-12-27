@@ -5,6 +5,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { mkdirSync, readdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { setTimeout as pause } from "node:timers/promises";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { watch, type Activity } from "./activity.ts";
 import { canRepeat, type Secrets, type Site } from "./checks.ts";
@@ -1710,16 +1711,9 @@ export class Store {
     return this.#flushing;
   }
 
-  /** Moves what is there now. Under steady traffic, `flush()` could go on for long. */
-  async flushed() {
-    const [row] = this.rows("SELECT max(seq) AS seq FROM pending");
-    this.#waiting++;
-    try {
-      do await this.flush();
-      while (!this.flushError && this.#last < Number(row?.["seq"] ?? 0));
-    } finally {
-      this.#waiting--;
-    }
+  /** Holds nobody up for long, as other work, or steady traffic, can take a while. */
+  flushSoon(): Promise<unknown> {
+    return Promise.race([this.flush(), pause(1000, undefined, { ref: false })]);
   }
 
   async #flush() {

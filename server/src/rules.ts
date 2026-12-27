@@ -82,6 +82,8 @@ export interface JobState {
   fine?: number[];
   /** Nothing else was wrong with that run, and how many were bad then. -1 after a pause. */
   badOdd?: number;
+  /** How many good runs in a row were before it. */
+  goodOdd?: number;
 }
 
 export const DEFAULTS: JobConfig = {
@@ -163,7 +165,7 @@ export function usualOf(state: JobState, name: string) {
   return { from, to, low: isTime ? Math.max(0, low) : low, high: to + spread };
 }
 
-const seenOf = ({ seen = {} }: JobState, name: string) =>
+export const seenOf = ({ seen = {} }: JobState, name: string) =>
   Object.hasOwn(seen, name) ? (seen[name] as number[]) : [];
 
 /** Notes the numbers of a finished run that must be as usual. */
@@ -192,7 +194,7 @@ function learn(
  * stored with this `time`, which can differ a bit for a late report. */
 export function accept(
   config: JobConfig,
-  { badOdd, ...before }: JobState,
+  { badOdd, goodOdd = 0, ...before }: JobState,
   now: number,
   time?: number,
 ): JobState {
@@ -204,7 +206,7 @@ export function accept(
   const next = { ...state, fine, lastGood, last: [{ ...run, ok: true }, ...older] };
   // Something else can have gone wrong since.
   return badOdd === state.bad && state.status !== "paused"
-    ? { ...good(config, next, now), lastGood }
+    ? { ...good(config, { ...next, good: goodOdd }, now), lastGood }
     : next;
 }
 
@@ -533,6 +535,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
   state.last = [run, ...(before.last ?? [])].slice(0, RECENT);
   delete state.odd;
   delete state.badOdd;
+  delete state.goodOdd;
   const finished = ping.run ?? open?.id;
   if (finished) state.done = { id: finished, state: ping.state, at: now };
   if (ping.state === "ok") {
@@ -545,7 +548,7 @@ export function onPing(config: JobConfig, sent: JobState, ping: PingInput, now: 
     if (broke) {
       const isOnlyOdd = state.odd && !broken(config, withOdd({ ...before, ...state }), ping);
       state = bad(config, state, "failing", `The run finished, but ${broke}.`, now, open?.at);
-      return isOnlyOdd ? { ...state, badOdd: state.bad } : state;
+      return isOnlyOdd ? { ...state, badOdd: state.bad, goodOdd: before.good } : state;
     }
     return good(config, state, now);
   }
