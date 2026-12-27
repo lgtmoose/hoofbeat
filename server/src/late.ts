@@ -63,6 +63,9 @@ function step(
     (run) => isLater(run) && !next.runs.some(({ id }) => id === run.id),
   );
   if (later.length) next = { ...next, runs: [...next.runs, ...later] };
+  const brought = Object.keys(sent.config ?? {}).map((name) => [name, at] as const);
+  if (brought.length)
+    next = { ...next, brings: { ...next.brings, ...Object.fromEntries(brought) } };
   return {
     at,
     config,

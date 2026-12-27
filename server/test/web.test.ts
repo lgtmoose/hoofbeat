@@ -593,6 +593,156 @@ test("the page of a job charts its numbers, and refuses a bad rule", async (t) =
   assert.equal(store.job(1)?.config.rules, undefined);
 });
 
+test("the page of a job suggests a schedule, and learns what is usual", async (t) => {
+  const { store, see, act, time, ask } = await start(t);
+  // Twenty to the hour.
+  time.now = Math.floor(time.now / HOUR - 1) * HOUR + (HOUR * 2) / 3;
+  const first = time.now - (HOUR * 2) / 3 - 59 * HOUR;
+  const send = (rows: number, at: number) =>
+    store.write(() =>
+      store.ping(1, { job: "import", env: "production", state: "ok", metrics: { rows } }, at, at),
+    );
+  for (let hour = 0; hour < 60; hour++) await send(4000 + hour, first + hour * HOUR + 2000);
+  await store.flush();
+  const text = await see("/jobs/1");
+  assert.match(text, /Its last 60 runs[^]*fit the\s+schedule <code>0 \* \* \* \*<\/code> \(UTC\)/);
+  const value = (name: string) =>
+    new RegExp(`type="hidden"\\s+name="${name}"\\s+value="([^"]*)"`).exec(text)?.[1] as string;
+  await act("/jobs/1", { action: "settings", schedule: value("schedule") });
+  // Somebody else adds one while this page is open.
+  await act("/jobs/1", { action: "settings", rules: "rows > 0" });
+  await act("/jobs/1", { action: "learn", number: value("number") });
+  await act("/jobs/1", { action: "learn", number: "rows" });
+  const { config, state } = store.job(1)!;
+  assert.deepEqual([config.schedule, config.rules], ["0 * * * *", "rows > 0, rows usual"]);
+  assert.equal(state.seen?.["rows"]?.length, 50, "it learned from the runs before");
+  const next = await see("/jobs/1");
+  assert.match(next, /Usually 4,010 to 4,059\. Alerts below about 3,\d+/);
+  assert.doesNotMatch(next, /Use this schedule|Tell me when it is unusual/);
+
+  await send(3, time.now);
+  await store.flush();
+  assert.equal(store.job(1)?.state.status, "failing");
+  assert.match(await see("/jobs/1"), /rows is 3 and is usually 4010 to 4059[^]*Is rows 3 fine\?/);
+  const anyone = await ask("/jobs/1", { action: "accept" });
+  assert.equal(anyone.status, 303);
+  assert.deepEqual(store.job(1)?.state.odd, { rows: 3 }, "only for who is signed in");
+  const late = await act("/jobs/1", { action: "accept", numbers: '{"rows":5}' });
+  assert.match(await late.text(), /The job has run again meanwhile/);
+  await act("/jobs/1", { action: "accept", numbers: '{"rows":3}' });
+  assert.match(await see("/jobs/1"), /0 of the last 60/);
+  assert.doesNotMatch(await see("/jobs/1"), /It finished, but/);
+  // Two people who add one at the same time both get the history.
+  await Promise.all([
+    act("/jobs/1", { action: "learn", number: "other" }),
+    act("/jobs/1", { action: "learn", number: "rows" }),
+  ]);
+  // Such a name takes the history of no other.
+  await act("/jobs/1", { action: "settings", rules: "constructor usual, rows usual" });
+  assert.ok(Number(store.job(1)?.state.seen?.["rows"]?.length) > 40);
+  // Also when the rule is taken away and comes back.
+  await act("/jobs/1", { action: "settings", rules: "" });
+  // A run that finishes at the same time takes nothing from what was before.
+  await Promise.all([
+    act("/jobs/1", { action: "learn", number: "rows" }),
+    send(4000, time.now - 1),
+  ]);
+  assert.ok(Number(store.job(1)?.state.seen?.["rows"]?.length) > 40);
+  assert.ok(store.job(1)?.state.seen?.["rows"]?.includes(3));
+  assert.equal(store.job(1)?.state.odd, undefined);
+  assert.equal(store.job(1)?.state.status, "ok");
+  await send(4, time.now + 1);
+  assert.equal(store.job(1)?.state.status, "ok");
+  await act("/jobs/1", { action: "settings", rules: "" });
+  await send(4, time.now + 2);
+  assert.equal(store.job(1)?.state.seen, undefined);
+});
+
+test("a number that a run left out isn't offered as a rule", async (t) => {
+  const { store, see, time } = await start(t);
+  for (let run = 0; run < 40; run++) {
+    const metrics = { rows: run, ...(run !== 35 && { odd: run }), ...(run > 20 && { fresh: run }) };
+    const at = time.now - (40 - run) * 60_000;
+    await store.write(() =>
+      store.ping(1, { job: "a", env: "production", state: "ok", metrics }, at, at),
+    );
+  }
+  await store.flush();
+  const text = await see("/jobs/1");
+  const offered = [...text.matchAll(/name="number" value="(\w+)"/g)].map(([, name]) => name);
+  assert.deepEqual(
+    offered.toSorted((a = "", b = "") => a.localeCompare(b)),
+    ["fresh", "rows"],
+  );
+});
+
+test("a job that runs often shows a schedule only when it doesn't rest in the weekend", async (t) => {
+  const { store, see, time } = await start(t);
+  const now = Math.floor(time.now / 60_000) * 60_000;
+  time.now = now + 30_000;
+  const pinged = (job: string, at: number, level = "ok") =>
+    event({ kind: "ping", type: job, level, time: at });
+  for (const job of ["busy", "rests", "tried", "hourly", "lost", "again"])
+    await store.write(() => store.ping(1, { job, env: "production", state: "ok" }, now));
+  const minutes = Array.from({ length: 2100 }, (_, index) => now - (index + 1) * 60_000);
+  const days = Array.from({ length: 30 }, (_, index) => now - (index + 1) * 24 * HOUR);
+  await store.write(() =>
+    store.addEvents(1, [
+      ...minutes.flatMap((at) => [pinged("busy", at), pinged("rests", at), pinged("again", at)]),
+      // The clock was ahead once.
+      ...[0, 1, 2].map((one) => pinged("rests", now + 30 * 24 * HOUR + one * 60_000)),
+      // It stood still for longer than a week.
+      pinged("again", now - 12 * 24 * HOUR),
+      // Two days of nothing, three days ago.
+      ...[0, 1, 2].map((one) => pinged("rests", now - 85 * HOUR - one * 60_000)),
+      ...days.map((at) => pinged("tried", at)),
+      // An hour and a bit apart, for longer than 2,000 runs.
+      ...Array.from({ length: 4100 }, (_, index) =>
+        pinged("hourly", now - (index + 1) * HOUR + (index % 9) * 1000),
+      ),
+      ...minutes.flatMap((at, index) => [
+        ...(index === 50 ? [] : [pinged("lost", at, "run")]),
+        pinged("lost", at + 20_000),
+      ]),
+      ...[0, 1, 2].map((one) => pinged("lost", now - 85 * HOUR - one * 60_000, "run")),
+      ...[0, 1].map((one) => pinged("tried", now - 30.5 * 24 * HOUR - one * 60_000, "run")),
+    ]),
+  );
+  await store.flush();
+  assert.match(await see("/jobs/1"), /<code>\* \* \* \* \*<\/code>/);
+  assert.doesNotMatch(await see("/jobs/2"), /Use this schedule/);
+  assert.match(await see("/jobs/3"), /Its last 31 runs[^]*Use this schedule/);
+  assert.match(await see("/jobs/4"), /Its last 2000 runs[^]*Use this schedule/);
+  assert.doesNotMatch(await see("/jobs/5"), /Use this schedule/);
+  assert.doesNotMatch(await see("/jobs/6"), /Use this schedule/);
+});
+
+test("nothing is suggested that the next ping would take away, or that would alert at once", async (t) => {
+  const { store, see, time } = await start(t);
+  // Twenty to the hour.
+  time.now = Math.floor(time.now / HOUR - 1) * HOUR + (HOUR * 2) / 3;
+  const first = time.now - (HOUR * 2) / 3 - 59 * HOUR;
+  const send = (job: string, at: number, more: Partial<Ping>) =>
+    store.write(() => store.ping(1, { job, env: "production", state: "ok", ...more }, at, at));
+  for (let hour = 0; hour < 60; hour++) {
+    const at = first + hour * HOUR + 2000;
+    const metrics = { rows: 4000, ...(hour % 3 ? {} : { errors: 1 }) };
+    // Only its end is heard, half an hour after it began.
+    await send("ends", at + HOUR / 2, { duration: HOUR / 2000, metrics });
+    await send("own", at, { state: "run", config: { schedule: undefined, rules: undefined } });
+    await send("own", at + 60_000, { metrics });
+  }
+  await send("ends", time.now - HOUR / 60, { duration: 1e300, metrics: { rows: 4000 } });
+  await store.flush();
+  const ends = await see("/jobs/1");
+  assert.match(ends, /<code>30 \* \* \* \*<\/code>/);
+  const learned = [...ends.matchAll(/name="number" value="(\w+)"/g)].map(([, name]) => name);
+  assert.deepEqual(learned, ["duration", "rows"]);
+  const own = await see("/jobs/2");
+  assert.match(own, /<code>0 \* \* \* \*<\/code>[^]*Set it in the code/);
+  assert.doesNotMatch(own, /Use this schedule|Tell me when it is unusual/);
+});
+
 test("odd and many numbers never break the page of a job", async (t) => {
   const { store, see, time } = await start(t);
   const max = Number.MAX_VALUE;

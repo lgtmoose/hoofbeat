@@ -245,6 +245,14 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 - If runs of a job can overlap, send a `run` ID with each start and finish. `beat()` does.
 - If Hoofbeat itself was down, or only restarted, it skips the runs it could not have seen: those that were due meanwhile, or up to 10 seconds before.
 
+### A schedule from its runs
+
+A job that only sends pings has no schedule, so nobody hears when it stops. Once its runs show one, its page suggests it, and one click takes it: every so many minutes or hours, every day, every weekday, every week or every month, in the time zone of the job. Nothing alerts before that. If its pings or a file bring its schedule, set it there: they would replace it.
+
+At least 95% of the last 2,000 runs must fit it, and the job can have paused once in 4 days, or twice in 8 days or more. A job with more runs than that in 8 days can't have paused for over an hour in them. Hoofbeat waits for a day of runs at least, 8 days for a daily job, 3 weeks for a weekly one and 2 months for a monthly one. It can't know what it hasn't seen: a job that ran every 5 minutes from Monday to Wednesday may not run on Saturday.
+
+Not covered: several times a day that aren't evenly spread, such as 9:00 and 17:00, and guessing the time zone.
+
 ### Planned maintenance
 
 Say when planned work will stop a job or a check, and nobody is alerted about it then. Set `maintenance` on its page, [in the file](#jobs-and-checks-in-a-file) or over the [API](#api), in the time zone of the job:
@@ -285,7 +293,7 @@ await beat("nightly-import", importRows, {
 });
 ```
 
-**Rules** say what the numbers must be: a name, one of `>`, `>=`, `<`, `<=` and `=`, and a number, with a comma between two rules. `duration` is the seconds that the run took. Set them on the job's page, with `rules` in the [API](#api), through a coding agent, or with a ping, where they replace what was set before, as a schedule does. An empty `rules=` takes them away.
+**Rules** say what the numbers must be: a name, one of `>`, `>=`, `<`, `<=` and `=`, and a number, with a comma between two rules. Or `rows usual`, which [learns the limits](#what-is-usual). `duration` is the seconds that the run took. Set them on the job's page, with `rules` in the [API](#api), through a coding agent, or with a ping, where they replace what was set before, as a schedule does. An empty `rules=` takes them away.
 
 A run that finished but broke a rule counts as a failed one: "The run finished, but rows is 0 and must be > 0." So the settings for bad and good runs in a row, pauses and grouped alerts work the same. The next good run recovers it.
 
@@ -294,7 +302,18 @@ A run that finished but broke a rule counts as a failed one: "The run finished, 
 - **Only the numbers sent with the finish count,** not those with `run` or `log`. A failed run is already an alert, so its numbers aren't checked.
 - **A run can have 30 numbers and a job 20 rules.** A name has up to 50 letters, digits, `_`, `.` and `-`. `run`, `seconds` and `broke` are taken. What doesn't fit is ignored, and the answer to the ping says so. The page draws 30 numbers at most: those with a rule first, then those that most runs sent.
 
-Not covered: learning what is usual for a job, rules that compare with the run before, and numbers from the command line tool or from the wrappers for node-cron, node-schedule, BullMQ and Agenda.
+### What is usual
+
+If you don't know the limits, let Hoofbeat learn them: `rows usual` is a rule too, and so is `duration usual`. Once 10 good runs, and nearly all of the last 60, had a number, its chart on the job's page has a button for it, unless the pings or a file bring the rules.
+
+It alerts when a number is far outside that of the last 50 good runs: "The run finished, but rows is 3 and is usually 3800 to 4200."
+
+- **Far outside** is lower than the lowest or higher than the highest, by more than most of them differ, and by at least a fifth of the middle one. For `duration` it is at least 10 seconds.
+- **It learns from the runs before the rule,** if they broke no other, or else needs 10 runs first. The job's page says so meanwhile. A rule that comes with a ping learns only from the runs after it.
+- **An unusual number isn't learned,** so the next one alerts too. If it is fine, press **This is fine** on the job's page: it counts as usual, and the run as a good one.
+- **A quiet weekend is usual** once there was one. So a job that finds nothing on Saturdays can also find nothing on a Tuesday without an alert. Add a plain rule if that matters.
+
+Not covered: what is usual at a time of the day or week, rules that compare with the run before, and numbers from the command line tool or from the wrappers for node-cron, node-schedule, BullMQ and Agenda.
 
 ## Website checks
 
