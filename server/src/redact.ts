@@ -36,7 +36,7 @@ const PAIR = `${LABEL}${NAME}\\]?(?:\\\\?["'])?[,\\s]\\s{0,20}(?:\\\\?["'])?valu
 const QUOTED = String.raw`(?:[^"'\\\n]+|(?!\2)(?:\\.|[^\n])){3,}`;
 
 /** A raw @ in a password, and what follows it. No :, ? or comma, as those can follow the host. */
-const MORE = String.raw`@[\w!$%*+.^~-]{1,100}`;
+const MORE = String.raw`@{1,3}[\w!$%*+.^~-]{1,100}`;
 /** Long ones, such as tokens. Without quotes, as the next @ can be in another field. Not a port. */
 const LONGER = String.raw`(?!\d{1,5}[^\w@!$%*+.^~-])[^\s/@"'<>]{1,3000}`;
 
@@ -226,15 +226,15 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
   const judge = (name: string) => {
     const words = wordsOf(name);
     const word = words.at(-1) as string;
-    const [whole, secrets] = [words.map(plain).join(""), words.filter(isSecret)];
-    // Such as api[key], where neither word is one
-    const isJoint = [...whole.matchAll(SECRET_NAMES)].some(
-      ([found]) => !words.some((one) => plain(one).includes(found)),
-    );
+    const [parts, secrets] = [words.map(plain), words.filter(isSecret)];
+    const whole = parts.join("");
+    // Such as api[key], where neither word is one. Each is looked for once, as a name can be long.
+    const found = new Set([...whole.matchAll(SECRET_NAMES)].map(([one]) => one));
+    const isJoint = [...found].some((one) => !parts.some((part) => part.includes(one)));
     // What is set for the whole name counts more than what is set for a word in it.
     const isIn = (names: Set<string>) => names.has(whole) || names.has(plain(decode(name)));
     const isWhole = isIn(kept);
-    const isGone = isIn(removed) || (!isWhole && words.some((one) => removed.has(plain(one))));
+    const isGone = isIn(removed) || (!isWhole && parts.some((part) => removed.has(part)));
     const isFine = (secrets.length ? secrets : [word]).every((one) => kept.has(plain(one)));
     return {
       name,

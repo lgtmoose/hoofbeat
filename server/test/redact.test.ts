@@ -258,6 +258,8 @@ test("a list with a very long name doesn't hold up the server", () => {
   const items = Array.from({ length: 100_000 }, () => 1);
   assert.deepEqual(clean({ [long]: items }), { [long]: items });
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  clean({ [`a${"[b]".repeat(200_000)}[${"csrf".repeat(200_000)}]`]: 1 });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   // It is still a secret.
   for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: ["Hunter2"] })), /Hunter2/);
@@ -555,6 +557,7 @@ test("a password in an address may hold what should have been encoded", () => {
     ["app", "ab//cd/"],
     ["app", "9+kD/x2Q"],
     ["app", "@bcdef"],
+    ["app", "p@@ssw0rd"],
     ["app", "k".repeat(2500)],
     ["joe@corp", "2024!hunter"],
     ["joe@corp", "p@ss"],
