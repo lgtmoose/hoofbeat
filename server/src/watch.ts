@@ -51,15 +51,13 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
 const isStop = (reason = "") => /^(No|Only) /.test(reason);
 
 /**
- * What is wrong with the count of the last window, which ends at `end`. Without a reason, nobody
+ * What is wrong with the count of the last window. Without a reason, nobody
  * can say: `before` is what was wrong until now. `part` is how much of the window went by before
  * they can have stopped.
  */
 function judge(
   { expect = "some", least = 0, most = Infinity, minutes = 60 }: Site,
-  { timezone }: JobConfig,
   counted: Counted,
-  end: number,
   before?: string,
 ): { reason?: string; part?: number } | undefined {
   const count = counted.countAt(0);
@@ -73,14 +71,14 @@ function judge(
   const known = usual(counted, minutes);
   // It isn't over because the night or closed hours began, but when as many as usual arrive. What was
   // wrong by another rule, such as "some", doesn't count.
-  const was = isStop(before) && /usually (\d+)/.exec(before ?? "")?.[1];
-  if (was && !(known && known.low > 0) && count < Math.max(1, known?.from ?? Number(was)))
-    return {};
+  const was = isStop(before) && /( in .*), usually (\d+)/.exec(before ?? "");
+  // That number is only right for as many minutes.
+  const old = was && start.endsWith(was[1] as string) ? Number(was[2]) : 1;
+  if (was && !(known && known.low > 0) && count < Math.max(1, known?.from ?? old)) return {};
   if (!known || (count >= known.low && count <= known.high)) return undefined;
   const range = known.from === known.to ? known.to : `${known.from} to ${known.to}`;
-  const day = new Intl.DateTimeFormat("en", { timeZone: timezone, weekday: "long" }).format(end);
   return {
-    reason: `${count < known.low ? few : start}, usually ${range} at this time on a ${day}`,
+    reason: `${count < known.low ? few : start}, usually ${range} at this time of the week`,
     ...(count < known.low && { part: count / known.from }),
   };
 }
@@ -176,7 +174,7 @@ export async function countEvents(
     ]);
     slow.delete(job.id);
     const metrics = { events: counted.countAt(0) };
-    const found = judge(site, job.config, counted, end, before);
+    const found = judge(site, counted, before);
     if (!found) return { ...none, metrics };
     if (!found.reason) return { ...none, again: null };
     const start = end - counted.size;
@@ -218,7 +216,7 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   const end = now - DELAY;
   const size = (site.minutes ?? 60) * MINUTE;
   await store.flushSoon();
-  const all = (SHOWN + WEEKS * 7 * DAY) / size;
+  const all = (SHOWN + (site.expect === "usual" ? WEEKS * 7 * DAY : 0)) / size;
   const { counts, countAt, gone, isClosed } = await tally(store, job, end, [[0, all]]);
   if (!counts.size) return undefined;
   // Before the first event, it would only say that there is none.
@@ -232,6 +230,8 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
   let last: string | undefined;
   let since: number | undefined;
   for (let index = first; index >= 0; index--) {
+    // With 5 minutes at a time, there are thousands.
+    if (index % 100 === 0) await new Promise((resolve) => setImmediate(resolve));
     const until = end - index * size;
     if (isClosed(index)) continue;
     const counted = {
@@ -241,7 +241,7 @@ export async function preview(store: Store, job: Job, now: number): Promise<Prev
     };
     if (!since && site.expect === "usual" && !usual(counted, size / MINUTE)) continue;
     since ??= until - size;
-    const found = judge(site, job.config, counted, until, bad >= most ? last : undefined);
+    const found = judge(site, counted, bad >= most ? last : undefined);
     if (found && !found.reason) continue;
     const reason = found?.reason;
     last = reason;

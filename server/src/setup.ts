@@ -8,6 +8,7 @@ import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
 import {
   newJob,
+  intervalSeconds,
   broken,
   accept,
   DEFAULTS,
@@ -477,6 +478,10 @@ export async function save(
     } catch (error) {
       throw new BadInput((error as Error).message);
     }
+    if (site?.kind === "events" && !intervalSeconds(config.schedule ?? ""))
+      throw new BadInput(
+        "Events are counted every so many minutes, such as every 5 minutes. Add a maintenance for the hours when you are closed.",
+      );
     if (site?.kind === "events" && !nextRoom(config, site.minutes ?? 60, who.now))
       throw new BadInput(
         "The maintenance leaves no time that is long enough to count. Choose fewer minutes.",

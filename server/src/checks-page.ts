@@ -244,7 +244,10 @@ async function previewOf(store: Store, job: Job, now: number): Promise<Html> {
       ${alerts.slice(0, 20).map(({ time, reason }) => html`<li>${clock(job.config, time)}: ${reason}</li>`)}
     </ul>
     ${alerts.length > 20 && html`<p>These are the newest 20.</p>`}
-    <p class="muted">It looked at ${duration((job.site.minutes ?? 60) * 60)} at a time.</p>
+    <p class="muted">
+      It looked at ${duration((job.site.minutes ?? 60) * 60)} at a time. When Hoofbeat itself was
+      down looks like a stop here, but the check says nothing then.
+    </p>
   </section>`;
 }
 

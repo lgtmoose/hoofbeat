@@ -187,10 +187,9 @@ test("compares with the same time in the last weeks", async (t) => {
   store.run("DELETE FROM pending");
   await store.query("DELETE FROM events WHERE time > now()::TIMESTAMP - INTERVAL 1 DAY");
   await send(now - 5 * MINUTE, 3);
-  const day = new Intl.DateTimeFormat("en", { weekday: "long", timeZone: "UTC" });
   assert.deepEqual(await look(id), [
     "failing",
-    `Only 3 events in 1 hour, usually 36 to 45 at this time on a ${day.format(now - MINUTE)}`,
+    `Only 3 events in 1 hour, usually 36 to 45 at this time of the week`,
   ]);
   await send(now - 5 * MINUTE, 90);
   assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
@@ -240,7 +239,7 @@ test("a stop isn't over because there are usually none now", async (t) => {
     await add({ name: "long", expect: "usual" }),
     await add({ name: "night", expect: "usual", url: "night" }),
   ];
-  const reason = "No events in 1 hour, usually 36 to 45 at this time on a Friday";
+  const reason = "No events in 1 hour, usually 36 to 45 at this time of the week";
   for (const id of ids) {
     assert.equal((await look(id))[0], "ok");
     const job = store.job(id)!;
@@ -261,14 +260,14 @@ test("a stop isn't over because there are usually none now", async (t) => {
   await store.write(() => store.update(night, night.config, night.state, now));
   // Another search didn't stop.
   await add({ name: "night", expect: "usual", url: "night", minutes: 30 });
-  assert.equal((await look(ids[1]!))[0], "failing");
+  // It counts another number of minutes now, so 36 isn't what it needs.
+  assert.equal((await look(ids[1]!))[0], "ok");
   // By the rule that there must be some, a night was a stop.
   const some = store.job(ids[1]!)!;
   const early = { ...some.state, reason: "No events in 1 hour" };
   await store.write(() => store.update(some, some.config, early, now));
   assert.equal((await look(ids[1]!))[0], "ok");
-  await store.write(() => store.update(some, some.config, some.state, now));
-  assert.equal((await look(ids[1]!))[0], "failing");
+  await store.write(() => store.update(some, some.config, night.state, now));
   await add({ name: "night", expect: "usual", url: "other" });
   assert.equal((await look(ids[1]!))[0], "ok");
   // One open week isn't enough.
@@ -459,6 +458,7 @@ test("refuses a search or limits that can't be right", async (t) => {
   await wrong({ minutes: 7 }, /must fit into a day/);
   await wrong({ expect: "limits" }, /the least or the most/);
   await wrong({ least: 5 }, /need limits/);
+  await wrong({ schedule: "0 10 * * *" }, /every so many minutes/);
   await wrong({ most: 0 }, /need limits/);
   await wrong({ expect: "limits", least: 5, most: 4 }, /the least or the most/);
   await wrong({ url: "events:?kind=ping" }, /Only the kinds error and log/);
