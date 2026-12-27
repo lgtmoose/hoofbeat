@@ -915,7 +915,24 @@ test("a release is only said to do worse when what was usual is known", async (t
   store.run("UPDATE deploys SET release = '9'");
   assert.equal((await compare()).length, 2);
   store.run("UPDATE deploys SET release = '8' WHERE service = 'web'");
+  // One that can't be compared doesn't stop the others.
+  store.run(
+    `INSERT INTO deploys (project, env, service, release, time, head)
+     VALUES (?, 'production', 'broken', 'broken', ?, 'x')`,
+    project,
+    now - 14 * MINUTE,
+  );
+  const real = store.secret;
+  const [first] = store.rows("SELECT id FROM deploys WHERE release = 'broken'");
+  store.secret = (text) => {
+    if (text === `worse ${Number(first?.["id"])}`) throw new Error("This one is broken.");
+    return real(text);
+  };
+  const log = t.mock.method(console, "error", () => undefined);
   assert.match((await compare())[2] ?? "", /^9 does worse: 70 times/);
+  assert.equal(log.mock.callCount(), 1);
+  log.mock.restore();
+  store.secret = real;
   // Its environment is written like that of the app.
   assert.equal(store.rows("SELECT DISTINCT env FROM issues").length, 1);
   store.run("UPDATE issues SET env = 'Production'");

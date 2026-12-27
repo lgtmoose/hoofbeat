@@ -27,34 +27,39 @@ export async function compareDeploys(store: Store, now: number): Promise<void> {
     now - PART,
     now - 5 * MINUTE,
   ) as unknown as Deploy[];
-  for (const deploy of deploys) {
-    const { id, project, env, service, release } = deploy;
-    const data = { format: "check", fingerprint: [store.secret(`worse ${id}`)] };
-    const event: Event = { time: now, kind: "error", env, release, level: "warning", data };
-    if (service) event.service = service;
-    const { hash } = describe(event);
-    const find =
-      "SELECT id FROM issues WHERE project = ? AND same_env(env) = same_env(?) AND hash = ?";
-    if (store.rows(find, project, env, hash).length) continue;
-    const [worst, ...more] = await risen(store, deploy, now);
-    if (!worst) continue;
-    const minutes = Math.round((now - deploy.time) / MINUTE);
-    const name = /^[0-9a-f]{40,}$/.test(release) ? release.slice(0, 7) : release.slice(0, 50);
-    await store.write(() => {
-      const known = store.issue(worst.issue);
-      // Its project can be gone by now.
-      if (!known || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length) return;
-      // Its environment is spelled as the app does, and that decides who hears of it.
-      // The event itself is redacted, and 10.0.3.17 can also be an address.
-      const others = more.length ? `, and ${more.length} more` : "";
-      const message = `${worst.since} times in ${minutes} minutes, and at most ${worst.before} in half an hour before: ${known.title.slice(0, 70)}${others}`;
-      const [issue = 0] = store.addEvents(project, [{ ...event, env: known.env, message }], {
-        isOwn: true,
-      });
-      const said = `${name} does worse: ${message}`;
-      store.run("UPDATE issues SET title = ?, deploy = ?, sure = 1 WHERE id = ?", said, id, issue);
+  for (const deploy of deploys)
+    await compare(store, deploy, now).catch((error: unknown) =>
+      console.error(`The errors before and after ${deploy.release} can't be compared:`, error),
+    );
+}
+
+async function compare(store: Store, deploy: Deploy, now: number) {
+  const { id, project, env, service, release } = deploy;
+  const data = { format: "check", fingerprint: [store.secret(`worse ${id}`)] };
+  const event: Event = { time: now, kind: "error", env, release, level: "warning", data };
+  if (service) event.service = service;
+  const { hash } = describe(event);
+  const find =
+    "SELECT id FROM issues WHERE project = ? AND same_env(env) = same_env(?) AND hash = ?";
+  if (store.rows(find, project, env, hash).length) return;
+  const [worst, ...more] = await risen(store, deploy, now);
+  if (!worst) return;
+  const minutes = Math.round((now - deploy.time) / MINUTE);
+  const name = /^[0-9a-f]{40,}$/.test(release) ? release.slice(0, 7) : release.slice(0, 50);
+  await store.write(() => {
+    const known = store.issue(worst.issue);
+    // Its project can be gone by now.
+    if (!known || !store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length) return;
+    // Its environment is spelled as the app does, and that decides who hears of it.
+    // The event itself is redacted, and 10.0.3.17 can also be an address.
+    const others = more.length ? `, and ${more.length} more` : "";
+    const message = `${worst.since} times in ${minutes} minutes, and at most ${worst.before} in half an hour before: ${known.title.slice(0, 70)}${others}`;
+    const [issue = 0] = store.addEvents(project, [{ ...event, env: known.env, message }], {
+      isOwn: true,
     });
-  }
+    const said = `${name} does worse: ${message}`;
+    store.run("UPDATE issues SET title = ?, deploy = ?, sure = 1 WHERE id = ?", said, id, issue);
+  });
 }
 
 /** Those that rose, the one with the most first. */
