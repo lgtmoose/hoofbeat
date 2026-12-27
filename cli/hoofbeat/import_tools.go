@@ -17,6 +17,55 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// cronOf writes a schedule as Hoofbeat reads it, or gives nothing if it can't be written so.
+func cronOf(schedule string) string {
+	limits := [5][2]int{{0, 59}, {0, 23}, {1, 31}, {1, 12}, {0, 7}}
+	names := [5]string{3: "   janfebmaraprmayjunjulaugsepoctnovdec", 4: "sunmontuewedthufrisat"}
+	fields := strings.Fields(schedule)
+	if len(fields) != 5 {
+		return ""
+	}
+	for i, field := range fields {
+		first, last := limits[i][0], limits[i][1]
+		number := func(text string) (int, bool) {
+			if at := strings.Index(names[i], strings.ToLower(text)); len(text) == 3 && at >= 0 && at%3 == 0 {
+				return at / 3, true
+			}
+			found, err := strconv.ParseUint(text, 10, 8)
+			return int(found), err == nil && int(found) >= first && int(found) <= last
+		}
+		parts := strings.Split(field, ",")
+		for j, part := range parts {
+			if i == 2 && part == "L" || part == "*" {
+				continue
+			}
+			if part == "?" && (i == 2 || i == 4) && len(parts) == 1 {
+				parts[j] = "*"
+				continue
+			}
+			span, step, hasStep := strings.Cut(part, "/")
+			day, week, hasWeek := strings.Cut(span, "#")
+			from, to, isRange := strings.Cut(day, "-")
+			start, isStart := number(from)
+			end, isEnd := number(to)
+			count, err := strconv.ParseUint(step, 10, 8)
+			if from != "*" && !isStart || isRange && (!isEnd || start > end) ||
+				hasStep && (err != nil || count == 0 || int(count) > last) ||
+				hasWeek && (i != 4 || from == "*" || isRange || hasStep || len(week) != 1 || week < "1" || week > "5") {
+				return ""
+			}
+			if hasStep && from != "*" && !isRange { // 5/20 goes on to the end.
+				if from != strconv.Itoa(start) || i == 4 && start == 7 {
+					return ""
+				}
+				parts[j] = fmt.Sprintf("%d-%d/%d", start, map[bool]int{true: 6, false: last}[i == 4], count)
+			}
+		}
+		fields[i] = strings.Join(parts, ",")
+	}
+	return strings.Join(fields, " ")
+}
+
 // tool is another monitoring service that import can read.
 type tool struct {
 	keyName, origin string
@@ -39,7 +88,6 @@ var tools = map[string]tool{
 }
 
 var (
-	fiveFields = regexp.MustCompile(`^[\w*/,#?-]+( [\w*/,#?-]+){4}$`)
 	jsonPath   = regexp.MustCompile(`^[\w-]+(\[\d+\])*(\.[\w-]+(\[\d+\])*)*$`)
 	timeSpan   = regexp.MustCompile(`^(\d+(?:\.\d+)?|)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)$`)
 	timeOfDay  = regexp.MustCompile(`^at (\d\d?):(\d\d)$`)
@@ -238,7 +286,7 @@ func (m *monitor) assert(text string, isJob, isWeb bool, grace float64) bool {
 		if name == "duration" && isSpan {
 			number, err = seconds, nil
 		}
-		if err != nil || math.IsInf(number, 0) || math.IsNaN(number) || slices.Contains([]string{"run", "seconds", "broke"}, name) {
+		if err != nil || math.IsInf(number, 0) || math.IsNaN(number) || slices.Contains([]string{"run", "seconds", "broke", "error_rate"}, name) { // Nothing sends an error rate.
 			return false
 		}
 		m.rules = append(m.rules, name+" "+is+" "+strconv.FormatFloat(number, 'f', -1, 64))
@@ -454,13 +502,20 @@ func (m *monitor) dns(host string) {
 	}
 	m.set("kind", "dns")
 	records, _ := m.take("config.dnsRecords").(map[string]any)
+	defer func() {
+		if !m.has("record") { // It would be looked up as an A record.
+			m.leaveOut("Hoofbeat can't look up any of its records")
+		}
+	}()
 	for _, record := range slices.Sorted(maps.Keys(records)) {
 		values, _ := records[record].([]any)
 		for _, value := range values {
 			isKnown := slices.Contains([]string{"A", "AAAA", "CNAME", "MX", "TXT", "NS"}, record)
-			if isKnown && m.setText("recordValue", fmt.Sprint(value)) {
+			isFirst := isKnown && !m.has("record")
+			if isFirst {
 				m.set("record", record)
-			} else {
+			}
+			if !isFirst || !m.setText("recordValue", fmt.Sprint(value)) {
 				m.lost("the "+record+" record", value)
 			}
 		}
@@ -531,10 +586,20 @@ func fromSentryCron(from map[string]any) *monitor {
 	environments := m.list("environments")
 	for _, one := range environments {
 		environment, _ := one.(map[string]any)
-		m.environment(environment["name"])
-		if environment["isMuted"] == true || environment["status"] == "disabled" {
-			m.note("it is muted in the environment %s there", describe(environment["name"]))
+		name, status := describe(environment["name"]), describe(environment["status"])
+		if strings.Contains(status, "deletion") {
+			continue
 		}
+		m.environment(name)
+		if status == "disabled" {
+			m.pausedEnvs = append(m.pausedEnvs, strings.ToLower(name))
+			m.note("it is disabled in the environment %s there, so that is only a comment here", name)
+		} else if environment["isMuted"] == true {
+			m.note("it is muted in the environment %s there", name)
+		}
+	}
+	if len(environments) > 0 && len(m.envs) == 0 {
+		m.leaveOut("it has no environment that Hoofbeat can use")
 	}
 	m.finish("id isUpserting dateCreated config.schedule_type", "owner project isMuted config.alert_rule_id")
 	return m

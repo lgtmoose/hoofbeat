@@ -211,6 +211,7 @@ type monitor struct {
 	rules      []string
 	notes      []string
 	paused     bool
+	pausedEnvs []string
 }
 
 func (m *monitor) take(name string) any {
@@ -358,7 +359,7 @@ func (m *monitor) cron(schedule, zone string) {
 	if word := cronWords[strings.ToLower(schedule)]; word != "" {
 		schedule = word
 	}
-	if !fiveFields.MatchString(schedule) || needsBothDays(schedule) || !m.setText("schedule", schedule) {
+	if same := cronOf(schedule); same == "" || needsBothDays(same) || !m.setText("schedule", same) {
 		m.lost("the schedule", schedule)
 	} else if zone != "" && !m.setText("timezone", zone) {
 		m.lost("the time zone", zone)
@@ -508,7 +509,7 @@ func settingsFile(tool, source string, general []string, monitors []*monitor) (f
 			}
 			text, _ := yaml.Marshal([]*yaml.Node{{Kind: yaml.MappingNode, Content: append(entry.fields, m.fields...)}})
 			for line := range strings.Lines(string(text)) {
-				if m.paused {
+				if m.paused || slices.Contains(m.pausedEnvs, env) {
 					line = "# " + line
 				}
 				parts[m.kind] += "  " + line

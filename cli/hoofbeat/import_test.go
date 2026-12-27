@@ -19,6 +19,8 @@ var importKeys = []string{
 // otherTool answers with the JSON for each path and query, and with 404 to anything else.
 func otherTool(t *testing.T, answers map[string]string) *server {
 	s := newServer(t)
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	s.answer = func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			t.Errorf("%s was sent", r.Method)
@@ -313,8 +315,8 @@ checks:
   - name: Names
     url: example.com
     kind: dns
-    recordValue: 192.0.2.1
     record: A
+    recordValue: 192.0.2.1
     schedule: every 1 hour
   # Errors: the keyword (Error, ALERT_EXISTS) isn't carried over
   - name: Errors
@@ -406,7 +408,7 @@ checks:
 	}
 
 	delete(answers, uptime)
-	got = imports(t, s, "", "sentry", "--org", "acme")
+	got = imports(t, otherTool(t, answers), "", "sentry", "--org", "acme")
 	contains(t, got.stderr, "This Sentry has no list of uptime monitors")
 }
 
@@ -454,6 +456,7 @@ func TestImportFails(t *testing.T) {
 		"/large/api/v3/checks/?": strings.Repeat(" ", maxAnswer+1),
 		"/there/api/v3/checks/?": `{"checks": [{"slug": "a"}]}`,
 	})
+	s.mutex.Lock()
 	plain := s.answer
 	s.answer = func(w http.ResponseWriter, r *http.Request) {
 		if path, isMoved := strings.CutPrefix(r.URL.Path, "/moved"); isMoved {
@@ -468,6 +471,8 @@ func TestImportFails(t *testing.T) {
 			plain(w, r)
 		}
 	}
+	s.mutex.Unlock()
+
 	there := filepath.Join(t.TempDir(), "there")
 	if err := os.WriteFile(there, []byte("mine"), 0o600); err != nil {
 		t.Fatal(err)
@@ -573,6 +578,32 @@ func TestImportDoubts(t *testing.T) {
 	}
 	value := `{"type": "API", "friendlyName": "a", "url": "https://example.com", "config": {"apiAssertions": {"logic": "AND", "checks": [{"property": "$.error", "comparison": "equals"%s}]}}}`
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": null`)), `jsonValue: "null"`)
+	records := `{"type": "DNS", "friendlyName": "a", "url": "example.com", "config": {"dnsRecords": {%s}}}`
+	contains(t, made(fromUptimeRobot, fmt.Sprintf(records, `"SRV": ["x"]`)), "left out: Hoofbeat can't look up any of its records")
+	long := made(fromUptimeRobot, fmt.Sprintf(records, `"TXT": ["`+strings.Repeat("x", 1001)+`"]`))
+	contains(t, long, "record: TXT")
+	contains(t, long, "isn't carried over")
+
+	environments := `{"slug": "a", "environments": [{"name": "production"}, {"name": "off", "status": "disabled"}, {"name": "gone", "status": "pending_deletion"}]}`
+	off := made(fromSentryCron, environments)
+	contains(t, off, "  - name: a\n  # - name: a\n  #   env: \"off\"\n")
+	if strings.Contains(off, "gone\n") {
+		t.Error(off)
+	}
+	contains(t, made(fromCronitor, `{"type": "job", "key": "a", "assertions": ["metric.error_rate < 0.05"]}`), "the assertion (metric.error_rate < 0.05) isn't carried over")
+
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, "")), "the assertion (error equals")
 	contains(t, made(fromUptimeRobot, fmt.Sprintf(value, `, "target": {"a": 1}`)), "the assertion (error equals")
+}
+
+func TestImportCron(t *testing.T) {
+	for given, want := range map[string]string{
+		"0/15 * * * *": "0-59/15 * * * *", "5/20 1/4 1/2 1/3 1/2": "5-59/20 1-23/4 1-31/2 1-12/3 1-6/2",
+		"0 9 ? * MON-FRI": "0 9 * * MON-FRI", "*/5,59 0-6,22 L jan,DEC *": "*/5,59 0-6,22 L jan,DEC *", "0 0 * * 5#2": "0 0 * * 5#2", "0 0 * * 7": "0 0 * * 7",
+	} {
+		equal(t, given, cronOf(given), want)
+	}
+	for _, bad := range []string{"0 0 * * L5", "*/90 * * * *", "60 * * * *", "0 22-2 * * *", "0 0 0 * *", "0 0 1W * *", "0 0 * * MON/2", "0 ? * * *", "* * * *", "0 0 * * *#2", "a b c d e", "1,,2 * * * *", "*/0 * * * *", "0 0 L/2 * *", "0 0 * * 7/2"} {
+		equal(t, bad, cronOf(bad), "")
+	}
 }
