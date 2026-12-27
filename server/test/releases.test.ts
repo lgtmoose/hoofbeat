@@ -803,3 +803,78 @@ test("errors that come much more often after a deploy are told once", async (t) 
   await at(9 * MINUTE, 100, "Refused", "7");
   assert.deepEqual(await compare(), [said]);
 });
+
+test("a release is only said to do worse when what was usual is known", async (t) => {
+  // A setting can remove what the message is found by.
+  const { store, time, fail, project } = await start(t, { remove: ["fingerprint"] });
+  const now = time.now;
+  const send = async (ago: number, count: number, message: string, release?: string) => {
+    time.now = now - ago;
+    for (let n = 0; n < count; n++) await fail(message, release);
+  };
+  const deploy = (release: string, ago: number, service = "") =>
+    store.write(() => {
+      store.run("DELETE FROM deploys WHERE time >= ?", now - 20 * MINUTE);
+      store.deploy(project, { release, service, env: "production", commits: [] }, now - ago);
+    });
+  const compare = async () => {
+    await store.flush();
+    await compareDeploys(store, now);
+    const sql = "SELECT title, count FROM issues WHERE title LIKE '% does worse%' ORDER BY id";
+    return store.rows(sql).map(({ title, count }) => `${String(title)} ${Number(count)}`);
+  };
+  await send(22 * HOUR, 1, "Refused");
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  await send(40 * MINUTE, 30, "Refused", "latest");
+  await send(10 * MINUTE, 30, "Refused", "latest");
+  await send(10 * MINUTE, 30, "Refused", "10.0.3.17");
+  await send(10 * MINUTE, 30, "Refused", "10.0.3.18");
+  // The version before had the same name.
+  await store.write(() =>
+    store.deploy(project, { release: "latest", env: "production", commits: [] }, now - DAY),
+  );
+  await store.write(() =>
+    store.deploy(
+      project,
+      { release: "latest", env: "production", commits: [commit("b")] },
+      now - 15 * MINUTE,
+    ),
+  );
+  assert.deepEqual(await compare(), []);
+  store.run("UPDATE issues SET back = ?", now - HOUR);
+  await deploy("10.0.3.17", 12 * MINUTE);
+  assert.deepEqual(await compare(), []); // It came back an hour ago.
+  store.run("UPDATE issues SET back = NULL");
+  await store.write(() => store.meta(`cut ${project}`, String(now - 6 * DAY)));
+  assert.deepEqual(await compare(), []); // What was a week ago is deleted.
+  await store.write(() => store.meta(`cut ${project}`, "0"));
+  await deploy("10.0.3.17", 12 * MINUTE);
+  await store.write(() =>
+    store.deploy(
+      project,
+      { release: "2", service: "api", env: "production", commits: [] },
+      now - 11 * MINUTE,
+    ),
+  );
+  assert.deepEqual(await compare(), []); // It can also be the other service.
+  await store.query("DELETE FROM events WHERE release = 'latest'");
+  await deploy("10.0.3.17", 12 * MINUTE);
+  const said = (release: string) =>
+    `${release} does worse: 30 times in 12 minutes, and at most 1 in half an hour before: Refused 1`;
+  assert.deepEqual(await compare(), [said("10.0.3.17")]);
+  assert.deepEqual(await compare(), [said("10.0.3.17")]);
+  // It ran before its deploy was over, and other services have the same release.
+  await send(20 * MINUTE, 30, "Refused", "10.0.3.18");
+  const everywhere = (service: string, ago: number) =>
+    store.write(() =>
+      store.deploy(
+        project,
+        { release: "10.0.3.18", service, env: "production", commits: [commit(service)] },
+        now - ago,
+      ),
+    );
+  store.run("DELETE FROM deploys");
+  await everywhere("api", 3 * HOUR);
+  await everywhere("web", 12 * MINUTE);
+  assert.deepEqual(await compare(), [said("10.0.3.17"), said("10.0.3.18")]);
+});

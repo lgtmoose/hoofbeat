@@ -486,6 +486,8 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, affects TEXT NOT NULL,
      updates TEXT NOT NULL, resolved INTEGER);
    CREATE INDEX incidents_resolved ON incidents (resolved);`,
+  // When an error last came back after it was fixed.
+  "ALTER TABLE issues ADD COLUMN back INTEGER;",
 ];
 
 /**
@@ -874,6 +876,8 @@ export class Store {
   addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
     return events.map((sent) => {
       const event = this.#clean(sent);
+      // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
+      if (counts.isOwn) event.data = sent.data;
       const issue =
         event.kind === "error"
           ? this.#issue(
@@ -984,9 +988,10 @@ export class Store {
     );
     if (found.status === "fixed" && back)
       this.run(
-        `UPDATE issues SET status = 'open', told = 0, cause = NULL, reason = ?, deploy = ?, came_in = ?,
-           came_from = ?, came = ?, sure = ?
+        `UPDATE issues SET status = 'open', told = 0, cause = NULL, back = ?, reason = ?, deploy = ?,
+           came_in = ?, came_from = ?, came = ?, sure = ?
          WHERE id = ?`,
+        Date.now(),
         `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`,
         ...cause(),
         found.id,
