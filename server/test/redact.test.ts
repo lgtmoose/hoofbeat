@@ -464,7 +464,7 @@ test("names with brackets, as forms have them, count by the word in them", () =>
     for (const name of [plain, encodeURIComponent(plain)])
       for (const value of [{ [name]: secret }, [name, secret], { name, value: secret }])
         assert.doesNotMatch(JSON.stringify(clean(value)), /Hunter2/, name);
-  for (const line of ["user[password]=", "user%5Bssh_key%5D=", "a%5bcvv%5d=", "token[0]="])
+  for (const line of ["user[password]=", "user%5Bssh_key%5D=", "token[0]=", "u%5Bpass%5D="])
     assert.equal(text(`${line}${secret}&a=1`), `${line}[secret removed]&a=1`);
   // A secret in what isn't one itself
   for (const line of [
@@ -473,6 +473,14 @@ test("names with brackets, as forms have them, count by the word in them", () =>
     "a[b]=c,a[ssh_key]=",
   ])
     assert.equal(text(`${line}abc123`), `${line}[secret removed]`);
+  for (const line of [
+    `{"user[password]":"${secret}"}`,
+    `{ 'user[password]': '${secret}' }`,
+    `{"name":"user[password]","value":"${secret}"}`,
+    `access_tokens=abc123,${"k".repeat(60)}${secret}=&a=1`,
+    JSON.stringify(clean({ "pass[pass1]": secret, "password[again]": secret })),
+  ])
+    assert.doesNotMatch(text(line), /Hunter2/);
   const pair = ["user[password]", "[user password removed]"];
   assert.deepEqual(clean(["user[password]", secret]), pair);
   const kept = { "user[name]": "Kim", "tokens[used]": 12 };
@@ -497,6 +505,9 @@ test("what is set for a whole name with brackets counts more than its word", () 
   const key = redactor("salt", { keep: ["key"] }).clean({ "api[key]": "Hunter2" });
   assert.doesNotMatch(JSON.stringify(key), /Hunter2/);
   assert.equal(own.text("password[pin]=Hunter2"), "password[pin]=[secret removed]");
+  const encoded = redactor("salt", { remove: ["guest%5Broom%5D", "address"] });
+  assert.equal(encoded.text("guest%5Broom%5D=12"), "guest%5Broom%5D=[secret removed]");
+  assert.equal(encoded.text("user[address][zip]=12"), "user[address][zip]=[secret removed]");
   // The word is fine, but not what it is in.
   assert.doesNotMatch(JSON.stringify(own.clean({ "password[pin]": "Hunter2" })), /Hunter2/);
 });
@@ -505,6 +516,7 @@ test("a secret in a pair with a list is removed, and a message isn't", () => {
   for (const pair of [
     ["access_token", ["Hunter2"]],
     ["set-cookie", ["sid=Hunter2; Path=/"]],
+    ["passphrase", ["correct horse Hunter2"]],
   ])
     assert.doesNotMatch(JSON.stringify(clean([pair])), /Hunter2/);
   for (const pair of [
@@ -520,6 +532,7 @@ test("a password in an address may hold what should have been encoded", () => {
   for (const [user, password] of [
     ["app", "ab/cd"],
     ["app", "ab//cd/"],
+    ["app", "9+kD/x2Q"],
     ["app", "@bcdef"],
     ["app", "k".repeat(2500)],
     ["joe@corp", "2024!hunter"],
@@ -536,6 +549,9 @@ test("a password in an address may hold what should have been encoded", () => {
     "http://[::1]:5173/node_modules/react@18.2.0/index.js",
     "ssh://git@host:22/x@y",
     "ssh://git@host:22,joe@mail",
+    "ssh://git@host:22|by=joe@mail",
+    "[ssh://git@host:22][joe@mail]",
+    `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
     "git+ssh://git@host:org/repo@v1",
     "https://ci@build:8080 by @joe",
     `{"url":"http://api:8080","path":"${"x".repeat(300)}","by":"@joe"}`,
