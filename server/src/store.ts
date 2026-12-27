@@ -1067,7 +1067,13 @@ export class Store {
         ...sent
       } = JSON.parse(data as string) as Record<string, unknown>;
       const numbers = Object.entries(sent).filter(([, value]) => typeof value === "number");
-      return { ...row, broke, seconds, numbers: new Map(numbers) } as unknown as Run;
+      const isFine = job.state.fine?.includes(Number(row["time"]));
+      return {
+        ...row,
+        broke: isFine ? undefined : broke,
+        seconds,
+        numbers: new Map(numbers),
+      } as unknown as Run;
     });
   }
 

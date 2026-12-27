@@ -630,6 +630,17 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   const late = await act("/jobs/1", { action: "accept", numbers: '{"rows":5}' });
   assert.match(await late.text(), /The job has run again meanwhile/);
   await act("/jobs/1", { action: "accept", numbers: '{"rows":3}' });
+  assert.match(await see("/jobs/1"), /0 of the last 60/);
+  assert.doesNotMatch(await see("/jobs/1"), /It finished, but/);
+  // Also when the rule is taken away and comes back.
+  await act("/jobs/1", { action: "settings", rules: "" });
+  // A run that finishes at the same time takes nothing from what was before.
+  await Promise.all([
+    act("/jobs/1", { action: "learn", number: "rows" }),
+    send(4000, time.now - 1),
+  ]);
+  assert.ok(Number(store.job(1)?.state.seen?.["rows"]?.length) > 40);
+  assert.ok(store.job(1)?.state.seen?.["rows"]?.includes(3));
   assert.equal(store.job(1)?.state.odd, undefined);
   assert.equal(store.job(1)?.state.status, "ok");
   await send(4, time.now + 1);

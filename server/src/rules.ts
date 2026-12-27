@@ -78,6 +78,8 @@ export interface JobState {
   seen?: Record<string, number[]>;
   /** The numbers of the last run that weren't, until somebody says that they are fine. */
   odd?: Record<string, number>;
+  /** When the runs finished that somebody accepted, as they aren't bad ones any more. */
+  fine?: number[];
   /** Nothing else was wrong with that run, and how many were bad then. */
   badOdd?: number;
 }
@@ -190,7 +192,8 @@ export function accept(config: JobConfig, { badOdd, ...before }: JobState, now: 
   const [run, ...older] = state.last ?? [];
   // Something else can have gone wrong since.
   if (!run || badOdd !== state.bad || state.status === "paused") return state;
-  return good(config, { ...state, last: [{ ...run, ok: true }, ...older] }, now);
+  const fine = [run.time, ...(state.fine ?? [])].slice(0, USUAL_RUNS);
+  return good(config, { ...state, fine, last: [{ ...run, ok: true }, ...older] }, now);
 }
 
 function withOdd({ odd = {}, ...state }: JobState): JobState {

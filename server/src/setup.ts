@@ -393,6 +393,7 @@ export async function save(
 ): Promise<Saved> {
   const { now } = who;
   let dry: Saved | undefined;
+  let learns: string[] = [];
   const work = (): Saved => {
     const { name, project: place, env, source: file, dryRun, ...settings } = given;
     const ping = {
@@ -462,6 +463,8 @@ export async function save(
       (one) => !isDeepStrictEqual(before[one], after[one]),
     );
     if (old && !changed.length) return { job: old, created: false, changed };
+    const learned = usualIn(old?.config);
+    learns = usualIn(config).filter((one) => !learned.includes(one));
 
     let saved = old;
     if (!old) {
@@ -505,19 +508,19 @@ export async function save(
     throw error;
   });
   // Without its history, a rule learns from the next runs.
-  if (!dry && saved.changed.includes("rules"))
-    await learnFrom(store, saved.job).catch((error: unknown) =>
+  if (!dry && learns.length)
+    await learnFrom(store, saved.job, learns).catch((error: unknown) =>
       console.error("could not learn from earlier runs:", error),
     );
   return saved;
 }
 
+const usualIn = (config?: JobConfig) =>
+  parseRules(config?.rules).flatMap(({ name, is }) => (is === "usual" ? name : []));
+
 /** The runs before a new rule already say what is usual. */
-async function learnFrom(store: Store, { id }: Job) {
+async function learnFrom(store: Store, { id }: Job, names: string[]) {
   const job = store.job(id);
-  const names = parseRules(job?.config.rules).flatMap(({ name, is }) =>
-    is === "usual" && !job?.state.seen?.[name] ? name : [],
-  );
   if (!job || !names.length) return;
   const plain = newJob(job.config, 0);
   const isGood = ({ level, broke, seconds, numbers }: Run) =>
