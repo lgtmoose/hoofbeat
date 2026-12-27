@@ -1,5 +1,5 @@
 // The pages that search what was sent: errors, logs and job runs.
-import type { User } from "./people.ts";
+import { may, type User } from "./people.ts";
 import { StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
 import { html, page, type Html, type Page } from "./web.ts";
 
@@ -120,6 +120,20 @@ export function eventPages(
       return html`<a href="/events?${query.toString()}">${words}</a>`;
     };
 
+    /** A check that counts what was found. */
+    const watched = new URLSearchParams(
+      (["text", "kind", "service", "level"] as const).flatMap((key) => {
+        const value = get(key);
+        return value ? [[key, value] as [string, string]] : [];
+      }),
+    );
+    const check = new URLSearchParams({
+      kind: "events",
+      url: `events:?${watched.toString()}`,
+      env: wanted.env ?? "production",
+      project: String(wanted.project ?? ""),
+    });
+    const canWatch = may(user, "member") && kind !== "ping" && kind !== "deploy";
     const envs = store.rows("SELECT env FROM jobs UNION SELECT env FROM issues ORDER BY env");
     const choose = (key: string, words: string, options: [string, string][], chosen: unknown) =>
       html`<label
@@ -190,6 +204,7 @@ export function eventPages(
           ${before && !shown.length && "more"} ${shown.length === 1 ? "event" : "events"} in
           ${span}${get("to") && ` until ${get("to")?.replace("T", " ")}`}. Times are in UTC.
           ${params.size > 0 && html`<a href="/events">Clear the search</a>`}
+          ${watched.size > 0 && canWatch && html`<a href="/checks?${check.toString()}">Tell me when these stop</a>`}
         </p>`
       }
       <ul>

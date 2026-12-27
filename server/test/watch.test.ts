@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { Checker } from "../src/checks.ts";
+import { serve } from "../src/http.ts";
+import { agentToken } from "../src/mcp.ts";
+import { save, SHAPES, check, type Fields } from "../src/setup.ts";
+import { Store } from "../src/store.ts";
+import { preview } from "../src/watch.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+async function start(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  const project = await store.write(() => store.addProject("shop"));
+  const url = new URL("https://hoof.example");
+  const server = serve(store, new Alerts(store, []), "admin", url).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  /** Sends `count` events that arrive in the `minutes` before `time`. */
+  const send = (time: number, count: number, message = "checkout.done", minutes = 50) =>
+    store.write(() =>
+      store.addEvents(
+        project,
+        Array.from({ length: count }, (_, index) => ({
+          time: Math.floor(time - (index * minutes * MINUTE) / count),
+          kind: "log" as const,
+          level: "info",
+          env: "production",
+          message,
+        })),
+      ),
+    );
+  const add = async (given: Fields) => {
+    const all = check(SHAPES.check, ["name"], { kind: "events", url: "checkout", ...given });
+    return (await save(store, "check", all, { by: "Nick", now: Date.now() })).job.id;
+  };
+  const checker = new Checker(store);
+  /** Runs a check now, and says how it is. */
+  const look = async (id: number) => {
+    const before = store.job(id)!;
+    await store.write(() =>
+      store.update(before, before.config, { ...before.state, due: Date.now() - 1 }, Date.now()),
+    );
+    await checker.run(Date.now());
+    for (let tries = 0; (store.job(id)?.state.due ?? 0) <= Date.now(); tries++) {
+      if (tries > 1000) assert.fail("It never ran.");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const { status, reason } = store.job(id)!.state;
+    return [status, reason.replace(/\.( Last good run.*)?$/, "")];
+  };
+  const { port } = server.address() as AddressInfo;
+  const login = { cookie: "", origin: `http://127.0.0.1:${port}` };
+  const ask = async (path: string, form?: Record<string, string>) => {
+    const response = await fetch(`${login.origin}${path}`, {
+      redirect: "manual",
+      headers: login,
+      ...(form && { method: "POST", body: new URLSearchParams(form) }),
+    });
+    login.cookie ||= response.headers.get("set-cookie")?.split(";")[0] ?? "";
+    return { to: response.headers.get("location"), text: await response.text() };
+  };
+  return { store, project, send, add, look, ask, port };
+}
+
+test("tells when events stop, and counts none that Hoofbeat or a job wrote", async (t) => {
+  const { store, project, send, add, look } = await start(t);
+  const now = Date.now();
+  const id = await add({ name: "checkout stopped", minutes: 20 });
+  assert.deepEqual(await look(id), ["failing", "No events in 20 minutes"]);
+  // Its own runs and the note that it was added have the text too, and so does this job.
+  await store.write(() =>
+    store.ping(project, { job: "checkout", env: "production", state: "ok" }, now),
+  );
+  assert.equal((await look(id))[0], "failing");
+  // Neither does a warning of its own count.
+  await store.write(() =>
+    store.addEvents(
+      project,
+      [
+        {
+          time: now - 5 * MINUTE,
+          kind: "error",
+          env: "production",
+          message: "The certificate of checkout.example expires",
+          data: { format: "check" },
+        },
+      ],
+      { isOwn: true },
+    ),
+  );
+  assert.equal((await look(id))[0], "failing");
+  // What was just sent can still have others on their way.
+  await send(now, 3, "Checkout.done", 0);
+  assert.equal((await look(id))[0], "failing");
+  await send(now - 5 * MINUTE, 3, "Checkout.done", 0);
+  assert.equal((await look(id))[0], "ok");
+  await store.flush();
+  const [run] = await store.runs(store.job(id)!, 1);
+  assert.deepEqual([...run!.numbers], [["events", 3]]);
+
+  // Too many or too few, of one level, in another environment.
+  const limits = { expect: "limits", least: 2, most: 4, url: "events:?text=checkout&level=info" };
+  const other = await add({ name: "limits", ...limits });
+  assert.equal((await look(other))[0], "ok");
+  await send(now - 5 * MINUTE, 2);
+  assert.deepEqual(await look(other), ["failing", "5 events in 1 hour, expected at most 4"]);
+  const none = await add({ name: "limits", env: "staging", ...limits });
+  assert.deepEqual(await look(none), ["failing", "No events in 1 hour, expected at least 2"]);
+});
+
+test("says nothing when Hoofbeat was down, or at a planned time", async (t) => {
+  const { store, add, look } = await start(t);
+  const id = await add({ name: "one", minutes: 20 });
+  await store.write(() => store.meta("outage", String(Date.now() - 5 * MINUTE)));
+  assert.equal((await look(id))[0], "new");
+  await store.write(() => store.meta("outage", String(Date.now() - 22 * MINUTE)));
+  assert.equal((await look(id))[0], "failing");
+  // Closed until a moment ago.
+  const time = new Date(Date.now() - 65 * MINUTE).toISOString().slice(0, 16);
+  const closed = await add({ name: "two", minutes: 20, maintenance: `${time} for 1 hour` });
+  assert.equal((await look(closed))[0], "new");
+  // Notices itself that it was down.
+  await store.write(() => store.meta("alive", String(Date.now() - 10 * MINUTE)));
+  await store.write(() => store.tick(Date.now()));
+  assert.ok(Date.now() - Number(store.meta("outage")) < MINUTE);
+  // The clock was ahead, which looked like an outage.
+  await store.write(() => store.meta("outage", String(Date.now() + DAY)));
+  await store.write(() => store.meta("alive", String(Date.now() + DAY)));
+  await store.write(() => store.tick(Date.now()));
+  assert.ok(Number(store.meta("outage")) <= Date.now());
+});
+
+test("compares with the same time in the last weeks", async (t) => {
+  const { store, send, add, look } = await start(t);
+  const now = Date.now();
+  const id = await add({ name: "usual", expect: "usual" });
+  await send(now - 5 * MINUTE, 40);
+  // Nobody knows yet what is usual.
+  assert.equal((await look(id))[0], "ok");
+  const weeks = [
+    [40, 44, 50],
+    [0, 0, 0], // A bad week doesn't count.
+    [38, 42, 47],
+    [36, 45, 52],
+  ];
+  for (const [week, counts] of weeks.entries())
+    for (const [index, count] of counts.entries())
+      await send(now - (week + 1) * 7 * DAY + (index - 1) * HOUR - 5 * MINUTE, count);
+  assert.equal((await look(id))[0], "ok");
+  store.run("DELETE FROM pending");
+  await store.query("DELETE FROM events WHERE time > now()::TIMESTAMP - INTERVAL 1 DAY");
+  await send(now - 5 * MINUTE, 3);
+  const day = new Intl.DateTimeFormat("en", { weekday: "long", timeZone: "UTC" });
+  assert.deepEqual(await look(id), [
+    "failing",
+    `3 events in 1 hour, usually 36 to 45 at this time on a ${day.format(now - MINUTE)}`,
+  ]);
+  await send(now - 5 * MINUTE, 90);
+  assert.match(String((await look(id))[1]), /^93 events in 1 hour, usually 36 to 45/);
+});
+
+test("shows before it is saved when it would have alerted", async (t) => {
+  const { store, send, add, ask, port } = await start(t);
+  const now = Date.now();
+  // Twenty days, with six quiet hours three days ago.
+  for (let hour = 0; hour < 480; hour++)
+    if (hour < 72 || hour >= 78) await send(now - hour * HOUR - 5 * MINUTE, 2);
+  await ask("/login", { token: "admin" });
+  const { text: found } = await ask("/events?text=checkout&level=info");
+  const link = /href="(\/checks\?[^"]*)">Tell me when these stop/.exec(found)?.[1] ?? "";
+  const { text: page } = await ask(link.replaceAll("&amp;", "&"));
+  assert.match(page, /value="events:\?text=checkout&amp;level=info"/);
+  assert.match(page, /name="kind" value="events"/);
+  const form = { kind: "events", url: "checkout", name: "", minutes: "60", expect: "some" };
+  const { text } = await ask("/checks", { ...form, preview: "1" });
+  assert.match(text, /It would have alerted once since/);
+  assert.match(text, /No events in 1 hour/);
+  assert.equal(store.jobs().length, 0);
+  // Closed at that time.
+  const id = await add({ name: "closed" });
+  const job = store.job(id)!;
+  assert.equal((await preview(store, job, now))?.alerts.length, 1);
+  const from = new Date(now - 79 * HOUR).toISOString().slice(0, 16);
+  const config = { ...job.config, maintenance: `${from} for 9 hours` };
+  assert.equal((await preview(store, { ...job, config }, now))?.alerts.length, 0);
+  assert.equal((await preview(store, { ...job, env: "staging" }, now))?.alerts.length, undefined);
+  const { text: refused } = await ask("/checks", {
+    kind: "http",
+    url: "https://a.example",
+    name: "",
+    preview: "1",
+  });
+  assert.match(
+    /role="alert"[^>]*>([^<]*)/.exec(refused)?.[1] ?? "",
+    /Only a check of events can show this/,
+  );
+
+  const { to } = await ask("/checks", form);
+  const saved = store.jobs().find(({ name }) => name === "checkout");
+  assert.equal(to, `/jobs/${saved?.id}`);
+  const { text: shown } = await ask(String(to));
+  assert.match(shown, /href="\/events\?text=checkout&amp;project=\d+&amp;env=production"/);
+  assert.match((await ask("/checks")).text, /checkout in 1 hour/);
+  // An agent reads what is counted.
+  const answer = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${agentToken("admin", "read")}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "get_job", arguments: { id: saved?.id } },
+    }),
+  });
+  assert.match(await answer.text(), /events:\?text=checkout/);
+});
+
+test("an agent can change such a check, and still can't reach a private address with it", async (t) => {
+  const { store } = await start(t);
+  const agent = { by: "Agent", now: Date.now(), isAgent: true as const, allowPrivate: true };
+  const change = async (given: Fields) =>
+    (await save(store, "check", check(SHAPES.check, ["name"], { name: "a", ...given }), agent)).job
+      .site;
+  assert.equal((await change({ kind: "events", url: "checkout" }))?.publicOnly, undefined);
+  assert.equal((await change({ minutes: 20 }))?.minutes, 20);
+  assert.equal((await change({ kind: "http", url: "http://10.0.0.1/" }))?.publicOnly, true);
+});
+
+test("refuses a search or limits that can't be right", async (t) => {
+  const { add } = await start(t);
+  const wrong = async (given: Fields, words: RegExp) =>
+    assert.rejects(add({ name: "wrong", ...given }), words);
+  await wrong({ minutes: 7 }, /must fit into a day/);
+  await wrong({ expect: "limits" }, /the least or the most/);
+  await wrong({ expect: "limits", least: 5, most: 4 }, /the least or the most/);
+  await wrong({ url: "events:?kind=ping" }, /Only the kinds error and log/);
+  await wrong({ url: "events:?env=staging" }, /can have text, kind, service and level/);
+  assert.ok(await add({ name: "all", url: "events:" }));
+  // It would never find a day without closed hours.
+  const maintenance = "0 20 * * * for 12 hours";
+  await wrong({ minutes: 1440, maintenance }, /leaves no time that is long enough/);
+  assert.ok(await add({ name: "nights", minutes: 720, maintenance }));
+});

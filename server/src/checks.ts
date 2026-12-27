@@ -14,16 +14,17 @@ import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
 import type { Send } from "./channels.ts";
 import { VERSION } from "./health.ts";
-import { duration, isQuiet } from "./rules.ts";
+import { duration, isQuiet, nextDue } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
+import { countEvents } from "./watch.ts";
 
 export type Rule = "equals" | "contains" | "exists";
 /** What a check asks for and expects. How often it runs is its job's schedule. The fields are
  * checked in setup.ts and check-fields.ts. Everybody in the team sees them. */
 export interface Site {
   /** Without it, "http", which is a web page or an API. */
-  kind?: "http" | "mcp" | "tcp" | "dns";
-  /** Also tcp://host:port and dns://name */
+  kind?: "http" | "mcp" | "tcp" | "dns" | "events";
+  /** Also tcp://host:port, dns://name and events:?text=checkout */
   url: string;
   /** Without it, GET. */
   method?: string;
@@ -52,6 +53,11 @@ export interface Site {
   /** For DNS: the type of the record, and what one of them must be. */
   record?: string;
   recordValue?: string;
+  /** For events: how many minutes are counted, and what is right. Without it, "some". */
+  minutes?: number;
+  expect?: "some" | "usual" | "limits";
+  least?: number;
+  most?: number;
   /** Set by an agent, so it never asks a private address, whatever the settings say. */
   publicOnly?: true;
 }
@@ -352,6 +358,10 @@ export interface Result {
   hasSent: boolean;
   /** Each tool of an MCP server, with a digest of its input. */
   tools?: [string, string][];
+  /** What was counted, instead of the time that it took. */
+  metrics?: Record<string, number>;
+  /** Something else can be the reason, so this says nothing. */
+  isUnsure?: true;
 }
 
 export interface CheckOptions {
@@ -604,8 +614,9 @@ export async function attempt(
   }
 
   const kinds = { http: load, mcp: listTools, tcp: () => open(new URL(site.url)), dns: resolve };
+  const { kind = "http" } = site;
   async function run(): Promise<Pick<Result, "problem" | "output">> {
-    await kinds[site.kind ?? "http"]();
+    if (kind !== "events") await kinds[kind]();
     const seconds = (performance.now() - started) / 1000;
     if (site.slowest && seconds > site.slowest)
       return { problem: `Answered in ${seconds.toFixed(1)} s, slower than ${site.slowest} s` };
@@ -649,6 +660,8 @@ export class Checker {
   /** The checks that are running, and whether each is known to be slow. */
   #running = new Map<number, boolean>();
   #slow = new Set<number>();
+  /** Events are counted for one check at a time, and those that wait take no place. */
+  #isCounting = false;
   /** Set when Hoofbeat stops. Results that come after that are dropped. */
   isStopped = false;
   #registries: Registries | undefined;
@@ -675,6 +688,7 @@ export class Checker {
     for (const job of due.jobs) {
       if (!left || this.#running.size >= MAX_RUNNING) return;
       const isSlow = this.#slow.has(job.id);
+      if (job.site?.kind === "events" && this.#isCounting) continue;
       if (this.#running.has(job.id) || (isSlow && slow >= MAX_RUNNING / 2)) continue;
       this.#running.set(job.id, isSlow);
       if (isSlow) slow++;
@@ -688,11 +702,16 @@ export class Checker {
       const site = job.site as Site;
       const secrets = this.#store.secrets(job.id);
       let began = Date.now();
-      let result = await attempt(site, this.#options, secrets);
+      const ask = () => {
+        if (site.kind !== "events") return attempt(site, this.#options, secrets);
+        this.#isCounting = true;
+        return countEvents(this.#store, job).finally(() => (this.#isCounting = false));
+      };
+      let result = await ask();
       // One lost packet must not wake anybody.
       if (result.problem && (canRepeat(site) || !result.hasSent)) {
         began = Date.now();
-        result = await attempt(site, this.#options, secrets);
+        result = await ask();
       }
       if (result.seconds > SLOW) this.#slow.add(job.id);
       else this.#slow.delete(job.id);
@@ -798,7 +817,7 @@ export class Checker {
   }
 
   #record({ id, created, site: asked, config }: Job, sent: Secrets, result: Result, began: number) {
-    const { problem, output, seconds, certificates, tools, hasSent } = result;
+    const { problem, output, seconds, metrics, certificates, tools, hasSent } = result;
     const now = Date.now();
     const store = this.#store;
     const job = store.job(id);
@@ -807,6 +826,8 @@ export class Checker {
     const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     if (job.created !== created || !isSame(job.site, asked) || !isSame(store.secrets(id), sent))
       return;
+    if (result.isUnsure)
+      return store.update(job, job.config, { ...job.state, due: nextDue(job.config, now) }, now);
     const { project, name, env, site } = job;
     const how = problem ? { state: "fail" as const, why: problem } : { state: "ok" as const };
     // Under the setting that it began with too: the work may have been cut short since.
@@ -814,7 +835,11 @@ export class Checker {
     const isOver = wasQuiet && !isQuiet(job.config, now);
     // It is still due, so it runs again at once.
     if (isOver && (canRepeat(site) || !hasSent)) return;
-    const told = { output, duration: seconds, isCheck: true as const };
+    const told = {
+      output,
+      ...(metrics ? { metrics } : { duration: seconds }),
+      isCheck: true as const,
+    };
     const isExcused = isOver && Boolean(problem);
     store.ping(project, { job: name, env, ...how, ...told, isExcused }, now);
     // Planned work may change what follows, and it is seen again after it.

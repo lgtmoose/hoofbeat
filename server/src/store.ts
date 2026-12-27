@@ -1127,11 +1127,18 @@ export class Store {
     });
   }
 
-  /** Searches what was sent, the last to arrive first. */
-  search(wanted: Search, limit: number): Promise<Found[]> {
-    const { from, to, before, project, kind, env, service, level, text } = wanted;
-    const where = ["time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)"];
-    const values: (string | number)[] = [from, to];
+  /** The conditions of a search in these times, and their values. */
+  #matching(wanted: Partial<Search>, ranges: (readonly [from: number, to: number])[]) {
+    const { before, project, kind, env, service, level, text } = wanted;
+    const where = [
+      ranges
+        .map(
+          (_, at) =>
+            `time BETWEEN epoch_ms($${2 * at + 1}::BIGINT) AND epoch_ms($${2 * at + 2}::BIGINT)`,
+        )
+        .join(" OR "),
+    ];
+    const values: (string | number)[] = ranges.flat();
     const add = (value: string | number | undefined, test: (name: string) => string) => {
       // DuckDB refuses NUL and half an emoji.
       const clean = typeof value === "string" ? value.replaceAll("\0", "").toWellFormed() : value;
@@ -1149,6 +1156,39 @@ export class Store {
     add(text, (value) =>
       ["message", "type"].map((name) => `contains(lower(${name}), lower(${value}))`).join(" OR "),
     );
+    return { where, values };
+  }
+
+  /** How many errors and logs of apps match, for each `size` ms before `end`: 0 is the last. */
+  async tally(
+    wanted: Partial<Search>,
+    size: number,
+    end: number,
+    ranges: (readonly [from: number, to: number])[],
+  ): Promise<Map<number, number>> {
+    const { where, values } = this.#matching(wanted, ranges);
+    // Not what Hoofbeat wrote itself, as a warning or a change can name what is looked for.
+    where.push(
+      "kind IN ('error', 'log') AND service IS DISTINCT FROM 'hoofbeat' AND (kind = 'log' OR data ->> '$.format' IS DISTINCT FROM 'check')",
+    );
+    const rows = await this.count(
+      `SELECT ((${end} - epoch_ms(time)) // ${size})::DOUBLE AS place, count(*)::DOUBLE AS n
+       FROM events WHERE (${where.join(") AND (")}) GROUP BY place`,
+      values,
+    );
+    return new Map(rows.map(({ place, n }) => [Number(place), Number(n)]));
+  }
+
+  /** Is all that has arrived until now in the event database? It waits a second for that at most. */
+  async isCaughtUp(): Promise<boolean> {
+    const [row] = this.rows("SELECT max(seq) AS last FROM pending");
+    await this.flushSoon();
+    return this.#last >= Number(row?.["last"] ?? 0);
+  }
+
+  /** Searches what was sent, the last to arrive first. */
+  search(wanted: Search, limit: number): Promise<Found[]> {
+    const { where, values } = this.#matching(wanted, [[wanted.from, wanted.to]]);
     return this.#read(
       `SELECT ${LISTED} FROM events WHERE (${where.join(") AND (")})
        ORDER BY events.seq DESC LIMIT ${limit}`,
@@ -1682,9 +1722,11 @@ export class Store {
     const alive = Number(this.meta("alive") ?? now);
     this.#alive = now;
     const outage = now - alive > OUTAGE_MS;
+    if (outage) this.meta("outage", String(now));
     // The clock was ahead, and is right again.
     const isBack = now < alive;
     if (isBack) {
+      if (Number(this.meta("outage")) > now) this.meta("outage", String(now));
       this.#correctDeploys(now);
       this.#past.clear();
     }

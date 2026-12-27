@@ -578,7 +578,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       }
       ${plan && html`<p>${planned(config, plan)}</p>`}
       ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
-      ${job.site ? responseTime(charted) : numberCharts(job, runs, canChange && !isKept("rules"))}
+      ${job.site && job.site.kind !== "events" ? responseTime(charted) : numberCharts(job, runs, canChange && !job.site && !isKept("rules"))}
       <h2>Last ${runs.length} runs</h2>
       ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
       ${
@@ -1334,7 +1334,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     }
     if (pathname === "/errors") return errors(user, searchParams);
     if (kind === "checks" || pathname === "/checks") {
-      const found = await checksPage(store, user, Number(id), form, clock());
+      const found = await checksPage(store, user, Number(id), form, clock(), searchParams);
       if (found) return found;
     }
     if (kind === "incidents" || pathname === "/incidents") {

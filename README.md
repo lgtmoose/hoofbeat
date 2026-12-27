@@ -345,9 +345,24 @@ Hoofbeat can also ask for a web page or an API itself, as often as every 30 seco
 - **An MCP server** is checked as an agent uses it: Hoofbeat connects over streamable HTTP, initializes and lists the tools, if it has any. When a tool is gone or its input schema has changed, you hear about it once, as an error. Mark it as fixed when you have seen it. After you change the check, it starts from the tools of that moment. Servers with only the older HTTP and SSE transport, or only the newer protocol without `initialize`, can't be checked. No tool is called.
 - **A TCP port,** such as `db.example.com:5432`, is right when it accepts a connection. Nothing is sent. **A DNS record** (`A`, `AAAA`, `CNAME`, `MX`, `TXT` or `NS`) is right when it exists, or when one of the records has the value that you expect. Hoofbeat asks the name servers of its own machine, which may remember an old answer.
 - **Private addresses are refused** for every kind of check, also when a name or a redirect leads to one, so nobody can use a check to look around your network. `HOOFBEAT_CHECK_PRIVATE=true` allows them, but not the addresses where AWS, Google Cloud, Azure, Oracle, Alibaba, Linode and Scaleway keep a server's own keys. Another cloud may use one that isn't in that list.
+- **When something stops arriving:** see [Silence](#silence).
 - **50 checks run at the same time,** and slow sites get at most half of the places. If checks fall 5 minutes behind, `/health` says so.
 
 Not covered: checks from more than one place, steps in a browser, and ping (ICMP). Only the first 1 MB of a page is read. Names come from DNS, so one that is only in `/etc/hosts` isn't found, and proxy settings aren't used.
+
+### Silence
+
+The worst failures send no error: the checkout is broken, so nothing arrives. A check can count the errors and logs that you send, and alert when there are too few or too many. Search for them on the Events page and choose **Tell me when these stop**. Or add a check of the kind `events` with a text such as `checkout.done`, or `events:?text=checkout&kind=log&service=web&level=info`, as its address. It counts what its own project and environment sent.
+
+- **What is right** is one of three: there are some, as many as usual, or between two limits. It counts the last hour, or any number of minutes from 5 that fits into a day.
+- **"As many as usual"** compares with the same time on the same weekday in the last 4 weeks, and one step before and after it: "3 events in 1 hour, usually 36 to 45 at this time on a Friday". A quarter of these numbers on each side is left out, so one bad week doesn't count. It alerts when there are fewer or more than usual by all of these: the distance between the usual numbers, a third of the higher one, and four times its square root. It needs two weeks with such events, and says nothing before that or at a time that usually has none. At about 30 events at a time and fewer, it can't tell a stop from chance, so use "There are some" or limits.
+- **See it first:** "When would it have alerted?" goes through the last 30 days, before you save anything. It looks once at each hour, or at what else you count, and the check itself as often as you say, so that can find more.
+- **When you are closed,** nothing should alert. Add a maintenance on the check's page, such as `0 20 * * * for 12 hours`. The first count is the first one that has none of that time in it. After Hoofbeat itself was down for more than a minute, a count with that time in it doesn't alert either.
+- **The last minute isn't counted,** as SDKs collect events before they send them. Events that arrive later than that are missed, and those that Hoofbeat has deleted to save room can't say what is usual.
+
+In a simulated month with busy and quiet hours and known incidents of 3 hours, "as many as usual" noticed every stop at a peak of 60 an hour or more, counted by the hour. It alerted for no reason less than once a month at most. We haven't tried it on a real shop yet.
+
+Not covered: a share, such as 99.9% of checkouts, and an hour that moves when the clocks change.
 
 ## Alerts
 
