@@ -100,15 +100,16 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     release,
     service,
   ).length;
+  const others = JSON.stringify(isAlone ? names : []);
   // A new version runs already before its deploy is over. What came before began before that.
   const [first] = isNew
     ? await store.query(
         `SELECT min(epoch_ms(time))::DOUBLE AS time FROM events WHERE project = $1 AND release = $2
            AND lower(trim(coalesce(env, 'production'))) = lower(trim($3))
            AND time BETWEEN epoch_ms($4::BIGINT - ${2 * PART}) AND epoch_ms($4::BIGINT)
-           AND ($5 = '' OR service IS NULL OR service = $5
-             OR service NOT IN (SELECT unnest(from_json($6::JSON, '["VARCHAR"]'))))`,
-        [project, release, env, time, service, JSON.stringify(names)],
+           AND ($5 = '' OR service = $5 OR $6 <> '[]' AND (service IS NULL
+             OR service NOT IN (SELECT unnest(from_json($6::JSON, '["VARCHAR"]')))))`,
+        [project, release, env, time, service, others],
       )
     : [];
   const start = Number(first?.["time"] ?? time);
@@ -116,10 +117,9 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   const rows = await store.query(
     `WITH parts AS (
        SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
-         -- At this rate it came just before the version ran, or in the others before the deploy.
-         count(*) FILTER (epoch_ms(time) >= $7 - ${2 * MINUTE} AND epoch_ms(time) < $7
-             OR epoch_ms(time) >= $2 - ${2 * MINUTE} AND epoch_ms(time) < $2)
-           * ($6 - $2) / ${2 * MINUTE} AS rate
+         -- How often it came just before the version ran, and in the others before the deploy.
+         count(*) FILTER (epoch_ms(time) >= $7 - ${2 * MINUTE} AND epoch_ms(time) < $7) AS early,
+         count(*) FILTER (epoch_ms(time) >= $2 - ${2 * MINUTE} AND epoch_ms(time) < $2) AS late
        FROM events
        WHERE kind = 'error' AND project = $1 AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
          AND CASE WHEN time >= epoch_ms($2::BIGINT)
@@ -136,7 +136,8 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
        GROUP BY ALL)
      SELECT issue, sum(n) FILTER (part >= 0)::DOUBLE AS since,
        coalesce(max(n) FILTER (part < 0), 0)::DOUBLE AS before
-     FROM parts GROUP BY issue HAVING since >= 2 * greatest(before, sum(rate)) + 10 ORDER BY since DESC`,
+     FROM parts GROUP BY issue HAVING since >= 2 * greatest(before,
+       greatest(sum(early), sum(late)) * ($6 - $2) / ${2 * MINUTE}) + 10 ORDER BY since DESC`,
     [
       project,
       time,
@@ -145,7 +146,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
       release,
       now,
       start,
-      JSON.stringify(isAlone ? names : []),
+      others,
     ],
   );
   return rows as unknown as Risen[];

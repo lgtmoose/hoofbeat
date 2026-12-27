@@ -948,6 +948,33 @@ test("a release is only said to do worse when what was usual is known", async (t
   await send(8 * MINUTE, 80, "Began before", "newer");
   await deploy("newer", 11 * MINUTE);
   assert.equal((await compare()).length, 3);
+  // The other service of this release did the same before.
+  store.run("DELETE FROM deploys");
+  time.now = now - 20 * MINUTE;
+  for (let n = 0; n < 60; n++) await fail("Refused", "both", "machine-1");
+  time.now = now - 9 * MINUTE;
+  for (let n = 0; n < 100; n++) await fail("Refused", "both", "web");
+  for (const [service, ago] of [
+    ["api", 40],
+    ["web", 11],
+  ] as const)
+    await store.write(() =>
+      store.deploy(
+        project,
+        { release: "both", service, env: "production", commits: [] },
+        now - ago * MINUTE,
+      ),
+    );
+  assert.equal((await compare()).length, 3);
+  // Three times as often as in the old version is told, also after a slow rollout.
+  store.run("DELETE FROM deploys");
+  await send(19 * MINUTE, 6, "Slow", "old");
+  await send(18 * MINUTE, 1, "Other", "slow");
+  await send(13 * MINUTE, 6, "Slow", "old");
+  await send(5 * MINUTE, 90, "Slow", "slow");
+  store.run("UPDATE issues SET created = ? WHERE title = 'Slow'", now - 2 * DAY);
+  await deploy("slow", 12 * MINUTE);
+  assert.match((await compare())[3] ?? "", /^slow does worse: 90 times/);
   // Other code with the same name can't be the reason for what came before it.
   store.run("DELETE FROM deploys");
   await send(25 * MINUTE, 30, "Refused", "new");
@@ -963,5 +990,5 @@ test("a release is only said to do worse when what was usual is known", async (t
         now - ago * MINUTE,
       ),
     );
-  assert.equal((await compare()).length, 3);
+  assert.equal((await compare()).length, 4);
 });
