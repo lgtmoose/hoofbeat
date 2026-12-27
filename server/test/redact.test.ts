@@ -521,6 +521,14 @@ test("what is set for a whole name with brackets counts more than its word", () 
     "form[room][0]": 4,
     "guest[pin][0]": "[guest pin 0 removed]",
   });
+  const numbered = redactor("salt", { remove: ["a", " b[0][c]"], keep: ["token[0]", "csrf"] });
+  assert.deepEqual(numbered.clean({ "token[0]": "x", token: "y", "b[0][c]": 1 }), {
+    "token[0]": "x",
+    token: "[token removed]",
+    "b[0][c]": "[b 0 c removed]",
+  });
+  const deep = JSON.stringify(numbered.clean({ "csrf[api][key]": "Hunter2" }));
+  assert.doesNotMatch(deep, /Hunter2/);
   // The word is fine, but not what it is in.
   assert.doesNotMatch(JSON.stringify(own.clean({ "password[pin]": "Hunter2" })), /Hunter2/);
 });

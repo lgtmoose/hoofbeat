@@ -9,6 +9,7 @@ const MAX_DEPTH = 40;
 /** Names whose value is a secret, whatever it looks like. Compared in lower case, without - and _. */
 const SECRET_NAME =
   /passw(?:or)?d|passphrase|secret|apikey|accesskey|privatekey|encryptionkey|signingkey|accountkey|masterkey|sshkey|sessionkey|authkey|sharedkey|licensekey|tokenvalue|totp|pincode|onetimecode|pwdhash|tokenhash|authheader|(?:client|stripe|webhook|hmac|servicerole)key$|(?:auth|mfa|verification|recovery|backup)codes?$|(?:cvv|cvc)2?$|securitycode|socialsecurity|passcode|authorization|cookie|credential|csrf|xsrf|pwd$|(?:db|sql|pg|smtp|mail|user|root|admin)pass$|sess(?:ion)?id$|^(?:auth|session|bearer|otp|connectsid|sessionid|sid|jwt|pin|cvv|cvc|ssn|dsn)$|(?:auth|access|refresh|bearer|id|session|api|bot)?token$|(?:auth|access|refresh|api|session|id|bearer)tokens$/;
+const SECRET_NAMES = new RegExp(SECRET_NAME, "g");
 /** Short names that are also parts of words, so they count only as a word: card_cvc and userPin, but not spinner. */
 const SECRET_WORD =
   /(?:^| )(?:(?:cvv|cvc)2?|ssn|pin|otp|pw)(?: |$)|(?:^| )(?:pass|auth|session|jwt|bearer)$/;
@@ -146,9 +147,9 @@ function wordsOf(given: string): string[] {
   const words = NAMED.test(name) ? name.split(/[[\]]+/).filter((word) => /\D/.test(word)) : [];
   return words.length ? words : [name];
 }
-const joined = (name: string) => wordsOf(name).map(plain).join("");
 // Without empty names: the whole event has no name.
-const plainSet = (names: string[]) => new Set(names.map(joined).filter(Boolean));
+const plainSet = (names: string[]) =>
+  new Set(names.map((name) => plain(decode(name))).filter(Boolean));
 
 /** The first three groups of an IPv6 address */
 const network = (address: string) =>
@@ -227,11 +228,13 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     const word = words.at(-1) as string;
     const [whole, secrets] = [words.map(plain).join(""), words.filter(isSecret)];
     // Such as api[key], where neither word is one
-    const found = SECRET_NAME.exec(whole)?.[0];
-    const isJoint = found !== undefined && !words.some((one) => plain(one).includes(found));
+    const isJoint = [...whole.matchAll(SECRET_NAMES)].some(
+      ([found]) => !words.some((one) => plain(one).includes(found)),
+    );
     // What is set for the whole name counts more than what is set for a word in it.
-    const isWhole = kept.has(whole);
-    const isGone = removed.has(whole) || (!isWhole && words.some((one) => removed.has(plain(one))));
+    const isIn = (names: Set<string>) => names.has(whole) || names.has(plain(decode(name)));
+    const isWhole = isIn(kept);
+    const isGone = isIn(removed) || (!isWhole && words.some((one) => removed.has(plain(one))));
     const isFine = (secrets.length ? secrets : [word]).every((one) => kept.has(plain(one)));
     return {
       name,
