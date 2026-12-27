@@ -860,7 +860,7 @@ test("a release is only said to do worse when what was usual is known", async (t
   await store.query("DELETE FROM events WHERE release = 'latest'");
   await deploy("10.0.3.17", 12 * MINUTE);
   // It began a few minutes before the deploy.
-  await send(19 * MINUTE, 8, "Began before");
+  await send(13 * MINUTE, 8, "Began before");
   store.run("UPDATE issues SET created = ? WHERE title = 'Began before'", now - 2 * DAY);
   await send(10 * MINUTE, 27, "Began before");
   const said = (release: string) =>
@@ -881,4 +881,20 @@ test("a release is only said to do worse when what was usual is known", async (t
   await everywhere("api", 3 * HOUR);
   await everywhere("web", 12 * MINUTE);
   assert.deepEqual(await compare(), [said("10.0.3.17"), said("10.0.3.18")]);
+  // Other code with the same name can't be the reason for what came before it.
+  store.run("DELETE FROM deploys");
+  await send(25 * MINUTE, 30, "Refused", "new");
+  await send(10 * MINUTE, 50, "Refused", "new");
+  for (const [ago, id] of [
+    [50, "c"],
+    [12, "d"],
+  ] as const)
+    await store.write(() =>
+      store.deploy(
+        project,
+        { release: "new", env: "production", commits: [commit(id)] },
+        now - ago * MINUTE,
+      ),
+    );
+  assert.equal((await compare()).length, 2);
 });

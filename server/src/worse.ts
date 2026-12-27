@@ -68,24 +68,25 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     id,
   );
   if (!known.length) return [];
-  // A name such as "latest" is that of the version before too. One that is an hour old at most can
-  // be from the same rollout.
+  // A name such as "latest" is that of the version before too. One of another service that is an
+  // hour old at most can be from the same rollout.
   const isNew = !store.rows(
-    `SELECT 1 FROM deploys WHERE project = ?1 AND env = ?2 AND release = ?3 AND time < ?4
-       AND (service IN ('', ?5) OR ?5 = '')`,
+    `SELECT 1 FROM deploys WHERE project = ?1 AND env = ?2 AND release = ?3 AND id < ?6
+       AND (service = ?5 OR time < ?4 AND (service = '' OR ?5 = ''))`,
     project,
     env,
     release,
     time - 2 * PART,
     service,
+    id,
   ).length;
   // The day before says what is usual, and the same day a week ago what is after a weekend.
   const rows = await store.query(
     `WITH parts AS (
        SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
          -- At this rate it came just before the deploy.
-         count(*) FILTER (time BETWEEN epoch_ms($2::BIGINT - ${10 * MINUTE}) AND epoch_ms($2::BIGINT - 1))
-           * ($6 - $2) / ${10 * MINUTE} AS rate
+         count(*) FILTER (time BETWEEN epoch_ms($2::BIGINT - ${2 * MINUTE}) AND epoch_ms($2::BIGINT - 1))
+           * ($6 - $2) / ${2 * MINUTE} AS rate
        FROM events
        WHERE kind = 'error' AND project = $1 AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
          AND ($4 = '' OR service = $4)
