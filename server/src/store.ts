@@ -549,7 +549,8 @@ export class Store {
   #instance: DuckDBInstance;
   #cleaners = new Set<DuckDBConnection>();
   #cleaning?: Promise<void>;
-  #isClosing = false;
+  /** It is about to end, so nothing long may begin. */
+  isClosing = false;
   #triedAt = -Infinity;
   #tries = 0;
   #removing = 0;
@@ -866,7 +867,7 @@ export class Store {
     await this.#apart(async (own) => {
       for (let seq: number | undefined = 0; seq !== undefined;) {
         const from: number = seq;
-        if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+        if (this.isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => void (seq = await this.#removeNext(own, from, where())));
       }
     });
@@ -1910,7 +1911,7 @@ export class Store {
     try {
       for (; next !== undefined; next = await this.#unsized(own, next + 200_000)) {
         const these = `bytes IS NULL AND seq >= ${next} AND seq < ${next + 200_000}`;
-        if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+        if (this.isClosing) throw new Error("Hoofbeat is stopping.");
         await this.#alone(async () => {
           await own.run(`UPDATE events SET bytes = ${SIZE} WHERE ${these}`);
         });
@@ -1926,7 +1927,7 @@ export class Store {
 
   /** Deletes some that start at `seq` or later. Returns where to go on. */
   async #removeNext(own: DuckDBConnection, seq: number, where: string, values: string[] = []) {
-    if (this.#isClosing) throw new Error("Hoofbeat is stopping.");
+    if (this.isClosing) throw new Error("Hoofbeat is stopping.");
     const sql = `SELECT min(seq)::DOUBLE AS seq FROM events WHERE ${where} AND seq >= ${seq}`;
     const [next] = (await own.runAndReadAll(sql, values)).getRowObjectsJson();
     if (typeof next?.["seq"] !== "number") return undefined;
@@ -2033,7 +2034,7 @@ export class Store {
 
   /** Long deletions end at their next step, and go on after the start. */
   stop() {
-    this.#isClosing = true;
+    this.isClosing = true;
   }
 
   async close() {

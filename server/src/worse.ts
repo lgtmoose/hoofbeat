@@ -27,10 +27,12 @@ export async function compareDeploys(store: Store, now: number): Promise<void> {
     now - PART,
     now - 5 * MINUTE,
   ) as unknown as Deploy[];
-  for (const deploy of deploys)
+  for (const deploy of deploys) {
+    if (store.isClosing) return;
     await compare(store, deploy, now).catch((error: unknown) =>
       console.error(`The errors before and after ${deploy.release} can't be compared:`, error),
     );
+  }
 }
 
 async function compare(store: Store, deploy: Deploy, now: number) {

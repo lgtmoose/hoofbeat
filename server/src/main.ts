@@ -100,13 +100,11 @@ const maker = setInterval(() => {
     .catch((error: unknown) => console.error("No room can be made on the disk:", error))
     .finally(() => (isMaking = false));
 }, 10_000);
-let isComparing = false;
+let comparing: Promise<void> | undefined;
 const comparer = setInterval(() => {
-  if (isComparing) return;
-  isComparing = true;
-  void compareDeploys(store, Date.now())
+  comparing ??= compareDeploys(store, Date.now())
     .catch((error: unknown) => console.error("The last deploys can't be compared:", error))
-    .finally(() => (isComparing = false));
+    .finally(() => (comparing = undefined));
 }, 60_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
 if (watcher) setInterval(() => void heartbeat(watcher, store, alerts), 60_000).unref();
@@ -121,6 +119,11 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     clearInterval(comparer);
     checker.isStopped = true;
     store.stop();
-    server.close(() => void store.close().then(() => process.exit(0)));
+    const end = async () => {
+      await comparing;
+      await store.close();
+      process.exit(0);
+    };
+    server.close(() => void end());
     server.closeIdleConnections();
   });
