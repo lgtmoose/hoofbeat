@@ -195,7 +195,7 @@ checks:
     schedule: every 1 minute
     slowest: 2
     status: 200`, "cronitor", "--file", path, "--source", "shop")
-	for _, text := range []string{"a: [", "jobs: [1]", "jobs: {a: {b: .inf}}", "&a [*a]"} {
+	for _, text := range []string{"a: [", "jobs: [1]", "jobs: {a: {b: .inf}}", "jobs: {a: {}}\n---\njobs: {b: {}}", "&a [*a]"} {
 		write(text)
 		got := finish(t, hoofbeat(nil, "import", "cronitor", "--file", path))
 		equal(t, text, got.code, 2)
@@ -359,6 +359,7 @@ source: imported-from-sentry
 jobs:
   # nightly-import: its title there is Nightly import
   # nightly-import: it is muted in the environment Staging there
+  # nightly-import: its code sends its settings with each run. They replace those of the file, so change them there
   # nightly-import: the setting owner (ops) isn't carried over
   # nightly-import: the setting project (shop) isn't carried over
   - name: nightly-import
@@ -379,6 +380,7 @@ jobs:
   # yearly: its title there is Nightly import
   # yearly: a month is 30 days here
   # yearly: it is muted in the environment Staging there
+  # yearly: its code sends its settings with each run. They replace those of the file, so change them there
   # yearly: the setting owner (ops) isn't carried over
   # yearly: the setting project (shop) isn't carried over
   - name: yearly

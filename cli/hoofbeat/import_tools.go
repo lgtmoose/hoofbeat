@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net"
@@ -162,8 +164,12 @@ func readCronitorFile(path string) (all []*monitor, err error) {
 	}
 	var groups map[string]map[string]map[string]any
 	problem := fmt.Errorf("%s isn't YAML as Cronitor exports it", path)
-	if yaml.Unmarshal(text, &groups) != nil {
+	parts := yaml.NewDecoder(bytes.NewReader(text))
+	if parts.Decode(&groups) != nil {
 		return nil, problem
+	}
+	if parts.Decode(new(any)) != io.EOF {
+		return nil, fmt.Errorf("%s has a second part after ---. Put it into its own file", path)
 	}
 	for _, group := range slices.Sorted(maps.Keys(groups)) {
 		for _, key := range slices.Sorted(maps.Keys(groups[group])) {
@@ -697,7 +703,10 @@ func fromSentryCron(from map[string]any) *monitor {
 	if len(environments) > 0 && len(m.envs) == 0 {
 		m.leaveOut("it has no environment that Hoofbeat can use")
 	}
-	m.finish("id isUpserting dateCreated config.schedule_type", "owner project isMuted config.alert_rule_id")
+	if m.take("isUpserting") == true {
+		m.note("its code sends its settings with each run. They replace those of the file, so change them there")
+	}
+	m.finish("id dateCreated config.schedule_type", "owner project isMuted config.alert_rule_id")
 	return m
 }
 
