@@ -486,6 +486,12 @@ pre {
 summary {
   cursor: pointer;
 }
+label.actions {
+  gap: 0;
+}
+.written {
+  white-space: pre-line;
+}
 svg {
   display: block;
   width: 100%;

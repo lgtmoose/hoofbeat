@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { Alerts } from "./alerts.ts";
 import { CHANNEL, type ChannelSetup } from "./channel-setup.ts";
 import { VERSION } from "./health.ts";
+import * as incidents from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
 import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
@@ -241,6 +242,31 @@ export function api(
       summary: "Lists jobs that broke or recovered, newest first",
       fields: { limit: LIMIT },
       run: ({ input }) => ({ changes: store.changes(Number(input["limit"] ?? 100)) }),
+    },
+    "GET /incidents": {
+      summary: "Lists the incidents that people wrote for the status page, newest first",
+      fields: { limit: LIMIT },
+      run: ({ input }) => ({ incidents: incidents.list(store, Number(input["limit"] ?? 100)) }),
+    },
+    "POST /incidents": {
+      summary: "Publishes an incident on the status page, with its first update",
+      fields: incidents.INCIDENT,
+      needed: ["title", "text", "state"],
+      run: async ({ input, created }) => {
+        const added = await incidents.save(store, input, clock());
+        created();
+        return added;
+      },
+    },
+    "PUT /incidents/{id}": {
+      summary:
+        "Adds an update to an incident, or corrects one, the title or what it affects. What you leave out stays as it is",
+      fields: incidents.CHANGE,
+      run: ({ id, input }) => incidents.save(store, input, clock(), id),
+    },
+    "DELETE /incidents/{id}": {
+      summary: "Deletes an incident",
+      run: ({ id }) => incidents.remove(store, id),
     },
     "GET /deploys": {
       summary:
