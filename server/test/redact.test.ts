@@ -260,6 +260,9 @@ test("a list with a very long name doesn't hold up the server", () => {
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   clean({ [`a${"[b]".repeat(200_000)}[${"csrf".repeat(200_000)}]`]: 1 });
   assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+  clean({ [`a${"[pin]".repeat(200_000)}[${"k".repeat(1_000_000)}]`]: 1 });
+  clean({ [`a${"[pass]".repeat(200_000)}[${"k".repeat(1_000_000)}]`]: 1 });
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   // It is still a secret.
   for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: ["Hunter2"] })), /Hunter2/);
@@ -533,6 +536,9 @@ test("what is set for a whole name with brackets counts more than its word", () 
   assert.doesNotMatch(JSON.stringify(both), /Hunter2/);
   const session = redactor("salt", { keep: ["session"] });
   assert.deepEqual(session.clean({ "session[user]": "Kim" }), { "session[user]": "Kim" });
+  for (const name of ["otp[code]", "totp[code]", "user[pin][confirmation]"])
+    assert.doesNotMatch(JSON.stringify(clean({ [name]: "Hunter2" })), /Hunter2/);
+  assert.doesNotMatch(text('{"value":"Hunter2","name":"user[password]"}'), /Hunter2/);
   const group = { "session[locale]": "en", "auth[method]": "form", "pass[count]": 2 };
   assert.deepEqual(clean(group), group);
   assert.match(JSON.stringify(clean({ "session[email]": "joe@corp.example" })), /\[email/);
@@ -596,6 +602,7 @@ test("a password in an address may hold what should have been encoded", () => {
     `https://login.example?scope=read:user&state=${"x".repeat(300)}&by=joe@mail`,
     `http://[::1]:5173?state=${"x".repeat(300)}&by=joe@mail`,
     `{"value":"1234","name":"usage[tokens]"}`,
+    `<input value="Kimmy" name="booking[passenger]">`,
     `http://localhost:3000?state=${"x".repeat(300)}&by=joe@mail`,
     "git+ssh://git@host:org/repo@v1",
     "https://ci@build:8080 by @joe",

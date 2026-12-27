@@ -82,7 +82,7 @@ const PATTERNS: [string, RegExp][] = [
   [
     "secret",
     new RegExp(
-      `(value${IS}\\\\?["'])[^"'\\\\\\n]{3,1000}(?=\\\\?["'],?\\s{0,20}\\\\?["']?${LABEL}${NAME}(?<!\\[[\\w.-]{0,100}token(?=s\\])))`,
+      `(value${IS}\\\\?["'])[^"'\\\\\\n]{3,1000}(?=\\\\?["'],?\\s{0,20}\\\\?["']?${LABEL}(?:${NAME}\\]|(?<!\\[[\\w.-]{0,100})${NAME}))`,
       "gi",
     ),
   ],
@@ -161,6 +161,7 @@ const ITS_VALUE = new RegExp(
 );
 /** In text, "auth=timeout" and "unit_pass=12" aren't secrets, and "pwd=/app" is a folder. */
 const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
+const GROUP = /^(?:auth|session|bearer|pass)$/i;
 
 /** What stands for something that was removed, also in an address that was encoded. */
 export const MARKER =
@@ -222,7 +223,8 @@ export function redactor(salt: string, { remove = [], keep = [], keepIps }: Reda
     const parts = words.map(plain);
     // A session in front of other fields is only their group: session[email], but not pass[pass1]
     const secrets = words.filter(
-      (one) => isSecret(one) && (!COMMON.test(plain(one)) || plain(word).startsWith(plain(one))),
+      (one, at) =>
+        isSecret(one) && !(GROUP.test(one) && !parts.at(-1)?.startsWith(parts[at] ?? "")),
     );
     const whole = parts.join("");
     // Such as api[key], where neither word is one. Each is looked for once, as a name can be long.
