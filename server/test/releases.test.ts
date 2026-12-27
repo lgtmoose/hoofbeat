@@ -941,6 +941,13 @@ test("a release is only said to do worse when what was usual is known", async (t
   assert.equal((await compare()).length, 3);
   assert.deepEqual(store.rows("SELECT DISTINCT env FROM issues").map((row) => row["env"]), ["Production"]); // prettier-ignore
   store.run("UPDATE issues SET env = 'production'");
+  // Something else broke before the new version ran, which was before its deploy was over.
+  store.run("DELETE FROM deploys");
+  await send(18 * MINUTE, 30, "Began before", "old");
+  await send(16 * MINUTE, 50, "Began before", "newer");
+  await send(8 * MINUTE, 80, "Began before", "newer");
+  await deploy("newer", 11 * MINUTE);
+  assert.equal((await compare()).length, 3);
   // Other code with the same name can't be the reason for what came before it.
   store.run("DELETE FROM deploys");
   await send(25 * MINUTE, 30, "Refused", "new");

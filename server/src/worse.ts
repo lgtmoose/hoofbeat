@@ -100,12 +100,25 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     release,
     service,
   ).length;
+  // A new version runs already before its deploy is over. What came before began before that.
+  const [first] = isNew
+    ? await store.query(
+        `SELECT min(epoch_ms(time))::DOUBLE AS time FROM events WHERE project = $1 AND release = $2
+           AND lower(trim(coalesce(env, 'production'))) = lower(trim($3))
+           AND time BETWEEN epoch_ms($4::BIGINT - ${2 * PART}) AND epoch_ms($4::BIGINT)
+           AND ($5 = '' OR service IS NULL OR service = $5
+             OR service NOT IN (SELECT unnest(from_json($6::JSON, '["VARCHAR"]'))))`,
+        [project, release, env, time, service, JSON.stringify(names)],
+      )
+    : [];
+  const start = Number(first?.["time"] ?? time);
   // The day before says what is usual, and the same day a week ago what is after a weekend.
   const rows = await store.query(
     `WITH parts AS (
        SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
-         -- At this rate it came just before the deploy.
-         count(*) FILTER (time BETWEEN epoch_ms($2::BIGINT - ${2 * MINUTE}) AND epoch_ms($2::BIGINT - 1))
+         -- At this rate it came just before the version ran, or in the others before the deploy.
+         count(*) FILTER (epoch_ms(time) >= $7 - ${2 * MINUTE} AND epoch_ms(time) < $7
+             OR epoch_ms(time) >= $2 - ${2 * MINUTE} AND epoch_ms(time) < $2)
            * ($6 - $2) / ${2 * MINUTE} AS rate
        FROM events
        WHERE kind = 'error' AND project = $1 AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
@@ -117,8 +130,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
                -- Some name none, and Sentry's SDKs the machine, as which nothing is deployed.
                OR $8 <> '[]' AND release = $5 AND (service IS NULL
                  OR service NOT IN (SELECT unnest(from_json($8::JSON, '["VARCHAR"]')))))
-           -- And a new one runs already before its deploy is over.
-           ELSE $7 = 0 OR release IS DISTINCT FROM $5 OR time < epoch_ms($2::BIGINT - ${2 * PART}) END
+           ELSE release IS DISTINCT FROM $5 OR epoch_ms(time) < $7 END
          AND (time >= epoch_ms($2::BIGINT - ${DAY})
            OR time BETWEEN epoch_ms($2::BIGINT - ${7 * DAY}) AND epoch_ms($2::BIGINT - ${6 * DAY}))
        GROUP BY ALL)
@@ -132,7 +144,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
       service,
       release,
       now,
-      Number(isNew),
+      start,
       JSON.stringify(isAlone ? names : []),
     ],
   );
