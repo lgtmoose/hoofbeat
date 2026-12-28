@@ -321,6 +321,8 @@ await test("a page load is one session, which crashes once at most", async (page
     for (let index = 0; index < 25; index++) void hoofbeat.capture(new Error(`caught ${index}`));
     const stack = "Error: x\n    at run (chrome-extension://abc/content.js:1:1)";
     void Promise.reject(Object.assign(new Error("x"), { stack }));
+    const filename = "chrome-extension://abc/inject.js";
+    dispatchEvent(new ErrorEvent("error", { message: "x", error: "no config", filename }));
   });
   await wait(200);
   assert.equal(sessions.length, 1, "neither a caught error nor an extension's is a crash");

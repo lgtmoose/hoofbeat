@@ -138,6 +138,8 @@ export function init(options: Omit<Options, "uncaught">): void {
     const { message, filename, lineno, colno } = event;
     // Without a file it is another site's script, and the browser doesn't say more.
     if (!event.error && !filename) return;
+    // What it throws need not be an error that says where it comes from.
+    if (EXTENSION.test(filename)) return;
     const stack = `at ${filename}:${lineno}:${colno}`;
     report(event.error ?? Object.assign(new Error(message), { stack }));
   });
