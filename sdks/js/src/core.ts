@@ -202,7 +202,8 @@ function send(
 /** Counts a session of this release, or one that crashed. It says nothing else about it. */
 export async function countSession(crashed?: true): Promise<void> {
   const { release, env } = settings;
-  if (release) await send(() => "/v1/sessions", { release, env, crashed });
+  // Not again later: every page would do that while the server is down.
+  if (release) await send(() => "/v1/sessions", { release, env, crashed }, false);
 }
 
 /** Waits until everything so far is sent. Call it before `process.exit()`. */

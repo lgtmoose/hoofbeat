@@ -1059,6 +1059,7 @@ test("a release shows its share of sessions without a crash, next to the one bef
     // Sentry's browser SDK says it again when the visitor goes to the next page.
     { sid: "a", status: "crashed", attrs },
     { sid: "a", status: "crashed", attrs },
+    { sid: "a", init: true, status: "crashed", attrs },
     { init: true, status: "unhandled", attrs },
     { init: true, status: "exited", attrs: {} },
   ];
@@ -1090,6 +1091,19 @@ test("a release shows its share of sessions without a crash, next to the one bef
   await store.write(() => store.visit(project, Array(20).fill(many), time.now));
   assert.equal(shares()[0]?.[2], 1e15);
 
+  // Nor does another project push out which sessions crashed.
+  await store.write(() => {
+    const other = store.addProject("other");
+    const one = { release: "1", env: "production", count: 0, crashed: 1 };
+    const ids = Array.from({ length: 10_010 }, (_, index) => ({ ...one, id: `made-up-${index}` }));
+    store.visit(other, ids, time.now);
+  });
+  const known = "SELECT count(*) AS n FROM crashes GROUP BY project ORDER BY project";
+  assert.deepEqual(
+    store.rows(known).map(({ n }) => n),
+    [1, 10_000],
+  );
+
   // Releases that somebody makes up don't push out those that were deployed.
   await store.write(() => {
     const made = Array.from({ length: 2100 }, (_, index) => ({ release: `made-up-${index}` }));
@@ -1097,9 +1111,12 @@ test("a release shows its share of sessions without a crash, next to the one bef
     store.visit(project, all, time.now + 1);
   });
   assert.equal(shares()[2]?.[2], 1000);
-  assert.equal(store.rows("SELECT count(*) AS n FROM visits")[0]?.["n"], 2000);
+  const ofIt = `WHERE project = ${project}`;
+  assert.equal(store.rows(`SELECT count(*) AS n FROM visits ${ofIt}`)[0]?.["n"], 2000);
   await store.removeEnvironment(project, "production");
-  const left = store.rows("SELECT env FROM visits UNION ALL SELECT env FROM crashes");
+  const left = store.rows(
+    `SELECT env FROM visits ${ofIt} UNION ALL SELECT env FROM crashes ${ofIt}`,
+  );
   assert.deepEqual(
     left.map(({ env }) => env),
     ["staging"],

@@ -332,6 +332,13 @@ await test("a page load is one session, which crashes once at most", async (page
   });
   await wait(200);
   assert.deepEqual(sessions, [session, { ...session, crashed: true }]);
+
+  // While the server is down, each one is tried twice and that is all.
+  let tries = 0;
+  await page.route("**/v1/sessions", (route) => (tries++, route.fulfill({ status: 503 })));
+  await page.reload();
+  await wait(3000);
+  assert.equal(tries, 2);
 });
 
 await test("nothing is kept on the device", async (page) => {

@@ -239,12 +239,11 @@ export function serve(
 
   function visit(request: IncomingMessage) {
     const owner = project(bearer(request));
-    return withBody(request, (body) =>
-      once(request, owner, body, () => {
-        const visits = [ingest.parseVisit(ingest.parseJson(body))];
-        return record(owner, { pings: [], events: [], visits, ignored: [] });
-      }),
-    );
+    // Not once(): page loads would soon push out what it remembers of jobs and errors.
+    return withBody(request, (body) => {
+      const visits = [ingest.parseVisit(ingest.parseJson(body))];
+      return record(owner, { pings: [], events: [], visits, ignored: [] });
+    });
   }
 
   /** A page of another site must not use a token, wherever it got one. */

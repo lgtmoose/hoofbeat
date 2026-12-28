@@ -209,7 +209,7 @@ const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
 /** The most releases of a project whose sessions are counted. */
 const MAX_VISITED = 2000;
-/** How many sessions that crashed are remembered, to count each once. */
+/** How many sessions that crashed are remembered for a project, to count each once. */
 const MAX_CRASHED = 10_000;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
@@ -516,7 +516,8 @@ const MIGRATIONS = [
      PRIMARY KEY (project, env, release));
    CREATE TABLE crashes (
      seq INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL,
-     id TEXT NOT NULL, UNIQUE (project, id));`,
+     id TEXT NOT NULL, UNIQUE (project, id));
+   CREATE INDEX crashes_project ON crashes (project, seq);`,
 ];
 
 /**
@@ -1697,7 +1698,6 @@ export class Store {
   /** Counts sessions, and keeps nothing about who it was. */
   visit(project: number, all: Visits[], now: number) {
     for (const { env, release, count, crashed, id } of all) {
-      let isKnown = false;
       if (crashed && id) {
         const added = this.run(
           "INSERT OR IGNORE INTO crashes (project, env, id) VALUES (?, ?, ?)",
@@ -1705,12 +1705,13 @@ export class Store {
           env.toLowerCase(),
           id,
         );
-        isKnown = !added.changes;
-        if (!isKnown)
-          this.run(
-            "DELETE FROM crashes WHERE seq <= ?",
-            Number(added.lastInsertRowid) - MAX_CRASHED,
-          );
+        if (!added.changes) continue;
+        this.run(
+          `DELETE FROM crashes WHERE project = ?1 AND seq <= (
+             SELECT seq FROM crashes WHERE project = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)`,
+          project,
+          MAX_CRASHED,
+        );
       }
       // Anyone can send any number, and one beyond 2^53 couldn't be read again.
       this.run(
@@ -1721,7 +1722,7 @@ export class Store {
         env.toLowerCase(),
         release,
         count,
-        isKnown ? 0 : crashed,
+        crashed,
         now,
       );
     }
