@@ -206,17 +206,18 @@ function send(
 export async function countSession(crashed?: true): Promise<boolean> {
   const { release, env } = settings;
   if (!target || !release) return false;
-  const request = platform.fetch(`${target.origin}/v1/sessions`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${target.key}` },
-    body: JSON.stringify({ release, env, crashed }),
-    keepalive: true,
-    signal: AbortSignal.timeout(20_000),
-  });
-  return request.then(
-    ({ ok }) => ok,
-    () => false,
-  );
+  try {
+    const { ok } = await platform.fetch(`${target.origin}/v1/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${target.key}` },
+      body: JSON.stringify({ release, env, crashed }),
+      keepalive: true,
+      signal: AbortSignal.timeout(20_000),
+    });
+    return ok;
+  } catch {
+    return false; // Also in an old browser, which has no timeout().
+  }
 }
 
 /** Waits until everything so far is sent. Call it before `process.exit()`. */

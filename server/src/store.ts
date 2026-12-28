@@ -1735,9 +1735,9 @@ export class Store {
     // Anyone can make releases up, so those that were deployed stay longest.
     this.run(
       `DELETE FROM visits WHERE rowid IN (
-         SELECT rowid FROM visits AS one WHERE project = ?1
-         ORDER BY EXISTS (SELECT 1 FROM deploys WHERE project = ?1 AND release = one.release
-           AND env = one.env) DESC, last DESC LIMIT -1 OFFSET ?2)`,
+         SELECT rowid FROM visits WHERE project = ?1
+         ORDER BY (env, release) IN (SELECT env, release FROM deploys WHERE project = ?1) DESC,
+           last DESC LIMIT -1 OFFSET ?2)`,
       project,
       MAX_VISITED,
     );
