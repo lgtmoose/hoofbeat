@@ -555,14 +555,21 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     else ignored.add(type);
   }
   const { check_in: pings = [], event: events = [], session = [], sessions = [] } = items;
-  const visits = [...session, ...sessions];
   if (pings.length > MAX_PINGS) throw tooMany();
-  checkSize(Buffer.concat([...pings, ...events, ...visits]));
+  checkSize(Buffer.concat([...pings, ...events]));
+  let visits: Visits[] = [];
+  try {
+    const all = [...session, ...sessions];
+    checkSize(Buffer.concat(all));
+    visits = all.map(parseJson).flatMap(sentryVisits);
+  } catch {
+    ignored.add("session"); // An error in the same envelope matters more.
+  }
   return {
     ...(id && { id }),
     pings: pings.map(parseJson).map((input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
     events: events.map((payload) => sentryEvent(parseJson(payload), now)),
-    visits: visits.map(parseJson).flatMap(sentryVisits),
+    visits,
     ignored: [...ignored],
   };
 }

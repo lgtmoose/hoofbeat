@@ -1098,6 +1098,12 @@ test("a release shows its share of sessions without a crash, next to the one bef
     const ids = Array.from({ length: 10_010 }, (_, index) => ({ ...one, id: `made-up-${index}` }));
     store.visit(other, ids, time.now);
   });
+  // One that can't be read doesn't take the error next to it along.
+  const mixed = [{ type: "event" }, { message: "still told", level: "error" }, { type: "session" }];
+  const envelope = `${["{}", ...mixed.map((one) => JSON.stringify(one))].join("\n")}\nnonsense`;
+  const answer = await post(`/api/1/envelope/?sentry_key=${key}`, envelope);
+  assert.deepEqual(answer, [200, { ignored: ["session"] }]);
+  assert.equal(store.issues("open").length, 1);
   const known = "SELECT count(*) AS n FROM crashes GROUP BY project ORDER BY project";
   assert.deepEqual(
     store.rows(known).map(({ n }) => n),
@@ -1114,6 +1120,16 @@ test("a release shows its share of sessions without a crash, next to the one bef
   const ofIt = `WHERE project = ${project}`;
   assert.equal(store.rows(`SELECT count(*) AS n FROM visits ${ofIt}`)[0]?.["n"], 2000);
   await store.removeEnvironment(project, "production");
+  await own({ release: "1", env: "only-sessions" });
+  assert.deepEqual(store.environments(project), ["only-sessions", "staging"]);
+  await store.write(() => {
+    const envs = Array.from({ length: 60 }, (_, index) => `made-up-${index}`);
+    const all = envs.map((env) => ({ release: "1", env, count: 1, crashed: 0 }));
+    store.visit(project, all, time.now);
+  });
+  assert.equal(store.environments(project).length, 51);
+  for (const env of store.environments(project))
+    if (env !== "staging") await store.removeEnvironment(project, env);
   const left = store.rows(
     `SELECT env FROM visits ${ofIt} UNION ALL SELECT env FROM crashes ${ofIt}`,
   );

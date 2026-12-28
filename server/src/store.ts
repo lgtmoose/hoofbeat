@@ -516,7 +516,7 @@ const MIGRATIONS = [
      PRIMARY KEY (project, env, release));
    CREATE TABLE crashes (
      seq INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL,
-     id TEXT NOT NULL, UNIQUE (project, id));
+     id TEXT NOT NULL, time INTEGER NOT NULL, UNIQUE (project, id));
    CREATE INDEX crashes_project ON crashes (project, seq);`,
 ];
 
@@ -799,9 +799,9 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Those with a job, an alert, an error or a deploy. */
+  /** Those with a job, an alert, an error, a deploy or sessions. */
   environments(project: number): string[] {
-    const from = ["jobs", "alerts", "issues", "deploys"].map(
+    const from = ["jobs", "alerts", "issues", "deploys", "visits", "crashes"].map(
       (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
@@ -1697,21 +1697,15 @@ export class Store {
 
   /** Counts sessions, and keeps nothing about who it was. */
   visit(project: number, all: Visits[], now: number) {
-    for (const { env, release, count, crashed, id } of all) {
+    const places = this.rows("SELECT DISTINCT env FROM visits WHERE project = ?", project);
+    const envs = new Set(places.map((row) => row["env"]));
+    for (const { env: given, release, count, crashed, id } of all) {
+      let env = given.toLowerCase();
+      if (envs.size >= MAX_ENVS && !envs.has(env)) env = "other";
+      envs.add(env);
       if (crashed && id) {
-        const added = this.run(
-          "INSERT OR IGNORE INTO crashes (project, env, id) VALUES (?, ?, ?)",
-          project,
-          env.toLowerCase(),
-          id,
-        );
-        if (!added.changes) continue;
-        this.run(
-          `DELETE FROM crashes WHERE project = ?1 AND seq <= (
-             SELECT seq FROM crashes WHERE project = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)`,
-          project,
-          MAX_CRASHED,
-        );
+        const add = "INSERT OR IGNORE INTO crashes (project, env, id, time) VALUES (?, ?, ?, ?)";
+        if (!this.run(add, project, env, id, now).changes) continue;
       }
       // Anyone can send any number, and one beyond 2^53 couldn't be read again.
       this.run(
@@ -1719,13 +1713,19 @@ export class Store {
          ON CONFLICT DO UPDATE SET count = min(count + excluded.count, 1000000000000000),
            crashed = min(crashed + excluded.crashed, 1000000000000000), last = excluded.last`,
         project,
-        env.toLowerCase(),
+        env,
         release,
         count,
         crashed,
         now,
       );
     }
+    this.run(
+      `DELETE FROM crashes WHERE project = ?1 AND seq <= (
+         SELECT seq FROM crashes WHERE project = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)`,
+      project,
+      MAX_CRASHED,
+    );
     const [kept] = this.rows("SELECT count(*) AS n FROM visits WHERE project = ?", project);
     if (Number(kept?.["n"]) <= MAX_VISITED) return;
     // Anyone can make releases up, so those that were deployed stay longest.
@@ -1935,6 +1935,7 @@ export class Store {
         now - 366 * 86_400_000,
       );
       this.run("DELETE FROM visits WHERE last < ?", before);
+      this.run("DELETE FROM crashes WHERE time < ?", before);
       this.maps.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
