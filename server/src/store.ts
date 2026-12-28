@@ -211,6 +211,8 @@ const MAX_IN_PLACE = 300;
 const MAX_VISITED = 2000;
 /** How many reports of crashed sessions are remembered for a project, to count each once. */
 const MAX_CRASHED = 10_000;
+const SAME_PLACE = `visits.project = deploys.project AND visits.env = same_env(deploys.env)
+  AND visits.release = deploys.release`;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -1701,7 +1703,7 @@ export class Store {
   /** Counts sessions, and keeps nothing about who it was. */
   visit(project: number, all: Visits[], now: number) {
     for (const { env: given, release, count, crashed, id } of all) {
-      const env = given.toLowerCase();
+      const env = sameEnv(given);
       // Reports of one session can come twice, or its second one first.
       const add = "INSERT OR IGNORE INTO crashes (project, env, id, time) VALUES (?, ?, ?, ?)";
       const isKnown = (key: string) => !this.run(add, project, env, key, now).changes;
@@ -1733,7 +1735,7 @@ export class Store {
     this.run(
       `DELETE FROM visits WHERE rowid IN (
          SELECT rowid FROM visits WHERE project = ?1
-         ORDER BY (env, release) IN (SELECT env, release FROM deploys WHERE project = ?1) DESC,
+         ORDER BY (env, release) IN (SELECT same_env(env), release FROM deploys WHERE project = ?1) DESC,
            last DESC LIMIT -1 OFFSET ?2)`,
       project,
       MAX_VISITED * 0.9,
@@ -1743,9 +1745,10 @@ export class Store {
   /** Those of the last other release in the same place that had any. */
   sessionsBefore({ project, env, service, release, id }: Deploy) {
     const [found] = this.rows(
-      `SELECT release, count AS sessions, min(crashed, count) AS crashed
-       FROM deploys JOIN visits USING (project, env, release)
-       WHERE project = ? AND env = ? AND service = ? AND release <> ? AND id < ? AND count > 0
+      `SELECT deploys.release, count AS sessions, min(crashed, count) AS crashed
+       FROM deploys JOIN visits ON ${SAME_PLACE}
+       WHERE deploys.project = ? AND deploys.env = ? AND service = ? AND deploys.release <> ?
+         AND id < ? AND count > 0
        ORDER BY id DESC LIMIT 1`,
       project,
       env,
@@ -1760,8 +1763,8 @@ export class Store {
   deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
     return this.rows(
       `SELECT deploys.*, coalesce(count, 0) AS sessions, coalesce(min(crashed, count), 0) AS crashed
-       FROM deploys LEFT JOIN visits USING (project, env, release)
-       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+       FROM deploys LEFT JOIN visits ON ${SAME_PLACE}
+       WHERE (?1 IS NULL OR deploys.env = ?1) AND (?2 IS NULL OR deploys.project = ?2)
        ORDER BY time DESC, id DESC LIMIT ?3`,
       env?.toLowerCase() ?? null,
       project ?? null,

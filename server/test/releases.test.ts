@@ -1049,7 +1049,7 @@ test("a release shows its share of sessions without a crash, next to the one bef
 
   for (let index = 0; index < 3; index++)
     assert.deepEqual(await own({ release: "1.1" }), [200, {}]);
-  await own({ release: "1.1", env: "Production", crashed: true });
+  await own({ release: "1.1", env: " Production\n", crashed: true });
   assert.equal((await own({ env: "production" }))[0], 400);
   const attrs = { release: "1.0", environment: "production" };
   // Only the first report of a session counts it, and one without a release says nothing.
@@ -1132,11 +1132,11 @@ test("a release shows its share of sessions without a crash, next to the one bef
   });
   assert.equal(store.environments(project).length, 51);
   // The second report of a crash can come first, and both can come again.
-  await send("/2?env=late");
+  await send("/2?env=late%0A");
   const late = { release: "2", environment: "late" };
   for (const init of [false, true, true])
     await sentry("session", { sid: "b", init, status: "crashed", attrs: late });
-  assert.deepEqual(shares()[0], ["2", "late", 1, 1]);
+  assert.deepEqual(shares()[0], ["2", "late\n", 1, 1]);
   // Those that are deleted make room in the list for the others.
   const made = () => store.environments(project).filter((env) => env !== "staging");
   for (let [env] = made(); env; [env] = made()) await store.removeEnvironment(project, env);
