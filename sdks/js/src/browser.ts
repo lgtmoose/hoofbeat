@@ -1,6 +1,7 @@
 // For browsers: reports what nothing catches, with the steps that led to it. It keeps nothing on
 // the device and says nothing about the visitor, unless the app calls setUser().
-import { addStep, capture, countSession, init as start, platform, reported } from "./core.ts";
+import { addStep, capture, countSession, describe } from "./core.ts";
+import { init as start, platform, reported } from "./core.ts";
 import type { Options } from "./core.ts";
 
 export { addStep, capture, flush, setTag, setUser } from "./core.ts";
@@ -25,11 +26,16 @@ let crashed = false;
 let recent: number[] = [];
 const kinds = new Map<string, number>();
 
-/** An error in a loop must not send forever. */
-function allows(type: string, message: string, stack: string): boolean {
+/** Whether the page itself went wrong. */
+function isOwn(message: string, stack: string): boolean {
   // Where it was thrown. Firefox and Safari write function@file.
   const place = stack.split("\n").find((line) => /^\s*at |^[^\s@]*@\w/.test(line)) ?? "";
-  if (EXTENSION.test(place) || HARMLESS.test(message)) return false;
+  return !EXTENSION.test(place) && !HARMLESS.test(message);
+}
+
+/** An error in a loop must not send forever. */
+function allows(type: string, message: string, stack: string): boolean {
+  if (!isOwn(message, stack)) return false;
   const now = Date.now();
   recent = recent.filter((time) => now - time < 60_000);
   const kind = `${type} ${message} ${stack}`.slice(0, 1000);
@@ -51,6 +57,12 @@ function quietly<T extends unknown[]>(work: (...input: T) => void) {
 }
 
 function report(error: unknown): void {
+  // A session is one load of the page, and crashes once at most.
+  const { message, stack } = describe(error);
+  if (!crashed && isOwn(message, stack)) {
+    crashed = true;
+    void countSession(true);
+  }
   if (reported.has(error as object)) return;
   void capture(error, { "hoofbeat.uncaught": true });
 }
@@ -59,12 +71,6 @@ function report(error: unknown): void {
 function place(address: string): string {
   const { origin, host, pathname } = new URL(address, location.href);
   return origin === location.origin ? pathname : host + pathname;
-}
-
-/** A session is one load of the page, and crashes once at most. */
-function onCrash(): void {
-  if (!crashed) void countSession(true);
-  crashed = true;
 }
 
 /** `button#pay`. Never its text or value, which can be personal. */
@@ -125,7 +131,7 @@ export function init(options: Omit<Options, "uncaught">): void {
   start({ ...options, uncaught: false });
   if (started) return;
   started = true;
-  Object.assign(platform, { keepalive: true, stack: shorten, allows, crashed: onCrash });
+  Object.assign(platform, { keepalive: true, stack: shorten, allows });
   void countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;

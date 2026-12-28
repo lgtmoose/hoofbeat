@@ -475,7 +475,7 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
   };
 }
 
-/** How many sessions one report may count. Anyone with the public key can send any number. */
+/** How many sessions one item may count. Anyone with the public key can send any number. */
 const MAX_VISITS = 1_000_000;
 /** From our browser SDK: a session that begins, or one that did so before and has now crashed. */
 export function parseVisit({ release, env, crashed }: Fields): Visits {
@@ -507,12 +507,12 @@ function sentryVisits(input: Fields): Visits[] {
     );
   const isOne = !Array.isArray(input["aggregates"]);
   const crashed = isOne ? Number(CRASHES.includes(String(input["status"]))) : sum(...CRASHES);
-  // The later reports of a session aren't its first, and only its last one can say that it crashed.
+  // The later reports of a session aren't its first.
   const count = isOne
     ? Number(input["init"] === true)
     : sum("exited", "errored", "abnormal", ...CRASHES);
   return count || crashed
-    ? [{ release: name, env: text(env) ?? "production", count, crashed }]
+    ? [{ release: name, env: text(env) ?? "production", count, crashed, id: text(input["sid"]) }]
     : [];
 }
 

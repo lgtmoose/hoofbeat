@@ -316,11 +316,18 @@ await test("a page load is one session, which crashes once at most", async (page
   await wait(200);
   const session = { release: "1.2.3", env: "test" };
   assert.deepEqual(sessions, [session], "init() twice counts once");
-  await page.evaluate(() => hoofbeat.capture(new Error("caught")));
-  await wait(200);
-  assert.equal(sessions.length, 1, "a caught error is no crash");
   await page.evaluate(() => {
-    void Promise.reject(new Error("one"));
+    for (let index = 0; index < 25; index++) void hoofbeat.capture(new Error(`caught ${index}`));
+    const stack = "Error: x\n    at run (chrome-extension://abc/content.js:1:1)";
+    void Promise.reject(Object.assign(new Error("x"), { stack }));
+  });
+  await wait(200);
+  assert.equal(sessions.length, 1, "neither a caught error nor an extension's is a crash");
+  // Also beyond the limit of errors, and when the app reported it before it threw it again.
+  await page.evaluate(() => {
+    const error = new Error("one");
+    void hoofbeat.capture(error);
+    void Promise.reject(error);
     void Promise.reject(new Error("two"));
   });
   await wait(200);

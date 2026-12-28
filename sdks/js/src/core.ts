@@ -67,8 +67,6 @@ export const platform = {
   keepalive: false,
   stack: (text: string) => text.slice(0, 100_000),
   allows: (_type: string, _message: string, _stack: string) => true,
-  /** After an error that nothing caught. */
-  crashed: () => {},
 };
 
 const TIMEOUT = 2000;
@@ -318,7 +316,7 @@ function print(value: unknown): string {
 export const isError = (value: unknown): value is Error =>
   value instanceof Error || Object.prototype.toString.call(value) === "[object Error]";
 
-function describe(error: unknown) {
+export function describe(error: unknown) {
   let [type, message, stack] = ["Error", "An unprintable value was thrown", ""];
   try {
     if (isError(error)) {
@@ -348,7 +346,6 @@ export async function report(
   if (isError(error)) reported.add(error);
   const { type, message, stack } = describe(error);
   if (!platform.allows(type, message, stack)) return;
-  if (attributes["hoofbeat.uncaught"]) platform.crashed();
   const pairs = (values: Record<string, unknown>) =>
     Object.entries(values)
       .filter(([, value]) => value !== undefined)

@@ -169,9 +169,8 @@ test("each way to fail has a reason in plain words", async (t) => {
     socket.on("error", () => undefined).once("data", () => socket.end("SSH-2.0\r\n\r\n")),
   );
   const raw = await listen(t, nonsense);
-  const closed = createRaw();
-  const gone = await listen(t, closed);
-  closed.close();
+  // A port that was just closed can be another test's by now. Nothing gets this one by chance.
+  const gone = 1;
   const cases: [string, Partial<Site>, string | undefined][] = [
     ["/", {}, undefined],
     ["/204", {}, undefined],

@@ -133,11 +133,13 @@ export interface Visits {
   env: string;
   count: number;
   crashed: number;
+  /** Of one session, as some clients say more than once that it crashed. */
+  id?: string | undefined;
 }
 
 /** In percent. Not rounded up, as 100 means that none crashed. */
 export const crashFree = ({ sessions, crashed }: Deploy) =>
-  sessions ? Math.floor((1 - crashed / sessions) * 10_000) / 100 : undefined;
+  sessions ? Math.floor(((sessions - crashed) * 10_000) / sessions) / 100 : undefined;
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
 export type Found = Event & { seq: number; project: number };
@@ -207,6 +209,8 @@ const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
 /** The most releases of a project whose sessions are counted. */
 const MAX_VISITED = 2000;
+/** How many sessions that crashed are remembered, to count each once. */
+const MAX_CRASHED = 10_000;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -509,7 +513,10 @@ const MIGRATIONS = [
   `CREATE TABLE visits (
      project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL, release TEXT NOT NULL,
      count INTEGER NOT NULL, crashed INTEGER NOT NULL, last INTEGER NOT NULL,
-     PRIMARY KEY (project, env, release));`,
+     PRIMARY KEY (project, env, release));
+   CREATE TABLE crashes (
+     seq INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL,
+     id TEXT NOT NULL, UNIQUE (project, id));`,
 ];
 
 /**
@@ -864,7 +871,7 @@ export class Store {
     this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...values);
     this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...values);
     this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...values);
-    for (const table of ["alerts", "deploys", "issues", "jobs", "visits"])
+    for (const table of ["alerts", "crashes", "deploys", "issues", "jobs", "visits"])
       this.run(`DELETE FROM ${table} ${where}`, ...values);
     const waiting = `SELECT seq, event ->> 'project' AS project, event ->> 'env' AS env FROM pending`;
     this.run(`DELETE FROM pending WHERE seq IN (SELECT seq FROM (${waiting}) ${where})`, ...values);
@@ -1687,20 +1694,37 @@ export class Store {
     this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
   }
 
-  /** Counts sessions. Only the numbers are kept, and nothing about who it was. */
+  /** Counts sessions, and keeps nothing about who it was. */
   visit(project: number, all: Visits[], now: number) {
-    for (const { env, release, count, crashed } of all)
+    for (const { env, release, count, crashed, id } of all) {
+      let isKnown = false;
+      if (crashed && id) {
+        const added = this.run(
+          "INSERT OR IGNORE INTO crashes (project, env, id) VALUES (?, ?, ?)",
+          project,
+          env.toLowerCase(),
+          id,
+        );
+        isKnown = !added.changes;
+        if (!isKnown)
+          this.run(
+            "DELETE FROM crashes WHERE seq <= ?",
+            Number(added.lastInsertRowid) - MAX_CRASHED,
+          );
+      }
+      // Anyone can send any number, and one beyond 2^53 couldn't be read again.
       this.run(
         `INSERT INTO visits (project, env, release, count, crashed, last) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT DO UPDATE SET count = count + excluded.count,
-           crashed = crashed + excluded.crashed, last = excluded.last`,
+         ON CONFLICT DO UPDATE SET count = min(count + excluded.count, 1000000000000000),
+           crashed = min(crashed + excluded.crashed, 1000000000000000), last = excluded.last`,
         project,
         env.toLowerCase(),
         release,
         count,
-        crashed,
+        isKnown ? 0 : crashed,
         now,
       );
+    }
     const [kept] = this.rows("SELECT count(*) AS n FROM visits WHERE project = ?", project);
     if (Number(kept?.["n"]) <= MAX_VISITED) return;
     // Anyone can make releases up, so those that were deployed stay longest.

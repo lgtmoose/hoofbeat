@@ -1056,7 +1056,9 @@ test("a release shows its share of sessions without a crash, next to the one bef
   const updates = [
     { init: true, status: "ok", attrs },
     { status: "ok", errors: 1, attrs },
-    { status: "crashed", attrs },
+    // Sentry's browser SDK says it again when the visitor goes to the next page.
+    { sid: "a", status: "crashed", attrs },
+    { sid: "a", status: "crashed", attrs },
     { init: true, status: "unhandled", attrs },
     { init: true, status: "exited", attrs: {} },
   ];
@@ -1080,6 +1082,14 @@ test("a release shows its share of sessions without a crash, next to the one bef
   assert.match(page, /66\.66% of 3 sessions without a crash, and 99\.6% with 1\.0/);
   assert.match(page, /99\.6% of 1,000 sessions without a crash </);
 
+  // 1 - 31 / 100 is a little less than 0.69 to a computer.
+  const visits = { release: "1.1", env: "staging", count: 100, crashed: 31 };
+  await store.write(() => store.visit(project, [visits], time.now));
+  assert.match(await see("/releases"), /\b69% of 100/);
+  const many = { ...visits, count: 1e15, crashed: 1e15 };
+  await store.write(() => store.visit(project, Array(20).fill(many), time.now));
+  assert.equal(shares()[0]?.[2], 1e15);
+
   // Releases that somebody makes up don't push out those that were deployed.
   await store.write(() => {
     const made = Array.from({ length: 2100 }, (_, index) => ({ release: `made-up-${index}` }));
@@ -1089,5 +1099,9 @@ test("a release shows its share of sessions without a crash, next to the one bef
   assert.equal(shares()[2]?.[2], 1000);
   assert.equal(store.rows("SELECT count(*) AS n FROM visits")[0]?.["n"], 2000);
   await store.removeEnvironment(project, "production");
-  assert.equal(store.rows("SELECT * FROM visits").length, 0);
+  const left = store.rows("SELECT env FROM visits UNION ALL SELECT env FROM crashes");
+  assert.deepEqual(
+    left.map(({ env }) => env),
+    ["staging"],
+  );
 });
