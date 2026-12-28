@@ -40,6 +40,7 @@ import {
   type Job,
   type Run,
   type Store,
+  crashFree,
   sameEnv,
 } from "./store.ts";
 
@@ -961,6 +962,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </details>`;
     };
     const atMost = (count: number) => (count > 100 ? "more than 100" : count);
+    const sessions = (deploy: Deploy) => {
+      const before = store.sessionsBefore(deploy);
+      return html`<p class="muted">
+        ${crashFree(deploy)}% of ${deploy.sessions.toLocaleString("en")}
+        ${deploy.sessions === 1 ? "session" : "sessions"} without a
+        crash${before && html`, and ${crashFree(before)}% with ${short(before.release)}`}
+      </p>`;
+    };
     const line = (deploy: Deploy) => {
       const { release, service, time, by, url } = deploy;
       const errors = store.brought(deploy.id);
@@ -976,7 +985,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             >${by && `By ${by}.`} ${url && html`<a href="${url}">See the deploy</a>`}</small
           >`
         }
-        ${commits(deploy)}
+        ${commits(deploy)} ${deploy.sessions > 0 && sessions(deploy)}
         ${
           errors.length > 0 &&
           html`<p class="${open > 0 ? "bad" : "muted"}">

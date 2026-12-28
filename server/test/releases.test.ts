@@ -1024,3 +1024,127 @@ test("a release is only said to do worse when what was usual is known", async (t
   await store.removeEnvironment(project, "production");
   assert.equal(store.cutUntil(project, "production"), 0);
 });
+
+test("a release shows its share of sessions without a crash, next to the one before", async (t) => {
+  const { store, send, see, origin, project, time } = await start(t);
+  const { key } = store.projects()[0]?.keys[0] ?? {};
+  const post = async (path: string, body: string) => {
+    const headers = { authorization: `Bearer ${key}` };
+    const response = await fetch(origin + path, { method: "POST", headers, body });
+    return [response.status, await response.json()];
+  };
+  const own = (body: object) => post("/v1/sessions", JSON.stringify(body));
+  const sentry = (type: string, ...bodies: object[]) =>
+    post(
+      `/api/1/envelope/?sentry_key=${key}`,
+      ["{}", ...bodies.flatMap((body) => [JSON.stringify({ type }), JSON.stringify(body)])].join(
+        "\n",
+      ),
+    );
+  await send("/1.0");
+  time.now += HOUR;
+  await send("/1.1");
+  await send("/1.1?env=staging");
+  assert.doesNotMatch(await see("/releases"), /without a crash/);
+
+  for (let index = 0; index < 3; index++)
+    assert.deepEqual(await own({ release: "1.1" }), [200, {}]);
+  await own({ release: "1.1", env: " Production\n", crashed: true });
+  assert.equal((await own({ env: "production" }))[0], 400);
+  const attrs = { release: "1.0", environment: "production" };
+  // Only the first report of a session counts it, and one without a release says nothing.
+  const updates = [
+    { init: true, status: "ok", attrs },
+    { status: "ok", errors: 1, attrs },
+    // Sentry's browser SDK says it again when the visitor goes to the next page.
+    { sid: "a", status: "crashed", attrs },
+    { sid: "a", status: "crashed", attrs },
+    { init: true, status: "unhandled", attrs },
+    { init: true, status: "exited", attrs: {} },
+  ];
+  assert.deepEqual(await sentry("session", ...updates), [200, {}]);
+  const counts = [
+    { exited: 990, errored: 5, crashed: 1 },
+    { abnormal: 1, unhandled: 1, exited: -5 },
+  ];
+  assert.deepEqual(await sentry("sessions", { aggregates: counts, attrs }), [200, {}]);
+
+  const shares = () =>
+    store
+      .deploys(3)
+      .map(({ release, env, sessions, crashed }) => [release, env, sessions, crashed]);
+  assert.deepEqual(shares(), [
+    ["1.1", "staging", 0, 0],
+    ["1.1", "production", 3, 1],
+    ["1.0", "production", 1000, 4],
+  ]);
+  const page = (await see("/releases")).replace(/\s+/g, " ");
+  assert.match(page, /66\.66% of 3 sessions without a crash, and 99\.6% with 1\.0/);
+  assert.match(page, /99\.6% of 1,000 sessions without a crash </);
+
+  // 1 - 31 / 100 is a little less than 0.69 to a computer.
+  const visits = { release: "1.1", env: "staging", count: 100, crashed: 31 };
+  await store.write(() => store.visit(project, [visits], time.now));
+  assert.match(await see("/releases"), /\b69% of 100/);
+  const many = { ...visits, count: 1e15, crashed: 1e15 };
+  await store.write(() => store.visit(project, Array(20).fill(many), time.now));
+  assert.equal(shares()[0]?.[2], 1e15);
+
+  // Nor does another project push out which sessions crashed.
+  await store.write(() => {
+    const other = store.addProject("other");
+    const one = { release: "1", env: "production", count: 0, crashed: 1 };
+    const ids = Array.from({ length: 10_010 }, (_, index) => ({ ...one, id: `made-up-${index}` }));
+    store.visit(other, ids, time.now);
+  });
+  // One that can't be read doesn't take the error next to it along.
+  const mixed = [{ type: "event" }, { message: "still told", level: "error" }, { type: "session" }];
+  const envelope = `${["{}", ...mixed.map((one) => JSON.stringify(one))].join("\n")}\nnonsense`;
+  const answer = await post(`/api/1/envelope/?sentry_key=${key}`, envelope);
+  assert.deepEqual(answer, [200, { ignored: ["session"] }]);
+  assert.equal(store.issues("open").length, 1);
+  const known = "SELECT count(*) AS n FROM crashes GROUP BY project ORDER BY project";
+  assert.deepEqual(
+    store.rows(known).map(({ n }) => n),
+    [1, 10_000],
+  );
+
+  // Releases that somebody makes up don't push out those that were deployed.
+  await store.write(() => {
+    const made = Array.from({ length: 2100 }, (_, index) => ({ release: `made-up-${index}` }));
+    const all = made.map((one) => ({ ...one, env: "production", count: 1, crashed: 0 }));
+    store.visit(project, all, time.now + 1);
+  });
+  assert.equal(shares()[2]?.[2], 1000);
+  const ofIt = `WHERE project = ${project}`;
+  assert.equal(store.rows(`SELECT count(*) AS n FROM visits ${ofIt}`)[0]?.["n"], 1800);
+  // Also when the one before is on an older page.
+  for (let index = 0; index < 60; index++) await send(`/${index}?service=busy`);
+  await send("/1.1");
+  assert.match(await see("/releases"), /and\s+99\.6% with/);
+  await store.removeEnvironment(project, "production");
+  await own({ release: "1", env: "only-sessions" });
+  assert.deepEqual(store.environments(project), ["only-sessions", "staging"]);
+  await store.write(() => {
+    const envs = Array.from({ length: 60 }, (_, index) => `made-up-${index}`);
+    const all = envs.map((env) => ({ release: "1", env, count: 1, crashed: 0 }));
+    store.visit(project, all, time.now + 1);
+  });
+  assert.equal(store.environments(project).length, 51);
+  // The second report of a crash can come first, and both can come again.
+  await send("/2?env=late%0A");
+  const late = { release: "2", environment: "late" };
+  for (const init of [false, true, true])
+    await sentry("session", { sid: "b", init, status: "crashed", attrs: late });
+  assert.deepEqual(shares()[0], ["2", "late\n", 1, 1]);
+  // Those that are deleted make room in the list for the others.
+  const made = () => store.environments(project).filter((env) => env !== "staging");
+  for (let [env] = made(); env; [env] = made()) await store.removeEnvironment(project, env);
+  const left = store.rows(
+    `SELECT env FROM visits ${ofIt} UNION ALL SELECT env FROM crashes ${ofIt}`,
+  );
+  assert.deepEqual(
+    left.map(({ env }) => env),
+    ["staging"],
+  );
+});

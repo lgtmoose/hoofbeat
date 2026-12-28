@@ -139,7 +139,7 @@ test("errors arrive from OpenTelemetry and from Sentry's SDKs", async (t) => {
     JSON.stringify({ event_id: "e1", dsn: `https://${key}@host/1` }),
     JSON.stringify({ type: "event", length: Buffer.byteLength(event) }),
     event,
-    JSON.stringify({ type: "session" }),
+    JSON.stringify({ type: "transaction" }),
     "{}",
     JSON.stringify({ type: "check_in" }),
     JSON.stringify({ monitor_slug: "from-sentry", status: "error" }),
@@ -149,7 +149,7 @@ test("errors arrive from OpenTelemetry and from Sentry's SDKs", async (t) => {
     headers: { "content-encoding": "gzip" },
     body: gzipSync(envelope),
   });
-  assert.deepEqual(await response.json(), { id: "e1", ignored: ["session"] });
+  assert.deepEqual(await response.json(), { id: "e1", ignored: ["transaction"] });
 
   const { events } = await read("/api/v1/events");
   assert.deepEqual(
@@ -536,7 +536,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
     ALTER TABLE issues DROP COLUMN came;
-    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; ALTER TABLE issues DROP COLUMN back;
+    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; DROP TABLE visits; DROP TABLE crashes; ALTER TABLE issues DROP COLUMN back;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [

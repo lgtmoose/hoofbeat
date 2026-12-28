@@ -17,7 +17,7 @@ import {
   type JobConfig,
   type PingState,
 } from "./rules.ts";
-import type { DeployInput, Event, Ping } from "./store.ts";
+import type { DeployInput, Event, Ping, Visits } from "./store.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
@@ -475,10 +475,52 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
   };
 }
 
+/** How many sessions one item may count. Anyone with the public key can send any number. */
+const MAX_VISITS = 1_000_000;
+/** From our browser SDK: a session that begins, or one that did so before and has now crashed. */
+export function parseVisit({ release, env, crashed }: Fields): Visits {
+  const name = text(release);
+  if (!name) throw new BadInput("This needs a release.");
+  return {
+    release: name,
+    env: text(env) ?? "production",
+    count: crashed ? 0 : 1,
+    crashed: crashed ? 1 : 0,
+  };
+}
+
+/** What nothing caught, whether or not the process went on. */
+const CRASHES = ["crashed", "unhandled"];
+
+/** One session, or those of a minute as counts. Without a release they say nothing. */
+function sentryVisits(input: Fields): Visits[] {
+  const { release, environment: env } = fields(input["attrs"]);
+  const name = text(release);
+  if (!name) return [];
+  const all = list(input["aggregates"]).map(fields);
+  const sum = (...kinds: string[]) =>
+    Math.min(
+      all
+        .flatMap((one) => kinds.map((kind) => Math.max(0, Math.trunc(number(one[kind]) ?? 0))))
+        .reduce((a, b) => a + b, 0),
+      MAX_VISITS,
+    );
+  const isOne = !Array.isArray(input["aggregates"]);
+  const crashed = isOne ? Number(CRASHES.includes(String(input["status"]))) : sum(...CRASHES);
+  // The later reports of a session aren't its first.
+  const count = isOne
+    ? Number(input["init"] === true)
+    : sum("exited", "errored", "abnormal", ...CRASHES);
+  return count || crashed
+    ? [{ release: name, env: text(env) ?? "production", count, crashed, id: text(input["sid"]) }]
+    : [];
+}
+
 export interface Batch {
   id?: string;
   pings: ParsedPing[];
   events: Event[];
+  visits?: Visits[];
   /** Item types that Hoofbeat does not store yet. */
   ignored: string[];
 }
@@ -493,7 +535,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     return part;
   };
   const id = text(parseJson(line())["event_id"]);
-  const items: Record<string, Buffer[]> = { check_in: [], event: [] };
+  const items: Record<string, Buffer[]> = { check_in: [], event: [], session: [], sessions: [] };
   const ignored = new Set<string>();
   for (let count = 0; offset < body.length; count++) {
     if (count >= MAX_EVENTS) throw tooMany();
@@ -512,13 +554,22 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     if (Object.hasOwn(items, type)) items[type]?.push(payload);
     else ignored.add(type);
   }
-  const { check_in: pings = [], event: events = [] } = items;
+  const { check_in: pings = [], event: events = [], session = [], sessions = [] } = items;
   if (pings.length > MAX_PINGS) throw tooMany();
   checkSize(Buffer.concat([...pings, ...events]));
+  let visits: Visits[] = [];
+  try {
+    const all = [...session, ...sessions];
+    checkSize(Buffer.concat(all));
+    visits = all.map(parseJson).flatMap(sentryVisits);
+  } catch {
+    ignored.add("session"); // An error in the same envelope matters more.
+  }
   return {
     ...(id && { id }),
     pings: pings.map(parseJson).map((input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
     events: events.map((payload) => sentryEvent(parseJson(payload), now)),
+    visits,
     ignored: [...ignored],
   };
 }

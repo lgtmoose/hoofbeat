@@ -162,6 +162,7 @@ const Boundary = errorBoundary(React);
 ```
 
 - **Small:** 3 KB, minified and gzipped.
+- **Sessions:** with `release` set, it also counts page loads and how many of them had an error that nothing caught, for the Releases page.
 - **Private:** no cookies, no storage and no visitor ID. The key in the page can only send.
 - **Limited:** at most 20 errors a minute, and the same error at most 5 times until the page is loaded again. Errors from browser extensions are dropped.
 - **Errors while the page is left** still arrive.

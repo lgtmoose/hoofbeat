@@ -1,6 +1,7 @@
 // For browsers: reports what nothing catches, with the steps that led to it. It keeps nothing on
 // the device and says nothing about the visitor, unless the app calls setUser().
-import { addStep, capture, init as start, platform, reported } from "./core.ts";
+import { addStep, capture, countSession, describe } from "./core.ts";
+import { init as start, platform, reported } from "./core.ts";
 import type { Options } from "./core.ts";
 
 export { addStep, capture, flush, setTag, setUser } from "./core.ts";
@@ -21,14 +22,21 @@ const shorten = (stack: string) =>
   stack.slice(0, 20_000).replace(/(:\/\/[^\s?#]+)[?#].*?(?=(?::\d+){0,2}\)?$)/gm, "$1");
 
 let started = false;
+let crashed = false;
+let session: ReturnType<typeof countSession> | undefined;
 let recent: number[] = [];
 const kinds = new Map<string, number>();
 
-/** An error in a loop must not send forever. */
-function allows(type: string, message: string, stack: string): boolean {
+/** Whether the page itself went wrong. */
+function isOwn(message: string, stack: string): boolean {
   // Where it was thrown. Firefox and Safari write function@file.
   const place = stack.split("\n").find((line) => /^\s*at |^[^\s@]*@\w/.test(line)) ?? "";
-  if (EXTENSION.test(place) || HARMLESS.test(message)) return false;
+  return !EXTENSION.test(place) && !HARMLESS.test(message);
+}
+
+/** An error in a loop must not send forever. */
+function allows(type: string, message: string, stack: string): boolean {
+  if (!isOwn(message, stack)) return false;
   const now = Date.now();
   recent = recent.filter((time) => now - time < 60_000);
   const kind = `${type} ${message} ${stack}`.slice(0, 1000);
@@ -50,6 +58,12 @@ function quietly<T extends unknown[]>(work: (...input: T) => void) {
 }
 
 function report(error: unknown): void {
+  // A session is one load of the page, and crashes once at most.
+  const { message, stack } = describe(error);
+  if (!crashed && isOwn(message, stack)) {
+    crashed = true;
+    void session?.then((crash) => crash());
+  }
   if (reported.has(error as object)) return;
   void capture(error, { "hoofbeat.uncaught": true });
 }
@@ -119,10 +133,13 @@ export function init(options: Omit<Options, "uncaught">): void {
   if (started) return;
   started = true;
   Object.assign(platform, { keepalive: true, stack: shorten, allows });
+  session = countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
     // Without a file it is another site's script, and the browser doesn't say more.
     if (!event.error && !filename) return;
+    // What it throws need not be an error that says where it comes from.
+    if (EXTENSION.test(filename)) return;
     const stack = `at ${filename}:${lineno}:${colno}`;
     report(event.error ?? Object.assign(new Error(message), { stack }));
   });

@@ -122,7 +122,24 @@ export interface Deploy {
   /** The head and the time of the one before. */
   base: string | null;
   since: number | null;
+  /** Of its release in its environment, as far as they are reported. */
+  sessions: number;
+  crashed: number;
 }
+
+/** Sessions of a release: how many began, and how many of those that began crashed. */
+export interface Visits {
+  release: string;
+  env: string;
+  count: number;
+  crashed: number;
+  /** Of one session, as some clients say more than once that it crashed. */
+  id?: string | undefined;
+}
+
+/** In percent. Not rounded up, as 100 means that none crashed. */
+export const crashFree = ({ sessions, crashed }: Pick<Deploy, "sessions" | "crashed">) =>
+  sessions ? Math.floor(((sessions - crashed) * 10_000) / sessions) / 100 : undefined;
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
 export type Found = Event & { seq: number; project: number };
@@ -190,6 +207,12 @@ const MAX_JOBS = 1000;
 /** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
+/** The most releases of a project whose sessions are counted. */
+const MAX_VISITED = 2000;
+/** How many reports of crashed sessions are remembered for a project, to count each once. */
+const MAX_CRASHED = 10_000;
+const SAME_PLACE = `visits.project = deploys.project AND visits.env = same_env(deploys.env)
+  AND visits.release = deploys.release`;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -488,6 +511,15 @@ const MIGRATIONS = [
    CREATE INDEX incidents_resolved ON incidents (resolved);`,
   // When an error last came back after it was fixed.
   "ALTER TABLE issues ADD COLUMN back INTEGER;",
+  // The sessions of each release. Those of people who sign in here are in `sessions`.
+  `CREATE TABLE visits (
+     project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL, release TEXT NOT NULL,
+     count INTEGER NOT NULL, crashed INTEGER NOT NULL, last INTEGER NOT NULL,
+     PRIMARY KEY (project, env, release));
+   CREATE TABLE crashes (
+     seq INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL,
+     id TEXT NOT NULL, time INTEGER NOT NULL, UNIQUE (project, id));
+   CREATE INDEX crashes_project ON crashes (project, seq);`,
 ];
 
 /**
@@ -769,11 +801,14 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Those with a job, an alert, an error or a deploy. */
+  /** Those with a job, an alert, an error, a deploy or sessions. */
   environments(project: number): string[] {
     const from = ["jobs", "alerts", "issues", "deploys"].map(
       (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
+    // Anyone can make some up, so only the latest of these.
+    from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM visits WHERE project = ?1
+      GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
   }
 
@@ -842,7 +877,7 @@ export class Store {
     this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...values);
     this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...values);
     this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...values);
-    for (const table of ["alerts", "deploys", "issues", "jobs"])
+    for (const table of ["alerts", "crashes", "deploys", "issues", "jobs", "visits"])
       this.run(`DELETE FROM ${table} ${where}`, ...values);
     const waiting = `SELECT seq, event ->> 'project' AS project, event ->> 'env' AS env FROM pending`;
     this.run(`DELETE FROM pending WHERE seq IN (SELECT seq FROM (${waiting}) ${where})`, ...values);
@@ -1665,10 +1700,71 @@ export class Store {
     this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
   }
 
+  /** Counts sessions, and keeps nothing about who it was. */
+  visit(project: number, all: Visits[], now: number) {
+    for (const { env: given, release, count, crashed, id } of all) {
+      const env = sameEnv(given);
+      // Reports of one session can come twice, or its second one first.
+      const add = "INSERT OR IGNORE INTO crashes (project, env, id, time) VALUES (?, ?, ?, ?)";
+      const isKnown = (key: string) => !this.run(add, project, env, key, now).changes;
+      const isRepeated = crashed && id && isKnown(id);
+      const hasBegun = crashed && id && count && isKnown(`${id} began`);
+      // Anyone can send any number, and one beyond 2^53 couldn't be read again.
+      this.run(
+        `INSERT INTO visits (project, env, release, count, crashed, last) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET count = min(count + excluded.count, 1000000000000000),
+           crashed = min(crashed + excluded.crashed, 1000000000000000), last = excluded.last`,
+        project,
+        env,
+        release,
+        hasBegun ? 0 : count,
+        isRepeated ? 0 : crashed,
+        now,
+      );
+    }
+    this.run(
+      `DELETE FROM crashes WHERE project = ?1 AND seq <= (
+         SELECT seq FROM crashes WHERE project = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)`,
+      project,
+      MAX_CRASHED,
+    );
+    const [kept] = this.rows("SELECT count(*) AS n FROM visits WHERE project = ?", project);
+    if (Number(kept?.["n"]) <= MAX_VISITED) return;
+    // Anyone can make releases up, so those that were deployed stay longest. It makes room for
+    // some more, or each new one would do this again.
+    this.run(
+      `DELETE FROM visits WHERE rowid IN (
+         SELECT rowid FROM visits WHERE project = ?1
+         ORDER BY (env, release) IN (SELECT same_env(env), release FROM deploys WHERE project = ?1) DESC,
+           last DESC LIMIT -1 OFFSET ?2)`,
+      project,
+      MAX_VISITED * 0.9,
+    );
+  }
+
+  /** Those of the last other release in the same place that had any. */
+  sessionsBefore({ project, env, service, release, id }: Deploy) {
+    const [found] = this.rows(
+      `SELECT deploys.release, count AS sessions, min(crashed, count) AS crashed
+       FROM deploys JOIN visits ON ${SAME_PLACE}
+       WHERE deploys.project = ? AND deploys.env = ? AND service = ? AND deploys.release <> ?
+         AND id < ? AND count > 0
+       ORDER BY id DESC LIMIT 1`,
+      project,
+      env,
+      service,
+      release,
+      id,
+    );
+    return found as Pick<Deploy, "release" | "sessions" | "crashed"> | undefined;
+  }
+
   /** The latest deploys, newest first. */
   deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
     return this.rows(
-      `SELECT * FROM deploys WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+      `SELECT deploys.*, coalesce(count, 0) AS sessions, coalesce(min(crashed, count), 0) AS crashed
+       FROM deploys LEFT JOIN visits ON ${SAME_PLACE}
+       WHERE (?1 IS NULL OR deploys.env = ?1) AND (?2 IS NULL OR deploys.project = ?2)
        ORDER BY time DESC, id DESC LIMIT ?3`,
       env?.toLowerCase() ?? null,
       project ?? null,
@@ -1858,6 +1954,8 @@ export class Store {
         before,
         now - 366 * 86_400_000,
       );
+      this.run("DELETE FROM visits WHERE last < ?", before);
+      this.run("DELETE FROM crashes WHERE time < ?", before);
       this.maps.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);

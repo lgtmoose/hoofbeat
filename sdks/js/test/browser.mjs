@@ -15,13 +15,17 @@ const listen = (handle) =>
 
 /** What arrived at the stand-in for Hoofbeat, which is on another origin, as it usually is. */
 const got = [];
+/** The sessions that were counted. */
+const sessions = [];
 const [hoofbeat, sendPort] = await listen((request, response) => {
   response.setHeader("access-control-allow-origin", "*");
   response.setHeader("access-control-allow-headers", "*, authorization");
   let body = "";
   request.on("data", (chunk) => (body += chunk));
   request.on("end", () => {
-    if (request.method === "POST") got.push({ headers: request.headers, body });
+    if (request.method === "POST" && request.url === "/v1/sessions")
+      sessions.push(JSON.parse(body));
+    else if (request.method === "POST") got.push({ headers: request.headers, body });
     response.setHeader("content-type", "application/json");
     response.end('{"partialSuccess":{}}');
   });
@@ -59,6 +63,7 @@ const html = `<!doctype html>
   hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
   hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
   window.hoofbeat = hoofbeat;
+  window.hoofbeatDsn = "http://key@localhost:${sendPort}/1";
 </script>
 <script>
   function inline() {
@@ -86,7 +91,7 @@ const base = `http://localhost:${port}`;
 let failed = false;
 
 async function test(name, run) {
-  got.length = 0;
+  got.length = sessions.length = 0;
   const page = await browser.newPage();
   const seen = [];
   page.on("pageerror", (error) => seen.push(String(error)));
@@ -306,6 +311,53 @@ await test("a React error boundary reports what it caught, once", async (page, s
   assert.equal(error["exception.message"], "no price");
   assert.match(error["hoofbeat.component_stack"], /at Price/);
   assert.deepEqual(seen, []);
+});
+
+await test("a page load is one session, which crashes once at most", async (page) => {
+  await wait(200);
+  const session = { release: "1.2.3", env: "test" };
+  assert.deepEqual(sessions, [session], "init() twice counts once");
+  await page.evaluate(() => {
+    for (let index = 0; index < 25; index++) void hoofbeat.capture(new Error(`caught ${index}`));
+    const stack = "Error: x\n    at run (chrome-extension://abc/content.js:1:1)";
+    void Promise.reject(Object.assign(new Error("x"), { stack }));
+    const filename = "chrome-extension://abc/inject.js";
+    dispatchEvent(new ErrorEvent("error", { message: "x", error: "no config", filename }));
+  });
+  await wait(200);
+  assert.equal(sessions.length, 1, "neither a caught error nor an extension's is a crash");
+  // Also beyond the limit of errors, with other settings by now, and when the app reported it before it threw it again.
+  await page.evaluate(() => {
+    hoofbeat.init({ dsn: hoofbeatDsn, env: "other", release: "2" });
+    const error = new Error("one");
+    void hoofbeat.capture(error);
+    void Promise.reject(error);
+    void Promise.reject(new Error("two"));
+  });
+  await wait(200);
+  assert.deepEqual(sessions, [session, { ...session, crashed: true }]);
+
+  // While the server is down, each one is tried once and that is all.
+  let tries = 0;
+  await page.route("**/v1/sessions", (route) => (tries++, route.fulfill({ status: 503 })));
+  await page.reload();
+  await wait(3000);
+  assert.equal(tries, 1);
+  sessions.length = 0;
+  await page.unroute("**/v1/sessions");
+  await page.evaluate(() => void Promise.reject(new Error("three")));
+  await wait(200);
+  assert.deepEqual(sessions, [], "no crash without its session");
+
+  // On a slow connection, the crash waits for it.
+  await page.route("**/v1/sessions", async (route) => {
+    if (route.request().method() === "POST") await wait(2500);
+    await route.continue();
+  });
+  await page.reload();
+  await page.evaluate(() => void Promise.reject(new Error("four")));
+  await wait(6000);
+  assert.deepEqual(sessions, [session, { ...session, crashed: true }]);
 });
 
 await test("nothing is kept on the device", async (page) => {

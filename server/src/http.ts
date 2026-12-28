@@ -114,6 +114,7 @@ export function serve(
     await store.write(() => {
       for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
       store.addEvents(owner, batch.events);
+      if (batch.visits?.length) store.visit(owner, batch.visits, now);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
     return {
@@ -236,6 +237,15 @@ export function serve(
     );
   }
 
+  function visit(request: IncomingMessage) {
+    const owner = project(bearer(request));
+    // Not once(): page loads would soon push out what it remembers of jobs and errors.
+    return withBody(request, (body) => {
+      const visits = [ingest.parseVisit(ingest.parseJson(body))];
+      return record(owner, { pings: [], events: [], visits, ignored: [] });
+    });
+  }
+
   /** A page of another site must not use a token, wherever it got one. */
   function refuseOthers({ headers: { origin } }: IncomingMessage) {
     if (origin && origin !== url.origin) throw new BadInput("Another site sent this.", 403);
@@ -331,6 +341,7 @@ export function serve(
       return {};
     }
     if (method === "POST" && pathname === "/v1/logs") return logs(request);
+    if (method === "POST" && pathname === "/v1/sessions") return visit(request);
     if (method === "POST" && /^\/api\/\d+\/envelope\/?$/.test(pathname))
       return envelope(request, url);
     const deployed = method === "POST" && DEPLOY_PATH.exec(pathname)?.groups;

@@ -7,7 +7,7 @@ import { BadInput } from "./ingest.ts";
 import { isBroken } from "./rules.ts";
 import * as setup from "./setup.ts";
 import type { Fields } from "./setup.ts";
-import type { IssueStatus, Job, Store } from "./store.ts";
+import { crashFree, type IssueStatus, type Job, type Store } from "./store.ts";
 
 type Id = string | number;
 
@@ -345,7 +345,7 @@ export function mcp(
     },
     recent_changes: {
       description:
-        "What changed lately, newest first: deploys with their latest commits and the ids of the errors that they brought, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
+        "What changed lately, newest first: deploys with their latest commits and the ids of the errors that they brought and the share of sessions without a crash, jobs that broke or recovered, and issues that are new, came back, or were marked by somebody. The last 24 hours, or `hours`.",
       properties: { env: TEXT, hours: { type: "integer", minimum: 1, maximum: 168 } },
       required: [],
       needs: "read",
@@ -371,6 +371,8 @@ export function mcp(
             by: deploy.by ?? undefined,
             commits: deploy.commits?.slice(0, MAX_COMMITS),
             commit_count: deploy.commits?.length,
+            sessions: deploy.sessions || undefined,
+            crash_free_percent: crashFree(deploy),
             issues: store
               .brought(deploy.id)
               .slice(0, MAX_LISTED)
