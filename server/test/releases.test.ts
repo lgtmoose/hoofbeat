@@ -1024,3 +1024,70 @@ test("a release is only said to do worse when what was usual is known", async (t
   await store.removeEnvironment(project, "production");
   assert.equal(store.cutUntil(project, "production"), 0);
 });
+
+test("a release shows its share of sessions without a crash, next to the one before", async (t) => {
+  const { store, send, see, origin, project, time } = await start(t);
+  const { key } = store.projects()[0]?.keys[0] ?? {};
+  const post = async (path: string, body: string) => {
+    const headers = { authorization: `Bearer ${key}` };
+    const response = await fetch(origin + path, { method: "POST", headers, body });
+    return [response.status, await response.json()];
+  };
+  const own = (body: object) => post("/v1/sessions", JSON.stringify(body));
+  const sentry = (type: string, ...bodies: object[]) =>
+    post(
+      `/api/1/envelope/?sentry_key=${key}`,
+      ["{}", ...bodies.flatMap((body) => [JSON.stringify({ type }), JSON.stringify(body)])].join(
+        "\n",
+      ),
+    );
+  await send("/1.0");
+  time.now += HOUR;
+  await send("/1.1");
+  await send("/1.1?env=staging");
+  assert.doesNotMatch(await see("/releases"), /without a crash/);
+
+  for (let index = 0; index < 3; index++)
+    assert.deepEqual(await own({ release: "1.1" }), [200, {}]);
+  await own({ release: "1.1", env: "Production", crashed: true });
+  assert.equal((await own({ env: "production" }))[0], 400);
+  const attrs = { release: "1.0", environment: "production" };
+  // Only the first report of a session counts it, and one without a release says nothing.
+  const updates = [
+    { init: true, status: "ok", attrs },
+    { status: "ok", errors: 1, attrs },
+    { status: "crashed", attrs },
+    { init: true, status: "unhandled", attrs },
+    { init: true, status: "exited", attrs: {} },
+  ];
+  assert.deepEqual(await sentry("session", ...updates), [200, {}]);
+  const counts = [
+    { exited: 990, errored: 5, crashed: 1 },
+    { abnormal: 1, unhandled: 1, exited: -5 },
+  ];
+  assert.deepEqual(await sentry("sessions", { aggregates: counts, attrs }), [200, {}]);
+
+  const shares = () =>
+    store
+      .deploys(3)
+      .map(({ release, env, sessions, crashed }) => [release, env, sessions, crashed]);
+  assert.deepEqual(shares(), [
+    ["1.1", "staging", 0, 0],
+    ["1.1", "production", 3, 1],
+    ["1.0", "production", 1000, 4],
+  ]);
+  const page = (await see("/releases")).replace(/\s+/g, " ");
+  assert.match(page, /66\.66% of 3 sessions without a crash, and 99\.6% with 1\.0/);
+  assert.match(page, /99\.6% of 1,000 sessions without a crash </);
+
+  // Releases that somebody makes up don't push out those that were deployed.
+  await store.write(() => {
+    const made = Array.from({ length: 2100 }, (_, index) => ({ release: `made-up-${index}` }));
+    const all = made.map((one) => ({ ...one, env: "production", count: 1, crashed: 0 }));
+    store.visit(project, all, time.now + 1);
+  });
+  assert.equal(shares()[2]?.[2], 1000);
+  assert.equal(store.rows("SELECT count(*) AS n FROM visits")[0]?.["n"], 2000);
+  await store.removeEnvironment(project, "production");
+  assert.equal(store.rows("SELECT * FROM visits").length, 0);
+});

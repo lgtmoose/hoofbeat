@@ -15,13 +15,17 @@ const listen = (handle) =>
 
 /** What arrived at the stand-in for Hoofbeat, which is on another origin, as it usually is. */
 const got = [];
+/** The sessions that were counted. */
+const sessions = [];
 const [hoofbeat, sendPort] = await listen((request, response) => {
   response.setHeader("access-control-allow-origin", "*");
   response.setHeader("access-control-allow-headers", "*, authorization");
   let body = "";
   request.on("data", (chunk) => (body += chunk));
   request.on("end", () => {
-    if (request.method === "POST") got.push({ headers: request.headers, body });
+    if (request.method === "POST" && request.url === "/v1/sessions")
+      sessions.push(JSON.parse(body));
+    else if (request.method === "POST") got.push({ headers: request.headers, body });
     response.setHeader("content-type", "application/json");
     response.end('{"partialSuccess":{}}');
   });
@@ -86,7 +90,7 @@ const base = `http://localhost:${port}`;
 let failed = false;
 
 async function test(name, run) {
-  got.length = 0;
+  got.length = sessions.length = 0;
   const page = await browser.newPage();
   const seen = [];
   page.on("pageerror", (error) => seen.push(String(error)));
@@ -306,6 +310,21 @@ await test("a React error boundary reports what it caught, once", async (page, s
   assert.equal(error["exception.message"], "no price");
   assert.match(error["hoofbeat.component_stack"], /at Price/);
   assert.deepEqual(seen, []);
+});
+
+await test("a page load is one session, which crashes once at most", async (page) => {
+  await wait(200);
+  const session = { release: "1.2.3", env: "test" };
+  assert.deepEqual(sessions, [session], "init() twice counts once");
+  await page.evaluate(() => hoofbeat.capture(new Error("caught")));
+  await wait(200);
+  assert.equal(sessions.length, 1, "a caught error is no crash");
+  await page.evaluate(() => {
+    void Promise.reject(new Error("one"));
+    void Promise.reject(new Error("two"));
+  });
+  await wait(200);
+  assert.deepEqual(sessions, [session, { ...session, crashed: true }]);
 });
 
 await test("nothing is kept on the device", async (page) => {

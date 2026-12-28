@@ -1,6 +1,6 @@
 // For browsers: reports what nothing catches, with the steps that led to it. It keeps nothing on
 // the device and says nothing about the visitor, unless the app calls setUser().
-import { addStep, capture, init as start, platform, reported } from "./core.ts";
+import { addStep, capture, countSession, init as start, platform, reported } from "./core.ts";
 import type { Options } from "./core.ts";
 
 export { addStep, capture, flush, setTag, setUser } from "./core.ts";
@@ -21,6 +21,7 @@ const shorten = (stack: string) =>
   stack.slice(0, 20_000).replace(/(:\/\/[^\s?#]+)[?#].*?(?=(?::\d+){0,2}\)?$)/gm, "$1");
 
 let started = false;
+let crashed = false;
 let recent: number[] = [];
 const kinds = new Map<string, number>();
 
@@ -58,6 +59,12 @@ function report(error: unknown): void {
 function place(address: string): string {
   const { origin, host, pathname } = new URL(address, location.href);
   return origin === location.origin ? pathname : host + pathname;
+}
+
+/** A session is one load of the page, and crashes once at most. */
+function onCrash(): void {
+  if (!crashed) void countSession(true);
+  crashed = true;
 }
 
 /** `button#pay`. Never its text or value, which can be personal. */
@@ -118,7 +125,8 @@ export function init(options: Omit<Options, "uncaught">): void {
   start({ ...options, uncaught: false });
   if (started) return;
   started = true;
-  Object.assign(platform, { keepalive: true, stack: shorten, allows });
+  Object.assign(platform, { keepalive: true, stack: shorten, allows, crashed: onCrash });
+  void countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
     // Without a file it is another site's script, and the browser doesn't say more.

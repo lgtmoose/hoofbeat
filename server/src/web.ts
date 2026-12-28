@@ -40,6 +40,7 @@ import {
   type Job,
   type Run,
   type Store,
+  crashFree,
   sameEnv,
 } from "./store.ts";
 
@@ -961,7 +962,23 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </details>`;
     };
     const atMost = (count: number) => (count > 100 ? "more than 100" : count);
-    const line = (deploy: Deploy) => {
+    const sessions = (deploy: Deploy, older: Deploy[]) => {
+      const { project, env, service, release } = deploy;
+      const before = older.find(
+        (one) =>
+          one.project === project &&
+          one.env === env &&
+          one.service === service &&
+          one.release !== release,
+      );
+      const last = before && crashFree(before);
+      return html`<p class="muted">
+        ${crashFree(deploy)}% of ${deploy.sessions.toLocaleString("en")}
+        ${deploy.sessions === 1 ? "session" : "sessions"} without a
+        crash${last !== undefined && html`, and ${last}% with ${short(before?.release ?? "")}`}
+      </p>`;
+    };
+    const line = (deploy: Deploy, index: number) => {
       const { release, service, time, by, url } = deploy;
       const errors = store.brought(deploy.id);
       const open = errors.filter((issue) => issue.status === "open").length;
@@ -976,7 +993,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             >${by && `By ${by}.`} ${url && html`<a href="${url}">See the deploy</a>`}</small
           >`
         }
-        ${commits(deploy)}
+        ${commits(deploy)} ${deploy.sessions > 0 && sessions(deploy, found.slice(index + 1))}
         ${
           errors.length > 0 &&
           html`<p class="${open > 0 ? "bad" : "muted"}">

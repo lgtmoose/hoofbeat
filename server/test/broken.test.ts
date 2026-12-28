@@ -95,6 +95,18 @@ const EVENT = {
     ],
   },
 };
+const ATTRS = { release: "1.0", environment: "production" };
+const SESSION = {
+  sid: "a",
+  init: true,
+  status: "ok",
+  started: "2026-12-24T10:00:00Z",
+  attrs: ATTRS,
+};
+const SESSIONS = {
+  aggregates: [{ started: SESSION.started, exited: 5, crashed: 1 }],
+  attrs: ATTRS,
+};
 const CHECK_IN = {
   check_in_id: "d".repeat(32),
   monitor_slug: "export",
@@ -181,6 +193,9 @@ test("broken input is answered, and never as a fault of the server", async (t) =
   const all: [string, Record<string, string>, unknown, ((value: unknown) => string)?][] = [
     [`/api/1/envelope/?sentry_key=${key}`, {}, EVENT, (value) => item("event", value)],
     [`/api/1/envelope/?sentry_key=${key}`, {}, CHECK_IN, (value) => item("check_in", value)],
+    [`/api/1/envelope/?sentry_key=${key}`, {}, SESSION, (value) => item("session", value)],
+    [`/api/1/envelope/?sentry_key=${key}`, {}, SESSIONS, (value) => item("sessions", value)],
+    ["/v1/sessions", { authorization: `Bearer ${key}` }, { release: "1.0", crashed: true }],
     ["/v1/logs", { ...project, ...json }, LOGS],
     [`/sourcemaps/${owner}/1.0.0?file=a.js`, {}, MAP],
     [`/deploy/${owner}/1.0.0`, {}, DEPLOY],

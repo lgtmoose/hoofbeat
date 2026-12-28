@@ -67,6 +67,8 @@ export const platform = {
   keepalive: false,
   stack: (text: string) => text.slice(0, 100_000),
   allows: (_type: string, _message: string, _stack: string) => true,
+  /** After an error that nothing caught. */
+  crashed: () => {},
 };
 
 const TIMEOUT = 2000;
@@ -197,6 +199,12 @@ function send(
     });
   sending.add(request);
   return request.finally(() => sending.delete(request));
+}
+
+/** Counts a session of this release, or one that crashed. It says nothing else about it. */
+export async function countSession(crashed?: true): Promise<void> {
+  const { release, env } = settings;
+  if (release) await send(() => "/v1/sessions", { release, env, crashed });
 }
 
 /** Waits until everything so far is sent. Call it before `process.exit()`. */
@@ -340,6 +348,7 @@ export async function report(
   if (isError(error)) reported.add(error);
   const { type, message, stack } = describe(error);
   if (!platform.allows(type, message, stack)) return;
+  if (attributes["hoofbeat.uncaught"]) platform.crashed();
   const pairs = (values: Record<string, unknown>) =>
     Object.entries(values)
       .filter(([, value]) => value !== undefined)

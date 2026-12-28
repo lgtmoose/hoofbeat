@@ -122,7 +122,22 @@ export interface Deploy {
   /** The head and the time of the one before. */
   base: string | null;
   since: number | null;
+  /** Of its release in its environment, as far as they are reported. */
+  sessions: number;
+  crashed: number;
 }
+
+/** Sessions of a release: how many began, and how many of those that began crashed. */
+export interface Visits {
+  release: string;
+  env: string;
+  count: number;
+  crashed: number;
+}
+
+/** In percent. Not rounded up, as 100 means that none crashed. */
+export const crashFree = ({ sessions, crashed }: Deploy) =>
+  sessions ? Math.floor((1 - crashed / sessions) * 10_000) / 100 : undefined;
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
 export type Found = Event & { seq: number; project: number };
@@ -190,6 +205,8 @@ const MAX_JOBS = 1000;
 /** The most deploys that a project keeps, and one place in it. Anyone with its key can send more. */
 const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
+/** The most releases of a project whose sessions are counted. */
+const MAX_VISITED = 2000;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -488,6 +505,11 @@ const MIGRATIONS = [
    CREATE INDEX incidents_resolved ON incidents (resolved);`,
   // When an error last came back after it was fixed.
   "ALTER TABLE issues ADD COLUMN back INTEGER;",
+  // The sessions of each release. Those of people who sign in here are in `sessions`.
+  `CREATE TABLE visits (
+     project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL, release TEXT NOT NULL,
+     count INTEGER NOT NULL, crashed INTEGER NOT NULL, last INTEGER NOT NULL,
+     PRIMARY KEY (project, env, release));`,
 ];
 
 /**
@@ -842,7 +864,7 @@ export class Store {
     this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...values);
     this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...values);
     this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...values);
-    for (const table of ["alerts", "deploys", "issues", "jobs"])
+    for (const table of ["alerts", "deploys", "issues", "jobs", "visits"])
       this.run(`DELETE FROM ${table} ${where}`, ...values);
     const waiting = `SELECT seq, event ->> 'project' AS project, event ->> 'env' AS env FROM pending`;
     this.run(`DELETE FROM pending WHERE seq IN (SELECT seq FROM (${waiting}) ${where})`, ...values);
@@ -1665,10 +1687,39 @@ export class Store {
     this.run("UPDATE deploys SET time = ?1 WHERE time > ?1", now);
   }
 
+  /** Counts sessions. Only the numbers are kept, and nothing about who it was. */
+  visit(project: number, all: Visits[], now: number) {
+    for (const { env, release, count, crashed } of all)
+      this.run(
+        `INSERT INTO visits (project, env, release, count, crashed, last) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET count = count + excluded.count,
+           crashed = crashed + excluded.crashed, last = excluded.last`,
+        project,
+        env.toLowerCase(),
+        release,
+        count,
+        crashed,
+        now,
+      );
+    const [kept] = this.rows("SELECT count(*) AS n FROM visits WHERE project = ?", project);
+    if (Number(kept?.["n"]) <= MAX_VISITED) return;
+    // Anyone can make releases up, so those that were deployed stay longest.
+    this.run(
+      `DELETE FROM visits WHERE rowid IN (
+         SELECT rowid FROM visits AS one WHERE project = ?1
+         ORDER BY EXISTS (SELECT 1 FROM deploys WHERE project = ?1 AND release = one.release
+           AND env = one.env) DESC, last DESC LIMIT -1 OFFSET ?2)`,
+      project,
+      MAX_VISITED,
+    );
+  }
+
   /** The latest deploys, newest first. */
   deploys(limit: number, { env, project }: Filter = {}): Deploy[] {
     return this.rows(
-      `SELECT * FROM deploys WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
+      `SELECT deploys.*, coalesce(count, 0) AS sessions, coalesce(min(crashed, count), 0) AS crashed
+       FROM deploys LEFT JOIN visits USING (project, env, release)
+       WHERE (?1 IS NULL OR env = ?1) AND (?2 IS NULL OR project = ?2)
        ORDER BY time DESC, id DESC LIMIT ?3`,
       env?.toLowerCase() ?? null,
       project ?? null,
@@ -1858,6 +1909,7 @@ export class Store {
         before,
         now - 366 * 86_400_000,
       );
+      this.run("DELETE FROM visits WHERE last < ?", before);
       this.maps.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
