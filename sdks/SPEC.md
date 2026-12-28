@@ -44,7 +44,7 @@ A job that its library puts back in the queue, because it isn't done yet, sends 
 
 **Errors:** `POST /v1/logs`, one OpenTelemetry log record in OTLP JSON, with `exception.type`, `exception.message` and `exception.stacktrace`. The stack trace is the language's usual text, causes included. An error that doesn't know where it was made, such as one that a Go job returns, has only its causes there: the SDK's own place would make all of them one issue. The resource has `service.name`, `service.version` and `deployment.environment.name`. An error from a job also has `hoofbeat.job` and `hoofbeat.run`.
 
-**Sessions:** `POST /v1/sessions` with the key as a bearer token and `{"release": "1.2.3", "env": "production"}` when a page is loaded, and once more with `"crashed": true` at its first error that nothing caught. Only browsers send this, and only when `release` is set. It names no person and no session. It is tried twice and not later, because every page load sends it.
+**Sessions:** `POST /v1/sessions` with the key as a bearer token and `{"release": "1.2.3", "env": "production"}` when a page is loaded, and once more with `"crashed": true` at its first error that nothing caught. Only browsers send this, and only when `release` is set. It names no person and no session. It is tried once, because every page load sends it, and the crash is sent only after the answer to the first.
 
 **Context** is sent as attributes of the same record. All values are strings, except for the steps:
 

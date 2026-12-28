@@ -84,7 +84,7 @@ let target: { origin: string; key: string } | undefined;
 let settings: Options = {};
 let ready = false;
 let warned = false;
-const sending = new Set<Promise<unknown>>();
+const sending = new Set<Promise<void>>();
 let late = 0;
 /** Bundlers such as Next.js's copy this file into each route, and these belong to all copies. */
 const shared = (name: string, make: () => unknown) =>
@@ -149,9 +149,9 @@ function send(
   body: unknown,
   isLate = true,
   begin = Date.now(),
-): Promise<boolean> {
+): Promise<void> {
   if (!ready) init();
-  if (!target) return Promise.resolve(false);
+  if (!target) return Promise.resolve();
   const { origin, key } = target;
   // An answer can get lost. The ID tells the server that the next try is the same report. On a page
   // without https, a browser has no crypto.randomUUID().
@@ -165,7 +165,7 @@ function send(
     );
   } catch (error) {
     warn(error);
-    return Promise.resolve(false);
+    return Promise.resolve();
   }
   const attempt = async (mayOutlive: boolean) => {
     const keepalive = mayOutlive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
@@ -189,24 +189,34 @@ function send(
   };
   const request = attempt(platform.keepalive)
     .catch(() => attempt(false))
-    .then(() => true)
     .catch((error: unknown) => {
       warn(error);
       // Errors leave room for the ends of runs.
       const most = path("").startsWith("/p/") ? MAX_LATE : MAX_LATE / 2;
       if (isLate) void tryLater(() => attempt(false), begin + MAX_WAIT, most);
-      return false;
     });
   sending.add(request);
   return request.finally(() => sending.delete(request));
 }
 
-/** Counts a session of this release, or one that crashed. Says if that arrived. */
+/**
+ * Counts a session of this release, or one that crashed. Says if that arrived. It is tried once:
+ * with a second try it could count twice, and every page would send more while the server is down.
+ */
 export async function countSession(crashed?: true): Promise<boolean> {
   const { release, env } = settings;
-  // Not again later: every page would do that while the server is down.
-  if (!release) return false;
-  return send(() => "/v1/sessions", { release, env, crashed }, false);
+  if (!target || !release) return false;
+  const request = platform.fetch(`${target.origin}/v1/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${target.key}` },
+    body: JSON.stringify({ release, env, crashed }),
+    keepalive: true,
+    signal: AbortSignal.timeout(20_000),
+  });
+  return request.then(
+    ({ ok }) => ok,
+    () => false,
+  );
 }
 
 /** Waits until everything so far is sent. Call it before `process.exit()`. */

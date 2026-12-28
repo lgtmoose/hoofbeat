@@ -22,8 +22,9 @@ const shorten = (stack: string) =>
   stack.slice(0, 20_000).replace(/(:\/\/[^\s?#]+)[?#].*?(?=(?::\d+){0,2}\)?$)/gm, "$1");
 
 let started = false;
-/** Whether nothing more is to be counted. */
 let crashed = false;
+/** Whether the server has counted this load of the page. */
+let counted = Promise.resolve(false);
 let recent: number[] = [];
 const kinds = new Map<string, number>();
 
@@ -62,7 +63,8 @@ function report(error: unknown): void {
   const { message, stack } = describe(error);
   if (!crashed && isOwn(message, stack)) {
     crashed = true;
-    void countSession(true);
+    // A crash without its session would make the release look worse than it is.
+    void counted.then((isCounted) => isCounted && countSession(true));
   }
   if (reported.has(error as object)) return;
   void capture(error, { "hoofbeat.uncaught": true });
@@ -133,8 +135,7 @@ export function init(options: Omit<Options, "uncaught">): void {
   if (started) return;
   started = true;
   Object.assign(platform, { keepalive: true, stack: shorten, allows });
-  // A crash without its session would make the release look worse than it is.
-  void countSession().then((isCounted) => (crashed ||= !isCounted));
+  counted = countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
     // Without a file it is another site's script, and the browser doesn't say more.
