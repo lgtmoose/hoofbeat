@@ -209,7 +209,7 @@ const MAX_DEPLOYS = 2000;
 const MAX_IN_PLACE = 300;
 /** The most releases of a project whose sessions are counted. */
 const MAX_VISITED = 2000;
-/** How many sessions that crashed are remembered for a project, to count each once. */
+/** How many reports of crashed sessions are remembered for a project, to count each once. */
 const MAX_CRASHED = 10_000;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
@@ -801,9 +801,12 @@ export class Store {
 
   /** Those with a job, an alert, an error, a deploy or sessions. */
   environments(project: number): string[] {
-    const from = ["jobs", "alerts", "issues", "deploys", "visits", "crashes"].map(
+    const from = ["jobs", "alerts", "issues", "deploys"].map(
       (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
+    // Anyone can make some up, so only the latest of these.
+    from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM visits WHERE project = ?1
+      GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
   }
 
@@ -1697,20 +1700,13 @@ export class Store {
 
   /** Counts sessions, and keeps nothing about who it was. */
   visit(project: number, all: Visits[], now: number) {
-    // Those with a deploy first of all, as only they are shown with it.
-    const places = this.rows(
-      "SELECT env FROM visits WHERE project = ?1 UNION SELECT env FROM deploys WHERE project = ?1",
-      project,
-    );
-    const envs = new Set(places.map((row) => row["env"]));
     for (const { env: given, release, count, crashed, id } of all) {
-      let env = given.toLowerCase();
-      if (envs.size >= MAX_ENVS && !envs.has(env)) env = "other";
-      envs.add(env);
-      if (crashed && id) {
-        const add = "INSERT OR IGNORE INTO crashes (project, env, id, time) VALUES (?, ?, ?, ?)";
-        if (!this.run(add, project, env, id, now).changes) continue;
-      }
+      const env = given.toLowerCase();
+      // Reports of one session can come twice, or its second one first.
+      const add = "INSERT OR IGNORE INTO crashes (project, env, id, time) VALUES (?, ?, ?, ?)";
+      const isKnown = (key: string) => !this.run(add, project, env, key, now).changes;
+      const isRepeated = crashed && id && isKnown(id);
+      const hasBegun = crashed && id && count && isKnown(`${id} began`);
       // Anyone can send any number, and one beyond 2^53 couldn't be read again.
       this.run(
         `INSERT INTO visits (project, env, release, count, crashed, last) VALUES (?, ?, ?, ?, ?, ?)
@@ -1719,8 +1715,8 @@ export class Store {
         project,
         env,
         release,
-        count,
-        crashed,
+        hasBegun ? 0 : count,
+        isRepeated ? 0 : crashed,
         now,
       );
     }

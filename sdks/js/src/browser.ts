@@ -23,8 +23,7 @@ const shorten = (stack: string) =>
 
 let started = false;
 let crashed = false;
-/** Whether the server has counted this load of the page. */
-let counted = Promise.resolve(false);
+let session: ReturnType<typeof countSession> | undefined;
 let recent: number[] = [];
 const kinds = new Map<string, number>();
 
@@ -63,8 +62,7 @@ function report(error: unknown): void {
   const { message, stack } = describe(error);
   if (!crashed && isOwn(message, stack)) {
     crashed = true;
-    // A crash without its session would make the release look worse than it is.
-    void counted.then((isCounted) => isCounted && countSession(true));
+    void session?.then((crash) => crash());
   }
   if (reported.has(error as object)) return;
   void capture(error, { "hoofbeat.uncaught": true });
@@ -135,7 +133,7 @@ export function init(options: Omit<Options, "uncaught">): void {
   if (started) return;
   started = true;
   Object.assign(platform, { keepalive: true, stack: shorten, allows });
-  counted = countSession();
+  session = countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
     // Without a file it is another site's script, and the browser doesn't say more.

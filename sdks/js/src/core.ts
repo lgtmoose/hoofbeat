@@ -200,24 +200,29 @@ function send(
 }
 
 /**
- * Counts a session of this release, or one that crashed. Says if that arrived. It is tried once:
- * with a second try it could count twice, and every page would send more while the server is down.
+ * Counts a session of this release, and returns what counts its crash. Each is tried once: with a
+ * second try it could count twice, and every page would send more while the server is down.
  */
-export async function countSession(crashed?: true): Promise<boolean> {
+export async function countSession(): Promise<() => unknown> {
   const { release, env } = settings;
-  if (!target || !release) return false;
-  try {
-    const { ok } = await platform.fetch(`${target.origin}/v1/sessions`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${target.key}` },
-      body: JSON.stringify({ release, env, crashed }),
-      keepalive: true,
-      signal: AbortSignal.timeout(20_000),
-    });
-    return ok;
-  } catch {
-    return false; // Also in an old browser, which has no timeout().
-  }
+  const to = target;
+  if (!to || !release) return () => undefined;
+  const count = async (crashed?: true) => {
+    try {
+      const { ok } = await platform.fetch(`${to.origin}/v1/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${to.key}` },
+        body: JSON.stringify({ release, env, crashed }),
+        keepalive: true,
+        signal: AbortSignal.timeout(20_000),
+      });
+      return ok;
+    } catch {
+      return false; // Also in an old browser, which has no timeout().
+    }
+  };
+  // A crash without its session would make the release look worse than it is.
+  return (await count()) ? () => count(true) : () => undefined;
 }
 
 /** Waits until everything so far is sent. Call it before `process.exit()`. */

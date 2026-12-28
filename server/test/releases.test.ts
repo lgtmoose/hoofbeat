@@ -1059,7 +1059,6 @@ test("a release shows its share of sessions without a crash, next to the one bef
     // Sentry's browser SDK says it again when the visitor goes to the next page.
     { sid: "a", status: "crashed", attrs },
     { sid: "a", status: "crashed", attrs },
-    { sid: "a", init: true, status: "crashed", attrs },
     { init: true, status: "unhandled", attrs },
     { init: true, status: "exited", attrs: {} },
   ];
@@ -1129,14 +1128,18 @@ test("a release shows its share of sessions without a crash, next to the one bef
   await store.write(() => {
     const envs = Array.from({ length: 60 }, (_, index) => `made-up-${index}`);
     const all = envs.map((env) => ({ release: "1", env, count: 1, crashed: 0 }));
-    store.visit(project, all, time.now);
+    store.visit(project, all, time.now + 1);
   });
   assert.equal(store.environments(project).length, 51);
+  // The second report of a crash can come first, and both can come again.
   await send("/2?env=late");
-  await own({ release: "2", env: "late" });
-  assert.equal(store.deploys(1)[0]?.sessions, 1);
-  for (const env of store.environments(project))
-    if (env !== "staging") await store.removeEnvironment(project, env);
+  const late = { release: "2", environment: "late" };
+  for (const init of [false, true, true])
+    await sentry("session", { sid: "b", init, status: "crashed", attrs: late });
+  assert.deepEqual(shares()[0], ["2", "late", 1, 1]);
+  // Those that are deleted make room in the list for the others.
+  const made = () => store.environments(project).filter((env) => env !== "staging");
+  for (let [env] = made(); env; [env] = made()) await store.removeEnvironment(project, env);
   const left = store.rows(
     `SELECT env FROM visits ${ofIt} UNION ALL SELECT env FROM crashes ${ofIt}`,
   );

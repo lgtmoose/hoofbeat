@@ -63,6 +63,7 @@ const html = `<!doctype html>
   hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
   hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
   window.hoofbeat = hoofbeat;
+  window.hoofbeatDsn = "http://key@localhost:${sendPort}/1";
 </script>
 <script>
   function inline() {
@@ -323,8 +324,9 @@ await test("a page load is one session, which crashes once at most", async (page
   });
   await wait(200);
   assert.equal(sessions.length, 1, "neither a caught error nor an extension's is a crash");
-  // Also beyond the limit of errors, and when the app reported it before it threw it again.
+  // Also beyond the limit of errors, with other settings by now, and when the app reported it before it threw it again.
   await page.evaluate(() => {
+    hoofbeat.init({ dsn: hoofbeatDsn, env: "other", release: "2" });
     const error = new Error("one");
     void hoofbeat.capture(error);
     void Promise.reject(error);
