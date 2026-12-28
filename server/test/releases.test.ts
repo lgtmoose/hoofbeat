@@ -1118,7 +1118,7 @@ test("a release shows its share of sessions without a crash, next to the one bef
   });
   assert.equal(shares()[2]?.[2], 1000);
   const ofIt = `WHERE project = ${project}`;
-  assert.equal(store.rows(`SELECT count(*) AS n FROM visits ${ofIt}`)[0]?.["n"], 2000);
+  assert.equal(store.rows(`SELECT count(*) AS n FROM visits ${ofIt}`)[0]?.["n"], 1800);
   // Also when the one before is on an older page.
   for (let index = 0; index < 60; index++) await send(`/${index}?service=busy`);
   await send("/1.1");

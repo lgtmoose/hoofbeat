@@ -1732,14 +1732,15 @@ export class Store {
     );
     const [kept] = this.rows("SELECT count(*) AS n FROM visits WHERE project = ?", project);
     if (Number(kept?.["n"]) <= MAX_VISITED) return;
-    // Anyone can make releases up, so those that were deployed stay longest.
+    // Anyone can make releases up, so those that were deployed stay longest. It makes room for
+    // some more, or each new one would do this again.
     this.run(
       `DELETE FROM visits WHERE rowid IN (
          SELECT rowid FROM visits WHERE project = ?1
          ORDER BY (env, release) IN (SELECT env, release FROM deploys WHERE project = ?1) DESC,
            last DESC LIMIT -1 OFFSET ?2)`,
       project,
-      MAX_VISITED,
+      MAX_VISITED * 0.9,
     );
   }
 
