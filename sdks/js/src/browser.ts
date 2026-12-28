@@ -22,6 +22,7 @@ const shorten = (stack: string) =>
   stack.slice(0, 20_000).replace(/(:\/\/[^\s?#]+)[?#].*?(?=(?::\d+){0,2}\)?$)/gm, "$1");
 
 let started = false;
+/** Whether nothing more is to be counted. */
 let crashed = false;
 let recent: number[] = [];
 const kinds = new Map<string, number>();
@@ -132,7 +133,8 @@ export function init(options: Omit<Options, "uncaught">): void {
   if (started) return;
   started = true;
   Object.assign(platform, { keepalive: true, stack: shorten, allows });
-  void countSession();
+  // A crash without its session would make the release look worse than it is.
+  void countSession().then((isCounted) => (crashed ||= !isCounted));
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
     // Without a file it is another site's script, and the browser doesn't say more.

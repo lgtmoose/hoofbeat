@@ -138,7 +138,7 @@ export interface Visits {
 }
 
 /** In percent. Not rounded up, as 100 means that none crashed. */
-export const crashFree = ({ sessions, crashed }: Deploy) =>
+export const crashFree = ({ sessions, crashed }: Pick<Deploy, "sessions" | "crashed">) =>
   sessions ? Math.floor(((sessions - crashed) * 10_000) / sessions) / 100 : undefined;
 
 /** An event as it is listed: its message is cut, and what is missing is null. */
@@ -1697,7 +1697,11 @@ export class Store {
 
   /** Counts sessions, and keeps nothing about who it was. */
   visit(project: number, all: Visits[], now: number) {
-    const places = this.rows("SELECT DISTINCT env FROM visits WHERE project = ?", project);
+    // Those with a deploy first of all, as only they are shown with it.
+    const places = this.rows(
+      "SELECT env FROM visits WHERE project = ?1 UNION SELECT env FROM deploys WHERE project = ?1",
+      project,
+    );
     const envs = new Set(places.map((row) => row["env"]));
     for (const { env: given, release, count, crashed, id } of all) {
       let env = given.toLowerCase();
@@ -1737,6 +1741,22 @@ export class Store {
       project,
       MAX_VISITED,
     );
+  }
+
+  /** Those of the last other release in the same place that had any. */
+  sessionsBefore({ project, env, service, release, id }: Deploy) {
+    const [found] = this.rows(
+      `SELECT release, count AS sessions, min(crashed, count) AS crashed
+       FROM deploys JOIN visits USING (project, env, release)
+       WHERE project = ? AND env = ? AND service = ? AND release <> ? AND id < ? AND count > 0
+       ORDER BY id DESC LIMIT 1`,
+      project,
+      env,
+      service,
+      release,
+      id,
+    );
+    return found as Pick<Deploy, "release" | "sessions" | "crashed"> | undefined;
   }
 
   /** The latest deploys, newest first. */

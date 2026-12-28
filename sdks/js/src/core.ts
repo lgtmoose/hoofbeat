@@ -84,7 +84,7 @@ let target: { origin: string; key: string } | undefined;
 let settings: Options = {};
 let ready = false;
 let warned = false;
-const sending = new Set<Promise<void>>();
+const sending = new Set<Promise<unknown>>();
 let late = 0;
 /** Bundlers such as Next.js's copy this file into each route, and these belong to all copies. */
 const shared = (name: string, make: () => unknown) =>
@@ -149,9 +149,9 @@ function send(
   body: unknown,
   isLate = true,
   begin = Date.now(),
-): Promise<void> {
+): Promise<boolean> {
   if (!ready) init();
-  if (!target) return Promise.resolve();
+  if (!target) return Promise.resolve(false);
   const { origin, key } = target;
   // An answer can get lost. The ID tells the server that the next try is the same report. On a page
   // without https, a browser has no crypto.randomUUID().
@@ -165,7 +165,7 @@ function send(
     );
   } catch (error) {
     warn(error);
-    return Promise.resolve();
+    return Promise.resolve(false);
   }
   const attempt = async (mayOutlive: boolean) => {
     const keepalive = mayOutlive && new TextEncoder().encode(json).byteLength < MAX_KEEPALIVE;
@@ -189,21 +189,24 @@ function send(
   };
   const request = attempt(platform.keepalive)
     .catch(() => attempt(false))
+    .then(() => true)
     .catch((error: unknown) => {
       warn(error);
       // Errors leave room for the ends of runs.
       const most = path("").startsWith("/p/") ? MAX_LATE : MAX_LATE / 2;
       if (isLate) void tryLater(() => attempt(false), begin + MAX_WAIT, most);
+      return false;
     });
   sending.add(request);
   return request.finally(() => sending.delete(request));
 }
 
-/** Counts a session of this release, or one that crashed. It says nothing else about it. */
-export async function countSession(crashed?: true): Promise<void> {
+/** Counts a session of this release, or one that crashed. Says if that arrived. */
+export async function countSession(crashed?: true): Promise<boolean> {
   const { release, env } = settings;
   // Not again later: every page would do that while the server is down.
-  if (release) await send(() => "/v1/sessions", { release, env, crashed }, false);
+  if (!release) return false;
+  return send(() => "/v1/sessions", { release, env, crashed }, false);
 }
 
 /** Waits until everything so far is sent. Call it before `process.exit()`. */

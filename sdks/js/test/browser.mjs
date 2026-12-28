@@ -339,6 +339,11 @@ await test("a page load is one session, which crashes once at most", async (page
   await page.reload();
   await wait(3000);
   assert.equal(tries, 2);
+  sessions.length = 0;
+  await page.unroute("**/v1/sessions");
+  await page.evaluate(() => void Promise.reject(new Error("three")));
+  await wait(200);
+  assert.deepEqual(sessions, [], "no crash without its session");
 });
 
 await test("nothing is kept on the device", async (page) => {

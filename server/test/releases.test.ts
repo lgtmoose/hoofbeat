@@ -1119,6 +1119,10 @@ test("a release shows its share of sessions without a crash, next to the one bef
   assert.equal(shares()[2]?.[2], 1000);
   const ofIt = `WHERE project = ${project}`;
   assert.equal(store.rows(`SELECT count(*) AS n FROM visits ${ofIt}`)[0]?.["n"], 2000);
+  // Also when the one before is on an older page.
+  for (let index = 0; index < 60; index++) await send(`/${index}?service=busy`);
+  await send("/1.1");
+  assert.match(await see("/releases"), /and\s+99\.6% with/);
   await store.removeEnvironment(project, "production");
   await own({ release: "1", env: "only-sessions" });
   assert.deepEqual(store.environments(project), ["only-sessions", "staging"]);
@@ -1128,6 +1132,9 @@ test("a release shows its share of sessions without a crash, next to the one bef
     store.visit(project, all, time.now);
   });
   assert.equal(store.environments(project).length, 51);
+  await send("/2?env=late");
+  await own({ release: "2", env: "late" });
+  assert.equal(store.deploys(1)[0]?.sessions, 1);
   for (const env of store.environments(project))
     if (env !== "staging") await store.removeEnvironment(project, env);
   const left = store.rows(
