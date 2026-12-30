@@ -172,17 +172,19 @@ export function numberCharts({ config, state }: Job, runs: Run[], canLearn: bool
     const most = isTime ? good.length * 0.9 : good.findLastIndex(isSent) + 1;
     const isSteady = sent >= MIN_USUAL && sent >= most;
     return html`<section>
-      <h3>${isTime ? "Duration" : name}</h3>
+      <div class="row">
+        <h3>${isTime ? "Duration" : name}</h3>
+        ${
+          canLearn &&
+          isSteady &&
+          !own.length &&
+          html`<form method="post">
+            <input type="hidden" name="number" value="${name}" />
+            <button name="action" value="learn" class="quiet">Tell me when it is unusual</button>
+          </form>`
+        }
+      </div>
       <small>${words}.${must && ` Must be ${must}${isTime ? " seconds" : ""}.`} ${learned}</small>
-      ${
-        canLearn &&
-        isSteady &&
-        !own.length &&
-        html`<form method="post">
-          <input type="hidden" name="number" value="${name}" />
-          <button name="action" value="learn" class="quiet">Tell me when it is unusual</button>
-        </form>`
-      }
       ${draw({ words: `${name} of the last ${runs.length} runs. ${words}.`, runs, valueOf, rules: [...fixed, ...limits], isTime })}
     </section>`;
   };

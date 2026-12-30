@@ -5,7 +5,7 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
-import type { Store } from "./store.ts";
+import type { Filter, Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
@@ -32,7 +32,7 @@ const trimmed = (name: string) => `trim(${name}, char(9, 10, 13, 32))`;
 const HEARS = `coalesce(channels.project, place.project) = place.project
   AND (envs IS NULL OR lower(${trimmed("place.env")}) IN (SELECT lower(value) FROM json_each(envs)))`;
 
-interface Change {
+export interface Change {
   job: string;
   env: string;
   status: Status;
@@ -617,7 +617,7 @@ export class Alerts {
   open({ env, limit = -1 }: { env?: string; limit?: number } = {}): (Alert & { jobs: Change[] })[] {
     return (
       this.#store.rows(
-        `SELECT * FROM alerts WHERE closed IS NULL AND (?1 IS NULL OR lower(env) = lower(?1))
+        `SELECT * FROM alerts WHERE closed IS NULL AND (?1 IS NULL OR same_env(env) = same_env(?1))
          ORDER BY id DESC LIMIT ?2`,
         env ?? null,
         limit,
@@ -626,14 +626,20 @@ export class Alerts {
   }
 
   /** The newest alerts, and how each message fared. */
-  list(limit: number, { open, before }: { open?: boolean; before?: number | undefined } = {}) {
+  list(
+    limit: number,
+    { open, before, env, project }: Filter & { open?: boolean; before?: number | undefined } = {},
+  ) {
     return this.#store
       .rows(
         `SELECT * FROM alerts WHERE (?1 IS NULL OR (closed IS NULL) = ?1) AND (?2 IS NULL OR id < ?2)
+           AND (?4 IS NULL OR same_env(env) = same_env(?4)) AND (?5 IS NULL OR project = ?5)
          ORDER BY id DESC LIMIT ?3`,
         open === undefined ? null : Number(open),
         before ?? null,
         limit,
+        env ?? null,
+        project ?? null,
       )
       .map((alert) => ({
         ...(alert as unknown as Alert),
@@ -760,9 +766,11 @@ export const cut = (text: string, most: number) =>
 /** Why it is broken, and what was deployed around then. */
 export const why = ({ reason, deployed = [] }: Change) =>
   [
-    deployed.length ? reason.replace(/(?<![.!?])$/, ".") : reason,
+    deployed.length ? reason.replace(/(?<=[^.!?])$/, ".") : reason,
     ...deployed.map(({ text }) => text),
-  ].join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
 
 /** What was deployed when these broke, each once and the closest first. The first text wins, because
  * a job names the service too, and has a time zone. */

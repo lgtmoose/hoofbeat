@@ -602,6 +602,11 @@ const remove = (path: string) => rmSync(path, { recursive: true, force: true });
 
 /** Whoever deletes an environment sees no difference between " Staging" and "staging". */
 export const sameEnv = (env: string) => env.trim().toLowerCase();
+/** Tells what is in the chosen project and environment. */
+export const isIn =
+  ({ env, project }: Filter) =>
+  (one: { env: string; project: number }) =>
+    (!env || sameEnv(one.env) === sameEnv(env)) && (!project || one.project === project);
 
 export class StoreError extends Error {}
 
@@ -656,6 +661,8 @@ export class Store {
   /** Searches have their own connection, so a slow one holds up nothing else. */
   #reader: DuckDBConnection;
   #searches = 0;
+  /** Those of them that are over within half a second, so others can wait for them. */
+  #trends = 0;
   #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
   #cleaners = new Set<DuckDBConnection>();
@@ -1216,7 +1223,7 @@ export class Store {
     also: number[] = [],
   ): Issue[] {
     return this.rows(
-      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR lower(env) = lower(?2))
+      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR same_env(env) = same_env(?2))
          AND (?3 IS NULL OR project = ?3)
          AND (instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
            OR id IN (SELECT coalesce(part, id) FROM issues
@@ -1266,7 +1273,7 @@ export class Store {
 
   /** How many people an issue hit since `from`, or why that isn't known. Its page waits for this. */
   async people(issue: number, from: number): Promise<number | string> {
-    if (this.#searches)
+    if (this.#searches > this.#trends)
       return "The people weren't counted, because a search is running. Try again soon.";
     const names = PERSON.map((_, index) => `sent[${index + 1}]`)
       .map(
@@ -1291,10 +1298,65 @@ export class Store {
     }
   }
 
-  countIssues({ env, project }: Filter): number {
-    const sql = `SELECT count(*) AS n FROM issues WHERE status = 'open'
-      AND (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)`;
-    return Number(this.rows(sql, env ?? null, project ?? null)[0]?.["n"]);
+  countIssues({ env, project }: Filter, status: IssueStatus = "open"): number {
+    const sql = `SELECT count(*) AS n FROM issues WHERE status = ?3
+      AND (?1 IS NULL OR same_env(env) = same_env(?1)) AND (?2 IS NULL OR project = ?2)`;
+    return Number(this.rows(sql, env ?? null, project ?? null, status)[0]?.["n"]);
+  }
+
+  /** What needs somebody now, for the side bar of every page. */
+  counts(filter: Filter) {
+    const fits = "(?1 IS NULL OR same_env(env) = same_env(?1)) AND (?2 IS NULL OR project = ?2)";
+    const count = (from: string) =>
+      Number(
+        this.rows(
+          `SELECT count(*) AS n FROM ${from} AND ${fits}`,
+          filter.env ?? null,
+          filter.project ?? null,
+        )[0]?.["n"],
+      );
+    return {
+      jobs: count("jobs WHERE state ->> '$.status' IN ('late', 'failing')"),
+      errors: this.countIssues(filter),
+      alerts: count("alerts WHERE closed IS NULL"),
+    };
+  }
+
+  /** How often each issue happened on each of the days up to now, the last one last. Nothing if that
+   * isn't known soon, as a list doesn't wait for it. */
+  async trends(issues: number[], days: number, now: number): Promise<Map<number, number[]>> {
+    const found = new Map<number, number[]>();
+    if (this.#searches || !issues.length) return found;
+    const all = JSON.stringify(issues);
+    const parts = this.rows(
+      "SELECT id, part FROM issues WHERE part IN (SELECT value FROM json_each(?))",
+      all,
+    );
+    const whole = new Map(parts.map(({ id, part }) => [Number(id), Number(part)]));
+    const first = Math.floor(now / 86_400_000) - days + 1;
+    this.#trends++;
+    try {
+      const rows = await this.#read(
+        `SELECT issue, (epoch_ms(time) // 86400000 - ${first})::INTEGER AS day, count(*)::INTEGER AS n
+         FROM events WHERE time >= epoch_ms(${first * 86_400_000}::BIGINT)
+           AND issue IN (${[...issues, ...whole.keys()].join(", ")}) GROUP BY ALL`,
+        [],
+        500,
+      );
+      for (const { issue, day, n } of rows as unknown as Record<"issue" | "day" | "n", number>[]) {
+        const id = whole.get(Number(issue)) ?? Number(issue);
+        const counts = found.get(id) ?? Array.from({ length: days }, () => 0);
+        if (day < days) counts[day] = (counts[day] ?? 0) + n;
+        found.set(id, counts);
+      }
+    } catch (error) {
+      // A list of errors comes without it, whatever is wrong.
+      if (!(error instanceof StoreError))
+        console.error("Can't count the errors of each day:", error);
+    } finally {
+      this.#trends--;
+    }
+    return found;
   }
 
   /** Of one that was merged, this is the error that it is part of now. */
@@ -1898,7 +1960,7 @@ export class Store {
     return this.rows(
       `SELECT changes.id, jobs.name AS job, project, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job
-       WHERE (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)
+       WHERE (?1 IS NULL OR same_env(env) = same_env(?1)) AND (?2 IS NULL OR project = ?2)
        ORDER BY changes.id DESC LIMIT ?3`,
       env ?? null,
       project ?? null,
@@ -1913,7 +1975,7 @@ export class Store {
       `SELECT issues.*, max(issues.created, coalesce(changed, 0),
            coalesce(changes.time, opened, 0)) AS latest
        FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
-       WHERE latest > ?1 AND part IS NULL AND (?2 IS NULL OR lower(issues.env) = lower(?2)) ORDER BY latest DESC LIMIT ?3`,
+       WHERE latest > ?1 AND part IS NULL AND (?2 IS NULL OR same_env(issues.env) = same_env(?2)) ORDER BY latest DESC LIMIT ?3`,
       since,
       env ?? null,
       limit,
@@ -2125,9 +2187,9 @@ export class Store {
     return this.rows(
       `SELECT deploys.*, coalesce(count, 0) AS sessions, coalesce(min(crashed, count), 0) AS crashed
        FROM deploys LEFT JOIN visits ON ${SAME_PLACE}
-       WHERE (?1 IS NULL OR deploys.env = ?1) AND (?2 IS NULL OR deploys.project = ?2)
+       WHERE (?1 IS NULL OR same_env(deploys.env) = same_env(?1)) AND (?2 IS NULL OR deploys.project = ?2)
        ORDER BY time DESC, id DESC LIMIT ?3`,
-      env?.toLowerCase() ?? null,
+      env ?? null,
       project ?? null,
       limit,
     ).map((row) => ({

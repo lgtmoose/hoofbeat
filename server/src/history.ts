@@ -1,7 +1,9 @@
 // The page of open and past alerts, and what became of each message about them.
-import { title, type Alert, type Alerts, type Sent } from "./alerts.ts";
-import type { User } from "./people.ts";
+import { title, why, type Alert, type Alerts, type Change, type Sent } from "./alerts.ts";
+import { filterOf, pages, placesOf, table } from "./frame.ts";
+import { may, type User } from "./people.ts";
 import { duration, isBroken } from "./rules.ts";
+import type { Filter, Store } from "./store.ts";
 import { html, page, type Html, type Page } from "./web.ts";
 
 const PAGE = 30;
@@ -16,11 +18,25 @@ const EVENTS: Record<Sent["event"], string> = {
 
 interface Kit {
   ago: (time: number) => Html;
-  tags: (place: { project: number; env: string }) => Html;
+  soon: (time: number) => Html;
   answered: (alert: Alert) => Html | false;
+  answer: (alert: Alert, user: User, key: null) => Html;
+}
+type Listed = Alert & { jobs: Change[]; deliveries?: Sent[] };
+
+/** The mark of an alert: over, somebody is on it, or nobody is. */
+export function lookOf({ closed, acked }: Pick<Alert, "closed" | "acked">) {
+  if (closed) return "good";
+  return acked ? "idle" : "bad";
 }
 
-export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, answered }: Kit) {
+const over = ({ closed, acked }: Alert) => {
+  if (closed) return "over";
+  return acked ? "somebody is on it" : "nobody is on it";
+};
+
+export function historyPages(store: Store, alerts: Alerts, clock: () => number, kit: Kit) {
+  const { ago, soon, answered, answer } = kit;
   const fate = ({ channel, done, error, attempts, next, created }: Sent): Html => {
     const times = `${attempts} ${attempts === 1 ? "time" : "times"}`;
     if (done && error)
@@ -41,71 +57,79 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
   function messages(alert: Alert): Html {
     const sent = alerts.deliveries(alert.id).toReversed();
     if (sent.length)
-      return html`<ul>
-        ${sent.map((one) => html`<li>${fate(one)}<br /><small>${EVENTS[one.event]}</small></li>`)}
-      </ul>`;
+      return table(
+        "Messages",
+        ["Channel"],
+        sent.map(
+          (one) =>
+            html`<tr>
+              <td class="full">${fate(one)} <small>${EVENTS[one.event]}</small></td>
+            </tr>`,
+        ),
+      );
     // Why is not kept: no channel hears about it, the environment was quiet, or its jobs are gone.
-    const quiet = html` <strong>${alert.env}</strong> is a quiet environment.`;
-    return html`<p>No message was sent.${alerts.isQuiet(alert.env) && quiet}</p>`;
+    return unsent(alert);
+  }
+  const unsent = ({ env }: Alert) =>
+    html`<p>
+      No message was sent.
+      ${alerts.isQuiet(env) && html`<strong>${env}</strong> is a quiet environment.`}
+    </p>`;
+
+  /** What is wrong, who is on it, and the buttons to answer. Of past ones, how long they took. */
+  function lines(name: string, all: Listed[], user: User, chosen: Filter, isPast = false) {
+    const places = placesOf(store, chosen);
+    const row = (alert: Listed) => {
+      const { id, jobs, opened, closed, deliveries } = alert;
+      const broken = jobs.filter((job) => isBroken(job.status));
+      const [only] = broken;
+      const lost = deliveries?.filter(({ done, error }) => !done || error) ?? [];
+      const look = lookOf(alert);
+      return html`<tr>
+        <td>
+          <span class="mark ${look}" role="img" title="${over(alert)}"></span>
+          <a href="/alerts/${id}">${title(jobs)}</a> <small>${places(alert)}</small>
+          <small class="sub"
+            >${broken.length > 1 ? broken.map(({ job }) => job).join(", ") : only && why(only)}</small
+          >
+          ${answered(alert) || (!closed && !may(user, "member") && html`<p>Nobody has answered yet.</p>`)}
+          ${lost[0] && html`<p>${fate(lost[0])}${lost.length > 1 && ` Messages not sent: ${lost.length}.`}</p>`}
+          ${deliveries?.length === 0 && unsent(alert)}
+        </td>
+        ${isPast && html`<td class="when">${closed && duration(Math.max(1, Math.round((closed - opened) / 1000)))}</td>`}
+        <td class="when">${soon(opened)}</td>
+        ${!isPast && html`<td class="act">${alert.acked === null && may(user, "member") && answer(alert, user, null)}</td>`}
+      </tr>`;
+    };
+    const heads = isPast
+      ? ["Alert", ["Lasted", "when"], ["Opened", "when"]]
+      : ["Alert", ["Since", "when"], ["", "act"]];
+    return table(name, heads as Parameters<typeof table>[1], all.map(row));
   }
 
   function list(user: User, params: URLSearchParams): Page {
     const given = Number(params.get("before"));
     const before = Number.isSafeInteger(given) && given > 0 ? given : undefined;
-    const open = before ? [] : alerts.list(PAGE + 1, { open: true });
-    const past = alerts.list(PAGE + 1, { open: false, before });
-    const show = (alert: (typeof past)[number]) => {
-      const { id, jobs, opened, closed, acked, deliveries } = alert;
-      const reason = jobs.find((job) => isBroken(job.status))?.reason;
-      const lasted = closed && duration(Math.max(1, Math.round((closed - opened) / 1000)));
-      const lost = deliveries.filter(({ done, error }) => !done || error);
-      const look = acked ? "card answered" : "card";
-      return html`<li class="${closed ? "" : look}">
-        <div class="row">
-          <a class="short" href="/alerts/${id}"><strong>${title(jobs)}</strong></a>
-          <small>${tags(alert)} ${ago(opened)}${lasted && `, over after ${lasted}`}</small>
-        </div>
-        ${!closed && reason && html`<p class="short">${reason}</p>`}
-        ${answered(alert) || (!closed && html`<p class="muted">Nobody has answered yet.</p>`)}
-        ${lost[0] && html`<p>${fate(lost[0])}</p>`}
-        ${
-          deliveries.length
-            ? html`<details>
-                <summary>
-                  Messages: ${deliveries.length - lost.length}
-                  sent${lost.length > 0 && `, ${lost.length} not sent`}
-                </summary>
-                ${messages(alert)}
-              </details>`
-            : messages(alert)
-        }
-      </li>`;
-    };
+    const filter = filterOf(params);
+    const open = before ? [] : alerts.list(PAGE + 1, { ...filter, open: true });
+    const past = alerts.list(PAGE + 1, { ...filter, open: false, before });
     const body = html`${
         !alerts.channels.length &&
-        html`<p role="alert" class="bad">
-          No channel is set up, so nobody is told. An admin can add one under Channels.
+        html`<p role="alert" class="note">
+          No channel is set up, so nobody is told.
+          ${may(user, "admin") ? html`<a href="/channels">Add a channel</a>` : "An admin can add one."}
         </p>`
       }
       ${
         !before &&
         html`<h2>Open</h2>
-          ${!open.length && html`<p class="good">Nothing is open.</p>`}
-          <ul>
-            ${open.slice(0, PAGE).map(show)}
-          </ul>
-          ${open.length > PAGE && html`<p>More are open. These are the newest ${PAGE}.</p>`}`
+          ${open.length ? lines("Open alerts", open.slice(0, PAGE), user, filter) : html`<p class="good">Nothing is open.</p>`}
+          ${open.length > PAGE && html`<p class="muted">More are open. These are the newest ${PAGE}.</p>`}`
       }
       <h2>Past</h2>
-      ${!past.length && html`<p>${before ? "No more alerts." : "No alerts yet."}</p>`}
-      <ul>
-        ${past.slice(0, PAGE).map(show)}
-      </ul>
-      <nav aria-label="Pages">
-        ${before && html`<a href="/alerts">Newest</a>`}
-        ${past.length > PAGE && html`<a href="/alerts?before=${past[PAGE - 1]?.id}">Older</a>`}
-      </nav>`;
+      ${past.length ? lines("Past alerts", past.slice(0, PAGE), user, filter, true) : html`<p class="muted">${before ? "No more alerts." : "No alerts yet."}</p>`}
+      ${pages([before && ["/alerts", "Newest"], past.length > PAGE && [`/alerts?before=${past[PAGE - 1]?.id}`, "Older"]])}`;
     return page({ heading: "Alerts", body, user, at: "/alerts", refresh: 60 });
   }
-  return { list, messages };
+  return { list, messages, table: lines };
 }

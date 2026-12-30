@@ -525,6 +525,16 @@ Measured on one core of a 2.1 GHz Intel Xeon, with messages of 512 spans, 8 for 
 
 Not covered: pages and alerts for traces, metrics, protobuf and gRPC, which are refused, and web vitals. Calls over gRPC, jobs, queues and page loads aren't counted, and their details are kept only for 1 trace in 100. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
 
+## The pages
+
+The side bar has all pages, and counts the jobs that fail or are late, the open errors and the open alerts. The project and the environment that you choose there stay in the address and go along with every link and form inside Hoofbeat. A new check or channel starts with them.
+
+**Keys:** `Ctrl K` or `Cmd K` jumps to a page, or to a job or an open error of the chosen project and environment. `/` goes to the search of a list, `j` and `k` to the next and previous row, `Enter` opens it, `x` chooses it, and `e` marks errors as fixed. `?` shows all of them.
+
+The lists of jobs, errors, alerts and releases update by themselves every 30 seconds, but not while you type, choose, select text or have something open. The list of errors doesn't while it is searched for a tag, or in a tab that you don't look at. When Hoofbeat doesn't answer, the page says since when it is old, at the bottom and in the title of its tab. The pages of one job, error or alert don't update by themselves. All of this needs JavaScript, from Hoofbeat's own address. Without it, the pages work with links and buttons, and all of these lists but the errors reload.
+
+The list of errors shows how often each came on the last 14 days. That is left out while a search runs, or when counting takes over half a second (5 million errors took 30 milliseconds here). The page of one error shows its last 30 days, or its last 48 hours when it is less than 2 days old.
+
 ## API
 
 Everything under `/api/v1` takes the admin token, or [a token of a person](#people-and-roles), and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request. It says which role each request needs.

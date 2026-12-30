@@ -1,6 +1,7 @@
 // The People page, where admins say who may do what, and the page with somebody's own passkeys,
 // sessions and tokens.
 import type { IncomingMessage } from "node:http";
+import { facts, item, items, pages, table } from "./frame.ts";
 import type { Passkeys } from "./passkeys.ts";
 import * as people from "./people.ts";
 import type { Kind, Own, Person, Role, User, Ways } from "./people.ts";
@@ -37,53 +38,47 @@ export function peoplePages(
   { mail, github }: Ways,
   origin: string,
   clock: () => number,
-  ago: (time: number) => Html,
+  { ago, soon }: { ago: (time: number) => Html; soon: (time: number) => Html },
   keys: Passkeys,
 ) {
   /** `link` is one that was just made. */
   function list(user: User, problem?: string, link?: string): Page {
-    const row = ({ id, name, email, role, created }: Person) =>
-      html`<li>
-        <div class="row">
-          <strong>${name}</strong>
-          <small>
-            ${email}, added ${ago(created)}<br />${people.OWN.map((kind) => `${kind}: ${people.ownOf(store, kind, { id }).length}`).join(", ")}
-          </small>
-        </div>
-        <form method="post" class="actions">
-          <input type="hidden" name="id" value="${id}" />
-          ${roles(role)} ${button("role", "Change")} ${button("link", "Make a sign-in link")}
-          <details>
-            <summary>End access</summary>
+    const row = ({ id, name, email, role, created }: Person) => {
+      const hidden = html`<input type="hidden" name="id" value="${id}" />`;
+      const has = people.OWN.map((kind) => `${kind}: ${people.ownOf(store, kind, { id }).length}`);
+      return item(
+        name,
+        html`${email}, added ${ago(created)}. ${has.join(", ")}`,
+        html`<form method="post" class="actions">
+          ${hidden} ${roles(role)} ${button("role", "Change")}
+          ${button("link", "Make a sign-in link")}
+        </form>`,
+        html`<details>
+          <summary>End access</summary>
+          <form method="post">
+            ${hidden}
             <p>
               Both sign ${name} out, and end their links, passkeys and tokens at once.
               ${(mail ?? github) && "Only a removed person can't come back by mail or with GitHub."}
             </p>
             ${button("end", "End all of these", "danger")}
             ${button("remove", "Remove the person", "danger")}
-          </details>
-        </form>
-      </li>`;
+          </form>
+        </details>`,
+      );
+    };
     const all = people.people(store);
     const body = html`${wrong(problem)}
       ${link && copy("Give this link to nobody else. It signs them in once, within 24 hours, and is not shown again.", link)}
-      <ul>
-        ${people.ROLES.map((role) => html`<li><strong>${role}</strong>: ${CAN[role]}.</li>`)}
-      </ul>
+      ${items(all.map(row))}
       ${
-        !mail &&
-        html`<p>
-          No mail is set up, so you get a sign-in link for each person, to give to them yourself.
-          With it they can add a passkey, and then need no more links. The settings
-          HOOFBEAT_SMTP_URL and HOOFBEAT_EMAIL_FROM make Hoofbeat mail invitations.
-        </p>`
+        !all.length &&
+        html`<section class="empty">
+          <h2>Nobody yet</h2>
+          <p>Everybody who signs in uses the admin token. Add the people of your team below.</p>
+        </section>`
       }
-      <h2>People</h2>
-      ${!all.length && html`<p>Nobody yet. Everybody who signs in uses the admin token.</p>`}
-      <ul>
-        ${all.map(row)}
-      </ul>
-      <h2>${mail ? "Invite somebody" : "Add somebody"}</h2>
+      <h2 id="new">${mail ? "Invite somebody" : "Add somebody"}</h2>
       <form method="post" class="fields">
         <label>Name <input name="name" required maxlength="60" /></label>
         <label>Email address <input name="email" type="email" required maxlength="254" /></label>
@@ -93,8 +88,20 @@ export function peoplePages(
         ${mail && "The link in an invitation works once, for 7 days."}
         ${github && "GitHub lets somebody in if this is an email address that they verified there."}
         The admin token still signs in as an admin.
-      </p>`;
-    return page({ heading: "People", body, user, at: "/people", status: problem ? 400 : 200 });
+      </p>
+      ${
+        !mail &&
+        html`<p class="muted">
+          No mail is set up, so you get a sign-in link for each person, to give to them yourself.
+          With it they can add a passkey, and then need no more links. The settings
+          HOOFBEAT_SMTP_URL and HOOFBEAT_EMAIL_FROM make Hoofbeat mail invitations.
+        </p>`
+      }
+      <h2>What each role does</h2>
+      ${facts(people.ROLES.map((role) => [role, CAN[role]]))}`;
+    const actions = html`<a class="button" href="#new">${mail ? "Invite" : "Add"} somebody</a>`;
+    const status = problem ? 400 : 200;
+    return page({ heading: "People", body, actions, user, at: "/people", status });
   }
 
   async function change(user: User, form: URLSearchParams): Promise<Page> {
@@ -135,25 +142,20 @@ export function peoplePages(
 
   /** What somebody has of one kind, each with a button that ends it. */
   const own = (user: User, kind: Kind, words: string, about: (one: Own) => Html | false) =>
-    html`<ul>
-      ${people.ownOf(store, kind, user).map(
-        (one) =>
-          html`<li>
-            <form method="post" class="row">
-              <input type="hidden" name="id" value="${one.id}" />
-              <input type="hidden" name="kind" value="${kind}" />
-              <span>
-                <strong>${one.name}</strong> ${about(one)}<br />
-                <small>
-                  ${one.way ? `${one.who} signed in with ${one.way}` : "Added"} ${ago(one.created)},
-                  ${one.used ? html`last used ${ago(one.used)}` : "never used"}
-                </small>
-              </span>
-              ${button("remove", words, "danger")}
-            </form>
-          </li>`,
-      )}
-    </ul>`;
+    items(
+      people.ownOf(store, kind, user).map((one) =>
+        item(
+          html`<strong>${one.name}</strong> ${about(one)}`,
+          html`${one.way ? `${one.who} signed in with ${one.way}` : "Added"} ${ago(one.created)},
+          ${one.used ? html`last used ${ago(one.used)}` : "never used"}`,
+          html`<form method="post">
+            <input type="hidden" name="id" value="${one.id}" />
+            <input type="hidden" name="kind" value="${kind}" />
+            ${button("remove", words, "danger")}
+          </form>`,
+        ),
+      ),
+    );
 
   /** `fresh` is a token that was just made. */
   function account(user: User, problem?: string, fresh?: string): Page {
@@ -230,23 +232,17 @@ export function peoplePages(
   function activity(user: User, params: URLSearchParams): Page {
     const before = Number(params.get("before")) || undefined;
     const found = store.activity(PAGE + 1, before);
-    const body = html`<p>
+    const line = ({ time, who, what }: (typeof found)[number]) =>
+      html`<tr>
+        <td class="full"><b>${who}</b> ${what}</td>
+        <td class="when">${soon(time)}</td>
+      </tr>`;
+    const body = html`<p class="muted">
         Who signed in, and who changed people, channels, projects, keys, jobs and checks. Who
         answered an alert or marked an error is shown there.
       </p>
-      ${!found.length && html`<p>${before ? "Nothing older." : "Nothing yet."}</p>`}
-      <ul>
-        ${found
-          .slice(0, PAGE)
-          .map(
-            ({ time, who, what }) =>
-              html`<li><strong>${who}</strong> ${what}<br /><small>${ago(time)}</small></li>`,
-          )}
-      </ul>
-      <nav aria-label="Pages">
-        ${before && html`<a href="/activity">Newest</a>`}
-        ${found.length > PAGE && html`<a href="/activity?before=${found[PAGE - 1]?.id}">Older</a>`}
-      </nav>`;
+      ${found.length ? table("Activity", ["What", ["When", "when"]], found.slice(0, PAGE).map(line)) : html`<p>${before ? "Nothing older." : "Nothing yet."}</p>`}
+      ${pages([before && ["/activity", "Newest"], found.length > PAGE && [`/activity?before=${found[PAGE - 1]?.id}`, "Older"]])}`;
     return page({ heading: "Activity", body, user, at: "/activity" });
   }
 

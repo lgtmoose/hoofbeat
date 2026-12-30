@@ -1,5 +1,6 @@
 // Channels that admins add on the Channels page or over the API, next to those of the environment
 // variables. Each is stored in the terms of those variables, so both go through the same code.
+import { filterOf, item, items, tabs } from "./frame.ts";
 import { channelsFrom, type Alerts, type Channel } from "./alerts.ts";
 import { SERVICES, type Send } from "./channels.ts";
 import { safeFetch } from "./checks.ts";
@@ -261,8 +262,17 @@ export function channelSetup(
 
   const test = async (id: number) => alerts.test(rowOf(id).name);
 
-  function show(user: User, kind: string | null, problem?: string, sent?: URLSearchParams): Page {
+  /** `params` are of the address. A new channel belongs to what is chosen there. */
+  function show(
+    user: User,
+    params: URLSearchParams,
+    kind: string | null,
+    problem?: string,
+    sent?: URLSearchParams,
+  ): Page {
     const projects = store.projects();
+    const { env = "", project: wanted } = filterOf(params);
+    const place = String(projects.find(({ id }) => id === wanted)?.id ?? "");
     const failing = alerts.failing();
     const chosen = Object.hasOwn(KINDS, kind ?? "") ? KINDS[kind ?? ""] : undefined;
     const lines = (name: string, words: string, all: string) =>
@@ -317,58 +327,62 @@ export function channelSetup(
           ${some.join(", ")}${unheard.length > some.length && `, and ${unheard.length - some.length} more`}.
         </p>`
       }
-      <ul>
-        ${fixed.map(
-          (name) =>
-            html`<li>
-              <strong>${name}</strong><br /><small
-                >Hears everything. Set with environment variables.</small
-              >
-            </li>`,
-        )}
-        ${list().map((one) => {
+      ${items([
+        ...fixed.map((name) => item(name, "Hears everything. Set with environment variables.")),
+        ...list().map((one) => {
           const refused = failing.find(({ channel }) => channel === one.name);
           const trouble = broken.get(one.name) ?? refused?.error;
-          return html`<li>
-            <strong>${one.name}</strong><br />
-            <small>${one.kind}${one.to && ` to ${one.to}`}. ${about(one)}</small>
-            ${trouble && html`<p class="bad">It can't send alerts: ${trouble}</p>`}
-            <form method="post" class="actions">
+          return item(
+            html`<strong class="${trouble ? "bad" : "good"}">${one.name}</strong>`,
+            html`${one.kind}${one.to && ` to ${one.to}`}. ${about(one)}`,
+            html`<form method="post">
               <input type="hidden" name="id" value="${one.id}" />
               <button name="action" value="test" class="quiet">Send a test</button>
-            </form>
-            <details>
-              <summary>Change or remove it</summary>
-              <form method="post" class="fields">
-                <input type="hidden" name="id" value="${one.id}" />
-                ${hears(one.envs?.join("\n") ?? "", one.jobs?.join("\n") ?? "", String(one.project ?? ""))}
-                <p class="all">
-                  To replace the settings, fill in all of them. The old ones are not shown.
-                  ${one.kind === "pagerduty" && "Resolve open incidents by hand before you remove this or give another key."}
-                </p>
-                ${settings(KINDS[one.kind] ?? {}, false)}
-                ${
-                  refused &&
-                  refused.waiting > 0 &&
-                  html`<p class="all">
-                    Messages that wait for it: ${refused.waiting}. With new settings they are sent.
-                    If you remove it, they are not, also not to other channels.
-                  </p>`
-                }
-                <div class="all actions">
-                  <button name="action" value="change">Save</button>
-                  <button name="action" value="delete" class="danger">Remove it</button>
-                </div>
-              </form>
-            </details>
-          </li>`;
-        })}
-      </ul>
-      ${!alerts.channels.length && html`<p>No channel yet, so nobody is told.</p>`}
-      <h2>${chosen ? `New channel: ${kind}` : "New channel"}</h2>
-      <p>
-        ${Object.keys(KINDS).map((one) => html`<a href="/channels?kind=${one}" ${one === kind && html`aria-current="page"`}>${one}</a> `)}
-      </p>
+            </form>`,
+            html`${trouble && html`<p class="bad">It can't send alerts: ${trouble}</p>`}
+              <details>
+                <summary>Change or remove it</summary>
+                <form method="post" class="fields">
+                  <input type="hidden" name="id" value="${one.id}" />
+                  ${hears(one.envs?.join("\n") ?? "", one.jobs?.join("\n") ?? "", String(one.project ?? ""))}
+                  <p class="all">
+                    To replace the settings, fill in all of them. The old ones are not shown.
+                    ${one.kind === "pagerduty" && "Resolve open incidents by hand before you remove this or give another key."}
+                  </p>
+                  ${settings(KINDS[one.kind] ?? {}, false)}
+                  ${
+                    refused &&
+                    refused.waiting > 0 &&
+                    html`<p class="all">
+                      Messages that wait for it: ${refused.waiting}. With new settings they are
+                      sent. If you remove it, they are not, also not to other channels.
+                    </p>`
+                  }
+                  <div class="all actions">
+                    <button name="action" value="change">Save</button>
+                    <button name="action" value="delete" class="danger">Remove it</button>
+                  </div>
+                </form>
+              </details>`,
+          );
+        }),
+      ])}
+      ${
+        !alerts.channels.length &&
+        html`<section class="empty">
+          <h2>No channel yet, so nobody is told</h2>
+          <p>A channel is where Hoofbeat sends alerts to. Choose one below.</p>
+        </section>`
+      }
+      <h2 id="new">New channel</h2>
+      ${tabs(
+        "Kind",
+        Object.keys(KINDS).map((one) => ({
+          to: `/channels?kind=${one}#new`,
+          words: one,
+          here: one === kind,
+        })),
+      )}
       ${
         chosen &&
         html`<form method="post" class="fields">
@@ -377,7 +391,7 @@ export function channelSetup(
             >Name <input name="name" required maxlength="60" value="${sent?.get("name")}"
           /></label>
           ${settings(chosen, true)}
-          ${hears(sent?.get("envs") ?? "", sent?.get("jobs") ?? "", sent?.get("project") ?? "")}
+          ${hears(sent?.get("envs") ?? env, sent?.get("jobs") ?? "", sent?.get("project") ?? place)}
           <button name="action" value="add">Add</button>
         </form>`
       }
@@ -385,11 +399,13 @@ export function channelSetup(
         A channel for some jobs hears about an error only in the alert of such a job. An error that
         gets an alert of its own goes to the channels for all jobs.
       </p>`;
-    return page({ heading: "Channels", body, user, at: "/channels", status: problem ? 400 : 200 });
+    const actions = html`<a class="button" href="#new">New channel</a>`;
+    const status = problem ? 400 : 200;
+    return page({ heading: "Channels", body, actions, user, at: "/channels", status });
   }
 
   async function answer(user: User, params: URLSearchParams, form?: URLSearchParams) {
-    if (!form) return show(user, params.get("kind"));
+    if (!form) return show(user, params, params.get("kind"));
     const action = form.get("action");
     const id = Number(form.get("id"));
     try {
@@ -414,7 +430,13 @@ export function channelSetup(
         );
       await save(check(CHANNEL, ["name"], given), action === "add");
     } catch (error) {
-      return show(user, form.get("kind"), refusal(error), action === "add" ? form : undefined);
+      return show(
+        user,
+        params,
+        form.get("kind"),
+        refusal(error),
+        action === "add" ? form : undefined,
+      );
     }
     return redirect("/channels?done=saved");
   }
