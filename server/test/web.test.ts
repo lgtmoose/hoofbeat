@@ -967,7 +967,7 @@ test("the page of an error shows its own code, the steps, the request, the perso
   assert.match(one, /4 times, to 2 people \./);
   assert.match(
     one,
-    /total \(\/app\/cart\.js:12\) pay \(\/app\/pay\.js:3\) The whole stack trace, with 1 line of libraries TypeError/,
+    /TypeError: no price at total \(\/app\/cart\.js:12:7\) at pay \(\/app\/pay\.js:3:1\) The whole stack trace, with 1 line of libraries TypeError/,
   );
   assert.match(
     one,
@@ -1107,4 +1107,77 @@ test("whatever an error holds, its page is short and holds no markup from it", a
     const [shown = ""] = page.split("Everything that was sent");
     assert.ok(shown.length < 100_000, `error ${id}: ${shown.length}`);
   }
+});
+
+test("the short stack trace leaves out libraries and nothing else", async (t) => {
+  const { see, store } = await start(t);
+  const traces: [string, string][] = [
+    [
+      "RuntimeException: no total in /app/src/Cart.php:12\nStack trace:\n#0 /app/vendor/laravel/Kernel.php(5): Cart->total()\n#1 /app/index.php(3): handle()\n#2 {main}\nCaused by: PDOException: gone",
+      "RuntimeException: no total in /app/src/Cart.php:12\nStack trace:\n#1 /app/index.php(3): handle()\n#2 {main}\nCaused by: PDOException: gone",
+    ],
+    [
+      "Error: a\n    at total (/app/cart.js:1:1)\n    at next (/app/node_modules/x.js:1:1)\nCaused by: Error: root\n    at query (/app/node_modules/pg.js:1:1)",
+      "Error: a\n    at total (/app/cart.js:1:1)\nCaused by: Error: root",
+    ],
+    [
+      'Traceback (most recent call last):\n  File "/usr/lib/python3/dist-packages/x.py", line 1, in run\n    hidden()\n    ~~~~~~^^\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+      'Traceback (most recent call last):\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+    ],
+    [
+      "*fs.PathError: x\nshop.Total(0x1)\n\t/app/cart.go:12 +0x1d\nnet/http.serve(0x2)\n\t/usr/local/go/src/net/http/server.go:5 +0x1\nCaused by: *errors.errorString: no disk",
+      "*fs.PathError: x\nshop.Total(0x1)\n\t/app/cart.go:12 +0x1d\nCaused by: *errors.errorString: no disk",
+    ],
+  ];
+  const ruby = "/usr/lib/ruby/gems/3.3.0/gems/pg-1.5/lib/pg.rb";
+  traces.push([
+    `app/cart.rb:2:in 'total': no total (Lost)\n\tfrom ${ruby}:9:in 'each'\n${ruby}:7:in 'query': gone (PG::Error)\n\tfrom ${ruby}:8:in 'run'`,
+    `app/cart.rb:2:in 'total': no total (Lost)\n${ruby}:7:in 'query': gone (PG::Error)`,
+  ]);
+  const errors = traces.map(([stack], index): Event => {
+    const data = { attributes: { "exception.stacktrace": stack } };
+    return { time: Date.now(), kind: "error", type: `E${"x".repeat(index)}`, message: "a", data };
+  });
+  const issues = await store.write(() => store.addEvents(1, errors));
+  await store.flush();
+  for (const [index, [stack, short]] of traces.entries()) {
+    const page = (await see(`/errors/${issues[index]}`))
+      .replaceAll("&quot;", '"')
+      .replaceAll("&gt;", ">")
+      .replaceAll("&#39;", "'");
+    assert.ok(page.includes(`<pre>${short}</pre>`), short);
+    assert.ok(page.includes(`<pre>${stack}</pre>`), "the whole one is there too");
+  }
+});
+
+test("what was removed is no person and no link, and the people are counted last", async (t) => {
+  const { see, store } = await start(t);
+  const card = "4111 1111 1111 1111";
+  await store.write(() =>
+    store.addEvents(1, [
+      ...fromSentry("One", { user: { id: card }, tags: { paid: card } }),
+      ...fromSentry("Two", { user: { id: card, email: "jane@example.com" } }),
+    ]),
+  );
+  await store.flush();
+  const one = await see("/errors/1");
+  assert.match(one, /This happened\s+once\./);
+  assert.match(one, /<dd>\[card number removed\]<\/dd>/);
+  assert.ok(!one.includes("/errors?text="));
+  assert.match(await see("/errors/2"), /text=user%3A%5Bemail/);
+  assert.equal(await store.people(2, 0), 1);
+
+  const samples = store.samples.bind(store);
+  const people = store.people.bind(store);
+  let isReading = false;
+  store.samples = async (...input) => {
+    isReading = true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return samples(...input).finally(() => (isReading = false));
+  };
+  store.people = (...input) => {
+    assert.ok(!isReading, "both at once can take too much memory");
+    return people(...input);
+  };
+  assert.match(await see("/errors/2"), /1 person/);
 });

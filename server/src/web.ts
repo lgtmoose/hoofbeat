@@ -899,15 +899,16 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
     const since = Math.floor(now / DAY) * DAY - 29 * DAY;
-    const [samples, people, counts] = await Promise.all([
+    const [samples, counts] = await Promise.all([
       store.samples(issue.id, 10),
-      store.people(issue.id, since),
       store.query(
         `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
          FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
         [issue.id, since],
       ),
     ]);
+    // Not at the same time: together they could take more memory than there is.
+    const people = await store.people(issue.id, since);
     const perDay = new Map(counts.map((row) => [Number(row["day"]), Number(row["n"])]));
     const most = Math.max(1, ...perDay.values());
     const days = Array.from({ length: 30 }, (_, index) => {

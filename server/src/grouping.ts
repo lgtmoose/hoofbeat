@@ -67,6 +67,33 @@ const membersOf = (stack: string) =>
         .map((part) => part.replace(/^ *[|+] (?:Exception Group )?/gm, ""))
     : [stack];
 
+const partsOf = (line: string) =>
+  LINES.map((format) => format.exec(line.slice(0, 500))?.groups).find(Boolean);
+
+/**
+ * A stack trace without the frames of libraries, and how many those are. Every other line stays as
+ * it was sent: the causes, and where PHP says what threw.
+ */
+export function withoutLibraries(stack: string) {
+  const lines = stack.split("\n");
+  const found = lines.map((line) => partsOf(line.trimEnd()));
+  let [others, own, isGone] = [0, 0, false];
+  const kept = lines.filter((line, index) => {
+    const frame = found[index];
+    const next = found[index + 1];
+    // Go names the function on the line before, and Python shows the code on those after.
+    const known = frame ?? (next?.["file"]?.endsWith(".go") ? next : undefined);
+    if (known) isGone = isLibrary(known["file"] ?? "", known["function"] ?? "");
+    else if (!line.startsWith("    ")) isGone = false;
+    // Ruby puts the message of an error, which can be a cause, on the line of its first frame.
+    const isMessage = /:in [`'][^']+': /.test(line);
+    if (frame && !isGone) own++;
+    else if (frame && !isMessage) others++;
+    return !isGone || isMessage;
+  });
+  return { text: kept.join("\n"), others, own };
+}
+
 /** PHP names the place that threw only above the frames. It counts if an app's closure threw. */
 function closureOf(lines: string[]): Frame[] {
   const start = lines.indexOf("Stack trace:");
@@ -92,7 +119,7 @@ function parse(text: string): Frame[] {
   const lines = all.map((line) => line.slice(0, 500));
   const some = [...lines.slice(0, MAX_LINES), ...lines.slice(MAX_LINES).slice(-MAX_LINES)];
   const frames = some.flatMap((line, index): Frame[] => {
-    const found = LINES.map((format) => format.exec(line)?.groups).find(Boolean);
+    const found = partsOf(line);
     if (!found) return [];
     const { file = "", line: number } = found;
     // at async Promise.all (index 3), at eval (eval at run (/app/a.js:1:1), <anonymous>:1:1)

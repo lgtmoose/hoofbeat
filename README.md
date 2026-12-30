@@ -420,7 +420,7 @@ The page of an error shows how many people it hit in the last 30 days, if your c
 
 **To make an issue of it,** set `HOOFBEAT_TRACKER` to the page that makes a new one, such as `https://github.com/acme/shop/issues/new` or `https://linear.app/acme/team/ENG/new`. Then the page of an error has a link that opens it with the title, the place, how often it happened, how many people it hit, the release and a link back already filled in. Hoofbeat asks for no access and keeps nothing about it, so you see and send it yourself.
 
-- **People are counted by one name,** the first that is there of the ID, the email address and the username. Somebody who is sometimes known by one and sometimes by another counts twice. An IP address alone isn't a person.
+- **People are counted by one name,** the first that is there of the ID, the email address and the username. Somebody who is sometimes known by one and sometimes by another counts twice. An IP address alone isn't a person, and neither is a name that was [removed](#secrets-and-personal-data).
 - **A tag is a name, a colon and a value** without a space between them. The name starts with a letter and has no space or colon. `TypeError: x`, `127.0.0.1:5432` and `https://example.com` are only text. `cart.js:12` could be a tag, so it is looked up as both.
 - **Searches for a tag wait in the same line as those of the Events page:** one at a time, for at most 5 seconds. On 4 cores, 300,000 errors of 5 kB took under a second.
 - **The page of an error doesn't wait for them.** While one runs, the people aren't counted, and a count stops after a second. That is enough for hundreds of thousands of errors of 5 kB. The page and `get_issue` say so when there is no count.

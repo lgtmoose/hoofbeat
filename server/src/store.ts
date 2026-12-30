@@ -1112,7 +1112,10 @@ export class Store {
   async people(issue: number, from: number): Promise<number | string> {
     if (this.#searches)
       return "The people weren't counted, because a search is running. Try again soon.";
-    const names = PERSON.map((_, index) => `nullif(sent[${index + 1}], '')`).join(", ");
+    // What stands for a secret that was removed is the same for everybody.
+    const names = PERSON.map((_, index) => `sent[${index + 1}]`)
+      .map((one) => `CASE WHEN ${one} <> '' AND NOT contains(${one}, ' removed]') THEN ${one} END`)
+      .join(", ");
     const sent = fromData(
       `data ->> ['${PERSON.join("', '")}'] AS sent`,
       "issue = $1 AND time >= epoch_ms($2::BIGINT)",
