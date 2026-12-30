@@ -580,7 +580,7 @@ export interface Ignored {
 function wasIgnored({ until, changed, times, more }: Issue, time: number): string | undefined {
   if (until && time > until)
     return `Happened again after ${duration((until - (changed ?? 0)) / 1000)} of being ignored`;
-  if (!more || more > 1) return undefined;
+  if (!more || more > 1 || time <= (changed ?? 0)) return undefined;
   return times === 1 ? "Happened once more" : `Happened ${times} more times`;
 }
 
@@ -1075,7 +1075,7 @@ export class Store {
     // A release that is known can't bring the issue back, so one with a slow clock isn't noted.
     if (!known && back) releases.push(release);
     this.run(
-      "UPDATE issues SET count = count + 1, more = more - 1, last = max(last, ?), releases = ? WHERE id = ?",
+      "UPDATE issues SET count = count + 1, more = more - (?1 > changed), last = max(last, ?1), releases = ?2 WHERE id = ?3",
       time,
       JSON.stringify(releases.slice(-MAX_RELEASES)),
       found.id,
@@ -1404,6 +1404,13 @@ export class Store {
     if (all.some(({ status }) => status !== "open"))
       throw new StoreError("Only open errors can be merged. Open the others again first.");
     if (all.some(isOwn)) throw new StoreError("What Hoofbeat itself found can't be merged.");
+    // That ends with the job, also when the error goes on.
+    const inJob = "SELECT 1 FROM alerts WHERE id = ? AND kind = 'job' AND closed IS NULL";
+    const told = all.find(({ alert }) => this.rows(inJob, alert).length);
+    if (told)
+      throw new StoreError(
+        `"${told.title}" is part of the alert of a job. Merge it when that is over.`,
+      );
     const chosen = JSON.stringify(all.map(({ id }) => id));
     const those = "(SELECT value FROM json_each(?1))";
     // The latest of each come last, as only so many are kept.

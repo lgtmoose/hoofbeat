@@ -854,7 +854,7 @@ test("an ignored error opens again after its time, or after so many more", async
   const { store, alerts, step, time } = await setup(t);
   const DAY = 24 * HOUR;
   const ignore = (id: number, how: { ms?: number; times?: number }) =>
-    store.write(() => store.resolve(id, "ignored", "Sam", time.now, how));
+    store.write(() => store.resolve(id, "ignored", "Sam", time.now++, how));
   await step(["a"], HOUR);
   await ignore(1, { ms: 7 * DAY });
   assert.equal(alerts.open().length, 0);
@@ -869,9 +869,12 @@ test("an ignored error opens again after its time, or after so many more", async
   await ignore(1, { times: 100 });
   assert.deepEqual(await step(Array.from({ length: 99 }, () => "a")), []);
   assert.equal(store.issue(1)?.more, 1);
+  // What a queue held back since before that doesn't count.
+  assert.deepEqual(await step(["a", "a"], MINUTE, { time: time.now - DAY }), []);
+  assert.equal(store.issue(1)?.more, 1);
   assert.deepEqual(await step(Array.from({ length: 500 }, () => "a")), ["Came back: E: a"]);
   const { reason, count, more, until } = store.issue(1) ?? {};
-  assert.deepEqual([reason, count, more, until], ["Happened 100 more times", 604, null, null]);
+  assert.deepEqual([reason, count, more, until], ["Happened 100 more times", 606, null, null]);
   // Ignored for good, or marked as something else, it forgets the count.
   await ignore(1, { times: 1 });
   await ignore(1, {});
@@ -973,30 +976,58 @@ test("merged errors go on in an alert that people were told of", async (t) => {
   assert.deepEqual(alerts.open()[0]?.jobs.map(({ issue }) => issue), [6, 8]); // prettier-ignore
 });
 
-test("a merged error is as open as the whole in the alert of a job", async (t) => {
+test("errors in the alert of a job can be merged when that is over", async (t) => {
   const { store, alerts, step, time } = await setup(t);
+  const merge = (...ids: number[]) => store.write(() => store.merge(ids, time.now));
+  const ping = async (job: string, state: "ok" | "fail") => {
+    await store.write(() => store.ping(1, { job, env: "production", state }, time.now));
+    await store.write(() => alerts.group(time.now));
+  };
   await step(["whole"], HOUR);
-  const events = ["b", "c"].map((name) => ({ ...traced("E", name, ""), time: time.now }));
-  await store.write(() => {
-    store.addEvents(1, events);
-    store.ping(1, { job: "import", env: "production", state: "fail" }, time.now);
-    store.run("UPDATE issues SET job = 'import' WHERE id > 1");
-  });
+  // Two jobs in one alert, each with an error of its own.
+  for (const [job, name] of [
+    ["import", "b"],
+    ["export", "c"],
+  ] as const) {
+    await store.write(() => {
+      store.addEvents(1, [{ ...traced("E", name, ""), time: time.now }]);
+      store.run("UPDATE issues SET job = ? WHERE told = 0", job);
+    });
+    await ping(job, "fail");
+    time.now += MINUTE;
+  }
+  const { alert, cause } = store.issue(2) ?? {};
+  assert.equal(store.issue(3)?.alert, alert);
+  await assert.rejects(merge(1, 2), /^Error: "E: b" is part of the alert of a job\. Merge it when/);
+  await ping("import", "ok");
+  await ping("export", "ok");
+  time.now += 6 * MINUTE;
   await store.write(() => alerts.group(time.now));
-  const seen = () => alerts.errors(2).map(({ job, status, issue }) => [job, status, issue]);
-  assert.deepEqual(seen(), [["E: b", "failing", 2], ["E: c", "failing", 3]]); // prettier-ignore
-  await store.write(() => store.merge([1, 2, 3], time.now));
+  assert.ok(alerts.get(Number(alert))?.closed);
+
+  await merge(1, 2, 3);
+  assert.equal(alerts.open().length, 1, "it goes on in its own alert");
+  const seen = (...range: number[]) =>
+    alerts.errors(Number(alert), ...range).map(({ job, status, issue }) => [job, status, issue]);
   assert.deepEqual(seen(), [["E: b", "failing", 1]]);
+  // A message about the second job, which still waits, names the error of that one.
+  assert.deepEqual(seen(Number(cause) + 1), [["E: c", "failing", 1]]);
   await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
   assert.deepEqual(seen(), [["E: b", "ok", 1]]);
-  assert.deepEqual(alerts.open().map(({ id }) => id), [2]); // prettier-ignore
+});
 
-  // An error alert that is over without it says so.
-  await step(["d"], HOUR);
-  await step(["e"], HOUR);
-  await store.write(() => store.merge([4, 5], time.now));
-  assert.ok(alerts.get(4)?.closed);
-  assert.deepEqual(alerts.changes(4).map(({ status }) => status), ["ok"]); // prettier-ignore
+test("a merged error is as open as the whole in an alert that goes on", async (t) => {
+  const { store, alerts, step, time } = await setup(t);
+  await step(["a"], MINUTE);
+  await step(["b", "c"], 10 * MINUTE);
+  await step([]);
+  const seen = () => alerts.changes(2).map(({ job, status }) => [job, status]);
+  await store.write(() => store.merge([1, 2], time.now));
+  assert.deepEqual(seen(), [["E: b", "failing"], ["E: c", "failing"]]); // prettier-ignore
+  // It is over without it.
+  await store.write(() => store.resolve(3, "fixed", "Sam", time.now));
+  assert.ok(alerts.get(2)?.closed);
+  assert.deepEqual(seen(), [["E: b", "ok"], ["E: c", "ok"]]); // prettier-ignore
 });
 
 test("a merge keeps the latest releases of each", async (t) => {
