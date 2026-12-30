@@ -280,6 +280,8 @@ await test("an error while the page is left arrives", async (page) => {
 });
 
 await test("a big error still arrives while the page is left", async (page) => {
+  // A page that is left before it showed anything has no speed.
+  await page.waitForFunction(() => performance.getEntriesByType("paint").length);
   await page.evaluate(() =>
     addEventListener("pagehide", () => {
       throw Object.assign(new Error("é".repeat(1e6)), { stack: `Error\n${"at é\n".repeat(1e6)}` });
