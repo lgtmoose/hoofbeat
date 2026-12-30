@@ -87,7 +87,7 @@ export function withoutLibraries(stack: string) {
     // Go names the function on the line before, and Python shows the code on those after.
     const known = frame ?? (next?.["file"]?.endsWith(".go") ? next : undefined);
     if (known) isGone = isLibrary(known["file"] ?? "", known["function"] ?? "");
-    else if (!line.startsWith("    ")) isGone = false;
+    else if (!/^(?: {4}| {2}\[Previous line )/.test(line)) isGone = false;
     // Ruby puts the message of an error, which can be a cause, on the line of its first frame.
     const isMessage = /:in [`'][^']+': /.test(line.slice(0, 500));
     if (frame && !isGone) own++;

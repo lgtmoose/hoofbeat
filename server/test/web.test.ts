@@ -1137,7 +1137,7 @@ test("the short stack trace leaves out libraries and nothing else", async (t) =>
       "Error: a\n    at total (/app/cart.js:1:1)\nCaused by: Error: root",
     ],
     [
-      'Traceback (most recent call last):\n  File "/usr/lib/python3/dist-packages/x.py", line 1, in run\n    hidden()\n    ~~~~~~^^\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+      'Traceback (most recent call last):\n  File "/usr/lib/python3/dist-packages/x.py", line 1, in run\n    hidden()\n    ~~~~~~^^\n  [Previous line repeated 977 more times]\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
       'Traceback (most recent call last):\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
     ],
     [
