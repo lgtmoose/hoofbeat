@@ -214,6 +214,9 @@ function press(key) {
   else if (key === "?") help();
   else if (key === "j") step(1);
   else if (key === "k") step(-1);
+  // In a checkbox, the browser would send the form, and mark errors as fixed.
+  else if (key === "Enter" && document.activeElement.matches(".list [type=checkbox]"))
+    $("a", row ?? make("i"))?.click();
   else if (key === "x") $("input[type=checkbox]", row ?? make("i"))?.click();
   else if (key === "e") {
     const box = row && !$("main tbody :checked") && $("input[name=id]", row);

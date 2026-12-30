@@ -141,3 +141,13 @@ test("a time or a chart in a row says more on hover, and still opens the row", a
     await page.goBack();
   }
 });
+
+test("Enter in the checkbox of a row opens the row, and marks nothing", async (t) => {
+  const { page, row, rows } = await start(t);
+  await page.locator("[data-all]").press("Enter");
+  await row("First").locator("input").click();
+  await page.keyboard.press("Enter");
+  await page.waitForURL(/\/errors\/\d+/);
+  await page.goBack();
+  assert.equal(await rows(), 2);
+});
