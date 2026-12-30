@@ -5,21 +5,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
+import { withoutLibraries } from "../src/grouping.ts";
 import { serve } from "../src/http.ts";
+import { parseEnvelope } from "../src/ingest.ts";
+import type { RedactOptions } from "../src/redact.ts";
 import { save } from "../src/setup.ts";
 import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
 
-async function start(t: TestContext, channels: Channel[] = []) {
+async function start(
+  t: TestContext,
+  channels: Channel[] = [],
+  tracker?: string,
+  options: RedactOptions = {},
+) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
-  const store = await Store.open(folder);
+  const store = await Store.open(folder, options);
   await store.write(() => store.addProject("test"));
   const alerts = new Alerts(store, channels, { quiet: ["laptop"] });
   const time = { now: Date.now() };
   const url = new URL("https://hoof.example");
-  const server = serve(store, alerts, "admin", url, () => time.now).listen(0, "127.0.0.1");
+  const page = tracker ? new URL(tracker) : undefined;
+  const all = [() => time.now, false, {}, undefined, page] as const;
+  const server = serve(store, alerts, "admin", url, ...all).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -883,6 +893,354 @@ test("what was saved is said on the next page", async (t) => {
   assert.equal(refused.status, 400);
   assert.ok(!text.includes('role="status"'), "it was not saved");
   assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
+});
+
+/** An error as one of Sentry's SDKs sends it, with whatever else. */
+const fromSentry = (type: string, sent: object, stacktrace: object = {}) => {
+  const event = { exception: { values: [{ type, value: "boom", stacktrace }] }, ...sent };
+  const body = `{}\n{"type":"event"}\n${JSON.stringify(event)}`;
+  return parseEnvelope(Buffer.from(body), Date.now()).events;
+};
+
+test("the page of an error shows its own code, the steps, the request, the person and the tags", async (t) => {
+  const tracker = "https://github.com/acme/shop/issues/new?labels=bug";
+  const { see, store } = await start(t, [], tracker);
+  const attributes = {
+    "exception.stacktrace":
+      "TypeError: no price\n    at total (/app/cart.js:12:7)\n    at next (/app/node_modules/express/router.js:5:1)\n    at pay (/app/pay.js:3:1)",
+    "hoofbeat.steps": [
+      `2026-12-24T10:31:04.120Z ${"y".repeat(200)}`,
+      "2026-12-24T10:31:04.120Z fetch POST /api/orders 503",
+      "without a time",
+    ],
+    "http.request.method": "POST",
+    "http.route": "/orders/:id",
+    "http.response.status_code": "500",
+    route: "/checkout",
+    "user.plan": "pro",
+    "http.version": 2,
+    "two words": "a",
+    "a:b": "c",
+    list: ["d"],
+    long: "z".repeat(201),
+  };
+  const ours = (user?: string): Event => ({
+    time: Date.now(),
+    kind: "error",
+    type: "TypeError",
+    message: "no price",
+    release: "1.4.2",
+    data: { format: "otlp", attributes: { ...attributes, ...(user && { "user.id": user }) } },
+  });
+  const frames = [
+    { filename: "/app/node_modules/pg/index.js", function: "query", lineno: 1, in_app: false },
+    {
+      filename: "/app/a.ts",
+      function: "load",
+      lineno: 9,
+      in_app: true,
+      context_line: "  go(<b>);",
+    },
+  ];
+  const sentry = (email: string) =>
+    fromSentry(
+      "Lost",
+      {
+        user: { id: "", email, ip_address: "203.0.113.7" },
+        tags: { plan: "pro" },
+        request: { method: "GET", url: "https://shop.example/a" },
+        contexts: { response: { status_code: 502 } },
+        breadcrumbs: [
+          { timestamp: 1_798_000_000.5, category: "ui.click", message: "button#pay" },
+          { category: "fetch", data: { method: "POST", url: "/api/pay", status_code: 503 } },
+        ],
+      },
+      { frames },
+    );
+  await store.write(() =>
+    store.addEvents(1, [
+      ours("7"),
+      ours("8"),
+      ours(),
+      ours("7"),
+      ...["jane@example.com", "Jane@example.com", "joe@example.com"].flatMap(sentry),
+      ...fromSentry("Nobody", { user: { ip_address: "203.0.113.7" } }),
+    ]),
+  );
+  await store.flush();
+  const words = async (path: string) =>
+    (await see(path)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  const one = await words("/errors/1");
+  assert.match(one, /4 times, to 2 people \./);
+  assert.match(
+    one,
+    /TypeError: no price at total \(\/app\/cart\.js:12:7\) at pay \(\/app\/pay\.js:3:1\) The whole stack trace, with 1 line of libraries TypeError/,
+  );
+  assert.match(
+    one,
+    /24 Dec 10:31:04 y{200} 24 Dec 10:31:04 fetch POST \/api\/orders 503 without a time/,
+  );
+  assert.match(
+    one,
+    /Request POST \/orders\/:id Status 500 User 7 route \/checkout user\.plan pro http\.version 2 two words a a:b c list \[&quot;d&quot;\] long z{200}… Everything/,
+  );
+  const links = [...(await see("/errors/1")).matchAll(/errors\?text=([^"&]+)/g)];
+  const linked = links.map(([, text = ""]) => decodeURIComponent(text));
+  assert.deepEqual(linked, ["user:7", "route:/checkout", "user.plan:pro", "http.version:2"]);
+  const two = await words("/errors/2");
+  assert.match(two, /3 times, to 2 people \./);
+  assert.match(two, /load \(\/app\/a\.ts:9\) go\(&lt;b&gt;\); The whole/);
+  assert.match(two, /ui\.click button#pay fetch POST \/api\/pay 503 Request GET/);
+  assert.match(two, /Status 502 User \[email \w{10}\] plan pro Everything/);
+  assert.match(await words("/errors/3"), /This happened once\. Latest/, "an address is no person");
+
+  const [, link = ""] =
+    /href="([^"]+)">Create an issue/.exec((await see("/errors/1")).replaceAll("&amp;", "&")) ?? [];
+  const filled = new URL(link);
+  assert.equal(filled.origin + filled.pathname, "https://github.com/acme/shop/issues/new");
+  assert.equal(filled.searchParams.get("labels"), "bug");
+  assert.equal(filled.searchParams.get("title"), "TypeError: no price");
+  assert.match(
+    String(filled.searchParams.get("body")),
+    /^Place: total in cart\.js\n[^]*Seen: 4 times[^]*2 people[^]*Release: 1\.4\.2\n\nhttps:\/\/hoof\.example\/errors\/1$/,
+  );
+});
+
+test("errors are found by a tag or a person, and as before by their text", async (t) => {
+  const { see, store, time } = await start(t, [], "https://linear.app/acme/team/ENG/new");
+  const odd = `a/b~"c'`;
+  await store.write(() =>
+    store.addEvents(1, [
+      ...fromSentry("One", { tags: { route: "/pay", [odd]: `d"\\'` }, user: { id: 42 } }),
+      ...fromSentry("Two", { tags: { route: "/payout" }, user: { email: "jane@example.com" } }),
+      ...fromSentry("Three", { extra: { route: "/pay", id: "42" }, tags: { n: 5 } }),
+      { time: time.now, kind: "error", type: "Four:x", data: { attributes: { route: "/pay" } } },
+      ...fromSentry("Five", { tags: { user: "eve", "127.0.0.1": "80" } }),
+    ]),
+  );
+  await store.flush();
+  const found = async (text: string, more = "") => {
+    const list = await see(`/errors?${new URLSearchParams({ text }).toString()}${more}`);
+    return [...list.matchAll(/<strong>(\w+)/g)]
+      .map(([, name = ""]) => name)
+      .sort((a, b) => a.localeCompare(b));
+  };
+  assert.deepEqual(await found("route:/pay"), ["Four", "One"]);
+  assert.deepEqual(await found("route:/pay", "&project=2"), []);
+  assert.deepEqual(await found("user:42"), ["One"]);
+  assert.deepEqual(await found("user:Jane@example.com"), ["Two"], "as its code");
+  assert.deepEqual(await found("user:eve"), ["Five"], "a tag can be named user");
+  assert.deepEqual(await found("127.0.0.1:80"), [], "an address isn't a tag");
+  assert.deepEqual(await found("n:5"), ["Three"]);
+  assert.deepEqual(await found(`${odd}:d"\\'`), ["One"]);
+  assert.deepEqual(await found("Four:x"), ["Four"], "a title can look like a tag");
+  assert.deepEqual(await found("two: boom"), ["Two"]);
+  for (const text of ["$.x:1", "a:\0", "\0:a", "a:\ud800", "x:') OR 1=1 --", "a::b"])
+    assert.deepEqual(await found(text), [], text);
+  const page = await see("/errors/1");
+  assert.match(page, /linear\.app\/acme\/team\/ENG\/new\?title=One%3A\+boom&amp;description=/);
+  assert.match(
+    page,
+    /href="\/errors\?text=route%3A%2Fpay&amp;status=open"/,
+    "a tag leads to all errors with it",
+  );
+  await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
+  assert.match(await see("/errors/1"), /route%3A%2Fpay&amp;status=fixed"/, "it is among these");
+  await store.write(() => store.resolve(1, "open", "Sam", time.now));
+
+  // The page of an error waits for no search, and says why something is missing.
+  const searches = [found("route:/pay"), found("user:42")];
+  while ((await store.people(1, 0)) === 1) await new Promise(setImmediate);
+  assert.match(String(await store.people(1, 0)), /a search is running/);
+  await Promise.all(searches);
+  assert.equal(await store.people(1, 0), 1);
+  store.searchMs = 0;
+  assert.match(await see("/errors/1"), /These are too many errors to count/);
+  const cut = await see("/errors?text=user:42");
+  assert.match(cut, /There is too much to look for/);
+  assert.ok(!cut.includes("No open error has"), "that isn't known");
+  store.searchMs = 5000;
+  await store.write(() => store.merge([1, 2], time.now));
+  assert.deepEqual(await found("user:Jane@example.com"), ["One"], "it is part of that one now");
+  assert.equal(await store.people(1, 0), 2);
+  time.now += 31 * 24 * HOUR;
+  assert.deepEqual(await found("user:42"), [], "only the last 30 days");
+});
+
+test("whatever an error holds, its page is short and holds no markup from it", async (t) => {
+  const { see, store } = await start(t);
+  const bad = "<script>x</script>";
+  const many = <T>(count: number, one: (index: number) => T) =>
+    Array.from({ length: count }, (_, i) => one(i));
+  const all: object[] = [
+    { attributes: { "hoofbeat.steps": [{ toString: 1 }, null, bad], [bad]: { toString: bad } } },
+    {
+      user: { id: { [bad]: [bad] } },
+      tags: Object.fromEntries(many(3000, (i) => [`${i}${bad}`, i % 2 ? bad.repeat(99) : [i]])),
+      request: { method: [1], url: { bad } },
+      contexts: { response: { status_code: bad } },
+      breadcrumbs: many(5000, (i) => ({
+        timestamp: i % 2 ? 1e300 : bad,
+        category: [bad],
+        message: { bad },
+        data: i,
+      })),
+    },
+    {
+      user: [1],
+      tags: [["a", bad], null],
+      request: bad,
+      contexts: 5,
+      breadcrumbs: { values: { a: 1 } },
+    },
+    {
+      user: bad,
+      tags: bad,
+      request: null,
+      contexts: [null],
+      breadcrumbs: [null, 5, bad, { data: null }],
+    },
+  ];
+  const frames = [
+    null,
+    5,
+    bad,
+    { function: bad, filename: {}, in_app: true, context_line: [1] },
+    { filename: "a.js", in_app: false },
+    { function: bad, filename: "b.js", lineno: bad, in_app: true, context_line: bad },
+  ];
+  await store.write(() =>
+    store.addEvents(
+      1,
+      all.flatMap((sent, index) =>
+        fromSentry(`E${index ? "x".repeat(index) : ""}`, sent, { frames }),
+      ),
+    ),
+  );
+  await store.flush();
+  for (const id of [1, 2, 3, 4]) {
+    const page = await see(`/errors/${id}`);
+    assert.match(page, /&lt;script&gt;/);
+    assert.ok(!page.includes("<script"), `error ${id}`);
+    // Everything that was sent has its own limit.
+    const [shown = ""] = page.split("Everything that was sent");
+    assert.ok(shown.length < 100_000, `error ${id}: ${shown.length}`);
+  }
+});
+
+test("the short stack trace leaves out libraries and nothing else", async (t) => {
+  const { see, store } = await start(t);
+  const traces: [string, string][] = [
+    [
+      "RuntimeException: no total in /app/src/Cart.php:12\nStack trace:\n#0 /app/vendor/laravel/Kernel.php(5): Cart->total()\n#1 /app/index.php(3): handle()\n#2 {main}\nCaused by: PDOException: gone",
+      "RuntimeException: no total in /app/src/Cart.php:12\nStack trace:\n#1 /app/index.php(3): handle()\n#2 {main}\nCaused by: PDOException: gone",
+    ],
+    [
+      "Error: a\n    at total (/app/cart.js:1:1)\n    at next (/app/node_modules/x.js:1:1)\nCaused by: Error: root\n    at query (/app/node_modules/pg.js:1:1)",
+      "Error: a\n    at total (/app/cart.js:1:1)\nCaused by: Error: root",
+    ],
+    [
+      'Traceback (most recent call last):\n  File "/usr/lib/python3/dist-packages/x.py", line 1, in run\n    hidden()\n    ~~~~~~^^\n  [Previous line repeated 977 more times]\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+      'Traceback (most recent call last):\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+    ],
+    [
+      "*fs.PathError: x\nshop.Total(0x1)\n\t/app/cart.go:12 +0x1d\nnet/http.serve(0x2)\n\t/usr/local/go/src/net/http/server.go:5 +0x1\nCaused by: *errors.errorString: no disk",
+      "*fs.PathError: x\nshop.Total(0x1)\n\t/app/cart.go:12 +0x1d\nCaused by: *errors.errorString: no disk",
+    ],
+  ];
+  const ruby = "/usr/lib/ruby/gems/3.3.0/gems/pg-1.5/lib/pg.rb";
+  traces.push([
+    `app/cart.rb:2:in 'total': no total (Lost)\n\tfrom ${ruby}:9:in 'each'\n${ruby}:7:in 'query': gone (PG::Error)\n\tfrom ${ruby}:8:in 'run'`,
+    `app/cart.rb:2:in 'total': no total (Lost)\n${ruby}:7:in 'query': gone (PG::Error)`,
+  ]);
+  const errors = traces.map(([stack], index): Event => {
+    const data = { attributes: { "exception.stacktrace": stack } };
+    return { time: Date.now(), kind: "error", type: `E${"x".repeat(index)}`, message: "a", data };
+  });
+  const issues = await store.write(() => store.addEvents(1, errors));
+  await store.flush();
+  for (const [index, [stack, short]] of traces.entries()) {
+    const page = (await see(`/errors/${issues[index]}`))
+      .replaceAll("&quot;", '"')
+      .replaceAll("&gt;", ">")
+      .replaceAll("&#39;", "'");
+    assert.ok(page.includes(`<pre>${short}</pre>`), short);
+    assert.ok(page.includes(`<pre>${stack}</pre>`), "the whole one is there too");
+  }
+});
+
+test("a stack trace of libraries only is shown whole, and a long line is read fast", () => {
+  const waiting =
+    "Error: a\n    at query (/app/node_modules/pg.js:1:1)\n    at async Promise.all (index 0)";
+  assert.equal(withoutLibraries(waiting).own, 0, "waiting for several is no place in the code");
+  assert.equal(
+    withoutLibraries(waiting.replace("async Promise.all (index", "eval (eval at x")).own,
+    0,
+  );
+  const started = performance.now();
+  withoutLibraries(":in `".repeat(20_000));
+  assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+});
+
+test("a person is found by an address that a setting keeps", async (t) => {
+  const { store } = await start(t, [], undefined, { keep: ["email"] });
+  const jane = fromSentry("One", { user: { email: "jane@example.com" } });
+  await store.write(() => store.addEvents(1, jane));
+  await store.flush();
+  assert.deepEqual(await store.issuesWith("user", "jane@example.com", 0), [1]);
+});
+
+test("what was removed is no person and no link, and the people are counted last", async (t) => {
+  const { see, store } = await start(t);
+  const card = "4111 1111 1111 1111";
+  await store.write(() =>
+    store.addEvents(1, [
+      ...fromSentry("One", { user: { id: card }, tags: { paid: card } }),
+      ...fromSentry("Two", { user: { id: card, email: "jane@example.com" } }),
+    ]),
+  );
+  await store.flush();
+  const one = await see("/errors/1");
+  assert.match(one, /This happened\s+once\./);
+  assert.match(one, /<dd>\[card number removed\]<\/dd>/);
+  assert.ok(!one.includes("/errors?text="));
+  assert.match(await see("/errors/2"), /text=user%3A%5Bemail/);
+  assert.equal(await store.people(2, 0), 1);
+  // Many people share what these are stored as.
+  await store.write(() => store.addEvents(1, fromSentry("Three", { user: { id: "10.0.0.7" } })));
+  await store.flush();
+  for (const other of ["5555 5555 5555 4444", "10.0.0.8", "jane@example.com 10.0.0.8"])
+    assert.deepEqual(await store.issuesWith("user", other, 0), [], other);
+  assert.deepEqual(await store.issuesWith("user", "Jane@example.com", 0), [2]);
+
+  const addresses = ["10.0.0.7", "2001:db8:1:2::7", "fd00::7"];
+  const [first] = await store.write(() =>
+    store.addEvents(1, [
+      ...addresses.flatMap((id) => fromSentry("Four", { user: { id } })),
+      ...fromSentry("Five", { user: { id: "o'brien@example.com" } }),
+      ...fromSentry("Six", { user: { id: "jane@example.com 10.0.0.7" } }),
+    ]),
+  );
+  await store.flush();
+  assert.equal(await store.people(Number(first), 0), 0, "nobody knows how many share an address");
+  const four = await see(`/errors/${first}`);
+  assert.match(four, /<dd>fd00::<\/dd>/);
+  assert.ok(!four.includes("/errors?text="));
+  assert.deepEqual(await store.issuesWith("user", "o'Brien@example.com", 0), [Number(first) + 1]);
+  assert.deepEqual(await store.issuesWith("user", "jane@example.com 10.0.0.9", 0), []);
+  const samples = store.samples.bind(store);
+  const people = store.people.bind(store);
+  let isReading = false;
+  store.samples = async (...input) => {
+    isReading = true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return samples(...input).finally(() => (isReading = false));
+  };
+  store.people = (...input) => {
+    assert.ok(!isReading, "both at once can take too much memory");
+    return people(...input);
+  };
+  assert.match(await see("/errors/2"), /1 person/);
 });
 
 test("errors can be ignored for a while, merged, taken out and split on the pages", async (t) => {

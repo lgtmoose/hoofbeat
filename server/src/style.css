@@ -337,6 +337,14 @@ li[aria-current] {
   color: var(--muted);
   font: 13px/24px var(--mono);
 }
+.step {
+  padding: 5px 0;
+}
+.step > time {
+  color: var(--muted);
+  font: 13px/24px var(--mono);
+  margin-right: 8px;
+}
 .event a.short {
   color: var(--ink);
   text-decoration: none;

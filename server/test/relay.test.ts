@@ -71,6 +71,7 @@ async function start(
     false,
     {},
     undefined,
+    undefined,
     relay,
   );
   server.listen(0, "127.0.0.1");

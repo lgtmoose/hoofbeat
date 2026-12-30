@@ -13,7 +13,7 @@ import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
-import { redactor, type RedactOptions } from "./redact.ts";
+import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import {
   DEFAULTS,
@@ -239,6 +239,17 @@ const MAX_SEARCHES = 5;
 const TURN_MS = 5;
 const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
   level, type, left(message, 500) AS message, issue`;
+/** Where our SDKs and those of Sentry say who was affected. The first that is there counts. */
+const PERSON = ["/attributes/user.id", "/user/id", "/user/email", "/user/username"];
+/**
+ * Reads the data of errors in 8 parts: DuckDB reads that of 2,048 events at once, and if each has
+ * 100 KB, they and what it makes of them take more than its memory.
+ */
+const fromData = (columns: string, where: string) =>
+  Array.from(
+    { length: 8 },
+    (_, part) => `SELECT ${columns} FROM events WHERE (${where}) AND seq % 8 = ${part}`,
+  ).join(" UNION ALL ");
 const BATCH = 5000;
 /** The most of a batch that is in memory at once, in characters. */
 const BATCH_SIZE = 20_000_000;
@@ -1130,18 +1141,83 @@ export class Store {
     status: IssueStatus,
     { env, project, text = "" }: Filter & { text?: string | undefined } = {},
     limit = 200,
+    /** These are found as well, whatever the text. */
+    also: number[] = [],
   ): Issue[] {
     return this.rows(
       `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR lower(env) = lower(?2))
          AND (?3 IS NULL OR project = ?3)
-         AND instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
+         AND (instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
+           OR id IN (SELECT coalesce(part, id) FROM issues
+             WHERE id IN (SELECT value FROM json_each(?6))))
        ORDER BY last DESC LIMIT ?4`,
       status,
       env ?? null,
       project ?? null,
       limit,
       text,
+      JSON.stringify(also),
     ) as unknown as Issue[];
+  }
+
+  /** The issues with an error since `from` that has this tag. With "user", also those of this person. */
+  async issuesWith(name: string, value: string, from: number, project?: number): Promise<number[]> {
+    // DuckDB refuses NUL and half an emoji.
+    const clean = (words: string) => words.replaceAll("\0", "").toWellFormed();
+    // An email address is stored as a code, unless a setting keeps it. What else is stored in place
+    // of a value is the same for many people, so the rest around the code must be as it was.
+    const code = this.#redact.text(value);
+    const rest = code.split(/\[email \w+\]/);
+    const isCode = rest.length > 1 && rest.every((part) => value.includes(part));
+    const wanted = [clean(value), clean(isCode ? code : value)];
+    const key = clean(name).replaceAll("~", "~0").replaceAll("/", "~1");
+    const paths = [`/tags/${key}`, `/attributes/${key}`, ...(name === "user" ? PERSON : [])];
+    const list = paths.map((_, index) => `$${index + 7}`).join(", ");
+    // Looking for the text first is faster. The rest of the test is outside, or DuckDB would do it
+    // before it takes the parts apart.
+    const sent = fromData(
+      `issue, CASE WHEN contains(data::VARCHAR, $3) OR contains(data::VARCHAR, $4) THEN data ->> [${list}] END AS sent`,
+      `kind = 'error' AND issue IS NOT NULL AND time >= epoch_ms($1::BIGINT)
+       AND ($2 IS NULL OR project = $2)`,
+    );
+    const found = await this.#read(
+      `SELECT issue FROM (${sent}) GROUP BY issue HAVING bool_or(list_has_any(sent, [$5, $6]))`,
+      [
+        from,
+        project ?? null,
+        ...wanted.map((one) => JSON.stringify(one).slice(1, -1)),
+        ...wanted,
+        ...paths,
+      ],
+    );
+    return found.flatMap(({ issue }) => issue ?? []);
+  }
+
+  /** How many people an issue hit since `from`, or why that isn't known. Its page waits for this. */
+  async people(issue: number, from: number): Promise<number | string> {
+    if (this.#searches)
+      return "The people weren't counted, because a search is running. Try again soon.";
+    const names = PERSON.map((_, index) => `sent[${index + 1}]`)
+      .map(
+        (one) =>
+          `CASE WHEN ${one} <> '' AND NOT regexp_matches(${one}, '${SHARED.source}', 'i') THEN ${one} END`,
+      )
+      .join(", ");
+    const sent = fromData(
+      `data ->> ['${PERSON.join("', '")}'] AS sent`,
+      `issue IN (${this.family(issue)}) AND time >= epoch_ms($1::BIGINT)`,
+    );
+    try {
+      const [row] = await this.#read(
+        `SELECT count(DISTINCT coalesce(${names}))::INTEGER AS n FROM (${sent})`,
+        [from],
+        1000,
+      );
+      return Number((row as { n?: number } | undefined)?.n);
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      return "These are too many errors to count the people in them.";
+    }
   }
 
   countIssues({ env, project }: Filter): number {
@@ -1179,7 +1255,7 @@ export class Store {
       // Its map can have come after it. Nobody reads more than a few.
       const { event: readable, missing } =
         index < 3 ? this.maps.resolve(project, event) : { event, missing: undefined };
-      return { ...event, stack: stackOf(readable), missing };
+      return { ...event, stack: stackOf(readable), readable, missing };
     });
   }
 
@@ -1359,21 +1435,21 @@ export class Store {
   }
 
   /** Reads one after the other. One that takes too long is stopped. */
-  async #read(sql: string, values: (string | number | null)[]): Promise<Found[]> {
+  async #read(sql: string, values: (string | number | null)[], most = 5000): Promise<Found[]> {
     if (this.#searches >= MAX_SEARCHES)
       throw new StoreError("Too many searches are waiting. Try again soon.");
     this.#searches++;
     const result = this.#turn.then(async () => {
       const read = () => {
         // Again and again: one that arrives before the query has started does nothing.
-        const timer = setInterval(() => this.#reader.interrupt(), this.searchMs);
+        const timer = setInterval(() => this.#reader.interrupt(), Math.min(most, this.searchMs));
         return this.#reader.runAndReadAll(sql, values).finally(() => clearInterval(timer));
       };
       try {
         const found = await read();
         return found.getRowObjectsJson() as unknown as Found[];
       } catch (error) {
-        if (!String(error).includes("INTERRUPT")) throw error;
+        if (!/INTERRUPT|Out of Memory/.test(String(error))) throw error;
         throw new StoreError("This search took too long. Choose a shorter time or fewer events.");
       } finally {
         this.#searches--;
@@ -2356,7 +2432,16 @@ export class Store {
   }
 
   async query(sql: string, values: (string | number)[] = []) {
-    return (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    const read = async () => (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    try {
+      return await read();
+    } catch (error) {
+      if (!String(error).includes("Out of Memory")) throw error;
+      // A search can take all of it for a moment. Once more in its line, so that none runs then.
+      const again = this.#turn.then(read);
+      this.#turn = again.catch(() => undefined);
+      return again;
+    }
   }
 
   /** Copies everything to `target`, in place of what is there, while Hoofbeat keeps working. */

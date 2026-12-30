@@ -432,7 +432,18 @@ Errors with the same type, thrown at the same place in your own code, are one is
 - **Merge errors that are the same problem.** Choose open ones of one project and environment, spelled the same, on the Errors page. One that is in the open alert of a job can be merged when that is over. The oldest stays, and what arrives later for the others counts for it too. You aren't told again if one of them is in an open alert. Its page lists the others, and each can be taken out again. Both then have the mark and the alert that the merged one has now, until you mark one of them. So the oldest doesn't get back what it was before, and an alert that began with another error doesn't name the deploy of this one. Nor does an alert name the deploy of one that was taken out, until it comes back.
 - **Split an error whose events are different problems.** When it is open and the latest 10 say different things, its page has a button for it. From then on, each message is an error of its own, without its numbers, IDs and quoted text. The old one keeps what it had, and you mark it as fixed yourself. The new ones name no deploy, because a message can be older than the split. For the same reason they begin with the releases of the old one, so none of those brings them back after a fix.
 
-The Errors page searches titles, places and services.
+The Errors page searches titles, places and services. `route:/checkout` also finds the errors that had this tag in the last 30 days, and `user:42` those that hit this person or had such a tag. An email address works too, though only its code is stored.
+
+The page of an error shows how many people it hit in the last 30 days, if your code says who with `setUser()`, ours or Sentry's. Of the latest one it shows your own code first, then the steps before it (`addStep()`, or Sentry's breadcrumbs), the request, the person and the tags. A tag or a person leads to the errors with it that have the same status, such as open, unless it is cut, a list, or has a name that the search can't take. Coding agents see the number of people in `get_issue`.
+
+**To make an issue of it,** set `HOOFBEAT_TRACKER` to the page that makes a new one, such as `https://github.com/acme/shop/issues/new` or `https://linear.app/acme/team/ENG/new`. Then the page of an error has a link that opens it with the title, the place, how often it happened, how many people it hit, the release and a link back already filled in. Hoofbeat asks for no access and keeps nothing about it, so you see and send it yourself.
+
+- **People are counted by one name,** the first that is there of the ID, the email address and the username. Somebody who is sometimes known by one and sometimes by another counts twice. An IP address isn't a person, also when it is sent as the ID, and neither is a name that was [removed](#secrets-and-personal-data).
+- **A tag is a name, a colon and a value** without a space between them. The name starts with a letter and has no space or colon. `TypeError: x`, `127.0.0.1:5432` and `https://example.com` are only text. `cart.js:12` could be a tag, so it is looked up as both.
+- **Searches for a tag wait in the same line as those of the Events page:** one at a time, for at most 5 seconds. On 4 cores, 300,000 errors of 5 kB took under a second.
+- **The page of an error doesn't wait for them.** While one runs, the people aren't counted, and a count stops after a second. That is enough for hundreds of thousands of errors of 5 kB. The page and `get_issue` say so when there is no count.
+
+Not covered: a tag's value in another case or only a part of it, a value that was stored [shortened or removed](#secrets-and-personal-data), such as an IP address, tags that an old Sentry SDK sends as a list of pairs, and trackers whose address takes other names than `title` and `body`, such as GitLab's.
 
 Not covered: undoing a split, but you can merge the new errors into the old one. The search doesn't find an error by the title of one that was merged into it. After one is taken out, both name the releases of both, and the oldest may show the time of the other as its last. What Hoofbeat itself found, such as a certificate that expires or a release that does worse, is told once. So it can't be merged, and only be ignored for good. The number for "100 more times" can only be changed over the API.
 
@@ -688,6 +699,7 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                             |
 | `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                                       |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                                   |
+| `HOOFBEAT_TRACKER`       |                         | Page of [an issue tracker](#errors) that makes a new issue                                    |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                              |
 | `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                                     |
 | `HOOFBEAT_PAGE_CHANNELS` | `true`                  | `false` turns off the channels from the page, for a copy that must not alert anybody          |

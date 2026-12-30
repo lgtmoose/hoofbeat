@@ -35,8 +35,8 @@ export function sentWith(data: unknown): Html {
     ${isLong && html`<p>This was cut.</p>`}`;
 }
 
-/** The exact time. On this page, seconds matter. */
-const at = (time: number) => {
+/** The exact time, where seconds matter. */
+export const at = (time: number) => {
   const iso = new Date(time).toISOString();
   const day = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" });
   return html`<time datetime="${iso}">${day.format(time)} ${iso.slice(11, 19)}</time>`;
