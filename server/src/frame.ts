@@ -169,7 +169,7 @@ export function carry(text: string, params: URLSearchParams) {
   const kept = render(filterParams(params));
   if (!kept) return text;
   return text.replace(
-    /href="(\/(?:(?:jobs|errors|checks|alerts|releases|events)(?:\/\d+)?)?)(#\w+)?"/g,
+    /href="(\/(?:(?:jobs|errors|checks|alerts|releases|events|projects|channels|people|activity|account)(?:\/\d+)?)?)(#\w+)?"/g,
     (_, path: string, place = "") => `href="${path}?${kept}${place}"`,
   );
 }
@@ -190,7 +190,7 @@ export function sideBar(store: Store, user: User, at: string, url: URL): Html {
   return html`<header class="side">
     <div class="top">
       <a class="home" href="/" aria-label="Hoofbeat">hoofbeat</a>
-      ${switcher(store, at || "/", url)}
+      ${switcher(store, at && at !== "/status" ? at : "/", url)}
       <button type="button" class="find quiet">
         ${icon("search")}<span>Search</span><kbd>Ctrl K</kbd>
       </button>

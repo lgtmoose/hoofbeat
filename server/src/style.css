@@ -12,7 +12,7 @@
   --link: #2445c8;
   --good: #1f7a3a;
   --bad: #b42318;
-  --bars: #a4abb8;
+  --bars: #8d94a2;
   --shade: 0 8px 24px rgb(11 13 16 / 14%);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --bar: 52px;
@@ -206,7 +206,7 @@ kbd {
   min-width: 20px;
   margin-left: auto;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  background: color-mix(in srgb, var(--bad) 9%, transparent);
   color: var(--bad);
   font: 600 11px/18px system-ui;
   font-variant-numeric: tabular-nums;
@@ -715,6 +715,12 @@ p.state {
 .lead + p {
   margin-top: 2px;
 }
+.lead.said {
+  display: none;
+}
+.lead.said + p {
+  margin-top: 0;
+}
 .frames,
 .steps {
   list-style: none;
@@ -915,7 +921,7 @@ dd {
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--good) 15%, transparent);
+  background: color-mix(in srgb, var(--good) 10%, transparent);
   color: var(--good);
   content: "✓";
   font: 700 9px/15px system-ui;
@@ -1465,8 +1471,11 @@ svg g:hover {
   .mark ~ p {
     margin-left: 0;
   }
+  .lead.said {
+    display: block;
+  }
   .list td > a:not(.mark ~ a),
-  .list:has(.act) .sub {
+  .list .sub {
     display: -webkit-box;
     overflow: hidden;
     -webkit-box-orient: vertical;

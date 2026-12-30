@@ -1160,7 +1160,7 @@ test("errors can be ignored for a while, merged, taken out and split on the page
     page,
     /<h1>One<\/h1>[\s\S]*<strong>3<\/strong>\s+events[\s\S]*Merged into this[\s\S]*Two/,
   );
-  assert.match(page, new RegExp(`${new Date(time.now).toISOString().slice(0, 10)}: 3 times`));
+  assert.match(page, new RegExp(`${new Date(time.now).toISOString().slice(0, 13).replace("T", " ")}:00 UTC: 3 times`)); // prettier-ignore
   await act("/errors/1", { part: "2" });
   assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*<strong>1<\/strong>\s+event\b/);
 
@@ -1217,6 +1217,9 @@ test("the list of errors draws their days, also of merged ones, and waits for no
   await store.write(() => store.merge([1, 2], time.now));
   assert.deepEqual((await store.trends([1], 4, time.now)).get(1), [0, 2, 0, 1]);
   assert.match(await see("/errors"), /<title>3 times in the last 14 days</);
+  // Hours are for a new one, and days for one that is older.
+  const day = new Date(time.now).toISOString().slice(0, 10);
+  assert.match(await see("/errors/1"), new RegExp(`Last 30 days[\\s\\S]*<title>${day}: once<`));
   // Both start in this turn, so the first still runs when the second is asked for.
   const [first, second] = [store.trends([1], 4, time.now), store.trends([1], 4, time.now)];
   assert.deepEqual([(await first).size, (await second).size], [1, 0]);

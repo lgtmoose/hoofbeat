@@ -136,6 +136,8 @@ interface Layout {
   isDoor?: boolean;
   /** For passkeys. */
   script?: boolean;
+  /** Everybody sees the same page, with no side bar. */
+  isPublic?: boolean;
 }
 
 /** What a form did, said on the page that comes after it. The address holds only the word. */
@@ -154,19 +156,20 @@ const SECTIONS: Record<string, string> = {
   "/checks": "Checks",
   "/alerts": "Alerts",
   "/events": "Events",
+  "/status": "Status page",
 };
 
 export function page(layout: Layout): Page {
-  const { user, at, status = 200, script } = layout;
+  const { user, isPublic, status = 200, script } = layout;
   const headers = { ...HEADERS, "content-type": "text/html; charset=utf-8" };
-  if (script || (user && at !== "/status"))
+  if (script || (user && !isPublic))
     headers["content-security-policy"] += "; script-src 'self'; connect-src 'self'";
   return { status, headers, body: layout.body.text, layout };
 }
 
 /** `side` is the side bar, on the pages for whoever is signed in. */
 function draw(layout: Layout, side: Html | false, url: URL, said?: string): string {
-  const { heading, body, actions, refresh, isLive, at = "", isDoor, script } = layout;
+  const { heading, body, actions, refresh, isLive, at = "", isDoor, isPublic, script } = layout;
   const section = url.pathname !== at && SECTIONS[at];
   const reload = refresh && html`<meta http-equiv="refresh" content="${refresh}" />`;
   const told = said && html`<p role="status" class="good">${said}</p>`;
@@ -193,7 +196,7 @@ function draw(layout: Layout, side: Html | false, url: URL, said?: string): stri
         <title>${heading.slice(0, 100)} · Hoofbeat</title>
         <link rel="icon" href="/icon.svg" />
         <link rel="stylesheet" href="/style.css" />
-        ${at === "/status" && html`<link rel="alternate" type="application/atom+xml" href="/status.xml" />`}
+        ${isPublic && html`<link rel="alternate" type="application/atom+xml" href="/status.xml" />`}
         ${side && html`<script src="/app.js" defer></script>`}
         ${script && html`<script src="/passkey.js" defer></script>`}
       </head>
@@ -234,6 +237,9 @@ const dayOf = (time: number) =>
   new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" }).format(
     time,
   );
+/** The top bar has room for so much. On a phone it has not, so there the text stays. */
+export const isSaid = (text: string | null | undefined, heading: string) =>
+  !!text && heading.length < 80 && heading.includes(text);
 const times = (count: number) => (count === 1 ? "once" : `${count.toLocaleString("en")} times`);
 
 const planned = (config: JobConfig, { from, until }: Window) =>
@@ -426,7 +432,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           <a href="/jobs/${job.id}">${job.name}</a> <small>${places(job)}</small>
           ${isOdd && html`<small class="sub">${now.reason}</small>`}
         </td>
-        <td class="code">${config.schedule ?? html`<span class="muted">none</span>`}</td>
+        <td class="code">${config.schedule ?? "–"}</td>
         <td class="chart">${lately(now.last)}</td>
         <td class="when">${soon(now.lastPing, config.timezone)}</td>
         <td class="when more">
@@ -545,7 +551,14 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           ),
         )}`
     }`;
-    return page({ heading: "Jobs", body, user, at: "/", refresh: 30 });
+    return page({
+      heading: "Jobs",
+      body,
+      user,
+      at: "/",
+      isLive: true,
+      ...(!text && { refresh: 30 }),
+    });
   }
 
   async function jobPage(job: Job, user: User, problem?: string): Promise<Page> {
@@ -952,7 +965,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const button = (to: string, words: string, look = "") =>
       html`<button name="status" value="${to}" class="${look}">${words}</button>`;
     if (status !== "open") return button("open", "Open again", "quiet");
-    return html`${button("fixed", "Fixed")}
+    return html`${button("fixed", "Mark fixed")}
     ${
       canWait
         ? menu("Ignore", [
@@ -1028,22 +1041,28 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
-    const since = Math.floor(now / DAY) * DAY - 29 * DAY;
+    const month = Math.floor(now / DAY) * DAY - 29 * DAY;
+    // Of a new error, days would be one bar.
+    const isNew = now - issue.first < 2 * DAY;
+    const [size, bars] = isNew ? [DAY / 24, 48] : [DAY, 30];
+    const since = (Math.floor(now / size) - bars + 1) * size;
+    const span = `Last ${bars} ${isNew ? "hours" : "days"}`;
     const [samples, people, counts] = await Promise.all([
       store.samples(issue.id, 10),
-      store.people(issue.id, since),
+      store.people(issue.id, month),
       store.query(
-        `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
+        `SELECT (epoch_ms(time) // ${size})::INTEGER AS bar, count(*)::INTEGER AS n
          FROM events WHERE issue IN (${store.family(issue.id)}) AND time >= epoch_ms($1::BIGINT)
          GROUP BY 1`,
         [since],
       ),
     ]);
-    const perDay = new Map(counts.map((row) => [Number(row["day"]), Number(row["n"])]));
-    const most = Math.max(1, ...perDay.values());
-    const days = Array.from({ length: 30 }, (_, index) => {
-      const n = perDay.get(since / DAY + index) ?? 0;
-      const date = new Date(since + index * DAY).toISOString().slice(0, 10);
+    const perBar = new Map(counts.map((row) => [Number(row["bar"]), Number(row["n"])]));
+    const most = Math.max(1, ...perBar.values());
+    const marked = Array.from({ length: bars }, (_, index) => {
+      const n = perBar.get(since / size + index) ?? 0;
+      const iso = new Date(since + index * size).toISOString();
+      const date = isNew ? `${iso.slice(0, 13).replace("T", " ")}:00 UTC` : iso.slice(0, 10);
       return { look: n ? "fail" : "none", height: n / most, words: `${date}: ${times(n)}` };
     });
     const until = store.cutUntil(issue.project);
@@ -1060,7 +1079,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       end && `for ${duration((end - (changed ?? 0)) / 1000)}`,
       more && `until it happens ${more === 1 ? "once more" : `${more} more times`}`,
     ].filter(Boolean);
-    const count = [...perDay.values()].reduce((sum, n) => sum + n, 0);
+    const count = [...perBar.values()].reduce((sum, n) => sum + n, 0);
     const [deploy] = issue.deploy
       ? store.rows("SELECT release, by, time FROM deploys WHERE id = ?", issue.deploy)
       : [];
@@ -1104,7 +1123,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       <div>
         ${
           newest &&
-          html`<p class="lead">${newest.message}</p>
+          html`<p class="lead ${isSaid(newest.message, issue.title) && "said"}">
+              ${newest.message}
+            </p>
             <p class="muted">
               ${[issue.place, newest.service, newest.release && short(newest.release)].filter(Boolean).join(" · ")}
               · ${ago(newest.time)} · <a href="/events/${newest.seq}#around">Around this</a>
@@ -1114,9 +1135,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ${about}
       <div>
         ${groups(issue, samples, user)}
-        <h2>Last 30 days <small>${times(count)}</small></h2>
-        ${strip("Errors for each of the last 30 days", days)}
-        <p class="row ends"><small>${dayOf(since)}</small><small>today</small></p>
+        <h2>${span} <small>${times(count)}</small></h2>
+        ${strip(`Errors in the ${span.toLowerCase()}`, marked)}
+        <p class="row ends">
+          <small>${isNew ? "2 days ago" : dayOf(since)}</small
+          ><small>${isNew ? "now" : "today"}</small>
+        </p>
         ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
         ${
           newest?.stack &&
@@ -1496,7 +1520,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       heading,
       body,
       user,
-      at: "/status",
+      isPublic: true,
       // With its address, as the feed links to a #fragment, and a browser doesn't load that again.
       refresh: "60; url=/status",
     });
@@ -1520,9 +1544,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     own.searchParams.delete("done");
     const found = await respond(request, own, read);
     if (!found?.layout) return found;
-    const { user, at = "" } = found.layout;
-    // Whoever looks at the status page sees what everybody sees.
-    const side = !!user && at !== "/status" && sideBar(store, user, at, own);
+    const { user, at = "", isPublic } = found.layout;
+    const side = !!user && !isPublic && sideBar(store, user, at, own);
     // A refused form is sent to the same address.
     const said = request.method === "POST" || found.status !== 200 ? undefined : words;
     const body = draw(found.layout, side, own, said);
