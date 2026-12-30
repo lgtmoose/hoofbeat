@@ -13,6 +13,7 @@ import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
+import { BUILT_IN, dropping, type Filter as Dropped } from "./noise.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import { Traces, type Span } from "./traces.ts";
@@ -293,6 +294,8 @@ interface Counts {
   issues?: Map<string, number>;
   /** Hoofbeat's own errors get an issue even when an app has sent too many. */
   isOwn?: true;
+  /** The browser that sent them. */
+  agent?: string | undefined;
 }
 
 /** An event as JSON text. It is moved without being parsed, which could take 60 times the memory. */
@@ -562,15 +565,19 @@ const MIGRATIONS = [
    CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;
    UPDATE issues SET owner = 0 WHERE owner IS NULL AND (id IN (SELECT issue FROM warnings)
      OR title GLOB '* does worse: [0-9]* times in [0-9]* minutes, and at most [0-9]* in half an hour before: *');`,
+  // The errors that a project drops, and how many that were.
+  `CREATE TABLE filters (
+     project INTEGER NOT NULL REFERENCES projects, rule TEXT NOT NULL, off INTEGER NOT NULL DEFAULT 0,
+     dropped INTEGER NOT NULL DEFAULT 0, last INTEGER, PRIMARY KEY (project, rule));`,
   // The requests of each endpoint in each hour, counted by how long they took. See traces.ts. The
-  // hours are counted from 1970.
+  // hours are counted from 1970. When an endpoint is deleted, its rows go afterwards, in steps.
   `CREATE TABLE endpoints (
      id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
      env TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, last INTEGER NOT NULL,
      UNIQUE (project, env, service, name));
    CREATE INDEX endpoints_last ON endpoints (project, last);
    CREATE TABLE requests (
-     endpoint INTEGER NOT NULL REFERENCES endpoints ON DELETE CASCADE, hour INTEGER NOT NULL,
+     endpoint INTEGER NOT NULL, hour INTEGER NOT NULL,
      release TEXT NOT NULL, failed INTEGER NOT NULL,
      ${Array.from({ length: 33 }, (_, step) => `d${step} INTEGER NOT NULL`).join(", ")},
      PRIMARY KEY (endpoint, hour, release)) WITHOUT ROWID;`,
@@ -911,11 +918,13 @@ export class Store {
     await this.write(() => {
       this.#erase(id);
       this.run("DELETE FROM keys WHERE project = ?", id);
+      this.run("DELETE FROM filters WHERE project = ?", id);
       this.run("DELETE FROM map_files WHERE project = ?", id);
       this.run("DELETE FROM projects WHERE id = ?", id);
       this.run("DELETE FROM meta WHERE name = ?1 OR instr(name, ?1 || ' ') = 1", `cut ${id}`);
       this.maps.dropUnused();
     });
+    await this.traces.prune();
     await this.flush();
     await this.#dropOrphans();
   }
@@ -942,6 +951,7 @@ export class Store {
         const project = this.projects().find((one) => one.id === id)?.name;
         this.note(`deleted the environment ${env} of the project ${project}`);
       });
+      await this.traces.prune();
     });
   }
 
@@ -992,10 +1002,55 @@ export class Store {
     });
   }
 
-  /** Returns the issue of each error, also when that was merged into another one. */
+  /** What a project drops. The usual ones have no row until they are used or turned off. */
+  filters(project: number): Dropped[] {
+    const sql = "SELECT rule, off, dropped, last FROM filters WHERE project = ? ORDER BY rowid";
+    const rows = this.rows(sql, project) as unknown as Dropped[];
+    const usual = Object.keys(BUILT_IN).map(
+      (rule) => rows.find((row) => row.rule === rule) ?? { rule, off: 0, dropped: 0, last: null },
+    );
+    return [...usual, ...rows.filter(({ rule }) => !(rule in BUILT_IN))];
+  }
+
+  /** The latest errors that apps sent, newest first, as far as they aren't too much to read. */
+  async latestErrors(project: number): Promise<Event[]> {
+    await this.flushSoon();
+    // What was sent is long, so it is read only of those that are wanted.
+    const rows = await this.query(
+      `SELECT issue, type, message, release, env, data FROM events WHERE seq IN (
+         SELECT seq FROM (
+           SELECT seq, sum(coalesce(bytes, 1e6)) OVER (ORDER BY seq DESC) AS size FROM (
+             SELECT seq, bytes FROM events WHERE project = $1 AND kind = 'error' AND issue IS NOT NULL
+             ORDER BY seq DESC LIMIT 500))
+         WHERE size < 5e6)
+       ORDER BY seq DESC`,
+      [project],
+    );
+    const read = (row: object) => ({ ...row, data: JSON.parse((row as { data: string }).data) });
+    const errors = rows.map(read) as unknown as (Event & { data?: { format?: string } })[];
+    return errors.filter(({ data }) => data?.format !== "check");
+  }
+
+  /**
+   * Returns the issue of each error, also when that was merged into another one. Nothing for one
+   * that is dropped.
+   */
   addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
+    const isSent = !counts.isOwn && events.some(({ kind }) => kind === "error");
+    const rules = isSent ? this.filters(project).flatMap(({ rule, off }) => (off ? [] : rule)) : [];
     return events.map((sent) => {
       const event = this.#clean(sent);
+      const noise = event.kind === "error" && dropping(event, rules, counts.agent);
+      if (noise) {
+        this.run(
+          `INSERT INTO filters (project, rule, dropped, last) VALUES (?, ?, 1, ?)
+           ON CONFLICT DO UPDATE SET dropped = dropped + 1, last = excluded.last`,
+          project,
+          noise,
+          Date.now(),
+        );
+        return undefined;
+      }
       // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
       if (counts.isOwn) event.data = sent.data;
       const issue =
@@ -2264,7 +2319,6 @@ export class Store {
       this.run("DELETE FROM visits WHERE last < ?", before);
       this.run("DELETE FROM crashes WHERE time < ?", before);
       this.maps.prune(before);
-      this.traces.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
       this.run("DELETE FROM incidents WHERE resolved < ?", history);
@@ -2285,6 +2339,7 @@ export class Store {
           cut as number,
         );
     });
+    await this.traces.prune(before);
     // Not while events are being moved: an event that is in both places must stay in both.
     await this.flush();
     await this.#removeInSteps(() => `time < epoch_ms(${before}::BIGINT)`);
@@ -2343,14 +2398,15 @@ export class Store {
     const [count = 1] = await one("SELECT count(*)::DOUBLE FROM events");
     const sizes = "sum(bytes)::DOUBLE AS size";
     const isTrace = "coalesce(kind = 'trace', false)";
-    const [project = 0, size = 0, total = 0, traces = 0] = await one(
+    // The traces of all projects are one, or each would need a round of its own.
+    const [project = 0, size = 0, total = 0] = await one(
       `SELECT * FROM (
-         SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE AS total, ${isTrace}::INTEGER AS traces
+         SELECT if(${isTrace}, -1, project) AS project, ${sizes}, (sum(size) OVER ())::DOUBLE AS total
          FROM events GROUP BY ALL)
-       ORDER BY traces = 1 AND sum(size) FILTER (traces = 1) OVER () > total / 100 DESC, size DESC
-       LIMIT 1`,
+       ORDER BY project = -1 AND size > total / 100 DESC, size DESC LIMIT 1`,
     );
-    const whose = `project = ${project} AND ${isTrace} = ${Boolean(traces)}`;
+    const isProject = project !== -1;
+    const whose = isProject ? `project = ${project} AND NOT ${isTrace}` : isTrace;
     // Of the project with the most text, the oldest go. At most half of it, as another one may hold
     // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
     // second can be faster than that.
@@ -2369,7 +2425,7 @@ export class Store {
     const cut = Math.min(Date.now(), Math.max(this.cutUntil(project), until));
     // A full disk can refuse this, and then the deletion is needed most.
     await this.write(() => {
-      if (!traces) this.meta(`cut ${project}`, String(cut));
+      if (isProject) this.meta(`cut ${project}`, String(cut));
       this.#tellFull(now);
     }).catch((error: unknown) =>
       console.error("Nobody can be told that events are deleted early:", error),

@@ -753,18 +753,23 @@ const DIALECTS = (
   system,
   // The first group is kept. A word right before a quote, as in E'...', can change how it is read.
   token: new RegExp(
-    String.raw`(\s+|${WORD}(?![\w'"\`])|-(?!-)|\/(?!\*)|[?:@%.,;()=<>!+*&|^~]|${quoted})|'[^'\\]*'(?!')|\d[\w.]*`,
+    String.raw`(\s+|${WORD}(?![\w'"\`])|-(?!-)|\/(?!\*)|;\s*$|[?:@%.,()=<>!+*&|^~]|${quoted})|'[^'\\]*'(?!')|\d[\w.]*`,
     "giy",
   ),
 }));
 
+/** Others can have a secret without quotes: ALTER USER app IDENTIFIED BY ... Spans of pg have a prefix. */
+const STATEMENT = /^\s*(?:[a-z_.]+:)?(?:select|insert|update|delete|merge|replace|with)\b/i;
+
 /**
  * SQL with ? for each text and number. It ends with … at the first thing that isn't surely one of
- * these, such as a backslash or a comment. Nothing, if the database isn't known to speak SQL.
+ * these, such as a backslash, a comment or a second statement. Of what neither reads nor writes
+ * rows, only the first word is kept. Nothing, if the database isn't known to speak SQL.
  */
 export function withoutValues(sql: string, system: string): string | undefined {
   const token = DIALECTS.find((one) => one.system.test(system))?.token;
   if (!token) return undefined;
+  if (!STATEMENT.test(sql)) return sql.trim().replace(/^([a-z]*)[^a-z][^]*$/i, "$1…");
   let [kept, end] = ["", 0];
   for (const [all, same] of sql.matchAll(token)) {
     kept += same ?? "?";

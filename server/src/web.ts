@@ -15,6 +15,7 @@ import { historyPages } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
+import { BUILT_IN, parseFilters } from "./noise.ts";
 import { passkeys } from "./passkeys.ts";
 import { may, nameIn, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
@@ -240,6 +241,13 @@ export interface WebOptions {
   /** The page of an issue tracker that makes a new issue. */
   tracker?: URL | undefined;
 }
+
+interface Draft {
+  form: URLSearchParams;
+  rules?: string[];
+  found?: Awaited<ReturnType<typeof setup.wouldDrop>>;
+}
+const WORDS = { sentryDsn: "The Sentry DSN", drop: "The rules" };
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
 export const alertKey = (token: string, alert: number) =>
@@ -1191,7 +1199,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: "Releases", body, user, at: "/releases", refresh: 60 });
   }
 
-  function projectsPage(user: User, problem?: string): Page {
+  /** `draft` is what was typed and isn't saved yet, and what it would do. */
+  function projectsPage(user: User, problem?: string, draft?: Draft): Page {
     const projects = store.projects();
     const jobs = store.jobs();
     const isAdmin = may(user, "admin");
@@ -1227,6 +1236,88 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </small>
       </details>`;
     };
+    const noiseOf = (id: number) => {
+      const all = store.filters(id);
+      const { form, found, rules: next = [] } = Number(draft?.form.get("id")) === id ? draft! : {};
+      const rules = form?.get("drop") ?? setup.rulesOf(store, id).join("\n");
+      const total = all.reduce((sum, { dropped }) => sum + dropped, 0);
+      return html`<details ${form && "open"}>
+        <summary>Errors to drop: ${total} so far</summary>
+        <ul>
+          ${all.map(
+            ({ rule, off, dropped, last }) =>
+              html`<li>
+                <form method="post" class="row">
+                  <span
+                    >${BUILT_IN[rule as keyof typeof BUILT_IN] ?? html`<code>${rule}</code>`}:
+                    ${off ? "kept, " : ""}${dropped} dropped${last && html`, last ${ago(last)}`}
+                    ${
+                      rule === "extensions" &&
+                      html`<small>
+                        Keep these if this project is a browser extension, or its own errors are
+                        lost. Our browser SDK never sends them.
+                      </small>`
+                    }</span
+                  >
+                  ${
+                    rule in BUILT_IN &&
+                    html`<input type="hidden" name="id" value="${id}" />
+                      <input type="hidden" name="${rule}" value="${off ? "drop" : "keep"}" />
+                      ${button("usual", off ? "Drop them" : "Keep them")}`
+                  }
+                </form>
+              </li>`,
+          )}
+        </ul>
+        ${found && wouldDrop(found)}
+        ${
+          isAdmin &&
+          html`<form method="post" class="fields">
+            <input type="hidden" name="id" value="${id}" />
+            ${
+              found &&
+              html`<input type="hidden" name="seen" value="${setup.stampOf(store, id, next)}" />`
+            }
+            <label
+              >Your own rules, one on each line
+              <textarea
+                name="drop"
+                rows="4"
+                spellcheck="false"
+                placeholder="message: *is not defined*"
+                ${form && "autofocus"}
+              >
+${rules}</textarea>
+            </label>
+            ${button("noise", found ? "Save" : "Check")}
+          </form>`
+        }
+        <small>
+          A rule begins with message, type, release, env or address, and * is any text. What is
+          dropped isn't stored and alerts nobody. Copies to Sentry still have it.
+        </small>
+      </details>`;
+    };
+    const wouldDrop = ({ looked, issues }: NonNullable<Draft["found"]>) =>
+      html`<div role="status">
+        <p>
+          Not saved yet. Your own rules will be those below, in place of those above. Of the last
+          ${looked} errors, these rules would have dropped
+          ${issues.reduce((sum, { errors }) => sum + errors, 0)}, from
+          ${new Set(issues.map(({ issue }) => issue)).size} issues.
+        </p>
+        <ul>
+          ${issues
+            .slice(0, 20)
+            .map(
+              ({ issue, title, errors, rule }) =>
+                html`<li>
+                  <a href="/errors/${issue}">${title}</a>: ${errors}, by <code>${rule}</code>
+                </li>`,
+            )}
+        </ul>
+        ${issues.length > 20 && html`<p>And ${issues.length - 20} more.</p>`}
+      </div>`;
     // Whoever saw the shared tokens could still use them after being removed.
     const forAdmins = html`<h2>New project</h2>
       <form method="post" class="fields">
@@ -1288,7 +1379,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               )}
             </ul>
             ${!keys.length && html`<p>This project has no key, so nothing can send to it.</p>`}
-            ${(isAdmin || sentryDsn) && relayTo(id, sentryDsn)}
+            ${(isAdmin || sentryDsn) && relayTo(id, sentryDsn)} ${noiseOf(id)}
             ${
               isAdmin &&
               html`<details>
@@ -1331,10 +1422,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const action = form.get("action");
     const id = Number(form.get("id"));
     try {
-      if (action === "add" || action === "rename" || action === "relay") {
-        const needed = action === "relay" ? [] : ["name"];
+      if (action === "noise") {
+        const { drop } = setup.fromText({ drop: setup.DROP }, form);
+        const given = setup.check({ drop: setup.DROP }, [], { drop }, WORDS);
+        const rules = parseFilters((given["drop"] ?? []) as string[]);
+        if (!(await setup.saveRules(store, id, rules, form.get("seen"))))
+          return projectsPage(user, undefined, {
+            form,
+            rules,
+            found: await setup.wouldDrop(store, id, rules),
+          });
+      }
+      if (["add", "rename", "relay", "usual"].includes(action ?? "")) {
+        const needed = action === "add" || action === "rename" ? ["name"] : [];
         const sent = setup.fromText(setup.PROJECT, form);
-        const given = setup.check(setup.PROJECT, needed, sent, { sentryDsn: "The Sentry DSN" });
+        const given = setup.check(setup.PROJECT, needed, sent, WORDS);
         await setup.saveProject(store, relay, given, action === "add" ? undefined : id);
       }
       if (action === "add-key") await setup.addKey(store, id);
@@ -1347,7 +1449,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         await store.removeProject(id);
       }
     } catch (error) {
-      return projectsPage(user, setup.refusal(error));
+      return projectsPage(user, setup.refusal(error), action === "noise" ? { form } : undefined);
     }
     return redirect(`/projects?done=${action?.startsWith("delete") ? "deleted" : "saved"}`);
   }

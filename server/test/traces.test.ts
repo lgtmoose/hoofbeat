@@ -115,6 +115,10 @@ test("requests are counted by endpoint, with their failures and how long they to
   assert.ok(Math.abs(orders.p50 / 50 - 1) < 0.19, `${orders.p50} is close to 50`);
   assert.ok(Math.abs(orders.p95 / 95 - 1) < 0.19, `${orders.p95} is close to 95`);
   assert.deepEqual([others.endpoint, others.requests], ["GET without a route", 2]);
+  await send([request("/blank")], { "deployment.environment.name": "  " });
+  const { endpoints: inProduction } = await read("/endpoints?env=production");
+  const blank = inProduction.find((one: { endpoint: string }) => one.endpoint === "GET /blank");
+  assert.equal(blank.env, "production");
   const one = await read("/endpoints?release=2.0&env=STAGING&project=test");
   assert.deepEqual(
     one["endpoints"].map((found: { requests: number }) => found.requests),
@@ -304,22 +308,30 @@ test("what is kept of a span is short and has no secrets", async (t) => {
     ["mysql", "SELECT `a` FROM b WHERE c = 'x' AND d IN (?, :name, @name, 1e5)", "SELECT `a` FROM b WHERE c = ? AND d IN (?, :name, @name, ?)"], // prettier-ignore
     ["microsoft.sql_server", "SELECT [a] FROM b WHERE c = 0x1F", "SELECT [a] FROM b WHERE c = ?"],
     // From here on, what ends a text depends on the database, or it can be one.
-    ["postgresql", `a = 'it''s hunter2'`, "a = …"],
-    ["postgresql", String.raw`a = E'it\'s hunter2'`, "a = …"],
-    ["postgresql", "a = $$it's hunter2$$", "a = …"],
-    ["postgresql", `a = 'hunter2`, "a = …"],
-    ["postgresql", `a = "it's hunter2"`, "a = …"],
-    ["postgresql", "a -- it's\n = 'hunter2'", "a …"],
-    ["mysql", String.raw`a = 'it\'s hunter2'`, "a = …"],
-    ["mysql", `a = "hunter2"`, "a = …"],
-    ["mysql", "a # it's\n = 'hunter2'", "a …"],
-    ["mysql", "`it's` = 'hunter2'", "…"],
-    ["mysql", "a /* it's */ = 'hunter2'", "a …"],
-    ["oracle", "a = q'[it's hunter2]'", "a = …"],
-    ["sqlite", `a = "hunter2"`, "a = …"],
-    ["mssql", "[it's] = 'hunter2'", "…"],
-    ["mssql", "[a ' b] = ' hunter2 '", "…"],
-    ["mssql", "a = $4111", "a = …"],
+    ["postgresql", `SELECT a = 'it''s hunter2'`, "SELECT a = …"],
+    ["postgresql", String.raw`SELECT a = E'it\'s hunter2'`, "SELECT a = …"],
+    ["postgresql", "SELECT a = $$it's hunter2$$", "SELECT a = …"],
+    ["postgresql", `SELECT a = 'hunter2`, "SELECT a = …"],
+    ["postgresql", `SELECT a = "it's hunter2"`, "SELECT a = …"],
+    ["postgresql", "SELECT a -- it's\n = 'hunter2'", "SELECT a …"],
+    ["mysql", String.raw`SELECT a = 'it\'s hunter2'`, "SELECT a = …"],
+    ["mysql", `SELECT a = "hunter2"`, "SELECT a = …"],
+    ["mysql", "SELECT a # it's\n = 'hunter2'", "SELECT a …"],
+    ["mysql", "SELECT `it's` = 'hunter2'", "SELECT …"],
+    ["mysql", "SELECT a /* it's */ = 'hunter2'", "SELECT a …"],
+    ["oracle", "SELECT a = q'[it's hunter2]'", "SELECT a = …"],
+    ["sqlite", `SELECT a = "hunter2"`, "SELECT a = …"],
+    ["mssql", "SELECT [it's] = 'hunter2'", "SELECT …"],
+    ["mssql", "SELECT [a ' b] = ' hunter2 '", "SELECT …"],
+    ["mssql", "SELECT a = $4111", "SELECT a = …"],
+    // A secret can stand there without quotes.
+    ["mysql", "ALTER USER app IDENTIFIED BY hunter2", "ALTER…"],
+    ["postgresql", " set role hunter2", "set…"],
+    ["postgresql", "COMMIT", "COMMIT"],
+    ["postgresql", "'hunter2'", "…"],
+    ["mysql", "SELECT a; ALTER USER app IDENTIFIED BY hunter2", "SELECT a…"],
+    ["postgresql", "SELECT a; ", "SELECT a; "],
+    ["postgresql", "pg.query:SELECT shop", "pg.query:SELECT shop"],
     // Not SQL, or not known to be.
     ["mongodb", '{"find":"users","filter":{"pin":4111}}', undefined],
     ["redis", "SET a hunter2", undefined],
@@ -339,7 +351,7 @@ test("what is kept of a span is short and has no secrets", async (t) => {
   const { spans } = await read(`/traces/${other}`);
   assert.deepEqual(
     spans.map((one: { name: string }) => one.name),
-    ["database", "find users", "SET a ?", "database"],
+    ["database", "find users", "SET…", "database"],
   );
   assert.doesNotMatch(JSON.stringify(spans), /hunter2/);
 });
@@ -431,6 +443,52 @@ test("nobody can fill the disk with counts", async (t) => {
   assert.equal(counts, 1, "they are counted once for a message");
   const [found] = store.traces.endpoints(later, {}, 1);
   assert.deepEqual([found?.endpoint, found?.requests], ["other endpoints", 1000]);
+});
+
+test("counts are deleted in steps, so that others get their turn", async (t) => {
+  const { store } = await start(t);
+  const zeros = Array.from({ length: 33 }, () => 0).join();
+  const hour = NOW / HOUR;
+  const fill = (project: number, hour: number) =>
+    store.write(() => {
+      const sql =
+        "INSERT INTO endpoints (project, env, service, name, last) VALUES (?, 'x', '', ?, ?)";
+      for (let n = 0; n < 40; n++) {
+        const id = store.run(sql, project, `GET /${last++}`, Math.floor(hour)).lastInsertRowid;
+        store.run(
+          `INSERT INTO requests WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+           SELECT ?, ? - i, 'a', 0, ${zeros} FROM n`,
+          id,
+          Math.floor(hour),
+        );
+      }
+    });
+  const rows = () => Number(store.rows("SELECT count(*) AS n FROM requests")[0]?.["n"]);
+  /** The most rows that go between two turns of others. */
+  const most = async (work: Promise<unknown>) => {
+    let [before, largest, isDone] = [rows(), 0, false];
+    void work.finally(() => (isDone = true));
+    while (!isDone) {
+      await store.write(() => {
+        largest = Math.max(largest, before - rows());
+        before = rows();
+      });
+    }
+    await work;
+    return largest;
+  };
+  await store.write(() => store.addProject("other"));
+  await fill(1, hour);
+  await fill(2, hour);
+  const old = await most(store.prune(90, NOW + 90 * 24 * HOUR - 500 * HOUR));
+  assert.equal(rows(), 2 * 40 * 500);
+  assert.ok(old < 60_000, `${old} at once`);
+  await fill(1, hour);
+  assert.ok((await most(store.removeEnvironment(1, "x"))) < 60_000);
+  assert.equal(rows(), 40 * 500, "of the other project");
+  await fill(1, hour);
+  assert.ok((await most(store.removeProject(1))) < 60_000);
+  assert.equal(rows(), 40 * 500);
 });
 
 test("the pattern of an address is kept as it is", async (t) => {
@@ -594,12 +652,14 @@ test("traces go when they are old, and never cost an error its place", async (t)
   await store.makeRoom(NOW, 1);
   const left = await count("error");
   assert.ok(left < 4001, "a few traces don't save a flood of errors");
-  // Each project has less than 1% in traces, but not all of them together.
-  await add(10, "trace");
-  await store.write(() => store.addProject("other"));
+  // Each project has less than 1% in traces, but not all of them together, and one round cuts all.
+  await add(40, "trace");
+  await store.write(() => ["b", "c", "d", "e", "f", "g", "h"].map((one) => store.addProject(one)));
   await store.flush();
-  await store.query("UPDATE events SET project = 2 WHERE kind = 'trace' AND seq % 2 = 0");
+  await store.query("UPDATE events SET project = 1 + seq % 8 WHERE kind = 'trace'");
+  const had = await count("trace");
   await store.makeRoom(NOW, 1);
+  assert.ok((await count("trace")) <= had / 2 + 1, `${await count("trace")} of ${had}`);
   assert.equal(await count("error"), left);
 
   await send([request("/a")]);

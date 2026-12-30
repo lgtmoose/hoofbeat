@@ -127,11 +127,8 @@ jobs:
       SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: false
-      - run: go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+      # Installs the command.
+      - uses: lgtmoose/hoofbeat@v0.4.0
       # In a pull request, a difference (1) is fine, and an error (2) isn't.
       - if: github.event_name == 'pull_request'
         run: hoofbeat sync --check || test $? -eq 1
@@ -264,6 +261,7 @@ Your apps can go on sending to Sentry through Hoofbeat, so only one DSN changes.
 - **The copy still has personal data in it.** It is what your app sent, before Hoofbeat [removes anything](#secrets-and-personal-data), because Sentry got the same before.
 - **Hoofbeat never waits for Sentry.** A copy leaves after the app has its answer, and has 10 seconds. At most 100 copies of a project are on their way at once, and 20 MB, with 60 MB for all projects together. Above that, copies are dropped, so one Sentry that hangs doesn't hold up other projects. A copy of more than 32 KB is packed before it leaves. It needs room for its unpacked size until then, so a large one can be dropped while others are on their way, and after that only its packed size counts. Each copy does take some work: on one core, 200 events of 4 kB a second, or 50 of 40 kB, are answered as fast as without copies. At 500 of 4 kB, 99% were answered within 0.4 to 1 second instead of 0.1.
 - **When Hoofbeat can't store or read an envelope,** such as with a full disk, Sentry still gets its copy. But it goes nowhere if its key is wrong, if it is more than 20 MB unpacked, if it can't be unpacked, or if Hoofbeat is too busy to read it. All but the first count as dropped, unless the key is only inside the envelope, as with a tunnel.
+- **Errors that Hoofbeat [drops](#errors-you-dont-want)** still go to Sentry. The copy is all that your app sent.
 - **When Sentry answers 429,** copies wait out its `Retry-After`, an hour at most, and are dropped until then. Only envelopes with the same types of data wait, so a used-up quota for replays doesn't stop errors or traces.
 - **The Projects page and the API count** what was passed on, failed and dropped since the last start, with the last reason. Another DSN starts at 0.
 - **The DSN needs HTTPS and a public host.** Only with `HOOFBEAT_CHECK_PRIVATE=true` can it be a Sentry of your own at a private address. It can't be Hoofbeat's own DSN, and a copy that comes from a Hoofbeat isn't passed on again.
@@ -450,6 +448,31 @@ Not covered: undoing a split, but you can merge the new errors into the old one.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
+### Errors you don't want
+
+After an upgrade, this is on for the projects that you have already, as it is for new ones. Hoofbeat drops two kinds of errors that aren't yours to fix: those that a browser extension throws, and those that happen in the browser of a known web crawler, such as Googlebot. An admin can keep either kind, and add rules, under "Errors to drop" of a project on the Projects page.
+
+**If your project is a browser extension,** press "Keep them" beside the errors of extensions, or use the API. Otherwise all of its own errors are dropped. This is for Sentry's SDKs and OpenTelemetry: our own browser SDK never sends errors from an extension.
+
+```
+message: *is not defined*
+type: ChunkLoadError
+release: *-beta
+env: preview
+address: https://shop.example/old/*
+```
+
+- **A rule is a field and a text.** The whole field has to fit, and capitals don't matter. `*` is any text, also none. The message is without the type. The address is that of the page or request. Our own SDK for browsers sends only its path, such as `/old/cart`, up to 200 characters. A project can have 50 rules of up to 200 characters.
+- **You see what it would do first.** Press "Check", and the page shows which stored issues the rules would have dropped, by the last 500 errors of the project, or fewer if those are long. Then you save.
+- **A dropped error is gone.** It isn't stored, makes no issue and alerts nobody. An error that you ignore for a number of times doesn't count it. If it made a job fail, the message about the job doesn't name it. Errors that came before a rule stay, so mark those as fixed or ignore them.
+- **Every rule counts** how many errors it dropped, and when the last one was. The first that fits counts, those from the start before your own. If you remove a rule, its count goes too.
+- **Copies to Sentry** still have [everything](#keep-sentry-while-you-try-hoofbeat).
+- **What Hoofbeat itself finds,** such as a certificate that expires, is never dropped.
+
+Or use the API: `PUT /api/v1/projects/<id>` with `{"drop": ["env: preview"]}`, which replaces all your rules, and `"extensions": "keep"` or `"crawlers": "keep"`. `POST /api/v1/projects/<id>/filters/test` with `drop` says what such rules would have dropped, and changes nothing.
+
+Not covered: logs, pings, deploys and sessions, so a session that crashed with a dropped error still counts as crashed. Rules see an error after [secrets are removed](#secrets-and-personal-data), so they can't look for what was removed. An extension counts only when the innermost place of the last error is in it, so if an extension wraps something that your page calls, such as `fetch`, an error there is dropped too. When it can't be read where an error was thrown, it is kept, also when an extension hides where its code is from. A crawler counts only if it says its name in its browser's user agent, and an error on your server is kept even when a crawler caused it. Regular expressions, and rules that need two fields to fit.
+
 Minified code can only be grouped well with its [source maps](#source-maps), because its names change with every build.
 
 ## Events
@@ -491,8 +514,8 @@ curl -H "$auth" "$api/traces/<trace ID>"
 - **The details of these requests are kept:** the first 3 of an endpoint in each hour, the first 100 that failed, those that are slower than 99% of its others in this hour and the one before, and 1 in 100 of all traces, chosen by the trace's ID, so that all services keep the same ones. There is nothing to set up.
 - **What is chosen is what came in one message.** OpenTelemetry sends spans every few seconds, so a trace arrives in parts. When a request turns out slow or failed, the spans of its trace in the same message are kept. Those that came before it are gone, and so are those of other services, unless their own part was slow or failed too. Only the traces that are chosen by their ID are always whole.
 - **The answer has up to 200 parts of a trace,** each up to 100 KB. With more, it says `"cut": true`.
-- **A span keeps** its name, times and up to 50 attributes of 1,000 characters. Query strings, headers and the parameters of a query are left out, and [secrets are removed](#secrets-and-personal-data) as from errors. Of what is said about a database, only a list of known fields is kept, such as its name and the table. The text of a query is kept only for PostgreSQL, CockroachDB, Redshift, MySQL, MariaDB, Oracle, SQL Server and SQLite, with `?` for each text and number. It ends with `…` at the first thing that could be read in two ways, such as a comment, a backslash or a doubled quote. For other databases, only the operation and the table are kept.
-- **Traces are the first to go.** When events take [too much](#old-data), the traces of all projects are deleted before any error or log, until they are 1% of the text. The counts are kept as many days as events, but outside that limit: 500 endpoints take about 90 MB in 90 days. The most that anyone can make a project take is about 650 MB in 90 days, or 1.5 GB with releases that aren't in Latin letters.
+- **A span keeps** its name, times and up to 50 attributes of 1,000 characters. Query strings, headers and the parameters of a query are left out, and [secrets are removed](#secrets-and-personal-data) as from errors. Of what is said about a database, only a list of known fields is kept, such as its name and the table. The text of a query is kept only for PostgreSQL, CockroachDB, Redshift, MySQL, MariaDB, Oracle, SQL Server and SQLite, with `?` for each text and number, and only when it begins with SELECT, INSERT, UPDATE, DELETE, MERGE, REPLACE or WITH. Of any other, such as ALTER USER, only the first word is kept. It ends with `…` at the first thing that could be read in two ways, such as a comment, a backslash or a doubled quote, and at a second query. For other databases, only the operation and the table are kept.
+- **Traces are the first to go.** When events take [too much](#old-data), the traces of all projects are deleted before any error or log, until they are 1% of the text. The counts are kept as many days as events, but outside that limit: 500 endpoints take about 90 MB in 90 days. The most that anyone can make a project take is about 1 GB in 90 days, or 2 GB with releases that aren't in Latin letters.
 
 Measured on one core of a 2.1 GHz Intel Xeon, with messages of 512 spans, 8 for each request, and 4 at once: about 38,000 spans a second were taken, and every request was counted. A million spans took 4.4 MB of disk, as 3% of the traces were kept. With 100 errors a second at the same time, all errors were stored: half were answered within 2 ms at 5,000 spans a second, as without spans, and 99% within 60 to 120 ms instead of 9. With as many spans as it can take, it was 12 and 129 ms, and the slowest took 0.9 seconds. The endpoints of 7 days took 0.2 seconds with 1,000 endpoints in 2 releases, which is 336,000 rows. Nothing else is answered during that time.
 
@@ -613,7 +636,7 @@ Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses 
 
 The dashboard also lists jobs and checks that are in another environment but not in `production`, in case one was forgotten there. It is a hint, not an alert. Capitals make no difference. It looks in projects that have something in `production`, and leaves out the environments that send no alerts.
 
-An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. If deleting is interrupted, do it again. Its open PagerDuty incidents stay open, so resolve those by hand. An environment that only ever sent logs isn't listed. Those logs go when they are [old](#old-data), and so do the events behind errors that count as [`other`](#alerts) and what the event database refused to store as it was.
+An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. If deleting is interrupted, do it again. Its open PagerDuty incidents stay open, so resolve those by hand. An environment that only ever sent logs, or [spans](#traces) that aren't counted, isn't listed. Those go when they are [old](#old-data), and so do the events behind errors that count as [`other`](#alerts) and what the event database refused to store as it was.
 
 ## Status page
 

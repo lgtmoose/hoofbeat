@@ -696,6 +696,7 @@ test("every route says the role that it needs, and holds everybody to it", async
     "GET /channels",
     "POST /channels/{id}/test",
     "POST /projects",
+    "POST /projects/{id}/filters/test",
     "POST /projects/{id}/keys",
     "PUT /channels",
     "PUT /projects/{id}",

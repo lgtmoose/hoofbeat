@@ -111,12 +111,18 @@ export function serve(
   }
 
   /** `made` is when the report was made. Only a late one counts from then. */
-  async function record(owner: number, batch: ingest.Batch, made = clock(), isLate = false) {
+  async function record(
+    owner: number,
+    batch: ingest.Batch,
+    made = clock(),
+    isLate = false,
+    agent?: string,
+  ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
     await store.write(() => {
       for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
-      store.addEvents(owner, batch.events);
+      store.addEvents(owner, batch.events, { agent });
       if (batch.visits?.length) store.visit(owner, batch.visits, now);
       if (batch.traces?.length) store.traces.add(owner, batch.traces, now);
     });
@@ -191,7 +197,7 @@ export function serve(
       let batch: ingest.Batch | undefined;
       try {
         batch = ingest.parseEnvelope(body, clock());
-        return await record(owner, batch);
+        return await record(owner, batch, undefined, false, request.headers["user-agent"]);
       } finally {
         // Also what can't be read or stored here: the SDK won't send it again.
         const types = batch?.types?.sort().join() ?? "";
@@ -259,7 +265,8 @@ export function serve(
     return withBody(request, (body) =>
       once(request, owner, body, async () => {
         const { refused, ...batch } = parse(ingest.parseJson(body));
-        await record(owner, { pings: [], events: [], ignored: [], ...batch });
+        const all = { pings: [], events: [], ignored: [], ...batch };
+        await record(owner, all, undefined, false, request.headers["user-agent"]);
         const errorMessage = `${refused} spans have no valid IDs or times.`;
         // JSON has OTLP's 64-bit numbers as text.
         return { partialSuccess: refused ? { rejectedSpans: String(refused), errorMessage } : {} };

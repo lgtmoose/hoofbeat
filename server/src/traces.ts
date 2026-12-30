@@ -123,7 +123,14 @@ export class Traces {
         const key = JSON.stringify([env, service, endpoint]);
         const id =
           known.get(key) ??
-          this.#endpoint(project, sameEnv(env), service ?? "", endpoint, now, today);
+          this.#endpoint(
+            project,
+            sameEnv(env) || "production",
+            service ?? "",
+            endpoint,
+            now,
+            today,
+          );
         known.set(key, id);
         // Two names can be one endpoint.
         const found = hours.get(`${id} ${hour}`) ?? this.#hour(id, hour);
@@ -274,13 +281,32 @@ export class Traces {
       .slice(0, limit);
   }
 
-  prune(before: number) {
+  /** Deletes the counts from before a time, and those of endpoints that are gone. */
+  async prune(before = 0) {
     const hour = Math.floor(before / HOUR);
-    // By endpoint, as the table is sorted by that.
-    this.#store.run(
-      "DELETE FROM requests WHERE endpoint IN (SELECT id FROM endpoints) AND hour < ?",
-      hour,
-    );
-    this.#store.run("DELETE FROM endpoints WHERE last < ?", hour);
+    await this.#store.write(() => this.#store.run("DELETE FROM endpoints WHERE last < ?", hour));
+    // It can be millions of rows, so others get their turn in between.
+    for (let next: number | undefined = 0; next !== undefined && !this.#store.isClosing;) {
+      const from: number = next;
+      next = await this.#store.write(() => this.#pruneSome(from, hour));
+    }
+  }
+
+  /** Goes on for 5 ms, from this endpoint. Returns where to go on. */
+  #pruneSome(from: number, hour: number): number | undefined {
+    const end = performance.now() + 5;
+    for (let next = from; ; next++) {
+      const sql = "SELECT min(endpoint) AS id FROM requests WHERE endpoint >= ?";
+      const id = this.#store.rows(sql, next)[0]?.["id"];
+      if (typeof id !== "number") return undefined;
+      this.#store.run(
+        `DELETE FROM requests WHERE endpoint = ?1
+           AND (hour < ?2 OR NOT EXISTS (SELECT 1 FROM endpoints WHERE id = ?1))`,
+        id,
+        hour,
+      );
+      next = id;
+      if (performance.now() > end) return id + 1;
+    }
   }
 }
