@@ -430,7 +430,18 @@ Errors with the same type, thrown at the same place in your own code, are one is
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
 - **Ignore it,** and it is still counted, but you never hear about it.
 
-The Errors page searches titles, places and services.
+The Errors page searches titles, places and services. `route:/checkout` also finds the errors that had this tag in the last 30 days, and `user:42` those that hit this person or had such a tag. An email address works too, though only its code is stored.
+
+The page of an error shows how many people it hit in the last 30 days, if your code says who with `setUser()`, ours or Sentry's. Of the latest one it shows your own code first, then the steps before it (`addStep()`, or Sentry's breadcrumbs), the request, the person and the tags. A tag or a person leads to all errors with it, unless it is cut, a list, or has a name that the search can't take. Coding agents see the number of people in `get_issue`.
+
+**To make an issue of it,** set `HOOFBEAT_TRACKER` to the page that makes a new one, such as `https://github.com/acme/shop/issues/new` or `https://linear.app/acme/team/ENG/new`. Then the page of an error has a link that opens it with the title, the place, how often it happened, how many people it hit, the release and a link back already filled in. Hoofbeat asks for no access and keeps nothing about it, so you see and send it yourself.
+
+- **People are counted by one name,** the first that is there of the ID, the email address and the username. Somebody who is sometimes known by one and sometimes by another counts twice. An IP address alone isn't a person.
+- **A tag is a name, a colon and a value** without a space between them. The name starts with a letter and has no space or colon. `TypeError: x`, `127.0.0.1:5432` and `https://example.com` are only text. `cart.js:12` could be a tag, so it is looked up as both.
+- **Searches for a tag wait in the same line as those of the Events page:** one at a time, for at most 5 seconds. On 4 cores, 300,000 errors of 5 kB took under a second.
+- **The page of an error doesn't wait for them.** While one runs, the people aren't counted, and a count stops after a second. That is enough for hundreds of thousands of errors of 5 kB. The page and `get_issue` say so when there is no count.
+
+Not covered: a tag's value in another case or only a part of it, tags that an old Sentry SDK sends as a list of pairs, and trackers whose address takes other names than `title` and `body`, such as GitLab's.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
@@ -681,6 +692,7 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                             |
 | `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                                       |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                                   |
+| `HOOFBEAT_TRACKER`       |                         | Page of [an issue tracker](#errors) that makes a new issue                           |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                              |
 | `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                                     |
 | `HOOFBEAT_PAGE_CHANNELS` | `true`                  | `false` turns off the channels from the page, for a copy that must not alert anybody          |

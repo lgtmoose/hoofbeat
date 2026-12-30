@@ -53,9 +53,10 @@ export function serve(
   allowPrivate = false,
   ways: Ways = {},
   channels = channelSetup(store, alerts),
+  tracker?: URL,
   relay = new Relay(store, url, allowPrivate),
 ): Server {
-  const pages = web(store, alerts, { token, url, clock, ways, channels, relay });
+  const pages = web(store, alerts, { token, url, clock, ways, channels, tracker, relay });
   const answer = mcp(store, alerts, url, clock, allowPrivate);
   const answerApi = api(store, alerts, url, clock, channels, relay);
   const project = (key: string | null | undefined): number => {
