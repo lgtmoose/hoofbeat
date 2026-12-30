@@ -451,7 +451,7 @@ Some places say too little, so there the message counts too, without its numbers
 
 After an upgrade, this is on for the projects that you have already, as it is for new ones. Hoofbeat drops two kinds of errors that aren't yours to fix: those that a browser extension throws, and those that happen in the browser of a known web crawler, such as Googlebot. An admin can keep either kind, and add rules, under "Errors to drop" of a project on the Projects page.
 
-**If your project is a browser extension,** press "Keep them" beside the errors of extensions, or use the API. Otherwise all of its own errors are dropped.
+**If your project is a browser extension,** press "Keep them" beside the errors of extensions, or use the API. Otherwise all of its own errors are dropped. This is for Sentry's SDKs and OpenTelemetry: our own browser SDK never sends errors from an extension.
 
 ```
 message: *is not defined*

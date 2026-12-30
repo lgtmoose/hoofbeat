@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
-import { BUILT_IN, dropping, parseFilters } from "./noise.ts";
+import { BUILT_IN, dropping, MAX_LENGTH, parseFilters } from "./noise.ts";
 import { MARKER } from "./redact.ts";
 import type { Relay } from "./relay.ts";
 import {
@@ -195,7 +195,7 @@ export const DROP: Field = {
   type: ["array", "null"],
   items: { type: "string" },
   minItems: 0,
-  maxLength: 200,
+  maxLength: MAX_LENGTH,
   description:
     'All own rules for errors that are dropped, such as "message: *is not defined*". A rule begins with message, type, release, env or address, and * is any text',
 };
@@ -207,7 +207,7 @@ export const PROJECT = {
   ),
   extensions: choice(
     ["drop", "keep"],
-    "Errors that browser extensions throw. drop is the default. keep is for a project that is an extension itself",
+    "Errors that browser extensions throw. drop is the default. keep is for a project that is an extension itself, with another SDK than ours, which never sends them",
   ),
   crawlers: choice(["drop", "keep"], "Errors in browsers of web crawlers. drop is the default"),
   drop: DROP,

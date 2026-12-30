@@ -78,6 +78,9 @@ test("a rule is plain text for the whole field, and * is any text", () => {
     "message: *a*\nb",
   ])
     assert.throws(() => parseFilters([bad]), /is not a rule/, bad);
+  // A stored rule can be sent again, also with the space that it got.
+  assert.throws(() => parseFilters([`env:${"x".repeat(196)}`]), /more than 200 characters/);
+  assert.equal(parseFilters([`env:${"x".repeat(195)}`])[0]?.length, 200);
   assert.throws(() => parseFilters(Array.from({ length: 51 }, (_, n) => `env: ${n}`)), /50 rules/);
 });
 

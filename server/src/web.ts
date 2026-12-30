@@ -1255,7 +1255,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                       rule === "extensions" &&
                       html`<small>
                         Keep these if this project is a browser extension, or its own errors are
-                        lost.
+                        lost. Our browser SDK never sends them.
                       </small>`
                     }</span
                   >

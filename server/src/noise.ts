@@ -11,6 +11,7 @@ export const BUILT_IN = {
 };
 const FIELDS = ["message", "type", "release", "env", "address"] as const;
 const MAX_RULES = 50;
+export const MAX_LENGTH = 200;
 /** Safari calls the code of an extension "masked". */
 const EXTENSION = /^(?:[a-z-]{1,40}-extension|webkit-masked-url):/;
 /** at run (chrome-extension://...), and run@moz-extension://... or global code@... */
@@ -42,7 +43,11 @@ export function parseFilters(lines: string[]): string[] {
       throw new BadInput(
         `"${line.slice(0, 50)}" is not a rule. One looks like "message: *is not defined*", and can also begin with ${FIELDS.slice(1).join(", ")}.`,
       );
-    return `${field}: ${pattern}`;
+    const rule = `${field}: ${pattern}`;
+    // As it is stored, it must be possible to send it again.
+    if (rule.length > MAX_LENGTH)
+      throw new BadInput(`"${line.slice(0, 50)}…" has more than ${MAX_LENGTH} characters.`);
+    return rule;
   });
   return [...new Set(rules)];
 }
