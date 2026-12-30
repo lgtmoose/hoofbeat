@@ -535,14 +535,16 @@ const MIGRATIONS = [
      seq INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL,
      id TEXT NOT NULL, time INTEGER NOT NULL, UNIQUE (project, id));
    CREATE INDEX crashes_project ON crashes (project, seq);`,
-  // What was merged into an error goes away with it.
+  // What was merged into an error goes away with it. Hoofbeat's own errors get an owner. Of those
+  // that a deploy brought, only the title tells.
   `ALTER TABLE issues ADD COLUMN until INTEGER;
    ALTER TABLE issues ADD COLUMN times INTEGER;
    ALTER TABLE issues ADD COLUMN more INTEGER;
    ALTER TABLE issues ADD COLUMN split INTEGER;
    ALTER TABLE issues ADD COLUMN part INTEGER REFERENCES issues ON DELETE CASCADE;
    CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;
-   UPDATE issues SET owner = 0 WHERE owner IS NULL AND id IN (SELECT issue FROM warnings);`,
+   UPDATE issues SET owner = 0 WHERE owner IS NULL AND (id IN (SELECT issue FROM warnings)
+     OR title GLOB '* does worse: [0-9]* times in [0-9]* minutes, and at most [0-9]* in half an hour before: *');`,
 ];
 
 /**
@@ -1062,6 +1064,8 @@ export class Store {
       return Number(added.lastInsertRowid);
     }
     const { id } = found;
+    // One from before an upgrade doesn't say yet whose it is.
+    if (counts.isOwn) this.run("UPDATE issues SET owner = coalesce(owner, 0) WHERE id = ?", id);
     if (found.part) {
       // Its own numbers are for when it is taken out again.
       this.run("UPDATE issues SET count = count + 1, last = max(last, ?) WHERE id = ?", time, id);
@@ -1419,6 +1423,7 @@ export class Store {
       .sort(([a], [b]) => a - b)
       .map(([, release]) => release);
     // It goes on in an alert that people were told of and that is open, so they aren't told twice.
+    // Without one, they are told if they don't know one of them yet.
     // The deploy of that one didn't bring this one, nor the other way around.
     this.run(
       `UPDATE issues SET releases = ?2, (count, first, last) = (
@@ -1427,8 +1432,8 @@ export class Store {
            SELECT ${MARK}, max(created, coalesce(back, 0)), iif(alert IS issues.alert, issues.sure, 0),
              iif(alert IS issues.alert, issues.came_in, NULL)
            FROM issues AS one WHERE id IN ${those}
-           ORDER BY told DESC,
-             EXISTS (SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, id LIMIT 1)
+           ORDER BY told AND EXISTS (
+             SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, told, id LIMIT 1)
        WHERE id = ?3`,
       chosen,
       JSON.stringify([...new Set(releases)].slice(0, MAX_RELEASES).toReversed()),

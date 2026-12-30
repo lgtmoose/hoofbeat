@@ -976,6 +976,38 @@ test("merged errors go on in an alert that people were told of", async (t) => {
   assert.deepEqual(alerts.open()[0]?.jobs.map(({ issue }) => issue), [6, 8]); // prettier-ignore
 });
 
+test("a merge doesn't hide an error that nobody was told of", async (t) => {
+  const { store, step, time } = await setup(t);
+  const merge = () => store.write(() => store.merge([1, 2], time.now));
+  await step(["a"], MINUTE);
+  // Opened by hand, it was told, but its alert is over.
+  for (const status of ["fixed", "open"] as const)
+    await store.write(() => store.resolve(1, status, "Sam", time.now));
+  assert.deepEqual(await step(["b"], MINUTE), [], "it waits for more");
+  await merge();
+  await store.write(() => store.takeOut(1, 2));
+  assert.deepEqual([store.issue(1)?.told, store.issue(2)?.told], [0, 0]);
+  await merge();
+  time.now += HOUR;
+  assert.deepEqual(await step([], HOUR), ["New error: E: a"]);
+  assert.deepEqual(await step(["a", "b"], HOUR), []);
+});
+
+test("what Hoofbeat itself found before an upgrade is known as its own again", async (t) => {
+  const { store, time } = await setup(t);
+  const find = () =>
+    store.write(() =>
+      store.addEvents(1, [{ ...traced("E", "own", ""), time: time.now }], { isOwn: true }),
+    );
+  await find();
+  store.run("UPDATE issues SET owner = NULL");
+  await find();
+  assert.equal(store.issue(1)?.owner, 0);
+  store.run("UPDATE issues SET owner = 7");
+  await find();
+  assert.equal(store.issue(1)?.owner, 7, "that of a check stays");
+});
+
 test("errors in the alert of a job can be merged when that is over", async (t) => {
   const { store, alerts, step, time } = await setup(t);
   const merge = (...ids: number[]) => store.write(() => store.merge(ids, time.now));
