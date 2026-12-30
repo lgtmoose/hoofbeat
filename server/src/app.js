@@ -20,12 +20,38 @@ function isChanged(field) {
     return [...field.options].some((one) => one.defaultSelected && !one.selected);
   return field.value !== field.defaultValue;
 }
+const TYPED = "input:not([type=checkbox]), select, textarea";
 const isBusy = (main) =>
   $("dialog[open]") ||
-  main.contains(document.activeElement) ||
+  // A link or a button can have the focus for hours.
+  (main.contains(document.activeElement) && document.activeElement.matches(TYPED)) ||
   !getSelection().isCollapsed ||
   all("details[open]", main).some((one) => !born.has(one)) ||
   all("input, select, textarea", main).some(isChanged);
+
+/** Finds what has the focus in the next page: in the row with the same address, if it is in one. */
+function focused(main) {
+  const old = document.activeElement;
+  if (!main.contains(old)) return () => {};
+  const rowOf = (one) => $("a", one)?.getAttribute("href");
+  const row = old.closest("tbody tr");
+  const address = row && rowOf(row);
+  const keyOf = (one) =>
+    [
+      one.tagName,
+      one.getAttribute("href"),
+      one.name,
+      one.value,
+      one.tagName === "SUMMARY" && one.textContent,
+    ].join();
+  const key = keyOf(old);
+  return () => {
+    const place = address ? all("tbody tr", main).find((one) => rowOf(one) === address) : main;
+    if (!place) return;
+    const same = all("a, button, summary, input", place).find((one) => keyOf(one) === key);
+    (same ?? (address && $("a", place)))?.focus({ preventScroll: true });
+  };
+}
 
 /** When the page was as it is now. */
 let fresh = new Date();
@@ -48,7 +74,9 @@ async function renew() {
   isAsking = false;
   if (page === false) return warn(main);
   if (!page || isBusy(main)) return;
+  const focus = focused(main);
   main.replaceChildren(...$("main", page).childNodes);
+  focus();
   all("details[open]", main).forEach((one) => born.add(one));
   $("#pages").replaceChildren(...$("#pages", page).childNodes);
   document.title = page.title;
@@ -194,7 +222,7 @@ addEventListener("keydown", (event) => {
   if (event.key === "Escape") all("details.menu[open]").forEach((one) => (one.open = false));
   if (event.ctrlKey || event.metaKey || event.altKey || (event.repeat && !"jk".includes(event.key)))
     return;
-  if ($("dialog[open]") || target.closest?.("input:not([type=checkbox]), select, textarea")) return;
+  if ($("dialog[open]") || target.closest?.(TYPED)) return;
   if (press(event.key) !== false) event.preventDefault();
 });
 

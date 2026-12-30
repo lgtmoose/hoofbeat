@@ -1527,6 +1527,31 @@ test("the tab of Home says how the jobs are, and long headings are whole", async
   assert.doesNotMatch(page, /class="lead"/);
 });
 
+test("an environment is the same with a line break from a file, on every page", async (t) => {
+  const { store, ping, see } = await start(t);
+  await ping("a-job", "fail", "staging\n");
+  await ping("b-job", "fail");
+  await store.write(() => {
+    const error = event({ kind: "error", type: "OddError", env: "staging\n" });
+    store.addEvents(1, [error]);
+    store.deploy(1, { release: "9.9", env: "staging\n", commits: [] }, Date.now());
+  });
+  await store.flush();
+  for (const env of ["staging", "Staging%0A"]) {
+    const home = await see(`/?env=${env}`);
+    for (const words of ["failing or late", "open", "open"])
+      assert.ok(home.includes(`<b title="1 ${words}">1</b>`), words);
+    assert.match(
+      home,
+      /Needs attention<\/h2>[^]*a-job[^]*1 of 1 jobs needs attention[^]*What changed[^]*a-job/,
+    );
+    assert.doesNotMatch(home, /b-job/);
+    assert.match(await see(`/errors?env=${env}`), /OddError/);
+    assert.match(await see(`/alerts?env=${env}`), /href="\/alerts\/1\?/);
+    assert.match(await see(`/releases?env=${env}`), /9\.9/);
+  }
+});
+
 test("a search for a tag doesn't repeat by itself", async (t) => {
   const { see } = await start(t);
   assert.match(await see("/errors?text=slow"), /<main[^>]* data-live/);
@@ -1570,5 +1595,24 @@ test("the quick search finds jobs and open errors, for whoever is signed in", as
     ],
   );
   assert.equal((await find("mail")).length, 8);
+  // Only what is chosen counts for the 8, and what looks the same says where it is.
+  await store.write(() => store.addProject("other"));
+  await store.write(() => {
+    const error = event({ kind: "error", type: "ImportError" });
+    store.ping(2, { job: "mail-z", env: "staging\n", state: "ok" }, Date.now());
+    store.addEvents(1, [{ ...error, env: "staging" }]);
+  });
+  const notes = async (text: string) =>
+    (await find(text)).map(({ words, note }: { words: string; note: string }) => [words, note]);
+  assert.deepEqual(await notes("mail&project=2&env=Staging"), [
+    ["mail-z", "Job · other · staging\n"],
+  ]);
+  assert.deepEqual((await notes("ImportError")).toSorted(), [
+    ["ImportError", "Error · test · production"],
+    ["ImportError", "Error · test · staging"],
+  ]);
+  assert.deepEqual(await notes("ImportError&env=staging"), [
+    ["ImportError", "Error · test · staging"],
+  ]);
   assert.equal((await ask("/find?text=mail")).status, 303);
 });

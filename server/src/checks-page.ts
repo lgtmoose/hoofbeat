@@ -6,7 +6,7 @@ import { BadInput } from "./ingest.ts";
 import { may, type User } from "./people.ts";
 import { clock, duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
-import { sameEnv, type Filter, type Job, type Store } from "./store.ts";
+import { isIn, type Filter, type Job, type Store } from "./store.ts";
 import { isTooMuch, preview, searchOf } from "./watch.ts";
 import { html, lately, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
@@ -188,14 +188,7 @@ function show(
       <p><a href="/jobs/${job.id}">See how it is doing, pause it or delete it</a></p>`;
     return page({ heading: `Change ${job.name}`, body, ...shared });
   }
-  const checks = store
-    .jobs()
-    .filter(
-      (one) =>
-        one.site &&
-        (!project || one.project === project) &&
-        (!env || sameEnv(one.env) === sameEnv(env)),
-    );
+  const checks = store.jobs().filter((one) => one.site && isIn(filter)(one));
   const canChange = may(user, "member");
   const places = placesOf(store, checks);
   const line = (job: Job) => {

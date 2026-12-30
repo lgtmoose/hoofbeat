@@ -10,7 +10,7 @@ import type { Relay } from "./relay.ts";
 import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
 import type { Fields, Kind, Shape, Who } from "./setup.ts";
-import type { IssueStatus, Project, Store } from "./store.ts";
+import { sameEnv, type IssueStatus, type Project, type Store } from "./store.ts";
 import type { Page } from "./web.ts";
 
 const BASE = "/api/v1";
@@ -88,9 +88,7 @@ export function api(
             (env === undefined ||
               job.env === env ||
               // With a name, it is one job, and that has exactly this environment.
-              (name === undefined &&
-                typeof env === "string" &&
-                job.env.toLowerCase() === env.toLowerCase())),
+              (name === undefined && typeof env === "string" && sameEnv(job.env) === sameEnv(env))),
         );
         return { [path]: found };
       },

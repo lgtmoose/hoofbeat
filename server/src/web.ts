@@ -62,6 +62,7 @@ import {
   type Store,
   crashFree,
   isOwn,
+  isIn,
   sameEnv,
   StoreError,
 } from "./store.ts";
@@ -410,9 +411,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   async function home(user: User, params: URLSearchParams): Promise<Page> {
     const filter = filterOf(params);
-    const fits = (item: { env: string; project: number }) =>
-      (!filter.env || item.env.toLowerCase() === filter.env.toLowerCase()) &&
-      (!filter.project || item.project === filter.project);
+    const fits = isIn(filter);
     const all = store.jobs();
     const jobs = all.filter(fits);
     const broken = jobs.filter((job) => isBroken(job.state.status));
@@ -1735,21 +1734,25 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return notFound(user);
   }
 
-  /** What the quick search finds: jobs and open errors. */
+  /** What the quick search finds in the chosen project and environment: jobs and open errors. */
   function quick(params: URLSearchParams) {
     const wanted = (params.get("text") ?? "").trim().slice(0, 100).toLowerCase();
-    const jobs = store.jobs().filter(({ name }) => name.toLowerCase().includes(wanted));
-    const places = placesOf(store, jobs);
+    const filter = filterOf(params);
+    const jobs = store
+      .jobs()
+      .filter((job) => isIn(filter)(job) && job.name.toLowerCase().includes(wanted));
+    const note = (what: string, { project, env }: Job | Issue, place = "") =>
+      [what, store.projectName(project), env, place].filter(Boolean).join(" · ");
     return [
       ...jobs.slice(0, MAX_QUICK).map((job) => ({
         to: keep(`/jobs/${job.id}`, params),
         words: job.name,
-        note: ["Job", places(job)].filter(Boolean).join(" · "),
+        note: note("Job", job),
       })),
-      ...store.issues("open", { text: wanted }, MAX_QUICK).map((issue) => ({
+      ...store.issues("open", { ...filter, text: wanted }, MAX_QUICK).map((issue) => ({
         to: keep(`/errors/${issue.id}`, params),
         words: issue.title,
-        note: ["Error", issue.place].filter(Boolean).join(" · "),
+        note: note("Error", issue, issue.place),
       })),
     ];
   }

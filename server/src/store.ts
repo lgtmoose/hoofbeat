@@ -581,6 +581,11 @@ const remove = (path: string) => rmSync(path, { recursive: true, force: true });
 
 /** Whoever deletes an environment sees no difference between " Staging" and "staging". */
 export const sameEnv = (env: string) => env.trim().toLowerCase();
+/** Tells what is in the chosen project and environment. */
+export const isIn =
+  ({ env, project }: Filter) =>
+  (one: { env: string; project: number }) =>
+    (!env || sameEnv(one.env) === sameEnv(env)) && (!project || one.project === project);
 
 export class StoreError extends Error {}
 
@@ -1145,7 +1150,7 @@ export class Store {
     also: number[] = [],
   ): Issue[] {
     return this.rows(
-      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR lower(env) = lower(?2))
+      `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR same_env(env) = same_env(?2))
          AND (?3 IS NULL OR project = ?3)
          AND (instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
            OR id IN (SELECT coalesce(part, id) FROM issues
@@ -1222,13 +1227,13 @@ export class Store {
 
   countIssues({ env, project }: Filter, status: IssueStatus = "open"): number {
     const sql = `SELECT count(*) AS n FROM issues WHERE status = ?3
-      AND (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)`;
+      AND (?1 IS NULL OR same_env(env) = same_env(?1)) AND (?2 IS NULL OR project = ?2)`;
     return Number(this.rows(sql, env ?? null, project ?? null, status)[0]?.["n"]);
   }
 
   /** What needs somebody now, for the side bar of every page. */
   counts(filter: Filter) {
-    const fits = "(?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)";
+    const fits = "(?1 IS NULL OR same_env(env) = same_env(?1)) AND (?2 IS NULL OR project = ?2)";
     const count = (from: string) =>
       Number(
         this.rows(
@@ -1846,7 +1851,7 @@ export class Store {
     return this.rows(
       `SELECT changes.id, jobs.name AS job, project, env, time, previous, status, reason
        FROM changes JOIN jobs ON jobs.id = job
-       WHERE (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)
+       WHERE (?1 IS NULL OR same_env(env) = same_env(?1)) AND (?2 IS NULL OR project = ?2)
        ORDER BY changes.id DESC LIMIT ?3`,
       env ?? null,
       project ?? null,
@@ -1861,7 +1866,7 @@ export class Store {
       `SELECT issues.*, max(issues.created, coalesce(changed, 0),
            coalesce(changes.time, opened, 0)) AS latest
        FROM issues LEFT JOIN alerts ON alerts.id = issues.alert LEFT JOIN changes ON changes.id = cause
-       WHERE latest > ?1 AND part IS NULL AND (?2 IS NULL OR lower(issues.env) = lower(?2)) ORDER BY latest DESC LIMIT ?3`,
+       WHERE latest > ?1 AND part IS NULL AND (?2 IS NULL OR same_env(issues.env) = same_env(?2)) ORDER BY latest DESC LIMIT ?3`,
       since,
       env ?? null,
       limit,
@@ -2073,9 +2078,9 @@ export class Store {
     return this.rows(
       `SELECT deploys.*, coalesce(count, 0) AS sessions, coalesce(min(crashed, count), 0) AS crashed
        FROM deploys LEFT JOIN visits ON ${SAME_PLACE}
-       WHERE (?1 IS NULL OR deploys.env = ?1) AND (?2 IS NULL OR deploys.project = ?2)
+       WHERE (?1 IS NULL OR same_env(deploys.env) = same_env(?1)) AND (?2 IS NULL OR deploys.project = ?2)
        ORDER BY time DESC, id DESC LIMIT ?3`,
-      env?.toLowerCase() ?? null,
+      env ?? null,
       project ?? null,
       limit,
     ).map((row) => ({

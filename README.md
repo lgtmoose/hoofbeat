@@ -463,7 +463,7 @@ The Events page searches everything that was sent: errors, logs, job runs and de
 
 The side bar has all pages, and counts the jobs that fail or are late, the open errors and the open alerts. The project and the environment that you choose there stay in the address and go along with every link and form inside Hoofbeat. A new check or channel starts with them.
 
-**Keys:** `Ctrl K` or `Cmd K` jumps to a page, a job or an open error. `/` goes to the search of a list, `j` and `k` to the next and previous row, `Enter` opens it, `x` chooses it, and `e` marks errors as fixed. `?` shows all of them.
+**Keys:** `Ctrl K` or `Cmd K` jumps to a page, or to a job or an open error of the chosen project and environment. `/` goes to the search of a list, `j` and `k` to the next and previous row, `Enter` opens it, `x` chooses it, and `e` marks errors as fixed. `?` shows all of them.
 
 The lists of jobs, errors, alerts and releases update by themselves every 30 seconds, but not while you type, choose, select text or have something open. The list of errors doesn't while it is searched for a tag, or in a tab that you don't look at. When Hoofbeat doesn't answer, the page says since when it is old, at the bottom and in the title of its tab. The pages of one job, error or alert don't update by themselves. All of this needs JavaScript, from Hoofbeat's own address. Without it, the pages work with links and buttons, and all of these lists but the errors reload.
 
