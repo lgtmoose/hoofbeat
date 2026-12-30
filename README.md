@@ -451,6 +451,8 @@ Some places say too little, so there the message counts too, without its numbers
 
 After an upgrade, this is on for the projects that you have already, as it is for new ones. Hoofbeat drops two kinds of errors that aren't yours to fix: those that a browser extension throws, and those that happen in the browser of a known web crawler, such as Googlebot. An admin can keep either kind, and add rules, under "Errors to drop" of a project on the Projects page.
 
+**If your project is a browser extension,** press "Keep them" beside the errors of extensions, or use the API. Otherwise all of its own errors are dropped.
+
 ```
 message: *is not defined*
 type: ChunkLoadError
@@ -460,7 +462,7 @@ address: https://shop.example/old/*
 ```
 
 - **A rule is a field and a text.** The whole field has to fit, and capitals don't matter. `*` is any text, also none. The message is without the type. The address is that of the page or request. Our own SDK for browsers sends only its path, such as `/old/cart`, up to 200 characters. A project can have 50 rules of up to 200 characters.
-- **You see what it would do first.** The page shows which stored issues the rules would have dropped, by the last 500 errors of the project, or fewer if those are long. Then you save.
+- **You see what it would do first.** Press "Check", and the page shows which stored issues the rules would have dropped, by the last 500 errors of the project, or fewer if those are long. Then you save.
 - **A dropped error is gone.** It isn't stored, makes no issue and alerts nobody. An error that you ignore for a number of times doesn't count it. If it made a job fail, the message about the job doesn't name it. Errors that came before a rule stay, so mark those as fixed or ignore them.
 - **Every rule counts** how many errors it dropped, and when the last one was. The first that fits counts, those from the start before your own. If you remove a rule, its count goes too.
 - **Copies to Sentry** still have [everything](#keep-sentry-while-you-try-hoofbeat).
@@ -468,7 +470,7 @@ address: https://shop.example/old/*
 
 Or use the API: `PUT /api/v1/projects/<id>` with `{"drop": ["env: preview"]}`, which replaces all your rules, and `"extensions": "keep"` or `"crawlers": "keep"`. `POST /api/v1/projects/<id>/filters/test` with `drop` says what such rules would have dropped, and changes nothing.
 
-Not covered: logs, pings, deploys and sessions, so a session that crashed with a dropped error still counts as crashed. Rules see an error after [secrets are removed](#secrets-and-personal-data), so they can't look for what was removed. An extension counts only when the innermost place of the last error is in it, so if an extension wraps something that your page calls, such as `fetch`, an error there is dropped too. An extension that hides where its code is from isn't recognized. A crawler counts only if it says its name in its browser's user agent, and an error on your server is kept even when a crawler caused it. Regular expressions, and rules that need two fields to fit.
+Not covered: logs, pings, deploys and sessions, so a session that crashed with a dropped error still counts as crashed. Rules see an error after [secrets are removed](#secrets-and-personal-data), so they can't look for what was removed. An extension counts only when the innermost place of the last error is in it, so if an extension wraps something that your page calls, such as `fetch`, an error there is dropped too. When it can't be read where an error was thrown, it is kept, also when an extension hides where its code is from. A crawler counts only if it says its name in its browser's user agent, and an error on your server is kept even when a crawler caused it. Regular expressions, and rules that need two fields to fit.
 
 Minified code can only be grouped well with its [source maps](#source-maps), because its names change with every build.
 

@@ -1253,8 +1253,25 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           ${all.map(
             ({ rule, off, dropped, last }) =>
               html`<li>
-                ${BUILT_IN[rule as keyof typeof BUILT_IN] ?? html`<code>${rule}</code>`}:
-                ${off ? "kept, " : ""}${dropped} dropped${last && html`, last ${ago(last)}`}
+                <form method="post" class="row">
+                  <span
+                    >${BUILT_IN[rule as keyof typeof BUILT_IN] ?? html`<code>${rule}</code>`}:
+                    ${off ? "kept, " : ""}${dropped} dropped${last && html`, last ${ago(last)}`}
+                    ${
+                      rule === "extensions" &&
+                      html`<small>
+                        Keep these if this project is a browser extension, or its own errors are
+                        lost.
+                      </small>`
+                    }</span
+                  >
+                  ${
+                    rule in BUILT_IN &&
+                    html`<input type="hidden" name="id" value="${id}" />
+                      <input type="hidden" name="${rule}" value="${off ? "drop" : "keep"}" />
+                      ${button("usual", off ? "Drop them" : "Keep them")}`
+                  }
+                </form>
               </li>`,
           )}
         </ul>
@@ -1265,16 +1282,6 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             <input type="hidden" name="id" value="${id}" />
             <input type="hidden" name="was" value="${own}" />
             ${found && html`<input type="hidden" name="checked" value="${rules}" />`}
-            ${Object.entries(BUILT_IN).map(([name, words]) => {
-              const now = form?.get(name) ?? (all.find((one) => one.rule === name)?.off && "keep");
-              return html`<label
-                >${words}
-                <select name="${name}">
-                  <option value="drop">Drop</option>
-                  <option value="keep" ${now === "keep" && "selected"}>Keep</option>
-                </select></label
-              >`;
-            })}
             <label
               >Your own rules, one on each line
               <textarea
@@ -1286,7 +1293,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               >
 ${rules}</textarea>
             </label>
-            ${button("noise", found ? "Save" : "Check and save")}
+            ${button("noise", found ? "Save" : "Check")}
           </form>`
         }
         <small>
@@ -1419,11 +1426,8 @@ ${rules}</textarea>
     const id = Number(form.get("id"));
     const plain = (name: string) => (form.get(name) ?? "").replaceAll("\r", "").trim();
     try {
-      const isSame = plain("drop") === plain("was");
-      // Somebody else can have changed the rules since the page was opened, so rules that weren't
-      // touched are left alone, and others are only saved in place of those that were shown.
-      if (action === "noise" && isSame) form.delete("drop");
-      else if (
+      // Rules are only saved in place of those that were shown. Somebody else can have changed them.
+      if (
         action === "noise" &&
         (!form.has("checked") ||
           plain("drop") !== plain("checked") ||
@@ -1434,7 +1438,7 @@ ${rules}</textarea>
         const found = await setup.wouldDrop(store, id, given["drop"]);
         return projectsPage(user, undefined, { form, found });
       }
-      if (["add", "rename", "relay", "noise"].includes(action ?? "")) {
+      if (["add", "rename", "relay", "noise", "usual"].includes(action ?? "")) {
         const needed = action === "add" || action === "rename" ? ["name"] : [];
         const sent = setup.fromText(setup.PROJECT, form);
         const given = setup.check(setup.PROJECT, needed, sent, WORDS);

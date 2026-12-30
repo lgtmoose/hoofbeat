@@ -113,10 +113,19 @@ test("only what an extension throws, or a crawler's browser, is dropped", () => 
     [stack(`global code@safari-web-extension://1-2/b.js:1:2\npay@${ours}:3:4`), true],
     [stack("module code@webkit-masked-url://hidden/:1:2"), true],
     [stack(`eval code@${ours}:1:2\nrun@${theirs}:3:4`), false],
+    [stack(`Error: x\n    at new Promise (<anonymous>)\n    at async ${theirs}:1:2`), true],
+    [stack(`run@[native code]\nsetTimeout handler*go@${theirs}:1:2`), true],
+    [stack(`Error: x\n    at t (/static/js/main.js:3:4)\n    at run (${theirs}:1:2)`), false],
+    [stack(`t@/static/js/main.js:3:4\nrun@${theirs}:1:2`), false],
+    [stack(`Error: x\n    at something odd\n    at run (${theirs}:1:2)`), false],
+    [stack(`something odd\nrun@${theirs}:1:2`), false],
+    [stack(`Error: x\n    at eval (eval at run (${theirs}:1:2), <anonymous>:1:1)`), false],
     [stack(`Error: ${theirs}\n    at pay (${ours}:3:4)`), false],
     [frames(ours, theirs), true],
     [frames(ours, theirs, "<anonymous>"), true],
     [frames(ours, "webkit-masked-url://hidden/"), true],
+    [frames(theirs, "[native code]", "native", ""), true],
+    [frames(theirs, "/static/js/main.js"), false],
     [frames(theirs, ours), false],
     [frames(), false],
   ] as const)
@@ -250,7 +259,7 @@ test("a dropped error isn't stored and is counted, and its copy still goes to Se
       ["message: *boring*", 0, 2],
     ],
   );
-  await api("PUT", "/projects/1", { extensions: null, drop: null });
+  await api("PUT", "/projects/1", { extensions: null, drop: [] });
   await post(extension);
   await post(failure("boring"));
   assert.equal(store.issues("open").length, 3);
@@ -359,24 +368,21 @@ test("before rules are saved, they show which stored issues they would have drop
     return response.text();
   };
   const lines = drop.join("\r\n");
-  const page = await save({ crawlers: "keep", drop: lines, was: "" });
+  const page = await save({ drop: lines, was: "" });
   assert.match(page, /Not saved yet\.[^]*last\s+4 errors/);
   assert.match(page, /TypeError: &lt;b&gt;odd/);
   assert.equal(store.filters(1).length, 2);
   assert.match(await save({ drop: "nonsense", was: "" }), /is not a rule[^]*nonsense<\/textarea/);
-  await save({ crawlers: "keep", drop: lines, was: "", checked: lines });
+  await save({ drop: lines, was: "", checked: lines });
   assert.deepEqual(
     store.filters(1).map(({ rule, off }) => [rule, off]),
     [
       ["extensions", 0],
-      ["crawlers", 1],
+      ["crawlers", 0],
       ["message: boring*", 0],
       ["release: 2", 0],
     ],
   );
-  // The switches alone need no second look.
-  await save({ crawlers: "drop", drop: lines, was: lines });
-  assert.equal(store.filters(1)[1]?.off, 0);
   await save({ drop: "", was: lines });
   assert.equal(store.filters(1).length, 4, "taking them away is shown first too");
   await save({ drop: "", was: lines, checked: "" });
@@ -385,8 +391,23 @@ test("before rules are saved, they show which stored issues they would have drop
   // Two admins at once: this page was opened before the other one saved.
   const own = () => store.filters(1).flatMap(({ rule }) => (rule.includes(":") ? rule : []));
   await api("PUT", "/projects/1", { drop: ["env: theirs"] });
-  await save({ crawlers: "keep", drop: "", was: "" });
-  assert.deepEqual([own(), store.filters(1)[1]?.off], [["env: theirs"], 1]);
+  // A switch changes only itself.
+  await api("PUT", "/projects/1", { extensions: "keep" });
+  await save({ action: "usual", crawlers: "keep" });
+  assert.deepEqual(own(), ["env: theirs"]);
+  assert.match(await save({ drop: "", was: "" }), /Not saved yet/);
+  await save({ drop: "", was: "", checked: "" });
+  await save({ drop: "env: theirs", was: "env: theirs", checked: "env: theirs" });
+  assert.deepEqual([own(), store.filters(1).map(({ off }) => off)], [["env: theirs"], [1, 1, 0]]);
+  const forms = [...(await save({ drop: "x", was: "" })).matchAll(/<form[^]*?<\/form>/g)].map(
+    String,
+  );
+  const count = (name: string) => forms.filter((form) => form.includes(`name="${name}"`)).length;
+  const both = forms.filter((form) => /name="(?:extensions|drop)"[^]*name="crawlers"/.test(form));
+  assert.deepEqual(
+    [count("extensions"), count("crawlers"), count("drop"), both.length],
+    [1, 1, 1, 0],
+  );
   const again = await save({ drop: "env: mine", was: "", checked: "env: mine" });
   assert.match(again, /Not saved yet[^]*name="was" value="env: theirs"/);
   assert.deepEqual(own(), ["env: theirs"]);

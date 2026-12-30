@@ -13,6 +13,14 @@ const FIELDS = ["message", "type", "release", "env", "address"] as const;
 const MAX_RULES = 50;
 /** Safari calls the code of an extension "masked". */
 const EXTENSION = /^(?:[a-z-]{1,40}-extension|webkit-masked-url):/;
+/** at run (chrome-extension://...), and run@moz-extension://... or global code@... */
+const EXTENSION_LINE = new RegExp(
+  `^(?:\\s*at (?:async |[^(]*\\()?|[^@]*@)?${EXTENSION.source.slice(1)}`,
+);
+/** What is built into the browser, such as JSON.parse. */
+const BROWSER_FILE = /^(?:<anonymous>|native|\[native code\])?$/;
+const BROWSER_LINE =
+  /\((?:<anonymous>|native|index \d+)\)$|^\s*at <anonymous>$|(?:^|@)\[native code\]$/;
 const CRAWLER =
   /googlebot|google-inspectiontool|googleother|adsbot-google|mediapartners-google|bingbot|bingpreview|yandex(?:bot|renderresourcesbot|mobilebot)|baiduspider|duckduckbot|applebot|petalbot|amazonbot|bytespider|semrushbot|ahrefsbot|mj12bot|dotbot|gptbot|oai-searchbot|claudebot|perplexitybot|ccbot|meta-externalagent|facebookexternalhit|twitterbot|linkedinbot|slackbot|discordbot|telegrambot|pinterestbot/i;
 
@@ -69,19 +77,19 @@ function addressOf(data: Fields | undefined): string | undefined {
   return textOf(sent ?? page?.replace(/^\S+ page /, ""));
 }
 
+/** The innermost line of a browser's stack trace that isn't in the browser itself. */
+function throwerIn(stack: string): string | undefined {
+  const lines = stack.split("\n").filter((line) => line.trim());
+  // Chrome begins with the message. Firefox and Safari have only places.
+  const places = lines.filter((line) => /^\s*at /.test(line));
+  return (places.length ? places : lines).find((line) => !BROWSER_LINE.test(line));
+}
+
+/** Whether an extension threw it. When that can't be read, the error is kept. */
 function isFromExtension(event: Event, data: Fields | undefined): boolean {
-  const sent: unknown = data?.["attributes"]?.["exception.stacktrace"];
-  const stack = typeof sent === "string" ? sent : undefined;
-  // To read a long stack takes a while.
-  if (stack !== undefined && !/-extension:|webkit-masked-url:/.test(stack)) return false;
-  // Where it was thrown. What is built into the browser has no file.
-  // Safari's names for code outside of functions have a space, which grouping doesn't read. It stays
-  // so, or errors that are stored would come back as new ones.
-  const readable = stack?.replace(/^(?:global|eval|module) code@/gm, "code@");
-  const attributes = { "exception.stacktrace": readable };
-  const thrown = framesOf(readable ? { ...event, data: { attributes } } : event).find(({ file }) =>
-    file.includes(":"),
-  );
+  const stack: unknown = data?.["attributes"]?.["exception.stacktrace"];
+  if (typeof stack === "string") return EXTENSION_LINE.test(throwerIn(stack) ?? "");
+  const thrown = framesOf(event).find(({ file }) => !BROWSER_FILE.test(file));
   return EXTENSION.test(thrown?.file ?? "");
 }
 

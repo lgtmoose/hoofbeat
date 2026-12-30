@@ -38,8 +38,9 @@ export interface Field {
   format?: "date-time";
   /** Of an object. */
   additionalProperties?: { type: "string" };
-  /** Of a list, where `maxLength` is that of each text. */
+  /** Of a list, where `maxLength` is that of each text. It needs one, unless this says 0. */
   items?: { type: "string" };
+  minItems?: 0;
 }
 export type Shape = Record<string, Field>;
 export type Kind = "job" | "check";
@@ -193,6 +194,7 @@ export const SYNC: Shape = {
 export const DROP: Field = {
   type: ["array", "null"],
   items: { type: "string" },
+  minItems: 0,
   maxLength: 200,
   description:
     'All own rules for errors that are dropped, such as "message: *is not defined*". A rule begins with message, type, release, env or address, and * is any text',
@@ -203,7 +205,10 @@ export const PROJECT = {
     500,
     "A copy of each envelope that Sentry's SDKs send to this project goes to this DSN, with personal data. Null stops it",
   ),
-  extensions: choice(["drop", "keep"], "Errors that browser extensions throw. drop is the default"),
+  extensions: choice(
+    ["drop", "keep"],
+    "Errors that browser extensions throw. drop is the default. keep is for a project that is an extension itself",
+  ),
   crawlers: choice(["drop", "keep"], "Errors in browsers of web crawlers. drop is the default"),
   drop: DROP,
 } satisfies Shape;
@@ -238,7 +243,7 @@ function wrong(field: Field, value: unknown): string | undefined {
     return typeof value === "boolean" ? undefined : "must be true or false.";
   if (types.includes("array"))
     return Array.isArray(value) &&
-      value.length &&
+      value.length >= (field.minItems ?? 1) &&
       value.every((one) => typeof one === "string" && one && one.length <= maxLength)
       ? undefined
       : `must be a list of texts, each with ${maxLength} characters at most.`;
