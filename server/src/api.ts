@@ -11,6 +11,7 @@ import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
 import type { Fields, Kind, Shape, Who } from "./setup.ts";
 import { sameEnv, type IssueStatus, type Project, type Store } from "./store.ts";
+import { DEVICES } from "./vitals.ts";
 import type { Page } from "./web.ts";
 
 const BASE = "/api/v1";
@@ -26,6 +27,13 @@ const BY = {
   description: "Shown to the team. With a person's token, that is always the person's name",
 };
 const LIMIT = { type: "integer", minimum: 1, maximum: 1000, default: 100 };
+const HOURS = {
+  type: "integer",
+  minimum: 1,
+  maximum: 24 * 7,
+  default: 24,
+  description: "How many to look back. The first one counts whole",
+};
 const STATUSES = ["open", "fixed", "ignored"];
 /** What stands for each part of a path. */
 const PARTS: Record<string, { pattern: string; type: string }> = {
@@ -341,13 +349,7 @@ export function api(
         env: setup.PLACE.name,
         project: setup.PLACE.project,
         release: { type: "string", maxLength: 200 },
-        hours: {
-          type: "integer",
-          minimum: 1,
-          maximum: 24 * 7,
-          default: 24,
-          description: "How many to look back. The first one counts whole",
-        },
+        hours: HOURS,
         limit: LIMIT,
       },
       run: ({ input: { env, project, release, hours = 24, limit = 100 } }) => ({
@@ -361,6 +363,36 @@ export function api(
           Number(limit),
         ),
       }),
+    },
+    "GET /vitals": {
+      summary:
+        "Lists the pages with the most loads, and how fast they were for their visitors: the value that 75% of the loads didn't go past, and how many loads it is of. LCP and INP are in milliseconds. Null when that isn't known. Beyond the most pages of a project, the others are one, of no environment",
+      fields: {
+        env: setup.PLACE.name,
+        project: setup.PLACE.project,
+        page: { type: "string", maxLength: 200, description: "Its pattern, such as /orders/:id" },
+        device: { type: "string", enum: [...DEVICES] },
+        release: { type: "string", maxLength: 200 },
+        by: {
+          type: "string",
+          enum: ["page", "device", "release"],
+          default: "page",
+          description: "With device or release, a page has a row for each of them",
+        },
+        hours: HOURS,
+        limit: LIMIT,
+      },
+      run: async ({ input: { project, by, hours = 24, limit = 100, ...only } }) => {
+        const found = await store.vitals.pages(
+          clock() - Number(hours) * 3_600_000,
+          {
+            ...only,
+            project: project === undefined ? undefined : setup.projectOf(store, project).id,
+          },
+          by as "page" | undefined,
+        );
+        return { pages: found.slice(0, Number(limit)) };
+      },
     },
     "GET /traces/{trace}": {
       summary:

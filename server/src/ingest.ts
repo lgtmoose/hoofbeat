@@ -19,6 +19,7 @@ import {
 } from "./rules.ts";
 import type { DeployInput, Event, Ping, Visits } from "./store.ts";
 import type { Place, Span, TracePart } from "./traces.ts";
+import { DEVICES, VITALS, type Device, type Load, type Vital } from "./vitals.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
@@ -34,6 +35,8 @@ const MAX_PING_VALUES = 50_000;
 const MAX_PINGS = 100;
 /** The most events in one request. SDKs send a few hundred. */
 const MAX_EVENTS = 10_000;
+/** The most numbers about pages in one envelope. */
+const MAX_VITALS = 100;
 /** The longest schedule, in seconds. Longer ones end after the last date that exists. */
 const MAX_SECONDS = 10 * 366 * 86_400;
 
@@ -494,6 +497,59 @@ export function parseVisit({ release, env, crashed }: Fields): Visits {
   };
 }
 
+/** The longest address of a page that is read. Less of it is kept: see vitals.ts. */
+const MAX_PATH = 2000;
+/** A number, a date, a UUID, 12 or more hex digits, or 16 or more letters and digits. */
+const ID = /^(?=\D*\d)(?:[\d.,_-]+|[\da-f-]{12,}|\w{16,})$/i;
+/** The path of a page with :id for what is likely one, or each order would be a page. */
+export const patternOf = (path: string) =>
+  path
+    .replace(/[?#][^]*/, "")
+    .replace(/(?<=.)\/$/, "")
+    .split("/")
+    .map((part) => (ID.test(part) ? ":id" : part))
+    .join("/");
+
+/** Only what surely is one of these numbers. A made up value must not count as fast. */
+const vitalsIn = (read: (vital: Vital) => unknown): Load["values"] =>
+  Object.fromEntries(
+    VITALS.map((vital) => [vital, read(vital)] as const).filter(
+      ([, value]) => typeof value === "number" && value >= 0 && value < Infinity,
+    ),
+  );
+
+/** From our browser SDK: how fast a page was. The app can name the page itself. */
+export function parseVitals(input: Fields): Load {
+  const { release, env, path } = input;
+  const page = text(input["page"], MAX_PATH) ?? patternOf(text(path, MAX_PATH) ?? "");
+  const device = DEVICES.find((one) => one === input["device"]);
+  const values = vitalsIn((vital) => input[vital]);
+  if (!page || !device || !Object.keys(values).length)
+    throw new BadInput("This needs a path, a device, and lcp, inp or cls as a number.");
+  return { page, device, values, env: text(env) ?? "production", release: text(release) };
+}
+
+/** Roughly, as browsers don't say it. An iPad can call itself a Mac. */
+function deviceOf(agent: string): Device {
+  if (/iPad|Tablet|Android(?!.*Mobile)/i.test(agent)) return "tablet";
+  return /Mobi/i.test(agent) ? "phone" : "desktop";
+}
+
+/**
+ * Since version 11, Sentry's SDKs send a span for each number. It names the page only when they know
+ * the app's router, and is called "Pageload" or "Navigation" otherwise.
+ */
+function sentryVitals(span: Fields): Load[] {
+  const sent = fields(span["attributes"]);
+  const get = (name: string) => fields(sent[name])["value"];
+  const values = vitalsIn((vital) => get(`browser.web_vital.${vital}.value`));
+  const page = patternOf(text(get("sentry.segment.name"), MAX_PATH) ?? "");
+  const agent = text(get("user_agent.original"), 1000);
+  if (!page.startsWith("/") || !agent || !Object.keys(values).length) return [];
+  const [env, release] = [get("sentry.environment"), get("sentry.release")].map((one) => text(one));
+  return [{ page, device: deviceOf(agent), values, env: env ?? "production", release }];
+}
+
 /** What nothing caught, whether or not the process went on. */
 const CRASHES = ["crashed", "unhandled"];
 
@@ -527,6 +583,7 @@ export interface Batch {
   events: Event[];
   visits?: Visits[];
   traces?: TracePart[];
+  vitals?: Load[];
   /** Why some of it couldn't be read. */
   problems?: Error[];
   /** Item types that Hoofbeat does not store yet, or couldn't read. */
@@ -597,6 +654,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     ignored.add("session"); // An error in the same envelope matters more.
   }
   let traces: TracePart[] = [];
+  let vitals: Load[] = [];
   try {
     checkSize(Buffer.concat([...span, ...transaction]));
     const lists = span.map(parseJson).map(({ items }) => items);
@@ -608,6 +666,10 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     ];
     const { traces: read, refused } = partsOf(sent, now);
     traces = read;
+    vitals = lists.flatMap((items) => list(items).map(fields).flatMap(sentryVitals));
+    // A page has three. Each takes a moment to count.
+    if (vitals.length > MAX_VITALS) ignored.add("span");
+    vitals = vitals.slice(0, MAX_VITALS);
     if (refused) throw new BadInput("Some spans have no valid IDs or times.");
   } catch {
     for (const type of ["span", "transaction"]) if (items[type]?.length) ignored.add(type);
@@ -618,6 +680,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     events: each("event", (input) => sentryEvent(input, now)),
     visits,
     traces,
+    vitals,
     problems,
     ignored: [...ignored],
     types: [...types],

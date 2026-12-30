@@ -50,6 +50,11 @@ const MAX_RELEASE = 100;
  * only one. Anyone with the public key could fill the disk otherwise.
  */
 const MAX_ROWS = 48;
+/** Each kind of counts: the table of what is counted, that of its hours, and what links the two. */
+const TABLES = [
+  ["endpoints", "requests", "endpoint"],
+  ["pages", "vitals", "page"], // See vitals.ts.
+] as const;
 /** All others beyond the most endpoints, from any environment, so it has none. */
 const OTHERS = "other endpoints";
 /** Of an endpoint, this many are kept each hour whatever they are, and this many that failed. */
@@ -66,7 +71,7 @@ const STEPS = Array.from({ length: 33 }, (_, step) => `d${step}`);
 const stepOf = (ms: number) =>
   Math.max(0, Math.min(Math.ceil(2 * Math.log2(ms)), STEPS.length - 1));
 /** The step that this share of the requests doesn't go past, or -1 without any. */
-function stepAt(counts: number[], share: number): number {
+export function stepAt(counts: number[], share: number): number {
   let left = Math.ceil(counts.reduce((sum, n) => sum + n, 0) * share);
   return left && counts.findIndex((n) => (left -= n) <= 0);
 }
@@ -287,34 +292,43 @@ export class Traces {
   /** Once a clock that was ahead is right again. The next hour stays: it is here soon. */
   setBack(now: number) {
     const next = Math.floor(now / HOUR) + 1;
-    this.#store.run(
-      "DELETE FROM requests WHERE endpoint IN (SELECT id FROM endpoints WHERE last > ?1) AND hour > ?1",
-      next,
-    );
-    this.#store.run("UPDATE endpoints SET last = ?1 - 1 WHERE last > ?1", next);
-  }
-
-  /** Deletes the counts from before a time, and those of endpoints that are gone. */
-  async prune(before = 0) {
-    const hour = Math.floor(before / HOUR);
-    await this.#store.write(() => this.#store.run("DELETE FROM endpoints WHERE last < ?", hour));
-    // It can be millions of rows, so others get their turn in between.
-    for (let next: number | undefined = 0; next !== undefined && !this.#store.isClosing;) {
-      const from: number = next;
-      next = await this.#store.write(() => this.#pruneSome(from, hour));
+    for (const [names, counts, id] of TABLES) {
+      this.#store.run(
+        `DELETE FROM ${counts} WHERE ${id} IN (SELECT id FROM ${names} WHERE last > ?1) AND hour > ?1`,
+        next,
+      );
+      this.#store.run(`UPDATE ${names} SET last = ?1 - 1 WHERE last > ?1`, next);
     }
   }
 
-  /** Goes on for 5 ms, from this endpoint. Returns where to go on. */
-  #pruneSome(from: number, hour: number): number | undefined {
+  /** Deletes the counts from before a time, and those of endpoints and pages that are gone. */
+  async prune(before = 0) {
+    const hour = Math.floor(before / HOUR);
+    for (const tables of TABLES) {
+      const sql = `DELETE FROM ${tables[0]} WHERE last < ?`;
+      await this.#store.write(() => this.#store.run(sql, hour));
+      // It can be millions of rows, so others get their turn in between.
+      for (let next: number | undefined = 0; next !== undefined && !this.#store.isClosing;) {
+        const from: number = next;
+        next = await this.#store.write(() => this.#pruneSome(tables, from, hour));
+      }
+    }
+  }
+
+  /** Goes on for 5 ms, from this endpoint or page. Returns where to go on. */
+  #pruneSome(
+    [names, counts, key]: (typeof TABLES)[number],
+    from: number,
+    hour: number,
+  ): number | undefined {
     const end = performance.now() + 5;
     for (let next = from; ; next++) {
-      const sql = "SELECT min(endpoint) AS id FROM requests WHERE endpoint >= ?";
+      const sql = `SELECT min(${key}) AS id FROM ${counts} WHERE ${key} >= ?`;
       const id = this.#store.rows(sql, next)[0]?.["id"];
       if (typeof id !== "number") return undefined;
       this.#store.run(
-        `DELETE FROM requests WHERE endpoint = ?1
-           AND (hour < ?2 OR NOT EXISTS (SELECT 1 FROM endpoints WHERE id = ?1))`,
+        `DELETE FROM ${counts} WHERE ${key} = ?1
+           AND (hour < ?2 OR NOT EXISTS (SELECT 1 FROM ${names} WHERE id = ?1))`,
         id,
         hour,
       );

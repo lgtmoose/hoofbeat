@@ -161,14 +161,24 @@ const Boundary = errorBoundary(React);
 <Boundary fallback={<p>Something went wrong.</p>}>...</Boundary>;
 ```
 
-- **Small:** 3 KB, minified and gzipped.
+It also measures [how fast each page was](https://github.com/lgtmoose/hoofbeat#page-speed) for its visitor: LCP, INP and CLS. They are sent once, in one small request, when the page is first hidden or left, with its path, the kind of device, `env` and `release`. What the browser can't tell is left out: a page that was in the background while it loaded has no LCP, and one that nobody touched has no INP. Safari and Firefox may not know all three, depending on their version.
+
+| Setting for `init()` | Meaning                                                                              |
+| -------------------- | ------------------------------------------------------------------------------------ |
+| `vitals`             | The share of page loads that is measured, from 0 to 1 (1). `0` turns it off          |
+| `page`               | Names the page from its path: `(path) => path.replace(/^\/blog\/.+/, "/blog/:post")` |
+
+Without `page`, or when it returns nothing, the server replaces the IDs in the path.
+
+- **Small:** 4.5 KB, minified and gzipped. 1 KB of that measures the speed of pages.
 - **Sessions:** with `release` set, it also counts page loads and how many of them had an error that nothing caught, for the Releases page.
 - **Private:** no cookies, no storage and no visitor ID. The key in the page can only send.
 - **Limited:** at most 20 errors a minute, and the same error at most 5 times until the page is loaded again. Errors from browser extensions are dropped.
 - **Errors while the page is left** still arrive.
+- **On an older server** than this package, the speed of pages is refused, and nothing else changes.
 - **If your site has a content security policy,** add Hoofbeat's address to `connect-src`.
 
-Tested in Chromium only, with React 19. Firefox and Safari haven't been tried. To read errors in minified code, set `release` and [send its source maps](https://github.com/lgtmoose/hoofbeat#source-maps).
+Tested in Chromium only, with React 19. Firefox and Safari haven't been tried. How the speed of a page that is prerendered or hidden from the start is measured was tried only with a stand-in for the browser. To read errors in minified code, set `release` and [send its source maps](https://github.com/lgtmoose/hoofbeat#source-maps).
 
 ## The server
 
