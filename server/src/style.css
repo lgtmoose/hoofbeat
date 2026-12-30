@@ -713,6 +713,11 @@ td :checked {
   padding: 10px 16px;
   transform: translateX(-50%);
 }
+/* Above the buttons for what is chosen, and below their menu. */
+main:has(td :checked) > .stale {
+  z-index: 3;
+  margin-bottom: 64px;
+}
 .note {
   border-radius: 6px;
   background: var(--raised);

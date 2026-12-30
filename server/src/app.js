@@ -80,14 +80,20 @@ async function renew() {
   const page = await next().catch(() => false);
   isAsking = false;
   if (page === false) return warn(main);
-  if (!page || isBusy(main)) return;
+  if (!page) return;
+  $(".stale", main)?.remove();
+  document.title = page.title;
+  if (isBusy(main)) return;
+  // What the last form did is only on this page. It isn't read out again.
+  const told = all("[data-told]", main).map((one) => one.cloneNode(true));
+  for (const one of told) one.removeAttribute("role");
+  $(".content", page).prepend(...told);
   replace(main, $("main", page));
   all("details[open]", main).forEach((one) => born.add(one));
   replace($("#pages"), $("#pages", page));
-  document.title = page.title;
   fresh = new Date();
 }
-/** Says that the page is old. It goes away with the next one that comes. */
+/** Says that the page is old. It goes away with the next answer. */
 function warn(main) {
   if ($(".stale", main)) return;
   const isToday = fresh.toDateString() === new Date().toDateString();

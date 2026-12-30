@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p .",
-    "test": "node --test \"test/*.test.ts\""
+    "test": "node --test \"test/*.test.ts\"",
+    "test:browser": "node --test test/browser.mjs"
   },
   "dependencies": {
     "@duckdb/node-api": "2.0.1-r.1",

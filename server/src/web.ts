@@ -202,7 +202,7 @@ function draw(layout: Layout, side: Html | false, url: URL, said?: string): stri
   } = layout;
   const section = url.pathname !== at && SECTIONS[at];
   const reload = refresh && html`<meta http-equiv="refresh" content="${refresh}" />`;
-  const told = said && html`<p role="status" class="good">${said}</p>`;
+  const told = said && html`<p role="status" class="good" data-told>${said}</p>`;
   const main = side
     ? html`<main id="main" ${(isLive || refresh) && html`data-live="${refresh}"`}>
         <div class="bar ${heading.length > 60 && "long"}">
@@ -938,7 +938,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           No ${status} errors.
           ${status === "open" && html`New ones are here as soon as your apps send them. <a href="/projects">How to send them</a>`}
         </p>`;
-    const body = html`${refused && html`<p role="alert" class="bad">${refused}</p>`}
+    const body = html`${refused && html`<p role="alert" class="bad" data-told>${refused}</p>`}
       <div class="tools">
         ${search(
           params,
