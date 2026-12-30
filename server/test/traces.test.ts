@@ -241,6 +241,10 @@ test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
   };
   assert.deepEqual(await envelope("span", { version: 2, items: [span] }), {});
   assert.deepEqual(await envelope("span", { items: [span, {}] }), { ignored: ["span"] });
+  // What it says of the segment's name isn't about the names of others.
+  const { is_segment, ...inside } = span;
+  assert.ok(is_segment);
+  await envelope("span", { items: [{ ...inside, name: "/orders/17" }] });
   // Only what Sentry calls the fault of a caller is none of the server's.
   const failing = (message: string) => ({
     ...span,
@@ -259,8 +263,8 @@ test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
     endpoints.map((one: Record<string, any>) => [one["endpoint"], one["requests"], one["failed"]]),
     [
       ["GET /orders/:id", 3, 1],
+      ["GET without a route", 2, 1],
       ["GET /status", 2, 1],
-      ["GET without a route", 1, 1],
     ],
   );
   assert.deepEqual([endpoints[0].env, endpoints[0].service], ["test", null]);
@@ -366,6 +370,15 @@ test("what is kept of a span is short and has no secrets", async (t) => {
     ["database", "find users", "SET…", "database"],
   );
   assert.doesNotMatch(JSON.stringify(spans), /hunter2/);
+
+  // Half a key at the end of a long name can't be recognised.
+  const third = newTrace();
+  const key = `${"x".repeat(185)} AKIA${"ABCDEFGH".repeat(2)}`;
+  const long = { trace: third, "db.system": "redis", "db.collection.name": key };
+  await send([{ ...request("/long", long), name: "SET a" }]);
+  const [cut] = (await read(`/traces/${third}`))["spans"];
+  assert.match(cut.name, /^x{185} /);
+  assert.doesNotMatch(cut.name, /AKIA/);
 });
 
 test("of a span, only attributes that are known are kept, and no address with a query", async (t) => {

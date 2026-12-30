@@ -67,6 +67,31 @@ function damaged(body: Buffer, roll: Dice): Buffer {
   return copy;
 }
 
+/** As JSON, for each value inside of this one: the same with `odd` there, and with it as __proto__. */
+function* everywhere(value: unknown, odd: string): Generator<string> {
+  yield odd;
+  if (typeof value !== "object" || value === null) return;
+  const all = Object.entries(value).filter(([, one]) => one !== undefined);
+  const isList = Array.isArray(value);
+  const print = (parts: [string, string][]) =>
+    isList
+      ? `[${parts.map(([, one]) => one).join()}]`
+      : `{${parts.map(([name, one]) => `${JSON.stringify(name)}:${one}`).join()}}`;
+  const same = all.map(([name, one]): [string, string] => [name, JSON.stringify(one)]);
+  for (const [at, [name, one]] of all.entries())
+    for (const text of everywhere(one, odd)) yield print(same.with(at, [name, text]));
+  if (!isList) yield print([...same, ["__proto__", odd]]);
+}
+/** JSON that is read into something that breaks whoever takes it for text or a number. */
+const HOSTILE = [
+  `{"toString":1} {"valueOf":1} {"toString":1,"valueOf":1} {"toString":{},"valueOf":null}`,
+  `{"__proto__":1} {"__proto__":{"toString":1}} {"constructor":1} {"toJSON":1} {"length":1e9}`,
+  `[[[[]]]] [[{"toString":1}]] [{"toString":1}] {"value":{"toString":1}} {"stringValue":{"toString":1}}`,
+  `1e999 -1e999 1e308 -1e308 8.64e15 -1 0 null true "NaN" "Infinity" "-Infinity" "1e999" "-1" ""`,
+  String.raw`"\u0000" "\ud800" "__proto__" ${"[".repeat(20_000)}${"]".repeat(20_000)}`,
+  `${'{"arrayValue":{"values":['.repeat(20_000)}${"]}}".repeat(20_000)}`,
+].flatMap((line) => line.split(" "));
+
 const now = () => new Date().toISOString();
 const EVENT = {
   event_id: "a".repeat(32),
@@ -139,8 +164,10 @@ const LOGS = {
     },
   ],
 };
+/** One of those whose details are always kept. */
+const TRACE = "b".repeat(24) + "0".repeat(8);
 const SPAN = {
-  traceId: "b".repeat(32),
+  traceId: TRACE,
   spanId: "c".repeat(16),
   parentSpanId: "d".repeat(16),
   name: "GET",
@@ -152,7 +179,12 @@ const SPAN = {
     { key: "http.route", value: { stringValue: "/a" } },
     { key: "db.statement", value: { stringValue: "SELECT 'a'" } },
   ],
-  events: [{ name: "exception", attributes: [] }],
+  events: [
+    {
+      name: "exception",
+      attributes: [{ key: "exception.type", value: { stringValue: "TypeError" } }],
+    },
+  ],
   status: { code: 2 },
 };
 const TRACES = {
@@ -162,24 +194,53 @@ const TRACES = {
 };
 const TRANSACTION = {
   ...EVENT,
-  contexts: { trace: { ...EVENT.contexts.trace, op: "http.server", status: "ok", data: {} } },
+  contexts: {
+    trace: {
+      trace_id: TRACE,
+      span_id: "c".repeat(16),
+      op: "http.server",
+      status: "ok",
+      data: { "http.route": "/a" },
+    },
+    response: { status_code: 200 },
+  },
   start_timestamp: 1,
   timestamp: 2,
   transaction_info: { source: "route" },
-  spans: [{ span_id: "d".repeat(16), start_timestamp: 1, timestamp: 2, description: "x" }],
+  spans: [
+    {
+      span_id: "d".repeat(16),
+      parent_span_id: "c".repeat(16),
+      start_timestamp: 1,
+      timestamp: "1970-01-01T00:00:02Z",
+      description: "SELECT 1",
+      op: "db.query",
+      status: "ok",
+      data: { "db.system": "postgresql", "db.collection.name": "a", "db.statement": "SELECT 1" },
+    },
+  ],
 };
 const SPANS = {
   items: [
     {
-      trace_id: "b".repeat(32),
+      trace_id: TRACE,
       span_id: "c".repeat(16),
+      parent_span_id: "d".repeat(16),
       name: "GET /a",
+      is_segment: true,
       status: "error",
       start_timestamp: 1,
       end_timestamp: 2,
       attributes: {
         "sentry.op": { value: "http.server" },
         "http.request.method": { value: "GET" },
+        "http.response.status_code": { value: 500 },
+        "sentry.segment.name.source": { value: "route" },
+        "sentry.status.message": { value: "x" },
+        "sentry.environment": { value: "production" },
+        "sentry.release": { value: "1.0" },
+        "db.system": { value: "mysql" },
+        "db.query.text": { value: "SELECT 1" },
       },
     },
   ],
@@ -328,3 +389,84 @@ test("broken input is answered, and never as a fault of the server", async (t) =
 
 const encode = (value: unknown) =>
   encodeURIComponent((typeof value === "string" ? value : JSON.stringify(value)).toWellFormed());
+
+test("no span costs the error that comes with it, whatever is in it", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(join(folder, "default"));
+  await store.write(() => store.addProject("test"));
+  const key = store.projects()[0]!.keys[0]!.key;
+  const alerts = new Alerts(store, []);
+  const server = serve(store, alerts, "admin", new URL("http://localhost")).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const printed: unknown[] = [];
+  t.mock.method(console, "error", (...all: unknown[]) => void printed.push(all));
+
+  const headers = { "content-type": "application/json", authorization: `Bearer ${key}` };
+  const post = async (path: string, body: string) => {
+    const response = await fetch(origin + path, { method: "POST", headers, body });
+    const text = await response.text();
+    assert.equal(response.status, 200, `${path}: ${text} for ${body.slice(0, 3000)}`);
+    return text;
+  };
+  const beside = `{"type":"event"}\n${JSON.stringify(EVENT)}`;
+  let errors = 0;
+  const envelope = (head: string, payload: string) => {
+    const parts = [`${head}\n${payload}`, beside];
+    if (errors++ % 2) parts.reverse();
+    return post(`/api/1/envelope/?sentry_key=${key}`, ["{}", ...parts].join("\n"));
+  };
+  const all: (() => Promise<unknown>)[] = [];
+  for (const odd of HOSTILE) {
+    for (const type of ["transaction", "span"])
+      for (const payload of everywhere(type === "span" ? SPANS : TRANSACTION, odd))
+        all.push(() => envelope(JSON.stringify({ type }), payload));
+    for (const body of everywhere(TRACES, odd))
+      if (body.startsWith("{")) all.push(() => post("/v1/traces", body));
+  }
+  // An item that says a wrong length can't be told from the next one, but these are no length.
+  for (const odd of HOSTILE.filter((one) => /^[[{]/.test(one)))
+    for (const head of [`{"type":"span","length":${odd}}`, `{"type":${odd}}`])
+      all.push(() => envelope(head, JSON.stringify(SPANS)));
+  const cases = all.length;
+  await Promise.all(
+    Array.from({ length: 20 }, async () => {
+      for (let next = all.pop(); next; next = all.pop()) await next();
+    }),
+  );
+  assert.deepEqual(printed, []);
+  assert.deepEqual(
+    store.issues("open").map(({ count }) => count),
+    [errors],
+  );
+  await store.flush();
+  const [stored] = await store.query("SELECT count(*)::INT AS n FROM events WHERE kind = 'error'");
+  assert.equal(stored?.["n"], errors);
+  t.diagnostic(`${cases} cases, ${errors} of them with an error`);
+
+  // Also when the fault is in the store itself.
+  const add = store.traces.add.bind(store.traces);
+  t.mock.method(store.traces, "add", (...given: Parameters<typeof add>) => {
+    add(...given);
+    throw new Error("a fault");
+  });
+  const counted = () =>
+    store.traces.endpoints(0, {}, 1000).reduce((sum, { requests }) => sum + requests, 0);
+  const before = counted();
+  assert.ok(before > 0);
+  assert.deepEqual(JSON.parse(await envelope('{"type":"span"}', JSON.stringify(SPANS))), {
+    ignored: ["span"],
+  });
+  assert.deepEqual(JSON.parse(await post("/v1/traces", JSON.stringify(TRACES))), {
+    partialSuccess: { rejectedSpans: "1", errorMessage: "The spans could not be stored." },
+  });
+  assert.equal(store.issues("open")[0]?.count, errors);
+  assert.equal(counted(), before);
+  assert.equal(printed.length, 2);
+});

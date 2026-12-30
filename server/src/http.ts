@@ -120,17 +120,23 @@ export function serve(
   ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
-    await store.write(() => {
+    const { traces } = batch;
+    const hasAll = await store.write(() => {
       for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
       store.addEvents(owner, batch.events, { agent });
       if (batch.visits?.length) store.visit(owner, batch.visits, now);
-      if (batch.traces?.length) store.traces.add(owner, batch.traces, now);
+      // Last and apart, as nothing else may be lost with them.
+      return !traces?.length || store.attempt(() => store.traces.add(owner, traces, now));
     });
+    const lost = hasAll
+      ? []
+      : (batch.types?.filter((one) => /^(span|transaction)$/.test(one)) ?? ["traces"]);
+    const ignored = [...new Set([...batch.ignored, ...lost])];
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
     return {
       ...(batch.id && { id: batch.id }),
       ...(warnings.length && { warnings }),
-      ...(batch.ignored.length && { ignored: batch.ignored }),
+      ...(ignored.length && { ignored }),
     };
   }
 
@@ -266,7 +272,13 @@ export function serve(
       once(request, owner, body, async () => {
         const { refused, ...batch } = parse(ingest.parseJson(body));
         const all = { pings: [], events: [], ignored: [], ...batch };
-        await record(owner, all, undefined, false, request.headers["user-agent"]);
+        const agent = request.headers["user-agent"];
+        const { ignored } = await record(owner, all, undefined, false, agent);
+        if (ignored) {
+          const sent = all.traces?.reduce((sum, { spans }) => sum + spans.length, refused ?? 0);
+          const errorMessage = "The spans could not be stored.";
+          return { partialSuccess: { rejectedSpans: String(sent), errorMessage } };
+        }
         const errorMessage = `${refused} spans have no valid IDs or times.`;
         // JSON has OTLP's 64-bit numbers as text.
         return { partialSuccess: refused ? { rejectedSpans: String(refused), errorMessage } : {} };

@@ -57,8 +57,12 @@ export const text = (value: unknown, max = MAX_NAME): string | undefined => {
   // NUL and broken surrogate pairs are valid in JSON but not in every database.
   return String(value).replaceAll("\0", "").slice(0, max).toWellFormed() || undefined;
 };
+const isPlain = (value: unknown) => ["string", "number", "boolean"].includes(typeof value);
+/** Any value as text, and nothing for what isn't plain: String({ toString: 1 }) throws. */
+const plain = (value: unknown): string => (isPlain(value) ? String(value) : "");
+const numberOf = (value: unknown): number => (isPlain(value) ? Number(value) : NaN);
 const number = (value: unknown): number | undefined =>
-  value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : undefined;
+  value !== "" && Number.isFinite(numberOf(value)) ? numberOf(value) : undefined;
 
 /** A client's timestamp when it is plausible, else the time of arrival. */
 const plausible = (time: number, now: number) =>
@@ -562,7 +566,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
       payload = body.subarray(offset, offset + length);
       offset += length + 1;
     }
-    const type = String(header["type"]).slice(0, 50);
+    const type = plain(header["type"]).slice(0, 50) || "unknown";
     types.add(type);
     if (Object.hasOwn(items, type)) items[type]?.push(payload);
     else ignored.add(type);
@@ -642,12 +646,14 @@ function otlpValue(input: unknown): unknown {
   return Object.values(value)[0] ?? null;
 }
 
-const attributes = (input: unknown): Fields =>
+const attributes = (input: unknown, read = otlpValue): Fields =>
   Object.fromEntries(
     list(input)
       .map(fields)
-      .map((attribute) => [String(attribute["key"]), otlpValue(attribute["value"])]),
+      .map((attribute) => [plain(attribute["key"]), read(attribute["value"])]),
   );
+/** The value of an attribute of a trace, of which only plain ones are used. */
+const plainValue = (value: unknown) => Object.values(fields(value))[0];
 
 /** What sent it, as OpenTelemetry names that. */
 const placeOf = (resource: Fields): Required<Place> => ({
@@ -701,17 +707,22 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
     });
 }
 
-/** A span in any format. Its times are in milliseconds. */
+/**
+ * A span in any format. Its times are in milliseconds. All is read before it gets to the store, so
+ * nothing that is sent can fail there.
+ */
 interface Sent {
   place: Place;
-  trace: unknown;
-  id: unknown;
-  parent: unknown;
-  name: unknown;
+  trace: string;
+  id: string;
+  parent: string;
+  name: string;
   start: number;
   end: number;
-  /** Only worked out for the spans that need it, as most are never stored. */
-  attributes: () => Fields;
+  /** Those that are kept. One that isn't plain is undefined. */
+  attributes: Record<string, string | number | boolean | undefined>;
+  /** How many it had. */
+  total: number;
   /** Answers a request, and the pattern of its address if that is known apart from `http.route`. */
   isServer: boolean;
   /** Neither that nor a call to something else. */
@@ -739,6 +750,24 @@ const KEPT = new Set(
 /** Those that are an address, which is kept up to its query. */
 const ADDRESS = /^(?:url\.(?:full|path)|http\.(?:url|target))$/;
 const SQL = /^db\.(?:statement|query\.text)$/;
+
+/** `read` takes the value out of what is around it. */
+function keptOf(
+  given: (readonly [name: unknown, value: unknown])[],
+  read = (value: unknown) => value,
+): Pick<Sent, "attributes" | "total"> {
+  const attributes: Sent["attributes"] = {};
+  let total = 0;
+  for (const [name, one] of given) {
+    const isKept = typeof name === "string" && KEPT.has(name);
+    const value = isKept ? read(one) : one;
+    if (value === undefined || value === null) continue;
+    total++;
+    if (isKept)
+      attributes[name] = isPlain(value) ? (value as string | number | boolean) : undefined;
+  }
+  return { attributes, total };
+}
 
 /** Whoever sends a request can make others up, and each would be an endpoint. */
 const METHODS = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE|QUERY)$/;
@@ -798,14 +827,15 @@ const IN_CODE = /^(?:function|middleware|request_handler|router|template|view)\b
  * secret can't be recognised.
  */
 function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
-  const given = span.attributes();
-  const all = Object.keys(given).filter((name) => (given[name] ?? undefined) !== undefined);
-  const first = (...names: string[]) => names.map((name) => text(given[name])).find(Boolean);
+  const given = span.attributes;
+  const all = Object.keys(given);
+  const first = (...names: string[]) =>
+    names.map((name) => text(given[name], Infinity)).find(Boolean);
   const system = first("db.system.name", "db.system") ?? "";
   const kept: Fields = {};
-  for (const name of all.filter((one) => KEPT.has(one))) {
-    const value = SQL.test(name) ? withoutValues(String(given[name]), system) : given[name];
-    if (["string", "number", "boolean"].includes(typeof value)) kept[name] = value;
+  for (const [name, sent] of Object.entries(given)) {
+    const value = SQL.test(name) ? withoutValues(plain(sent), system) : sent;
+    if (value !== undefined) kept[name] = value;
   }
   const cut = (value: string, most: number) => value.slice(0, most).toWellFormed();
   const address = (value: string) => value.replace(/[?#][^]*/, "");
@@ -816,31 +846,33 @@ function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
   });
   return {
     // Together, as an ID that is only digits could be taken for a card number.
-    ids: `${String(span.id)}-${SPAN_ID.test(String(span.parent)) ? String(span.parent) : ""}`.toLowerCase(),
+    ids: `${span.id}-${SPAN_ID.test(span.parent) ? span.parent : ""}`,
     name: cut(nameOf(), MAX_NAME),
     at: Math.round((span.start - from) * 1000) / 1000,
     ms: Math.round((span.end - span.start) * 1000) / 1000,
     ...(span.hasFailed && { failed: true }),
     attributes: Object.fromEntries(attributes) as Fields,
-    ...(all.length > attributes.length && { leftOut: all.length - attributes.length }),
+    ...(span.total > attributes.length && { leftOut: span.total - attributes.length }),
   };
 
   /** Some hold what the span was about, such as a query, an address or the key in a cache. */
   function nameOf(): string {
-    const name = clean(text(span.name, Infinity) ?? "");
+    const name = clean(span.name);
     const op = first("sentry.op") ?? "";
     if (system || /^db\b/.test(op) || all.some((one) => SQL.test(one))) {
       if (/^[a-z_.-]+$/i.test(name)) return name;
       const place = first("db.collection.name", "db.sql.table", "db.mongodb.collection");
       const known = [first("db.operation.name", "db.operation"), place].filter(Boolean).join(" ");
-      return clean(withoutValues(text(span.name, Infinity) ?? "", system) ?? (known || "database"));
+      return clean(withoutValues(span.name, system) ?? (known || "database"));
     }
     if (/^http\b/.test(op) || first("http.request.method", "http.method")) return address(name);
     return op && !IN_CODE.test(op) ? clean(op) : name;
   }
 }
 
-const idOf = (id: unknown) => String(id).toLowerCase();
+const idOf = (id: unknown) => plain(id).toLowerCase();
+/** Not cut yet: see details(). */
+const nameIn = (name: unknown) => text(name, Infinity) ?? "";
 const SPAN_ID = /^(?!0+$)[0-9a-f]{16}$/i;
 const TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/i;
 
@@ -865,14 +897,15 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
   for (const span of sent) {
     const { start, end, place } = span;
     if (
-      !TRACE_ID.test(String(span.trace)) ||
-      !SPAN_ID.test(String(span.id)) ||
-      !(start > 0 && end >= start && end < Infinity)
+      !TRACE_ID.test(span.trace) ||
+      !SPAN_ID.test(span.id) ||
+      // Up to the last date that exists.
+      !(start > 0 && end >= start && end < 8.64e15)
     ) {
       refused++;
       continue;
     }
-    const trace = String(span.trace).toLowerCase();
+    const { trace } = span;
     const key = JSON.stringify([trace, place.env, place.service, place.release]);
     const part = parts.get(key) ?? {
       ...place,
@@ -888,15 +921,15 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     part.sent.push(span);
     part.spans.push((clean) => details(span, part.from, clean));
     if (!span.isServer) continue;
-    const given = span.attributes();
+    const given = span.attributes;
     const verb = text(given["http.request.method"] ?? given["http.method"], 20)?.toUpperCase();
     // Without one, it isn't HTTP.
     if (!verb) continue;
     const method = METHODS.test(verb) ? verb : "OTHER";
-    const status = Number(given["http.response.status_code"] ?? given["http.status_code"]);
+    const status = numberOf(given["http.response.status_code"] ?? given["http.status_code"]);
     part.servers.push({
-      id: idOf(span.id),
-      parent: idOf(span.parent),
+      id: span.id,
+      parent: span.parent,
       method,
       route: (text(given["http.route"]) ?? span.route)?.replace(QUERY, ""),
       time: plausible(start, now),
@@ -910,9 +943,7 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     // are one request, and often only the inner one knows the route.
     if (servers.length > 1) {
       const byId = new Map(servers.map((one) => [one.id, one]));
-      const inner = new Map(
-        sent.filter((one) => one.isInner).map((one) => [idOf(one.id), idOf(one.parent)]),
-      );
+      const inner = new Map(sent.filter((one) => one.isInner).map((one) => [one.id, one.parent]));
       for (const one of servers) {
         let id: string | undefined = one.parent;
         // Those of middleware can be in between. They could also go round in a circle.
@@ -941,7 +972,7 @@ export function parseOtlpTraces(input: Fields, now: number) {
   const sent = list(input["resourceSpans"])
     .map(fields)
     .flatMap((group) => {
-      const place = placeOf(attributes(fields(group["resource"])["attributes"]));
+      const place = placeOf(attributes(fields(group["resource"])["attributes"], plainValue));
       return list(group["scopeSpans"])
         .flatMap((scope) => list(fields(scope)["spans"]).map(fields))
         .map((span): Sent => {
@@ -950,18 +981,20 @@ export function parseOtlpTraces(input: Fields, now: number) {
             .findLast(({ name }) => name === "exception");
           return {
             place,
-            trace: span["traceId"],
-            id: span["spanId"],
-            parent: span["parentSpanId"],
-            name: span["name"],
-            start: Number(span["startTimeUnixNano"]) / 1e6,
-            end: Number(span["endTimeUnixNano"]) / 1e6,
-            attributes: () => ({
-              ...attributes(thrown?.["attributes"]),
-              ...attributes(span["attributes"]),
-            }),
+            trace: idOf(span["traceId"]),
+            id: idOf(span["spanId"]),
+            parent: idOf(span["parentSpanId"]),
+            name: nameIn(span["name"]),
+            start: numberOf(span["startTimeUnixNano"]) / 1e6,
+            end: numberOf(span["endTimeUnixNano"]) / 1e6,
+            ...keptOf(
+              [...list(thrown?.["attributes"]), ...list(span["attributes"])]
+                .map(fields)
+                .map(({ key, value }) => [key, value]),
+              plainValue,
+            ),
             isServer: span["kind"] === 2,
-            isInner: !(Number(span["kind"]) > 1),
+            isInner: !(numberOf(span["kind"]) > 1),
             hasFailed: fields(span["status"])["code"] === 2,
           };
         });
@@ -977,9 +1010,9 @@ const CALL = /client|server|queue/;
 /** Where the name of a request comes from, when it is a pattern. */
 const PATTERNS = ["route", "view", "component"];
 const patternIn = (name: unknown, source: unknown) =>
-  PATTERNS.includes(String(source)) ? text(name)?.replace(/^[A-Z]{1,20} /, "") : undefined;
+  PATTERNS.includes(plain(source)) ? text(name)?.replace(/^[A-Z]{1,20} /, "") : undefined;
 const sentryTime = (sent: unknown) =>
-  typeof sent === "number" ? sent * 1000 : Date.parse(String(sent));
+  typeof sent === "number" ? sent * 1000 : Date.parse(plain(sent));
 
 /** Sentry's older SDKs send a request with all of its spans once it is over. */
 function ofTransaction(input: Fields): Sent[] {
@@ -992,15 +1025,15 @@ function ofTransaction(input: Fields): Sent[] {
   };
   const asSent = (span: Fields, more: Fields = {}): Sent => ({
     place,
-    trace: span["trace_id"] ?? root["trace_id"],
-    id: span["span_id"],
-    parent: span["parent_span_id"],
-    name: span["description"] ?? span["op"],
+    trace: idOf(span["trace_id"] ?? root["trace_id"]),
+    id: idOf(span["span_id"]),
+    parent: idOf(span["parent_span_id"]),
+    name: nameIn(span["description"] ?? span["op"]),
     start: sentryTime(span["start_timestamp"]),
     end: sentryTime(span["timestamp"]),
-    attributes: () => ({ ...more, ...fields(span["data"]), "sentry.op": span["op"] }),
+    ...keptOf(Object.entries({ ...more, ...fields(span["data"]), "sentry.op": span["op"] })),
     isServer: false,
-    isInner: !CALL.test(String(span["op"])),
+    isInner: !CALL.test(plain(span["op"])),
     hasFailed: !NO_FAULT.test(text(span["status"]) ?? "ok"),
   });
   const name = input["transaction"];
@@ -1030,17 +1063,20 @@ function ofSpan(span: Fields): Sent {
       release: text(get("sentry.release")),
       service: undefined,
     },
-    trace: span["trace_id"],
-    id: span["span_id"],
-    parent: span["parent_span_id"],
-    name: span["name"],
+    trace: idOf(span["trace_id"]),
+    id: idOf(span["span_id"]),
+    parent: idOf(span["parent_span_id"]),
+    name: nameIn(span["name"]),
     start: sentryTime(span["start_timestamp"]),
     end: sentryTime(span["end_timestamp"]),
-    attributes: () =>
-      Object.fromEntries(Object.entries(sent).map(([name, one]) => [name, fields(one)["value"]])),
+    ...keptOf(Object.entries(sent), (one) => fields(one)["value"]),
     isServer: get("sentry.op") === "http.server",
-    isInner: !CALL.test(String(get("sentry.op"))),
-    route: patternIn(span["name"], get("sentry.segment.name.source")),
+    isInner: !CALL.test(plain(get("sentry.op"))),
+    // It is about the name of the segment, which other spans have as well.
+    route:
+      span["is_segment"] === true
+        ? patternIn(span["name"], get("sentry.segment.name.source"))
+        : undefined,
     hasFailed:
       span["status"] === "error" && !NO_FAULT.test(text(get("sentry.status.message")) ?? ""),
   };

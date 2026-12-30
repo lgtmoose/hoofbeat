@@ -750,6 +750,21 @@ export class Store {
     });
   }
 
+  /** Does a part of a write, which goes on without it when it fails. */
+  attempt(work: () => void): boolean {
+    this.#db.exec("SAVEPOINT part");
+    try {
+      work();
+      return true;
+    } catch (error) {
+      this.#db.exec("ROLLBACK TO part");
+      console.error("Can't store a part of what was sent:", error);
+      return false;
+    } finally {
+      this.#db.exec("RELEASE part");
+    }
+  }
+
   #commit() {
     const end = performance.now() + Math.max(TURN_MS, this.#synced);
     const most = this.#queue.length;
