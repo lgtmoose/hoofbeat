@@ -340,4 +340,11 @@ test("the spans that Sentry's browser SDK sends for these numbers count too", as
   const many = Array.from({ length: 5000 }, () => span("inp", 90));
   assert.deepEqual(await envelope(many), { ignored: ["span"] });
   assert.equal((await store.vitals.pages(NOW, {}))[0]?.inp.count, 101);
+  // Nor is an address read when the span has no such number, or beyond those that count.
+  const parts = t.mock.method(String.prototype, "normalize").mock;
+  const long = { "sentry.segment.name": "/a".repeat(50) };
+  await envelope(Array.from({ length: 500 }, () => span("fcp", 5, long)));
+  assert.equal(parts.callCount(), 0);
+  await envelope(Array.from({ length: 500 }, () => span("inp", 90, long)));
+  assert.ok(parts.callCount() < 6000, String(parts.callCount()));
 });

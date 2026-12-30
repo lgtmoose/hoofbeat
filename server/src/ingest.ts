@@ -568,10 +568,11 @@ function sentryVitals(span: Fields): Load[] {
   const sent = fields(span["attributes"]);
   const get = (name: string) => fields(sent[name])["value"];
   const values = vitalsIn((vital) => get(`browser.web_vital.${vital}.value`));
-  const page = routeOf(text(get("sentry.segment.name"), MAX_PATH) ?? "");
+  const route = text(get("sentry.segment.name"), MAX_PATH);
   const agent = text(get("user_agent.original"), 1000);
-  if (!page.startsWith("/") || !agent || !Object.keys(values).length) return [];
+  if (!route?.startsWith("/") || !agent || !Object.keys(values).length) return [];
   const [env, release] = [get("sentry.environment"), get("sentry.release")].map((one) => text(one));
+  const page = routeOf(route);
   return [{ page, device: deviceOf(agent), values, env: env ?? "production", release }];
 }
 
@@ -691,8 +692,11 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     ];
     const { traces: read, refused } = partsOf(sent, now);
     traces = read;
-    vitals = lists.flatMap((items) => list(items).map(fields).flatMap(sentryVitals));
-    // A page has three. Each takes a moment to count.
+    // A page has three. Each takes a moment to read and to count.
+    for (const one of lists.flatMap((items) => list(items).map(fields))) {
+      vitals.push(...sentryVitals(one));
+      if (vitals.length > MAX_VITALS) break;
+    }
     if (vitals.length > MAX_VITALS) ignored.add("span");
     vitals = vitals.slice(0, MAX_VITALS);
     if (refused) throw new BadInput("Some spans have no valid IDs or times.");
