@@ -901,11 +901,21 @@ test("the page of an error shows its own code, the steps, the request, the perso
   const attributes = {
     "exception.stacktrace":
       "TypeError: no price\n    at total (/app/cart.js:12:7)\n    at next (/app/node_modules/express/router.js:5:1)\n    at pay (/app/pay.js:3:1)",
-    "hoofbeat.steps": ["2026-12-24T10:31:04.120Z fetch POST /api/orders 503", "without a time"],
+    "hoofbeat.steps": [
+      `2026-12-24T10:31:04.120Z ${"y".repeat(200)}`,
+      "2026-12-24T10:31:04.120Z fetch POST /api/orders 503",
+      "without a time",
+    ],
     "http.request.method": "POST",
     "http.route": "/orders/:id",
     "http.response.status_code": "500",
     route: "/checkout",
+    "user.plan": "pro",
+    "http.version": 2,
+    "two words": "a",
+    "a:b": "c",
+    list: ["d"],
+    long: "z".repeat(201),
   };
   const ours = (user?: string): Event => ({
     time: Date.now(),
@@ -959,8 +969,17 @@ test("the page of an error shows its own code, the steps, the request, the perso
     one,
     /total \(\/app\/cart\.js:12\) pay \(\/app\/pay\.js:3\) The whole stack trace, with 1 line of libraries TypeError/,
   );
-  assert.match(one, /24 Dec 10:31:04 fetch POST \/api\/orders 503 without a time/);
-  assert.match(one, /Request POST \/orders\/:id Status 500 User 7 route \/checkout Everything/);
+  assert.match(
+    one,
+    /24 Dec 10:31:04 y{200} 24 Dec 10:31:04 fetch POST \/api\/orders 503 without a time/,
+  );
+  assert.match(
+    one,
+    /Request POST \/orders\/:id Status 500 User 7 route \/checkout user\.plan pro http\.version 2 two words a a:b c list \[&quot;d&quot;\] long z{200}… Everything/,
+  );
+  const links = [...(await see("/errors/1")).matchAll(/errors\?text=([^"]+)/g)];
+  const linked = links.map(([, text = ""]) => decodeURIComponent(text));
+  assert.deepEqual(linked, ["user:7", "route:/checkout", "user.plan:pro", "http.version:2"]);
   const two = await words("/errors/2");
   assert.match(two, /3 times, to 2 people \./);
   assert.match(two, /load \(\/app\/a\.ts:9\) go\(&lt;b&gt;\); The whole/);
@@ -989,6 +1008,7 @@ test("errors are found by a tag or a person, and as before by their text", async
       ...fromSentry("Two", { tags: { route: "/payout" }, user: { email: "jane@example.com" } }),
       ...fromSentry("Three", { extra: { route: "/pay", id: "42" }, tags: { n: 5 } }),
       { time: time.now, kind: "error", type: "Four:x", data: { attributes: { route: "/pay" } } },
+      ...fromSentry("Five", { tags: { user: "eve", "127.0.0.1": "80" } }),
     ]),
   );
   await store.flush();
@@ -1002,6 +1022,8 @@ test("errors are found by a tag or a person, and as before by their text", async
   assert.deepEqual(await found("route:/pay", "&project=2"), []);
   assert.deepEqual(await found("user:42"), ["One"]);
   assert.deepEqual(await found("user:Jane@example.com"), ["Two"], "as its code");
+  assert.deepEqual(await found("user:eve"), ["Five"], "a tag can be named user");
+  assert.deepEqual(await found("127.0.0.1:80"), [], "an address isn't a tag");
   assert.deepEqual(await found("n:5"), ["Three"]);
   assert.deepEqual(await found(`${odd}:d"\\'`), ["One"]);
   assert.deepEqual(await found("Four:x"), ["Four"], "a title can look like a tag");
@@ -1012,7 +1034,14 @@ test("errors are found by a tag or a person, and as before by their text", async
   assert.match(page, /linear\.app\/acme\/team\/ENG\/new\?title=One%3A\+boom&amp;description=/);
   assert.match(page, /href="\/errors\?text=route%3A%2Fpay"/, "a tag leads to all errors with it");
 
+  // The page of an error waits for no search, and says why something is missing.
+  const searches = [found("route:/pay"), found("user:42")];
+  while ((await store.people(1, 0)) === 1) await new Promise(setImmediate);
+  assert.match(String(await store.people(1, 0)), /a search is running/);
+  await Promise.all(searches);
+  assert.equal(await store.people(1, 0), 1);
   store.searchMs = 0;
+  assert.match(await see("/errors/1"), /These are too many errors to count/);
   assert.match(await see("/errors?text=user:42"), /There is too much to look for/);
   time.now += 31 * 24 * HOUR;
   store.searchMs = 5000;
@@ -1025,6 +1054,7 @@ test("whatever an error holds, its page is short and holds no markup from it", a
   const many = <T>(count: number, one: (index: number) => T) =>
     Array.from({ length: count }, (_, i) => one(i));
   const all: object[] = [
+    { attributes: { "hoofbeat.steps": [{ toString: 1 }, null, bad], [bad]: { toString: bad } } },
     {
       user: { id: { [bad]: [bad] } },
       tags: Object.fromEntries(many(3000, (i) => [`${i}${bad}`, i % 2 ? bad.repeat(99) : [i]])),
@@ -1069,7 +1099,7 @@ test("whatever an error holds, its page is short and holds no markup from it", a
     ),
   );
   await store.flush();
-  for (const id of [1, 2, 3]) {
+  for (const id of [1, 2, 3, 4]) {
     const page = await see(`/errors/${id}`);
     assert.match(page, /&lt;script&gt;/);
     assert.ok(!page.includes("<script"), `error ${id}`);

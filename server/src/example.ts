@@ -12,10 +12,31 @@ const MAX_PLACES = 10;
 const MAX_STEPS = 30;
 const MAX_TAGS = 50;
 
+/** What the page shows already. The app's own tags can start like these. */
+const SHOWN = new Set([
+  "exception.type",
+  "exception.message",
+  "exception.stacktrace",
+  "user.id",
+  "http.request.method",
+  "http.route",
+  "http.response.status_code",
+  "hoofbeat.steps",
+  "hoofbeat.component_stack",
+  "hoofbeat.run",
+]);
+
 const print = (value: unknown) => {
   if (value === null || value === undefined) return "";
-  return (typeof value === "string" ? value : JSON.stringify(value)).slice(0, 200);
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 };
+
+/** The tag in route:/checkout. None in "TypeError: x", Cart::total, 127.0.0.1:5432 and https://x. */
+export function tagIn(text: string) {
+  const [, name, value] = /^([a-z_][^\s:]*):(?!\/\/)([^\s:].*)$/i.exec(text) ?? [];
+  return name && value ? { name, value } : undefined;
+}
 
 /** Where the app's own code was, innermost first. Nothing if there is no library to leave out. */
 export function ownCode(event: Event) {
@@ -36,8 +57,9 @@ export function ownCode(event: Event) {
 export function stepsOf(data: unknown) {
   const { attributes, breadcrumbs } = fields(data);
   const ours = list(fields(attributes)["hoofbeat.steps"]).map((step): [number, string] => {
-    const [, time = "", text] = /^(\d{4}-\S+Z) (.*)$/s.exec(print(step)) ?? [];
-    return [Date.parse(time), text ?? print(step)];
+    const [, time = "", text] =
+      /^(\d{4}-\S{1,30}Z) (.*)$/s.exec(typeof step === "string" ? step : "") ?? [];
+    return [Date.parse(time), print(text ?? step)];
   });
   const theirs = list(fields(breadcrumbs)["values"] ?? breadcrumbs).map(
     (step): [number, string] => {
@@ -76,24 +98,30 @@ export function whatWas(data: unknown) {
   const [user, request] = [fields(sent["user"]), fields(sent["request"])];
   const response = fields(fields(sent["contexts"])["response"]);
   const names = [own["user.id"], user["id"], user["email"], user["username"]];
-  const person = names.map(print).find(Boolean);
+  const person = names.find((name) => print(name));
   const asked = [
     own["http.request.method"] ?? request["method"],
     own["http.route"] ?? request["url"],
   ];
   const status = print(own["http.response.status_code"] ?? response["status_code"]);
-  const tags = Object.entries({ ...fields(sent["tags"]), ...own }).filter(
-    ([name]) => !/^(?:exception|http|user)\.|^hoofbeat\.(?:steps|component_stack|run)$/.test(name),
-  );
-  const link = (name: string, value: string) =>
-    html`<a href="/errors?${new URLSearchParams({ text: `${name}:${value}` }).toString()}"
-      >${value}</a
-    >`;
+  const tags = [
+    ...Object.entries(fields(sent["tags"])),
+    ...Object.entries(own).filter(([name]) => !SHOWN.has(name)),
+  ];
+  /** Only what the search finds again is a link. */
+  const link = (name: string, value: unknown) => {
+    const shown = print(value);
+    const text = `${name}:${shown}`;
+    const isWhole = typeof value !== "object" && shown.length <= 200 && name.length <= 200;
+    return isWhole && text === text.trim() && tagIn(text)?.name === name
+      ? html`<a href="/errors?${new URLSearchParams({ text }).toString()}">${shown}</a>`
+      : shown;
+  };
   const facts = [
     ["Request", asked.map(print).join(" ").trim()],
     ["Status", status],
-    ["User", person && link("user", person)],
-    ...tags.slice(0, MAX_TAGS).map(([name, value]) => [print(name), link(name, print(value))]),
+    ["User", link("user", person)],
+    ...tags.slice(0, MAX_TAGS).map(([name, value]) => [print(name), link(name, value)]),
   ].filter(([, value]) => value);
   return (
     facts.length > 0 &&

@@ -8,7 +8,7 @@ import { CHARTED, numberCharts, responseTime } from "./charts.ts";
 import type { ChannelSetup } from "./channel-setup.ts";
 import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
-import { ownCode, stepsOf, whatWas } from "./example.ts";
+import { ownCode, stepsOf, tagIn, whatWas } from "./example.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
@@ -787,13 +787,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const status = statusIn(params);
     const text = params.get("text")?.trim().slice(0, MAX_TEXT) ?? "";
     const filter = filterOf(params);
-    // route:/checkout, but not "TypeError: x" or Cart::total
-    const [, name, value] = /^([^\s:]+):([^\s:].*)$/.exec(text) ?? [];
+    const tag = tagIn(text);
     let isPart = false;
     let having: number[] = [];
-    if (name && value)
+    if (tag)
       try {
-        having = await store.issuesWith(name, value, clock() - 30 * DAY, filter.project);
+        having = await store.issuesWith(tag.name, tag.value, clock() - 30 * DAY, filter.project);
       } catch (error) {
         if (!(error instanceof StoreError)) throw error;
         isPart = true;
@@ -921,9 +920,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const releases = JSON.parse(issue.releases) as string[];
     const [newest] = samples;
     const code = newest && ownCode(newest.readable);
-    const hit = people
-      ? `${people.toLocaleString("en")} ${people === 1 ? "person" : "people"}`
-      : "";
+    const hit =
+      typeof people === "number" && people
+        ? `${people.toLocaleString("en")} ${people === 1 ? "person" : "people"}`
+        : "";
     const body = html`<p>
         <span class="${issue.status === "open" ? "bad" : "idle"}">${issue.status}</span>
         ${tags(issue)}
@@ -948,7 +948,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         This happened
         ${times([...perDay.values()].reduce((sum, n) => sum + n, 0))}${hit && html`, to <strong>${hit}</strong>`}.
       </p>
-      ${people === undefined && html`<p class="muted">These are too many errors to count the people in them.</p>`}
+      ${typeof people === "string" && html`<p class="muted">${people}</p>`}
       ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
       <h2>Latest</h2>
       ${

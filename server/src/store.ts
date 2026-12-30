@@ -1086,13 +1086,13 @@ export class Store {
     ) as unknown as Issue[];
   }
 
-  /** The issues with an error since `from` that has this tag, or with "user", that hit this person. */
+  /** The issues with an error since `from` that has this tag. With "user", also those of this person. */
   async issuesWith(name: string, value: string, from: number, project?: number): Promise<number[]> {
     // As it was stored: an email address is a code there. DuckDB refuses NUL and half an emoji.
     const clean = (words: string) => words.replaceAll("\0", "").toWellFormed();
     const wanted = clean(this.#redact.text(value));
     const key = clean(name).replaceAll("~", "~0").replaceAll("/", "~1");
-    const paths = name === "user" ? PERSON : [`/tags/${key}`, `/attributes/${key}`];
+    const paths = [`/tags/${key}`, `/attributes/${key}`, ...(name === "user" ? PERSON : [])];
     const list = paths.map((_, index) => `$${index + 5}`).join(", ");
     // Looking for the text first is faster. The rest of the test is outside, or DuckDB would do it
     // before it takes the parts apart.
@@ -1108,8 +1108,10 @@ export class Store {
     return found.flatMap(({ issue }) => issue ?? []);
   }
 
-  /** How many people an issue hit since `from`. Undefined if there are too many errors to look at. */
-  async people(issue: number, from: number): Promise<number | undefined> {
+  /** How many people an issue hit since `from`, or why that isn't known. Its page waits for this. */
+  async people(issue: number, from: number): Promise<number | string> {
+    if (this.#searches)
+      return "The people weren't counted, because a search is running. Try again soon.";
     const names = PERSON.map((_, index) => `nullif(sent[${index + 1}], '')`).join(", ");
     const sent = fromData(
       `data ->> ['${PERSON.join("', '")}'] AS sent`,
@@ -1119,11 +1121,12 @@ export class Store {
       const [row] = await this.#read(
         `SELECT count(DISTINCT coalesce(${names}))::INTEGER AS n FROM (${sent})`,
         [issue, from],
+        1000,
       );
       return Number((row as { n?: number } | undefined)?.n);
     } catch (error) {
       if (!(error instanceof StoreError)) throw error;
-      return undefined;
+      return "These are too many errors to count the people in them.";
     }
   }
 
@@ -1330,14 +1333,14 @@ export class Store {
   }
 
   /** Reads one after the other. One that takes too long is stopped. */
-  async #read(sql: string, values: (string | number | null)[]): Promise<Found[]> {
+  async #read(sql: string, values: (string | number | null)[], most = 5000): Promise<Found[]> {
     if (this.#searches >= MAX_SEARCHES)
       throw new StoreError("Too many searches are waiting. Try again soon.");
     this.#searches++;
     const result = this.#turn.then(async () => {
       const read = () => {
         // Again and again: one that arrives before the query has started does nothing.
-        const timer = setInterval(() => this.#reader.interrupt(), this.searchMs);
+        const timer = setInterval(() => this.#reader.interrupt(), Math.min(most, this.searchMs));
         return this.#reader.runAndReadAll(sql, values).finally(() => clearInterval(timer));
       };
       try {

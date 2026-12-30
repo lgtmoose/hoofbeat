@@ -223,7 +223,7 @@ export function mcp(
     },
     get_issue: {
       description:
-        "One issue, with the message and stack trace of its latest errors. `people` is how many it hit in the last 30 days, if the errors say who.",
+        "One issue, with the message and stack trace of its latest errors. `people` is how many it hit in the last 30 days, if the errors say who, or why that wasn't counted.",
       properties: { id: ID },
       required: ["id"],
       needs: "read",

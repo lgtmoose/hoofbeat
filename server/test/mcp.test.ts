@@ -99,6 +99,9 @@ test("an agent finds a problem, says it is on it, and marks it as fixed", async 
   const [ofOne] = await store.write(() => store.addEvents(1, [known, known]));
   await store.flush();
   assert.equal((await call("get_issue", { id: ofOne })).people, 1);
+  store.searchMs = 0;
+  assert.match((await call("get_issue", { id: ofOne })).people, /too many errors to count/);
+  store.searchMs = 5000;
   const job = await call("get_job", {
     id: (await call("list_jobs", { search: "BACK" })).jobs[0].id,
   });
