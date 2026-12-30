@@ -10,6 +10,7 @@ import { safeFetch } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
 import { dropping, fits, parseFilters } from "../src/noise.ts";
 import { Relay } from "../src/relay.ts";
+import { saveRules, stampOf } from "../src/setup.ts";
 import { Store, type Event } from "../src/store.ts";
 
 const GOOGLE =
@@ -367,50 +368,68 @@ test("before rules are saved, they show which stored issues they would have drop
     });
     return response.text();
   };
+  const seenIn = (page: string) => /name="seen"\s+value="([^"]+)"/.exec(page)?.[1] ?? "";
+  const own = () => store.filters(1).flatMap(({ rule }) => (rule.includes(":") ? rule : []));
   const lines = drop.join("\r\n");
-  const page = await save({ drop: lines, was: "" });
+  const page = await save({ drop: lines });
   assert.match(page, /Not saved yet\.[^]*last\s+4 errors/);
   assert.match(page, /TypeError: &lt;b&gt;odd/);
-  assert.equal(store.filters(1).length, 2);
-  assert.match(await save({ drop: "nonsense", was: "" }), /is not a rule[^]*nonsense<\/textarea/);
-  await save({ drop: lines, was: "", checked: lines });
-  assert.deepEqual(
-    store.filters(1).map(({ rule, off }) => [rule, off]),
-    [
-      ["extensions", 0],
-      ["crawlers", 0],
-      ["message: boring*", 0],
-      ["release: 2", 0],
-    ],
-  );
-  await save({ drop: "", was: lines });
-  assert.equal(store.filters(1).length, 4, "taking them away is shown first too");
-  await save({ drop: "", was: lines, checked: "" });
-  assert.equal(store.filters(1).length, 2);
+  assert.deepEqual(own(), []);
+  assert.match(await save({ drop: "nonsense" }), /is not a rule[^]*nonsense<\/textarea/);
+  // What is saved has to be what was shown.
+  assert.match(await save({ drop: "env: other", seen: seenIn(page) }), /Not saved yet/);
+  await save({ drop: lines, seen: seenIn(page) });
+  assert.deepEqual(own(), drop);
+  const none = await save({ drop: "" });
+  assert.deepEqual(own(), drop, "taking them away is shown first too");
+  await save({ drop: "", seen: seenIn(none) });
+  assert.deepEqual(own(), []);
+
+  // The most rules, in the longest letters, still fit in a form.
+  const most = Array.from({ length: 50 }, (_, n) => `message: ${"\u6f22".repeat(188)}${n + 10}`);
+  const full = await save({ drop: most.join("\r\n") });
+  const [form = ""] = /<form[^>]*>(?:(?!<form)[^])*<textarea/.exec(full) ?? [];
+  const hidden = [...form.matchAll(/type="hidden"\s+name="(\w+)"\s+value="([^"]*)"/g)];
+  const sent = Object.fromEntries(hidden.map(([, name = "", value = ""]) => [name, value]));
+  await save({ ...sent, drop: most.join("\r\n") });
+  assert.deepEqual(own(), most);
+  await api("PUT", "/projects/1", { drop: [] });
 
   // Two admins at once: this page was opened before the other one saved.
-  const own = () => store.filters(1).flatMap(({ rule }) => (rule.includes(":") ? rule : []));
+  const mine = await save({ drop: "env: mine" });
   await api("PUT", "/projects/1", { drop: ["env: theirs"] });
+  const again = await save({ drop: "env: mine", seen: seenIn(mine) });
+  assert.match(again, /env: theirs[^]*Not saved yet/);
+  assert.deepEqual(own(), ["env: theirs"]);
+  await save({ drop: "env: mine", seen: seenIn(again) });
+  assert.deepEqual(own(), ["env: mine"]);
+  const both = ["env: a", "env: b"].map((rule) =>
+    saveRules(store, 1, [rule], stampOf(store, 1, [rule])),
+  );
+  assert.deepEqual(await Promise.all(both), [true, false]);
+  assert.deepEqual(own(), ["env: a"]);
+
   // A switch changes only itself.
   await api("PUT", "/projects/1", { extensions: "keep" });
   await save({ action: "usual", crawlers: "keep" });
-  assert.deepEqual(own(), ["env: theirs"]);
-  assert.match(await save({ drop: "", was: "" }), /Not saved yet/);
-  await save({ drop: "", was: "", checked: "" });
-  await save({ drop: "env: theirs", was: "env: theirs", checked: "env: theirs" });
-  assert.deepEqual([own(), store.filters(1).map(({ off }) => off)], [["env: theirs"], [1, 1, 0]]);
-  const forms = [...(await save({ drop: "x", was: "" })).matchAll(/<form[^]*?<\/form>/g)].map(
-    String,
-  );
-  const count = (name: string) => forms.filter((form) => form.includes(`name="${name}"`)).length;
-  const both = forms.filter((form) => /name="(?:extensions|drop)"[^]*name="crawlers"/.test(form));
+  assert.deepEqual([own(), store.filters(1).map(({ off }) => off)], [["env: a"], [1, 1, 0]]);
+  const forms = [...(await save({ drop: "x" })).matchAll(/<form[^]*?<\/form>/g)].map(String);
+  const fields = forms.map((form) => form.match(/(?<=name=")(?:extensions|crawlers|drop)(?=")/g));
+  assert.deepEqual(fields.filter(Boolean), [["extensions"], ["crawlers"], ["drop"]]);
+});
+
+test("the preview counts an issue for each rule that drops some of its errors", async (t) => {
+  const { store, api, post, failure } = await start(t);
+  for (const release of ["1", "2", "2"]) await post({ ...failure("same"), release });
+  const drop = ["release: 1", "release: 2"];
+  const { issues } = await api("POST", "/projects/1/filters/test", { drop });
+  assert.equal(store.issues("open").length, 1);
   assert.deepEqual(
-    [count("extensions"), count("crawlers"), count("drop"), both.length],
-    [1, 1, 1, 0],
+    // oxlint-disable-next-line typescript/no-explicit-any
+    issues.map((one: any) => [one.issue, one.rule, one.errors]),
+    [
+      [1, "release: 2", 2],
+      [1, "release: 1", 1],
+    ],
   );
-  const again = await save({ drop: "env: mine", was: "", checked: "env: mine" });
-  assert.match(again, /Not saved yet[^]*name="was" value="env: theirs"/);
-  assert.deepEqual(own(), ["env: theirs"]);
-  await save({ drop: "env: mine", was: "env: theirs", checked: "env: mine" });
-  assert.deepEqual(own(), ["env: mine"]);
 });

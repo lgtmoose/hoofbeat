@@ -15,7 +15,7 @@ import { historyPages } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
-import { BUILT_IN } from "./noise.ts";
+import { BUILT_IN, parseFilters } from "./noise.ts";
 import { passkeys } from "./passkeys.ts";
 import { may, nameIn, type Role, type User, type Ways } from "./people.ts";
 import { peoplePages } from "./people-page.ts";
@@ -244,6 +244,7 @@ export interface WebOptions {
 
 interface Draft {
   form: URLSearchParams;
+  rules?: string[];
   found?: Awaited<ReturnType<typeof setup.wouldDrop>>;
 }
 const WORDS = { sentryDsn: "The Sentry DSN", drop: "The rules" };
@@ -1198,12 +1199,6 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: "Releases", body, user, at: "/releases", refresh: 60 });
   }
 
-  const ownRules = (id: number) =>
-    store
-      .filters(id)
-      .flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule))
-      .join("\n");
-
   /** `draft` is what was typed and isn't saved yet, and what it would do. */
   function projectsPage(user: User, problem?: string, draft?: Draft): Page {
     const projects = store.projects();
@@ -1243,9 +1238,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     };
     const noiseOf = (id: number) => {
       const all = store.filters(id);
-      const { form, found } = Number(draft?.form.get("id")) === id ? draft! : {};
-      const own = ownRules(id);
-      const rules = form?.get("drop") ?? own;
+      const { form, found, rules: next = [] } = Number(draft?.form.get("id")) === id ? draft! : {};
+      const rules = form?.get("drop") ?? setup.rulesOf(store, id).join("\n");
       const total = all.reduce((sum, { dropped }) => sum + dropped, 0);
       return html`<details ${form && "open"}>
         <summary>Errors to drop: ${total} so far</summary>
@@ -1280,8 +1274,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           isAdmin &&
           html`<form method="post" class="fields">
             <input type="hidden" name="id" value="${id}" />
-            <input type="hidden" name="was" value="${own}" />
-            ${found && html`<input type="hidden" name="checked" value="${rules}" />`}
+            ${
+              found &&
+              html`<input type="hidden" name="seen" value="${setup.stampOf(store, id, next)}" />`
+            }
             <label
               >Your own rules, one on each line
               <textarea
@@ -1307,7 +1303,8 @@ ${rules}</textarea>
         <p>
           Not saved yet. Your own rules will be those below, in place of those above. Of the last
           ${looked} errors, these rules would have dropped
-          ${issues.reduce((sum, { errors }) => sum + errors, 0)}, from ${issues.length} issues.
+          ${issues.reduce((sum, { errors }) => sum + errors, 0)}, from
+          ${new Set(issues.map(({ issue }) => issue)).size} issues.
         </p>
         <ul>
           ${issues
@@ -1319,7 +1316,7 @@ ${rules}</textarea>
                 </li>`,
             )}
         </ul>
-        ${issues.length > 20 && html`<p>And ${issues.length - 20} more issues.</p>`}
+        ${issues.length > 20 && html`<p>And ${issues.length - 20} more.</p>`}
       </div>`;
     // Whoever saw the shared tokens could still use them after being removed.
     const forAdmins = html`<h2>New project</h2>
@@ -1424,21 +1421,19 @@ ${rules}</textarea>
   async function changeProject(form: URLSearchParams, user: User): Promise<Page> {
     const action = form.get("action");
     const id = Number(form.get("id"));
-    const plain = (name: string) => (form.get(name) ?? "").replaceAll("\r", "").trim();
     try {
-      // Rules are only saved in place of those that were shown. Somebody else can have changed them.
-      if (
-        action === "noise" &&
-        (!form.has("checked") ||
-          plain("drop") !== plain("checked") ||
-          plain("was") !== ownRules(id))
-      ) {
+      if (action === "noise") {
         const { drop } = setup.fromText({ drop: setup.DROP }, form);
         const given = setup.check({ drop: setup.DROP }, [], { drop }, WORDS);
-        const found = await setup.wouldDrop(store, id, given["drop"]);
-        return projectsPage(user, undefined, { form, found });
+        const rules = parseFilters((given["drop"] ?? []) as string[]);
+        if (!(await setup.saveRules(store, id, rules, form.get("seen"))))
+          return projectsPage(user, undefined, {
+            form,
+            rules,
+            found: await setup.wouldDrop(store, id, rules),
+          });
       }
-      if (["add", "rename", "relay", "noise", "usual"].includes(action ?? "")) {
+      if (["add", "rename", "relay", "usual"].includes(action ?? "")) {
         const needed = action === "add" || action === "rename" ? ["name"] : [];
         const sent = setup.fromText(setup.PROJECT, form);
         const given = setup.check(setup.PROJECT, needed, sent, WORDS);

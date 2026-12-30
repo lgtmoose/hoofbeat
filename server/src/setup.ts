@@ -1,6 +1,6 @@
 // What people, the API and coding agents can set up. All of them use the checks and functions here.
 // The fields are JSON Schemas, which the API and MCP also publish, so what they say is what counts.
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
@@ -664,6 +664,34 @@ export function projectById(store: Store, id: number): Project {
   return found;
 }
 
+/** A project's own rules for errors that are dropped. */
+export const rulesOf = (store: Store, id: number) =>
+  store.filters(id).flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule));
+
+function setRules(store: Store, id: number, rules: string[]) {
+  const had = rulesOf(store, id);
+  for (const rule of had.filter((one) => !rules.includes(one)))
+    store.run("DELETE FROM filters WHERE project = ? AND rule = ?", id, rule);
+  for (const rule of rules.filter((one) => !had.includes(one)))
+    store.run("INSERT INTO filters (project, rule) VALUES (?, ?)", id, rule);
+}
+
+/** Stands for the rules that a project has, and those that would take their place. */
+export const stampOf = (store: Store, id: number, rules: string[]) =>
+  createHash("sha256")
+    .update(JSON.stringify([rulesOf(store, id), rules]))
+    .digest("base64url");
+
+/** Saves rules only if somebody has `seen` what they would do, and in place of which. */
+export const saveRules = (store: Store, id: number, rules: string[], seen: string | null) =>
+  store.write(() => {
+    projectById(store, id);
+    // Here, as somebody else can save at the same time.
+    const isSeen = seen === stampOf(store, id, rules);
+    if (isSeen) setRules(store, id, rules);
+    return isSeen;
+  });
+
 /** Adds a project with its first key, or changes the one with this `id`. */
 export const saveProject = (store: Store, relay: Relay, given: Fields, id?: number) =>
   store.write(() => {
@@ -687,13 +715,7 @@ export const saveProject = (store: Store, relay: Relay, given: Fields, id?: numb
       else if (given[rule] !== undefined)
         store.run("UPDATE filters SET off = 0 WHERE project = ? AND rule = ?", id, rule);
     }
-    if (drop) {
-      const had = store.filters(id).flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule));
-      for (const rule of had.filter((one) => !drop.includes(one)))
-        store.run("DELETE FROM filters WHERE project = ? AND rule = ?", id, rule);
-      for (const rule of drop.filter((one) => !had.includes(one)))
-        store.run("INSERT INTO filters (project, rule) VALUES (?, ?)", id, rule);
-    }
+    if (drop) setRules(store, id, drop);
     return projectById(store, id);
   });
 
@@ -701,13 +723,14 @@ export const saveProject = (store: Store, relay: Relay, given: Fields, id?: numb
 export async function wouldDrop(store: Store, id: number, given: unknown) {
   const rules = parseFilters((given ?? []) as string[]);
   const errors = await store.latestErrors(projectById(store, id).id);
-  const found = new Map<number, { rule: string; issue: number; title: string; errors: number }>();
+  const found = new Map<string, { rule: string; issue: number; title: string; errors: number }>();
   for (const error of errors) {
     const rule = dropping(error, rules);
     const issue = error.issue && store.issue(error.issue);
     if (!rule || !issue) continue;
-    const { errors: before = 0 } = found.get(issue.id) ?? {};
-    found.set(issue.id, { rule, issue: issue.id, title: issue.title, errors: before + 1 });
+    const key = `${issue.id} ${rule}`;
+    const { errors: before = 0 } = found.get(key) ?? {};
+    found.set(key, { rule, issue: issue.id, title: issue.title, errors: before + 1 });
   }
   return { looked: errors.length, issues: [...found.values()] };
 }
