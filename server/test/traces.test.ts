@@ -326,7 +326,7 @@ test("half a secret isn't left, nor what was given to a query", async (t) => {
   assert.equal(name, "GET /a");
   assert.equal(attributes["http.route"], "/:lang?/about");
   assert.equal(attributes["db.name"], "shop");
-  assert.equal(attributes.form, '{"password":"[secret removed]","b":"c"}');
+  assert.equal(attributes.form, '{"password":"[password removed]","b":"c"}');
 });
 
 test("the pattern of an address is kept as it is", async (t) => {
