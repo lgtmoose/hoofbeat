@@ -168,6 +168,9 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
     ["/pay/pi_3MtwBwLkdIwHu7ix28a3tqPa", "/pay/:id"],
     ["/day/2026-12-30", "/day/:id"],
     ["/v2/docs/oauth2/covid-19", "/v2/docs/oauth2/covid-19"],
+    ["/pay/cus_NffrFeUfNV2Hib42", "/pay/:id"],
+    ["/k/01ARZ3NDEKTSV4RRFFQ69G5FAV", "/k/:id"],
+    ["/wiki/2024_Summer_Olympics", "/wiki/2024_Summer_Olympics"],
     ["/blog/our-10-best-tips-for-the-new-year", "/blog/our-10-best-tips-for-the-new-year"],
     ["/internationalization/facade/decade", "/internationalization/facade/decade"],
   ] as const)
@@ -179,13 +182,35 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
 
   const { send, read } = await start(t);
   // The app's own name stays as it is, apart from secrets.
-  await send({ page: "/year/2026", path: "/year/2026", device: "phone", cls: 0 });
+  await send({ page: "/year/2026", path: "/y/2026", device: "phone", cls: 0 });
+  // The path as it was is no name, or a function that names some pages would undo this for the rest.
+  await send({ page: "/orders/17", path: "/orders/17", device: "phone", cls: 0 });
   await send({ path: "/invite/jane@example.com", device: "phone", cls: 0 });
   await send({ path: `/${"é".repeat(5000)}`, device: "phone", cls: 0 });
   const names = (await read("/vitals"))["pages"].map((one: { page: string }) => one.page);
   assert.ok(names.includes("/year/2026"));
+  assert.ok(names.includes("/orders/:id"), names.join());
   assert.doesNotMatch(names.join(), /jane/);
   assert.equal(Math.max(...names.map((name: string) => name.length)), 200);
+});
+
+test("whatever the numbers are, only a few statements are kept", async (t) => {
+  const { store, add } = await start(t);
+  const texts = new Set<string>();
+  const run = store.run.bind(store);
+  store.run = (sql, ...values) => {
+    texts.add(sql);
+    return run(sql, ...values);
+  };
+  const loads = Array.from({ length: 200 }, (_, n) => ({
+    values: { lcp: 100 * 1.04 ** n, ...(n % 2 && { inp: 10 * 1.03 ** n }), cls: n / 100 },
+  }));
+  await add(NOW, ...loads);
+  assert.ok(texts.size <= 5, `${texts.size} statements`);
+  const [found] = await store.vitals.pages(NOW, {});
+  assert.deepEqual([found?.lcp.count, found?.inp.count, found?.cls.count], [200, 100, 200]);
+  // Nor is a page listed that had no loads of what was asked for.
+  assert.deepEqual(await store.vitals.pages(NOW, { release: "9" }), []);
 });
 
 test("nobody can fill the disk with pages or releases", async (t) => {

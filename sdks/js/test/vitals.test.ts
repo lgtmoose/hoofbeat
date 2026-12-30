@@ -161,6 +161,19 @@ test("a page that was hidden while it loaded has no LCP from then on", () => {
   assert.equal(numbers()[1]?.lcp, 500);
 });
 
+test("a page that is hidden before anything is painted has no LCP either", () => {
+  measure();
+  entries["paint"] = [];
+  see("hidden");
+  assert.deepEqual(sent, []);
+  // It is opened after minutes, in a browser that doesn't say when it was hidden.
+  see("visible");
+  entries["paint"] = [{}];
+  entries["largest-contentful-paint"] = [{ startTime: 1e9 }];
+  see("hidden");
+  assert.deepEqual(numbers(), [{ lcp: undefined, inp: undefined, cls: 0 }]);
+});
+
 test("a page that was prepared before it was opened counts from then", () => {
   Object.assign(page, { visibilityState: "hidden", prerendering: true });
   entries["visibility-state"] = [{ name: "hidden", startTime: 0 }];

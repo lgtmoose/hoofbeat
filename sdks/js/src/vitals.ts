@@ -25,8 +25,7 @@ export function measure(named?: (path: string) => string | undefined): void {
   const isHidden = () => document.visibilityState === "hidden";
   let wasSeen = !isHidden();
   // A page that is prepared before somebody opens it is hidden too, and its time starts then.
-  const hiddenFirst =
-    wasSeen || (document as { prerendering?: boolean }).prerendering ? Infinity : 0;
+  let hiddenFirst = wasSeen || (document as { prerendering?: boolean }).prerendering ? Infinity : 0;
 
   const paints: number[] = [];
   let [cls, group, first, last] = [0, 0, 0, -Infinity];
@@ -95,7 +94,7 @@ export function measure(named?: (path: string) => string | undefined): void {
       })
       .catch(() => undefined);
   };
-  const leave = quietly(({ type }: Event) => {
+  const leave = quietly(({ type, timeStamp }: Event) => {
     if (type !== "pagehide" && !isHidden()) wasSeen = true;
     // Before anything was painted, there is nothing to say.
     else if (wasSeen && performance.getEntriesByType("paint").length) {
@@ -103,7 +102,7 @@ export function measure(named?: (path: string) => string | undefined): void {
       removeEventListener("pagehide", leave);
       removeEventListener("visibilitychange", leave);
       send();
-    }
+    } else hiddenFirst = Math.min(hiddenFirst, timeStamp);
   });
   addEventListener("pagehide", leave);
   addEventListener("visibilitychange", leave);

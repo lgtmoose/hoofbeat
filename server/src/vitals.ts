@@ -51,9 +51,12 @@ function valueAt(vital: Vital, step: number): number {
   return Number((good * (poor / good) ** ((step - 0.5 - GOOD) / between)).toPrecision(3));
 }
 const columnsOf = (vital: Vital) => Array.from({ length: STEPS }, (_, step) => `${vital}${step}`);
-const SUMS = VITALS.flatMap(columnsOf)
-  .map((name) => `sum(${name}) AS ${name}`)
-  .join(", ");
+const COLUMNS = VITALS.flatMap(columnsOf);
+const SUMS = COLUMNS.map((name) => `sum(${name}) AS ${name}`).join(", ");
+/** One text for every load, as the store keeps each statement that it has seen. */
+const ADD = `INSERT INTO vitals (page, hour, release, ${COLUMNS.join(", ")})
+  VALUES (?, ?, ?, ${COLUMNS.map(() => "?").join(", ")})
+  ON CONFLICT DO UPDATE SET ${COLUMNS.map((one) => `${one} = ${one} + excluded.${one}`).join(", ")}`;
 
 /** The value that 75% of the loads didn't go past, or null without any, and how many they were. */
 interface Number75 {
@@ -90,17 +93,16 @@ export class Vitals {
       const own = rows.filter((row) => row["hour"] === hour);
       const given = release.slice(0, MAX_RELEASE).toWellFormed();
       const isRoom = own.length < MAX_RELEASES && rows.length < MAX_ROWS;
-      const columns = VITALS.flatMap((vital) => {
+      const counted = VITALS.map((vital) => {
         const value = values[vital];
-        return value === undefined ? [] : [vital + stepOf(vital, value)];
+        return value === undefined ? "" : vital + stepOf(vital, value);
       });
       this.#store.run(
-        `INSERT INTO vitals (page, hour, release, ${columns.join(", ")})
-         VALUES (?, ?, ?, ${columns.map(() => 1).join(", ")})
-         ON CONFLICT DO UPDATE SET ${columns.map((one) => `${one} = ${one} + 1`).join(", ")}`,
+        ADD,
         id,
         hour,
         isRoom || own.some((row) => row["release"] === given) ? given : "other",
+        ...COLUMNS.map((one) => Number(counted.includes(one))),
       );
     }
   }
@@ -154,8 +156,10 @@ export class Vitals {
       only.page ?? null,
       only.device ?? null,
     );
-    const sql = `SELECT release, ${SUMS} FROM vitals
-      WHERE page = ?1 AND hour >= ?2 AND (?3 IS NULL OR release = ?3) GROUP BY release`;
+    // To group takes more than twice as long.
+    const isSplit = by === "release";
+    const sql = `SELECT ${isSplit ? "release, " : ""}${SUMS} FROM vitals
+      WHERE page = ?1 AND hour >= ?2 AND (?3 IS NULL OR release = ?3) ${isSplit ? "GROUP BY release" : ""}`;
     const all = new Map<string, { place: object; counts: Record<Vital, number[]> }>();
     let end = performance.now() + 10;
     for (const { id, project, env, name, device } of found) {
@@ -166,7 +170,7 @@ export class Vitals {
           env: env || null,
           page: name,
           ...(by === "device" && { device }),
-          ...(by === "release" && { release: row["release"] || null }),
+          ...(isSplit && { release: row["release"] || null }),
         };
         const key = JSON.stringify(place);
         const known = all.get(key);
@@ -192,6 +196,7 @@ export class Vitals {
         });
         return { ...place, ...Object.fromEntries(numbers) } as unknown as PageSpeed;
       })
+      .filter(most)
       .sort((a, b) => most(b) - most(a));
   }
 }

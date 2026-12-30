@@ -499,8 +499,11 @@ export function parseVisit({ release, env, crashed }: Fields): Visits {
 
 /** The longest address of a page that is read. Less of it is kept: see vitals.ts. */
 const MAX_PATH = 2000;
-/** A number, a date, a UUID, 12 or more hex digits, or 16 or more letters and digits. */
-const ID = /^(?=\D*\d)(?:[\d.,_-]+|[\da-f-]{12,}|\w{16,})$/i;
+/**
+ * A number, a date, a UUID, 12 or more hex digits, or 16 or more letters and digits, also after a
+ * short prefix such as "cus_".
+ */
+const ID = /^(?=\D*\d)(?:[\d.,_-]+|[\da-f-]{12,}|(?:[a-z]{1,5}_)?[a-z\d]{16,})$/i;
 /** The path of a page with :id for what is likely one, or each order would be a page. */
 export const patternOf = (path: string) =>
   path
@@ -520,8 +523,11 @@ const vitalsIn = (read: (vital: Vital) => unknown): Load["values"] =>
 
 /** From our browser SDK: how fast a page was. The app can name the page itself. */
 export function parseVitals(input: Fields): Load {
-  const { release, env, path } = input;
-  const page = text(input["page"], MAX_PATH) ?? patternOf(text(path, MAX_PATH) ?? "");
+  const { release, env } = input;
+  const path = text(input["path"], MAX_PATH) ?? "";
+  const named = text(input["page"], MAX_PATH);
+  // A function that names some pages gives the path of the others back.
+  const page = named && named !== path ? named : patternOf(path);
   const device = DEVICES.find((one) => one === input["device"]);
   const values = vitalsIn((vital) => input[vital]);
   if (!page || !device || !Object.keys(values).length)
