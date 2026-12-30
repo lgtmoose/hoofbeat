@@ -804,6 +804,37 @@ test("errors that come much more often after a deploy are told once", async (t) 
   assert.deepEqual(await compare(), [said]);
 });
 
+test("what was merged into an error counts for it when releases are compared", async (t) => {
+  const { store, time, fail, project, brought } = await start(t);
+  const now = time.now;
+  const at = async (ago: number, count: number, message: string, release: string) => {
+    time.now = now - ago;
+    for (let n = 0; n < count; n++) await fail(message, release);
+  };
+  const deploy = (release: string, ago: number) =>
+    store.write(() => {
+      const sent = { release, service: "", env: "production", commits: [], by: "Kim" };
+      store.deploy(project, sent, now - ago);
+    });
+  await deploy("1.0", 8 * DAY);
+  await at(2 * DAY, 1, "Main", "1.0");
+  await at(2 * DAY, 1, "Part", "1.0");
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  await deploy("1.1", 20 * MINUTE);
+  await at(10 * MINUTE, 7, "Main", "1.1");
+  await at(10 * MINUTE, 7, "Part", "1.1");
+  await at(10 * MINUTE, 50, "New", "1.1");
+  // The new one was told of, so it doesn't count.
+  await store.write(() => store.merge([1, 2, 3], now));
+  assert.deepEqual(brought(), [["Main"], ["Main"]]);
+  await store.flush();
+  await compareDeploys(store, now);
+  const titles = brought()[0]?.filter((title) => title.includes("does worse"));
+  assert.deepEqual(titles, [
+    "1.1 does worse: 14 times in 20 minutes, and at most 0 in half an hour before: Main",
+  ]);
+});
+
 test("a release is only said to do worse when what was usual is known", async (t) => {
   // A setting can remove what the message is found by.
   const { store, time, fail, project } = await start(t, { remove: ["fingerprint"] });

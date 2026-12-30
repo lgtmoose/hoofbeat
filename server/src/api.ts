@@ -229,12 +229,32 @@ export function api(
     },
     "PUT /issues/{id}": {
       summary: "Marks an issue as fixed, ignored or open",
-      fields: { status: { type: "string", enum: STATUSES }, by: BY },
+      fields: {
+        status: { type: "string", enum: STATUSES },
+        by: BY,
+        for: {
+          type: "integer",
+          minimum: 60,
+          maximum: 366 * 86_400,
+          description: "Seconds to ignore it. When it happens after that, it is open again",
+        },
+        times: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1_000_000,
+          description: "Ignores it until it happens this many more times",
+        },
+      },
       needed: ["status"],
-      run: ({ id, who, input: { status, by } }) =>
+      run: ({ id, who, input: { status, by, for: seconds, times } }) =>
         store.write(() => {
+          if (status !== "ignored" && (seconds ?? times) !== undefined)
+            throw new BadInput("`for` and `times` are only for the status ignored.");
           if (!store.issue(id)) throw new BadInput(`There is no issue ${id}.`, 404);
-          store.resolve(id, status as IssueStatus, who(by).by, clock());
+          store.resolve(id, status as IssueStatus, who(by).by, clock(), {
+            ms: Number(seconds ?? 0) * 1000,
+            times: times as number | undefined,
+          });
           return store.issue(id);
         }),
     },

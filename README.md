@@ -412,9 +412,13 @@ Errors with the same type, thrown at the same place in your own code, are one is
 - **You hear about an error once,** when it is new. More new errors within 5 minutes share the next message.
 - **A new error that makes a job fail is in the message about the job,** and gets none of its own. Our SDKs say which job it came from. You get two messages if more than five jobs change at once, or in the rare case that the error arrives too late or two jobs throw it in the same second. PagerDuty isn't told of the error if the job works again before PagerDuty can be reached, but another channel was.
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
-- **Ignore it,** and it is still counted, but you never hear about it.
+- **Ignore it,** and it is still counted, but you never hear about it. Or ignore it for 1 day, 1 week or 100 more times. When it happens after that, it is open again, you are told once, and it says why: "Happened again after 1 week of being ignored".
+- **Merge errors that are the same problem.** Choose them on the Errors page, in one project and environment. The oldest stays, and what arrives later for the others counts for it too. If one of them was open, it is open, and you aren't told again. Its page lists the others, and each can be taken out again.
+- **Split an error whose events are different problems.** When the latest 10 say different things, its page has a button for it. From then on, each message is an error of its own, without its numbers, IDs and quoted text. The old one keeps what it had, and you mark it as fixed yourself.
 
 The Errors page searches titles, places and services.
+
+Not covered: undoing a split, but you can merge the new errors into the old one. The search doesn't find an error by the title of one that was merged into it. After one is taken out, the main one still names its releases and may show its time as the last. What a check found, such as a certificate that expires, can't be merged. The number for "100 more times" can only be changed over the API.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
@@ -449,6 +453,9 @@ curl -X DELETE -H "$auth" $api/jobs/1
 curl -H "$auth" --json '{"hours": 4, "by": "Sam"}' $api/alerts/1/acknowledge
 curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 
+# Ignore an issue for a day (in seconds), or until it happens 500 more times, whichever comes first
+curl -X PUT -H "$auth" --json '{"status": "ignored", "for": 86400, "times": 500}' $api/issues/1
+
 # Publish an incident on the status page, add an update, and correct the first one
 curl -H "$auth" --json '{"title": "Payouts are late", "text": "We are looking.", "state": "investigating", "affects": ["Payouts"]}' $api/incidents
 curl -X PUT -H "$auth" --json '{"text": "All is paid.", "state": "resolved"}' $api/incidents/1
@@ -465,7 +472,7 @@ curl -X PUT -H "$auth" --json '{"update": 1, "text": "We are looking into it."}'
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
 
-Not covered: people, and a limit on how often you may ask.
+Not covered: people, merging and splitting issues, and a limit on how often you may ask.
 
 ## Coding agents
 

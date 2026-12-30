@@ -195,7 +195,8 @@ export interface Problem {
   place: string;
 }
 
-export function describe(event: Event): Problem {
+/** With `isSplit`, the message counts wherever the error happened. */
+export function describe(event: Event, isSplit = false): Problem {
   const frames = framesOf(event);
   const own = frames.filter((frame) => frame.own);
   const names = (own.length ? own : frames)
@@ -222,8 +223,8 @@ export function describe(event: Event): Problem {
   const [place = ""] = names;
   // Sentry's frames have the function that the line is in, and PHP's text the one that it calls.
   const isClosure = typeof stack !== "string" && /^[^(]*\{closure/.test(place);
+  const said = isClear ? template : message;
   if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? "")) {
-    const said = isClear ? template : message;
     // One line for each error, and how many there are changes each time.
     const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
     usual.push(event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
@@ -234,6 +235,7 @@ export function describe(event: Event): Problem {
     Array.isArray(chosen) && chosen.length
       ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(short(part)) ? usual : [part]))
       : usual;
+  if (isSplit) parts.push(shape(said));
   const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
   return {
     hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),
