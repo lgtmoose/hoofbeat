@@ -1088,22 +1088,29 @@ export class Store {
 
   /** The issues with an error since `from` that has this tag. With "user", also those of this person. */
   async issuesWith(name: string, value: string, from: number, project?: number): Promise<number[]> {
-    // As it was stored: an email address is a code there. DuckDB refuses NUL and half an emoji.
+    // DuckDB refuses NUL and half an emoji.
     const clean = (words: string) => words.replaceAll("\0", "").toWellFormed();
-    const wanted = clean(this.#redact.text(value));
+    // An email address is stored as a code, unless a setting keeps it.
+    const wanted = [clean(value), clean(this.#redact.text(value))];
     const key = clean(name).replaceAll("~", "~0").replaceAll("/", "~1");
     const paths = [`/tags/${key}`, `/attributes/${key}`, ...(name === "user" ? PERSON : [])];
-    const list = paths.map((_, index) => `$${index + 5}`).join(", ");
+    const list = paths.map((_, index) => `$${index + 7}`).join(", ");
     // Looking for the text first is faster. The rest of the test is outside, or DuckDB would do it
     // before it takes the parts apart.
     const sent = fromData(
-      `issue, CASE WHEN contains(data::VARCHAR, $3) THEN data ->> [${list}] END AS sent`,
+      `issue, CASE WHEN contains(data::VARCHAR, $3) OR contains(data::VARCHAR, $4) THEN data ->> [${list}] END AS sent`,
       `kind = 'error' AND issue IS NOT NULL AND time >= epoch_ms($1::BIGINT)
        AND ($2 IS NULL OR project = $2)`,
     );
     const found = await this.#read(
-      `SELECT issue FROM (${sent}) GROUP BY issue HAVING bool_or(list_contains(sent, $4))`,
-      [from, project ?? null, JSON.stringify(wanted).slice(1, -1), wanted, ...paths],
+      `SELECT issue FROM (${sent}) GROUP BY issue HAVING bool_or(list_has_any(sent, [$5, $6]))`,
+      [
+        from,
+        project ?? null,
+        ...wanted.map((one) => JSON.stringify(one).slice(1, -1)),
+        ...wanted,
+        ...paths,
+      ],
     );
     return found.flatMap(({ issue }) => issue ?? []);
   }

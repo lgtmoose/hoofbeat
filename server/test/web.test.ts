@@ -5,17 +5,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
+import { withoutLibraries } from "../src/grouping.ts";
 import { serve } from "../src/http.ts";
 import { parseEnvelope } from "../src/ingest.ts";
+import type { RedactOptions } from "../src/redact.ts";
 import { save } from "../src/setup.ts";
 import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
 
-async function start(t: TestContext, channels: Channel[] = [], tracker?: string) {
+async function start(
+  t: TestContext,
+  channels: Channel[] = [],
+  tracker?: string,
+  options: RedactOptions = {},
+) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
-  const store = await Store.open(folder);
+  const store = await Store.open(folder, options);
   await store.write(() => store.addProject("test"));
   const alerts = new Alerts(store, channels, { quiet: ["laptop"] });
   const time = { now: Date.now() };
@@ -1148,6 +1155,27 @@ test("the short stack trace leaves out libraries and nothing else", async (t) =>
     assert.ok(page.includes(`<pre>${short}</pre>`), short);
     assert.ok(page.includes(`<pre>${stack}</pre>`), "the whole one is there too");
   }
+});
+
+test("a stack trace of libraries only is shown whole, and a long line is read fast", () => {
+  const waiting =
+    "Error: a\n    at query (/app/node_modules/pg.js:1:1)\n    at async Promise.all (index 0)";
+  assert.equal(withoutLibraries(waiting).own, 0, "waiting for several is no place in the code");
+  assert.equal(
+    withoutLibraries(waiting.replace("async Promise.all (index", "eval (eval at x")).own,
+    0,
+  );
+  const started = performance.now();
+  withoutLibraries(":in `".repeat(20_000));
+  assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+});
+
+test("a person is found by an address that a setting keeps", async (t) => {
+  const { store } = await start(t, [], undefined, { keep: ["email"] });
+  const jane = fromSentry("One", { user: { email: "jane@example.com" } });
+  await store.write(() => store.addEvents(1, jane));
+  await store.flush();
+  assert.deepEqual(await store.issuesWith("user", "jane@example.com", 0), [1]);
 });
 
 test("what was removed is no person and no link, and the people are counted last", async (t) => {

@@ -67,8 +67,11 @@ const membersOf = (stack: string) =>
         .map((part) => part.replace(/^ *[|+] (?:Exception Group )?/gm, ""))
     : [stack];
 
-const partsOf = (line: string) =>
-  LINES.map((format) => format.exec(line.slice(0, 500))?.groups).find(Boolean);
+function partsOf(line: string) {
+  const found = LINES.map((format) => format.exec(line.slice(0, 500))?.groups).find(Boolean);
+  // at async Promise.all (index 3), at eval (eval at run (/app/a.js:1:1), <anonymous>:1:1)
+  return /^index \d+$|^eval at /.test(found?.["file"] ?? "") ? undefined : found;
+}
 
 /**
  * A stack trace without the frames of libraries, and how many those are. Every other line stays as
@@ -86,7 +89,7 @@ export function withoutLibraries(stack: string) {
     if (known) isGone = isLibrary(known["file"] ?? "", known["function"] ?? "");
     else if (!line.startsWith("    ")) isGone = false;
     // Ruby puts the message of an error, which can be a cause, on the line of its first frame.
-    const isMessage = /:in [`'][^']+': /.test(line);
+    const isMessage = /:in [`'][^']+': /.test(line.slice(0, 500));
     if (frame && !isGone) own++;
     else if (frame && !isMessage) others++;
     return !isGone || isMessage;
@@ -122,8 +125,6 @@ function parse(text: string): Frame[] {
     const found = partsOf(line);
     if (!found) return [];
     const { file = "", line: number } = found;
-    // at async Promise.all (index 3), at eval (eval at run (/app/a.js:1:1), <anonymous>:1:1)
-    if (/^index \d+$|^eval at /.test(file)) return [];
     // Go names the function on the line before: shop.(*Cart).Total(0xc000012345)
     const before = () =>
       (some[index - 1] ?? "").replace(/\([^()]*\)$/, "").replace(/\(\*(\w+)(?:\[\.{3}\])?\)/, "$1");
