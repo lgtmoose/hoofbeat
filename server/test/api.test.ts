@@ -295,6 +295,17 @@ test("an alert is acknowledged and snoozed, and an issue is marked", async (t) =
   assert.deepEqual([fixed.status, fixed.changed_by], ["fixed", "Sam"]);
   assert.equal((await call("GET", "/issues?status=fixed"))[1].issues.length, 1);
   assert.equal((await call("PUT", "/issues/1", { status: "gone" }))[0], 400);
+  const [, ignored] = await call("PUT", "/issues/1", { status: "ignored", for: 3600, times: 5 });
+  assert.deepEqual([ignored.until - ignored.changed, ignored.more], [HOUR, 5]);
+  const wrong = [
+    { for: 0 },
+    { for: "1h" },
+    { times: 1.5 },
+    { times: 1e9 },
+    { status: "fixed", times: 1 },
+  ];
+  for (const one of wrong)
+    assert.equal((await call("PUT", "/issues/1", { status: "ignored", ...one }))[0], 400);
   assert.equal((await call("PUT", "/issues/99", { status: "open" }))[0], 404);
   await call("DELETE", "/jobs/1");
   assert.equal((await call("POST", `/alerts/${id}/acknowledge`))[0], 409);

@@ -556,8 +556,8 @@ function withPlaces(data: Fields | undefined, resolve: Resolve): Fields | undefi
     const place = found[index];
     if (!place) return frame;
     const { name, file, line, column } = place;
-    // Whether it is the app's own code is seen by its real path.
-    const own = { in_app: undefined, abs_path: undefined };
+    // Whether it is the app's own code is seen by its real path. Its line of code is the minified one.
+    const own = { in_app: undefined, abs_path: undefined, context_line: undefined };
     return { ...frame, ...own, function: name, filename: file, lineno: line, colno: column };
   });
   const stacktrace = { ...error?.["stacktrace"], frames: readable.toReversed() };

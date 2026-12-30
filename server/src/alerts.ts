@@ -358,7 +358,7 @@ export class Alerts {
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS}
            AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
-       UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
+       UNION SELECT 'errors', env FROM issues AS place WHERE coalesce(owner, 0) = 0 AND NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,
       JSON.stringify(this.channels.filter((one) => !one.isBroken).map(({ name }) => name)),
@@ -594,12 +594,19 @@ export class Alerts {
 
   #errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Row[] {
     return this.#store.rows(
-      `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED}, project AS projectId,
+      // One that was merged is as open as the whole, until its own alert is over without it.
+      `SELECT title AS job, env, iif('open' IN (status, (
+           SELECT main.status FROM issues AS main JOIN alerts ON alerts.id = issues.alert
+           WHERE main.id = issues.part AND (closed IS NULL OR kind = 'job'))), 'failing', 'ok') AS status, reason,
+         last AS time, coalesce(part, id) AS issue, ${NAMED}, project AS projectId,
          iif(sure, deploy, NULL) AS deploy
        FROM issues
-       WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
-       ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
+       WHERE alert = ?1 AND coalesce(cause, 0) BETWEEN ?2 AND ?3
+         -- Those that were merged are listed once. The whole has the lowest number.
+         AND (part IS NULL OR id = (SELECT min(id) FROM issues AS other
+           WHERE other.alert = ?1 AND coalesce(other.cause, 0) BETWEEN ?2 AND ?3
+             AND issues.part IN (other.id, other.part)))
+       ORDER BY status, id LIMIT ${MAX_SHOWN}`,
       alert,
       first,
       last,
@@ -728,7 +735,7 @@ export function title(jobs: Change[]): string {
         ? `${broken.length} of ${count} errors still open`
         : `${count} new errors`;
     }
-    const word = only.reason.startsWith("Came back") ? "Came back" : "New error";
+    const word = /^(?:Came back|Happened) /.test(only.reason) ? "Came back" : "New error";
     return `${isBroken(only.status) ? word : "No longer open"}: ${label(only)}`;
   }
   if (only && jobs.length === 1) {

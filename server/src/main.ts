@@ -22,6 +22,9 @@ const port = atLeast(0, "PORT", 4417);
 const url = new URL(setting("HOOFBEAT_URL") ?? `http://localhost:${port}`);
 if (!/^https?:$/.test(url.protocol))
   throw new Error("HOOFBEAT_URL must start with https:// or http://.");
+const tracker = setting("HOOFBEAT_TRACKER");
+if (tracker && !/^https?:$/.test(URL.parse(tracker)?.protocol ?? ""))
+  throw new Error("HOOFBEAT_TRACKER must be an address that starts with https:// or http://.");
 const names = (name: string) => setting(name)?.split(",") ?? [];
 // Anybody can try tokens at the sign-in page, so a short one would be found. Checked before the data
 // is changed, so the version before can still run.
@@ -61,15 +64,23 @@ const allowPrivate = setting("HOOFBEAT_CHECK_PRIVATE") === "true";
 const checker = new Checker(store, { allowPrivate });
 const ways = waysFrom(process.env);
 const channels = channelSetup(store, alerts, process.env, safeFetch(allowPrivate));
-const server = serve(store, alerts, token, url, Date.now, allowPrivate, ways, channels).listen(
-  port,
-  () => {
-    console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
-    for (const { id, name, keys } of store.projects())
-      for (const { key } of keys)
-        console.log(`HOOFBEAT_DSN=${dsnOf(store, url, id, key)}  (project: ${name})`);
-  },
-);
+const page = tracker ? new URL(tracker) : undefined;
+const server = serve(
+  store,
+  alerts,
+  token,
+  url,
+  Date.now,
+  allowPrivate,
+  ways,
+  channels,
+  page,
+).listen(port, () => {
+  console.log(`Hoofbeat ${VERSION} is ready: ${url.origin}`);
+  for (const { id, name, keys } of store.projects())
+    for (const { key } of keys)
+      console.log(`HOOFBEAT_DSN=${dsnOf(store, url, id, key)}  (project: ${name})`);
+});
 
 /** By then, every report that waited for the start has come. Our SDKs try every 2 seconds. */
 store.isWaiting = true;

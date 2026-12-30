@@ -137,7 +137,18 @@ async function start(t: TestContext) {
     send(`http://127.0.0.1:${(sentry.address() as AddressInfo).port}/`, init),
   );
   const alerts = new Alerts(store, []);
-  const server = serve(store, alerts, "admin", url, Date.now, false, {}, undefined, relay);
+  const server = serve(
+    store,
+    alerts,
+    "admin",
+    url,
+    Date.now,
+    false,
+    {},
+    undefined,
+    undefined,
+    relay,
+  );
   server.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   t.after(async () => {
@@ -260,6 +271,44 @@ test("what Hoofbeat itself finds is never dropped", async (t) => {
   assert.equal(store.issues("open").length, 1);
   const found = await api("POST", "/projects/1/filters/test", { drop: ["message: *certificate*"] });
   assert.deepEqual(found, { looked: 0, issues: [] });
+});
+
+test("a dropped error counts neither for a split nor for one that is ignored a few times", async (t) => {
+  const { store, api, post, failure } = await start(t);
+  // With a function, all messages are one issue until it is split.
+  const pay = (value: string) => {
+    const error = failure(value);
+    Object.assign(error.exception.values[0]?.stacktrace.frames[0] ?? {}, { function: "pay" });
+    return post(error);
+  };
+  await pay("first");
+  await api("PUT", "/projects/1", { drop: ["message: boring*"] });
+  await api("PUT", "/issues/1", { status: "ignored", times: 2 });
+  await pay("boring 1");
+  await pay("boring 2");
+  await pay("boring 3");
+  const { status, more, count } = store.issue(1) ?? {};
+  assert.deepEqual([status, more, count], ["ignored", 2, 1]);
+  await pay("second");
+  await pay("third");
+  assert.equal(store.issue(1)?.status, "open");
+
+  await store.write(() => store.split(1));
+  await pay("boring too");
+  assert.deepEqual([store.issues("open").length, store.issue(1)?.count], [1, 3]);
+  await pay("fourth");
+  assert.equal(store.issues("open").length, 2);
+});
+
+test("the preview names the whole of errors that were merged", async (t) => {
+  const { store, api, post, failure } = await start(t);
+  await post(failure("whole"));
+  await post(failure("boring", "https://shop.example/b.js"));
+  await post(failure("boring", "https://shop.example/c.js"));
+  await store.write(() => store.merge([1, 2, 3], Date.now()));
+  const { issues } = await api("POST", "/projects/1/filters/test", { drop: ["message: boring"] });
+  const rule = "message: boring";
+  assert.deepEqual(issues, [{ rule, issue: 1, title: "TypeError: whole", errors: 2 }]);
 });
 
 test("before rules are saved, they show which stored issues they would have dropped", async (t) => {

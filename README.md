@@ -429,15 +429,30 @@ Errors with the same type, thrown at the same place in your own code, are one is
 - **You hear about an error once,** when it is new. More new errors within 5 minutes share the next message.
 - **A new error that makes a job fail is in the message about the job,** and gets none of its own. Our SDKs say which job it came from. You get two messages if more than five jobs change at once, or in the rare case that the error arrives too late or two jobs throw it in the same second. PagerDuty isn't told of the error if the job works again before PagerDuty can be reached, but another channel was.
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
-- **Ignore it,** and it is still counted, but you never hear about it.
+- **Ignore it,** and it is still counted, but you never hear about it. Or ignore it for 1 day, 1 week or 100 more times. When it happens after that, it is open again, you are told once, and it says why: "Happened again after 1 week of being ignored".
+- **Merge errors that are the same problem.** Choose open ones of one project and environment, spelled the same, on the Errors page. One that is in the open alert of a job can be merged when that is over. The oldest stays, and what arrives later for the others counts for it too. You aren't told again if one of them is in an open alert. Its page lists the others, and each can be taken out again. Both then have the mark and the alert that the merged one has now, until you mark one of them. So the oldest doesn't get back what it was before, and an alert that began with another error doesn't name the deploy of this one. Nor does an alert name the deploy of one that was taken out, until it comes back.
+- **Split an error whose events are different problems.** When it is open and the latest 10 say different things, its page has a button for it. From then on, each message is an error of its own, without its numbers, IDs and quoted text. The old one keeps what it had, and you mark it as fixed yourself. The new ones name no deploy, because a message can be older than the split. For the same reason they begin with the releases of the old one, so none of those brings them back after a fix.
 
-The Errors page searches titles, places and services.
+The Errors page searches titles, places and services. `route:/checkout` also finds the errors that had this tag in the last 30 days, and `user:42` those that hit this person or had such a tag. An email address works too, though only its code is stored.
+
+The page of an error shows how many people it hit in the last 30 days, if your code says who with `setUser()`, ours or Sentry's. Of the latest one it shows your own code first, then the steps before it (`addStep()`, or Sentry's breadcrumbs), the request, the person and the tags. A tag or a person leads to the errors with it that have the same status, such as open, unless it is cut, a list, or has a name that the search can't take. Coding agents see the number of people in `get_issue`.
+
+**To make an issue of it,** set `HOOFBEAT_TRACKER` to the page that makes a new one, such as `https://github.com/acme/shop/issues/new` or `https://linear.app/acme/team/ENG/new`. Then the page of an error has a link that opens it with the title, the place, how often it happened, how many people it hit, the release and a link back already filled in. Hoofbeat asks for no access and keeps nothing about it, so you see and send it yourself.
+
+- **People are counted by one name,** the first that is there of the ID, the email address and the username. Somebody who is sometimes known by one and sometimes by another counts twice. An IP address isn't a person, also when it is sent as the ID, and neither is a name that was [removed](#secrets-and-personal-data).
+- **A tag is a name, a colon and a value** without a space between them. The name starts with a letter and has no space or colon. `TypeError: x`, `127.0.0.1:5432` and `https://example.com` are only text. `cart.js:12` could be a tag, so it is looked up as both.
+- **Searches for a tag wait in the same line as those of the Events page:** one at a time, for at most 5 seconds. On 4 cores, 300,000 errors of 5 kB took under a second.
+- **The page of an error doesn't wait for them.** While one runs, the people aren't counted, and a count stops after a second. That is enough for hundreds of thousands of errors of 5 kB. The page and `get_issue` say so when there is no count.
+
+Not covered: a tag's value in another case or only a part of it, a value that was stored [shortened or removed](#secrets-and-personal-data), such as an IP address, tags that an old Sentry SDK sends as a list of pairs, and trackers whose address takes other names than `title` and `body`, such as GitLab's.
+
+Not covered: undoing a split, but you can merge the new errors into the old one. The search doesn't find an error by the title of one that was merged into it. After one is taken out, both name the releases of both, and the oldest may show the time of the other as its last. What Hoofbeat itself found, such as a certificate that expires or a release that does worse, is told once. So it can't be merged, and only be ignored for good. The number for "100 more times" can only be changed over the API.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
 ### Errors you don't want
 
-Some errors aren't yours to fix. Hoofbeat drops two kinds from the start: those that a browser extension throws, and those that happen in the browser of a known web crawler, such as Googlebot. An admin can keep either kind, and add rules, under "Errors to drop" of a project on the Projects page.
+After an upgrade, this is on for the projects that you have already, as it is for new ones. Hoofbeat drops two kinds of errors that aren't yours to fix: those that a browser extension throws, and those that happen in the browser of a known web crawler, such as Googlebot. An admin can keep either kind, and add rules, under "Errors to drop" of a project on the Projects page.
 
 ```
 message: *is not defined*
@@ -449,7 +464,7 @@ address: https://shop.example/old/*
 
 - **A rule is a field and a text.** The whole field has to fit, and capitals don't matter. `*` is any text, also none. The message is without the type. The address is that of the page or request. Our own SDK for browsers sends only its path, such as `/old/cart`. A project can have 50 rules of up to 200 characters.
 - **You see what it would do first.** The page shows which stored issues the rules would have dropped, by the last 500 errors of the project, or fewer if those are long. Then you save.
-- **A dropped error is gone.** It isn't stored, makes no issue and alerts nobody. If it made a job fail, the message about the job doesn't name it. Errors that came before a rule stay, so mark those as fixed or ignore them.
+- **A dropped error is gone.** It isn't stored, makes no issue and alerts nobody. An error that you ignore for a number of times doesn't count it. If it made a job fail, the message about the job doesn't name it. Errors that came before a rule stay, so mark those as fixed or ignore them.
 - **Every rule counts** how many errors it dropped, and when the last one was. The first that fits counts, those from the start before your own. If you remove a rule, its count goes too.
 - **Copies to Sentry** still have [everything](#keep-sentry-while-you-try-hoofbeat).
 - **What Hoofbeat itself finds,** such as a certificate that expires, is never dropped.
@@ -489,6 +504,9 @@ curl -X DELETE -H "$auth" $api/jobs/1
 curl -H "$auth" --json '{"hours": 4, "by": "Sam"}' $api/alerts/1/acknowledge
 curl -X PUT -H "$auth" --json '{"status": "fixed", "by": "Sam"}' $api/issues/1
 
+# Ignore an issue for a day (in seconds), or until it happens 500 more times, whichever comes first
+curl -X PUT -H "$auth" --json '{"status": "ignored", "for": 86400, "times": 500}' $api/issues/1
+
 # Publish an incident on the status page, add an update, and correct the first one
 curl -H "$auth" --json '{"title": "Payouts are late", "text": "We are looking.", "state": "investigating", "affects": ["Payouts"]}' $api/incidents
 curl -X PUT -H "$auth" --json '{"text": "All is paid.", "state": "resolved"}' $api/incidents/1
@@ -505,7 +523,7 @@ curl -X PUT -H "$auth" --json '{"update": 1, "text": "We are looking into it."}'
 - **A pause with a time ends by itself,** within a year at most. Runs that were missed during it don't count. The job's page can pause it for up to a week.
 - **The Events page shows who changed a job or a check,** as logs of the service `hoofbeat`. An app's key can send logs that look the same, so they aren't proof.
 
-Not covered: people, and a limit on how often you may ask.
+Not covered: people, merging and splitting issues, and a limit on how often you may ask.
 
 ## Coding agents
 
@@ -705,6 +723,7 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                             |
 | `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                                       |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                                   |
+| `HOOFBEAT_TRACKER`       |                         | Page of [an issue tracker](#errors) that makes a new issue                                    |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                              |
 | `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                                     |
 | `HOOFBEAT_PAGE_CHANNELS` | `true`                  | `false` turns off the channels from the page, for a copy that must not alert anybody          |

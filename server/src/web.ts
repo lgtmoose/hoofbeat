@@ -8,7 +8,9 @@ import { CHARTED, numberCharts, responseTime } from "./charts.ts";
 import type { ChannelSetup } from "./channel-setup.ts";
 import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
+import { ownCode, stepsOf, tagIn, whatWas } from "./example.ts";
 import { problems, UNDELIVERED } from "./health.ts";
+import { describe } from "./grouping.ts";
 import { historyPages } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
@@ -36,14 +38,18 @@ import { same, signIn } from "./sign-in.ts";
 import {
   STATUS_DAYS,
   type Deploy,
+  type Event,
   type Filter,
+  type Ignored,
   type Issue,
   type IssueStatus,
   type Job,
   type Run,
   type Store,
   crashFree,
+  isOwn,
   sameEnv,
+  StoreError,
 } from "./store.ts";
 
 const DAY = 86_400_000;
@@ -53,6 +59,8 @@ const MAX_LINES = 5;
 const PAUSES = [1, 4, 24, 168];
 /** The most deploys on one page. */
 const MAX_DEPLOYS = 50;
+/** The longest text to look for among the errors. A tag has 200 characters, and its name can too. */
+const MAX_TEXT = 401;
 /** The most errors on one page. */
 const MAX_ISSUES = 200;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
@@ -123,6 +131,7 @@ const DONE = new Map([
   ["saved", "Saved."],
   ["deleted", "Deleted."],
   ["marked", "Marked."],
+  ["merged", "Merged."],
   ["sent", "The test was sent."],
 ]);
 
@@ -180,6 +189,18 @@ export const LOOK: Record<Status, string> = {
 };
 
 const STATUSES: IssueStatus[] = ["open", "fixed", "ignored"];
+/** What else the buttons of an open error say, besides a status: to ignore it only for a while. */
+const WHILES = new Map<string | null, Ignored & { words: string }>([
+  ["day", { words: "1 day", ms: DAY }],
+  ["week", { words: "1 week", ms: 7 * DAY }],
+  ["times", { words: "100 more times", times: 100 }],
+]);
+/** What a form with those buttons chose. */
+const chosenIn = (form: URLSearchParams) => {
+  const given = form.get("status");
+  const ignored = WHILES.get(given);
+  return { to: ignored ? "ignored" : STATUSES.find((name) => name === given), ignored };
+};
 /** The status that a list of errors is for. */
 const statusIn = (params: URLSearchParams) =>
   STATUSES.find((name) => name === params.get("status")) ?? "open";
@@ -217,6 +238,8 @@ export interface WebOptions {
   ways: Ways;
   channels: ChannelSetup;
   relay: Relay;
+  /** The page of an issue tracker that makes a new issue. */
+  tracker?: URL | undefined;
 }
 
 interface Draft {
@@ -238,7 +261,7 @@ function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
 }
 
 export function web(store: Store, alerts: Alerts, options: WebOptions) {
-  const { token, url: base, clock, relay } = options;
+  const { token, url: base, clock, relay, tracker } = options;
   const keys = passkeys(store, base, clock);
   const { session, answer: signingIn, leave } = signIn(store, options, keys);
 
@@ -786,10 +809,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     });
   }
 
-  function errors(user: User, params: URLSearchParams): Page {
+  async function errors(user: User, params: URLSearchParams, refused?: string): Promise<Page> {
     const status = statusIn(params);
-    const text = params.get("text")?.trim().slice(0, 200) ?? "";
-    const issues = store.issues(status, { ...filterOf(params), text }, MAX_ISSUES);
+    const text = params.get("text")?.trim().slice(0, MAX_TEXT) ?? "";
+    const filter = filterOf(params);
+    const tag = tagIn(text);
+    let isPart = false;
+    let having: number[] = [];
+    if (tag)
+      try {
+        having = await store.issuesWith(tag.name, tag.value, clock() - 30 * DAY, filter.project);
+      } catch (error) {
+        if (!(error instanceof StoreError)) throw error;
+        isPart = true;
+      }
+    const issues = store.issues(status, { ...filter, text }, MAX_ISSUES, having);
     const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
     const link = (name: IssueStatus) => {
       const query = new URLSearchParams(params);
@@ -802,18 +836,29 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     };
     const kept = [...params].filter(([name]) => name !== "text");
     const canChange = may(user, "member");
-    const body = html`<form class="fields" role="search">
+    const body = html`${refused && html`<p role="alert" class="bad">${refused}</p>`}
+      <form class="fields" role="search">
         ${kept.map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`)}
         <label>Text <input name="text" value="${text}" /></label>
         <button>Search</button>
       </form>
+      <p class="muted">
+        This looks in titles, places and services. A tag such as <code>route:/checkout</code>, or a
+        person such as <code>user:42</code>, finds the errors of the last 30 days that have it.
+      </p>
+      ${
+        isPart &&
+        html`<p role="alert" class="bad">
+          There is too much to look for ${text} in every error. Try again, or choose one project.
+        </p>`
+      }
       ${filters(
         "/errors",
         params,
         names.map((row) => String(row["env"])),
       )}
       <nav aria-label="Status">${STATUSES.map(link)}</nav>
-      ${!issues.length && html`<p>${text ? `No ${status} error has this text.` : `No ${status} errors.`}</p>`}
+      ${!issues.length && !isPart && html`<p>${text ? `No ${status} error has this text, tag or person.` : `No ${status} errors.`}</p>`}
       ${issues.length === MAX_ISSUES && html`<p class="muted">These are the latest ${MAX_ISSUES}.</p>`}
       <form method="post">
         <ul>
@@ -843,20 +888,100 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${
           canChange &&
           issues.length > 0 &&
-          html`<div class="actions bulk"><span>Mark as:</span> ${marks(status)}</div>`
+          html`<div class="actions bulk">
+            <span>Mark as:</span> ${marks(status)}
+            ${status === "open" && issues.length > 1 && html`<span class="muted">Or:</span> <button name="action" value="merge" class="quiet">Merge</button>`}
+          </div>`
         }
       </form>`;
-    return page({ heading: "Errors", body, user, at: "/errors" });
+    return page({ heading: "Errors", body, user, at: "/errors", status: refused ? 400 : 200 });
   }
 
   /** The buttons that change errors with this status. */
-  const marks = (status: IssueStatus) => {
-    const button = (to: IssueStatus, words: string, look: string) =>
+  const marks = (status: IssueStatus, canWait = true) => {
+    const button = (to: string, words: string, look: string) =>
       html`<button name="status" value="${to}" class="${look}">${words}</button>`;
     return status === "open"
-      ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignored", "quiet")}`
+      ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignored", "quiet")}
+        ${
+          canWait &&
+          html`<span class="actions"
+            ><span class="muted">Ignore for:</span>
+            ${[...WHILES].map(([to, { words }]) => button(String(to), words, "quiet"))}</span
+          >`
+        }`
       : button("open", "Open again", "quiet");
   };
+
+  /** The page of a tracker that makes an issue, already filled in. */
+  const newIssue = (tracker: URL, issue: Issue, hit: string) => {
+    const link = new URL(tracker);
+    const release = (JSON.parse(issue.releases) as string[]).at(-1);
+    const day = (time: number) => new Date(time).toISOString().slice(0, 10);
+    const lines = [
+      issue.place && `Place: ${issue.place}`,
+      `Environment: ${issue.env}`,
+      `Seen: ${times(issue.count)}, first on ${day(issue.first)}, last on ${day(issue.last)}`,
+      hit && `Hit in the last 30 days: ${hit}`,
+      release && `Release: ${release}`,
+      `${base.origin}/errors/${issue.id}`,
+    ];
+    link.searchParams.set("title", issue.title);
+    // GitHub and most others call it the body.
+    const name = tracker.hostname === "linear.app" ? "description" : "body";
+    link.searchParams.set(name, lines.filter(Boolean).join("\n\n"));
+    return link.href;
+  };
+
+  /** What was merged into an error, and whether its messages go apart. */
+  function groups(issue: Issue, samples: Event[], user: User) {
+    const parts = store.parts(issue.id);
+    const canChange = may(user, "member");
+    const isMixed = samples.some(({ message }) => message !== samples[0]?.message);
+    const whole = new Set([issue, ...parts].flatMap(({ split, hash }) => (split ? [] : hash)));
+    // As they are grouped when they arrive, and only those that a split would change.
+    const all =
+      canChange && isMixed && issue.status === "open"
+        ? samples
+            .map((one) => store.maps.resolve(issue.project, one).event)
+            .filter((one) => whole.has(describe(one).hash))
+        : [];
+    // Is there one whose events say different things?
+    const kinds = (isSplit: boolean) => new Set(all.map((one) => describe(one, isSplit).hash)).size;
+    return html`${
+      parts.length > 0 &&
+      html`<h2>Merged into this</h2>
+        <form method="post">
+          <ul>
+            ${parts.map(
+              (part) =>
+                html`<li class="issue">
+                  <div>
+                    <strong class="short">${part.title}</strong>
+                    <small>${tags(part)} ${part.place} ${times(part.count)}</small>
+                  </div>
+                  ${
+                    canChange &&
+                    html`<button name="part" value="${part.id}" class="quiet">
+                      Take out again
+                    </button>`
+                  }
+                </li>`,
+            )}
+          </ul>
+        </form>`
+    }
+    ${issue.split && html`<p class="muted">This was split. What happens now is grouped by its message too.</p>`}
+    ${
+      kinds(true) > kinds(false) &&
+      html`<form method="post" class="actions">
+        <button name="action" value="split" class="quiet">Split by message</button>
+        <span class="muted"
+          >From then on, each message is an error of its own. This can't be undone.</span
+        >
+      </form>`
+    }`;
+  }
 
   async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
@@ -865,10 +990,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       store.samples(issue.id, 10),
       store.query(
         `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
-         FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
-        [issue.id, since],
+         FROM events WHERE issue IN (${store.family(issue.id)}) AND time >= epoch_ms($1::BIGINT)
+         GROUP BY 1`,
+        [since],
       ),
     ]);
+    // Not at the same time: together they could take more memory than there is.
+    const people = await store.people(issue.id, since);
     const perDay = new Map(counts.map((row) => [Number(row["day"]), Number(row["n"])]));
     const most = Math.max(1, ...perDay.values());
     const days = Array.from({ length: 30 }, (_, index) => {
@@ -880,25 +1008,42 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const isPart = until >= Math.max(issue.first, since);
     const releases = JSON.parse(issue.releases) as string[];
     const [newest] = samples;
+    const code = newest && ownCode(newest.readable);
+    const hit =
+      typeof people === "number" && people
+        ? `${people.toLocaleString("en")} ${people === 1 ? "person" : "people"}`
+        : "";
+    const { until: end, more, changed } = issue;
+    const lasts = [
+      end && `for ${duration((end - (changed ?? 0)) / 1000)}`,
+      more && `until it happens ${more === 1 ? "once more" : `${more} more times`}`,
+    ].filter(Boolean);
     const body = html`<p>
         <span class="${issue.status === "open" ? "bad" : "idle"}">${issue.status}</span>
         ${tags(issue)}
-        ${issue.status === "open" ? `${issue.reason}.` : html`by ${issue.changed_by} ${issue.changed && ago(issue.changed)}`}
+        ${issue.status === "open" ? `${issue.reason}.` : html`by ${issue.changed_by} ${issue.changed && ago(issue.changed)}${lasts.length > 0 && `, ${lasts.join(" or ")}`}`}
       </p>
       ${
         may(user, "member") &&
         html`<form method="post" class="actions">
           ${issue.status === "open" && html`<span class="muted">Mark as:</span>`}
-          ${marks(issue.status)}
+          ${marks(issue.status, !isOwn(issue))}
         </form>`
       }
       ${issue.alert && html`<p><a href="/alerts/${issue.alert}">See its alert</a></p>`}
+      ${tracker && html`<p><a href="${newIssue(tracker, issue, hit)}">Create an issue for this</a></p>`}
       <p class="muted">
         ${times(issue.count)}. First ${ago(issue.first)}, last ${ago(issue.last)}.
         ${releases.length > 0 && `Seen in ${releases.slice(-5).join(", ")}.`}
       </p>
+      ${groups(issue, samples, user)}
       <h2>Last 30 days</h2>
       ${strip("Errors for each of the last 30 days", days)}
+      <p>
+        This happened
+        ${times([...perDay.values()].reduce((sum, n) => sum + n, 0))}${hit && html`, to <strong>${hit}</strong>`}.
+      </p>
+      ${typeof people === "string" && html`<p class="muted">${people}</p>`}
       ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
       <h2>Latest</h2>
       ${
@@ -908,7 +1053,16 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             ${ago(newest.time)} ${newest.service} ${newest.release}.
             <a href="/events/${newest.seq}#around">Around this</a>
           </p>
-          ${newest.stack && html`<pre>${newest.stack}</pre>`}
+          ${code && html`<pre>${code.text}</pre>`}
+          ${
+            newest.stack &&
+            (code
+              ? html`<details>
+                  <summary>The whole stack trace, with ${code.others} of libraries</summary>
+                  <pre>${newest.stack}</pre>
+                </details>`
+              : html`<pre>${newest.stack}</pre>`)
+          }
           ${
             newest.missing &&
             html`<p class="muted">
@@ -921,6 +1075,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               <code>hoofbeat sourcemaps</code> sends the maps of a release.
             </p>`
           }
+          ${stepsOf(newest.data)} ${whatWas(newest.data, issue.status)}
           <details>
             <summary>Everything that was sent</summary>
             ${sentWith(newest.data)}
@@ -1450,16 +1605,23 @@ ${rules}</textarea>
     if (pathname === "/account") return team.account(user, request, form);
     if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);
     if (pathname === "/errors" && form) {
-      const to = STATUSES.find((name) => name === form.get("status"));
+      const { to, ignored } = chosenIn(form);
       const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
+      const isMerge = form.get("action") === "merge";
       const from = statusIn(searchParams);
       // Somebody else may have marked one since the list was shown.
       const mark = () => {
+        if (isMerge) return store.merge(ids, clock());
         const left = ids.filter((one) => store.issue(one)?.status === from);
-        for (const one of left) if (to) store.resolve(one, to, user.name, clock());
+        for (const one of left) if (to) store.resolve(one, to, user.name, clock(), ignored);
         return left.length;
       };
-      if (to && (await store.write(mark))) searchParams.set("done", "marked");
+      try {
+        if ((isMerge || to) && (await store.write(mark))) searchParams.set("done", "marked");
+      } catch (error) {
+        return errors(user, searchParams, setup.refusal(error));
+      }
+      if (isMerge) searchParams.set("done", "merged");
       return redirect(`/errors?${searchParams.toString()}`);
     }
     if (pathname === "/errors") return errors(user, searchParams);
@@ -1486,8 +1648,12 @@ ${rules}</textarea>
     if (event) return event;
     const issue = kind === "errors" ? store.issue(Number(id)) : undefined;
     if (issue && form) {
-      const status = STATUSES.find((name) => name === form.get("status"));
-      if (status) await store.write(() => store.resolve(issue.id, status, user.name, clock()));
+      const { to, ignored } = chosenIn(form);
+      await store.write(() => {
+        if (to) store.resolve(issue.id, to, user.name, clock(), ignored);
+        else if (form.has("part")) store.takeOut(issue.id, Number(form.get("part")));
+        else if (form.get("action") === "split") store.split(issue.id);
+      });
       return redirect(pathname);
     }
     if (issue) return errorPage(issue, user);

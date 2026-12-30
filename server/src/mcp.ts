@@ -184,7 +184,7 @@ export function mcp(
     const issue = store.issue(id);
     if (!issue) throw new Refused(`There is no issue ${id}.`);
     return {
-      id,
+      id: issue.id,
       project: store.projectName(issue.project),
       title: issue.title,
       place: issue.place,
@@ -195,7 +195,7 @@ export function mcp(
       count: issue.count,
       first: iso(issue.first),
       last: iso(issue.last),
-      link: link("errors", id),
+      link: link("errors", issue.id),
     };
   };
 
@@ -222,15 +222,18 @@ export function mcp(
       },
     },
     get_issue: {
-      description: "One issue, with the message and stack trace of its latest errors.",
+      description:
+        "One issue, with the message and stack trace of its latest errors. `people` is how many it hit in the last 30 days, if the errors say who, or why that wasn't counted.",
       properties: { id: ID },
       required: ["id"],
       needs: "read",
       run: async ({ id }) => {
         const issue = store.issue(whole(id, "id"));
         const latest = issue ? await store.samples(issue.id, 3) : [];
+        const people = issue && (await store.people(issue.id, clock() - 30 * 86_400_000));
         return {
           ...issueOf(Number(id)),
+          ...(people && { people }),
           releases: JSON.parse(issue?.releases ?? "[]") as string[],
           latest: latest.map(({ time, message, release, stack, missing }) => ({
             time: iso(time),
@@ -335,7 +338,7 @@ export function mcp(
             level: event.level,
             [event.kind === "ping" ? "job" : "type"]: event.type ?? undefined,
             message: event.message?.slice(0, MAX_SHORT),
-            issue: event.issue ?? undefined,
+            issue: event.issue ? store.issue(event.issue)?.id : undefined,
             link: link("events", event.seq),
           })),
           next_before: found.length > limit ? shown.at(-1)?.seq : undefined,
