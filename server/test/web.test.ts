@@ -884,3 +884,72 @@ test("what was saved is said on the next page", async (t) => {
   assert.ok(!text.includes('role="status"'), "it was not saved");
   assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
 });
+
+test("errors can be ignored for a while, merged, taken out and split on the pages", async (t) => {
+  const { store, see, act, ask, time, cookie } = await start(t);
+  const stack = "E: x\n    at total (/app/cart.js:1:2)";
+  const data = { attributes: { "exception.stacktrace": stack } };
+  await store.write(() =>
+    store.addEvents(1, [
+      ...["One", "Two", "Three"].map((type) => event({ kind: "error", type })),
+      event({ kind: "error", type: "Three", env: "staging" }),
+      ...["order 1 is late", "card 7 was refused"].map((message) =>
+        event({ kind: "error", type: "Many", message, data }),
+      ),
+    ]),
+  );
+  await store.flush();
+  await act("/errors/1", { status: "week" });
+  assert.match(await see("/errors/1"), /ignored<\/span>[\s\S]*by Sam[\s\S]*, for 1 week/);
+  await act("/errors?status=ignored", [["id", "1"], ["status", "open"]]); // prettier-ignore
+  await act("/errors", [["id", "1"], ["status", "times"]]); // prettier-ignore
+  assert.match(await see("/errors/1"), /, until it happens 100 more times/);
+  await act("/errors/1", { status: "open" });
+  assert.equal(store.issue(1)?.more, null);
+
+  const merge = (...ids: string[]) =>
+    act("/errors", [["action", "merge"], ...ids.map((id): [string, string] => ["id", id])]);
+  const refused = await merge("1", "4");
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /role="alert"[^>]*>Only errors of the same project/);
+  const merged = await merge("3", "1", "2");
+  const list = await see(String(merged.headers.get("location")));
+  assert.match(list, /role="status"[^>]*>Merged\./);
+  assert.ok(list.includes(">One<") && !list.includes(">Two<"));
+  // The old address leads to the one that it is part of.
+  const page = await see("/errors/2");
+  assert.match(page, /<h1>One<\/h1>[\s\S]*3 times\. First[\s\S]*Merged into this[\s\S]*Two/);
+  assert.match(page, new RegExp(`${new Date(time.now).toISOString().slice(0, 10)}: 3 times`));
+  await act("/errors/1", { part: "2" });
+  assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*once\. First/);
+
+  assert.ok(!page.includes("Split by message"), "all of its messages are the same");
+  store.run("UPDATE issues SET owner = 0 WHERE id = 4");
+  assert.ok(page.includes("1 week") && !(await see("/errors/4")).includes("1 week"));
+  const once = await act("/errors", [["id", "4"], ["status", "week"]]); // prettier-ignore
+  assert.match(await once.text(), /role="alert"[^>]*>What Hoofbeat itself found/);
+  assert.equal(once.status, 400);
+  // Its messages would be told as new ones, though somebody has dealt with it.
+  await act("/errors/5", { status: "ignored" });
+  assert.ok(!(await see("/errors/5")).includes("Split by message"));
+  const late = await act("/errors/5", { action: "split" });
+  assert.deepEqual([late.status, store.issue(5)?.split], [400, null]);
+  await act("/errors/5", { status: "open" });
+  assert.match(await see("/errors/5"), /Split by message/);
+  await act("/errors/5", { action: "split" });
+  assert.match(await see("/errors/5"), /This was split\./);
+  // Its messages are issues now. Merged again or alone, there is nothing left to split.
+  const again = ["order 2 is late", "card 8 was refused"].map((message) =>
+    event({ kind: "error", type: "Many", message, data }),
+  );
+  await store.write(() => store.merge(store.addEvents(1, again).map(Number), time.now));
+  await store.flush();
+  assert.match(await see("/errors/6"), /Merged into this/);
+  assert.ok(!(await see("/errors/6")).includes("Split by message"));
+  await merge("5", "6");
+  assert.ok(!(await see("/errors/5")).includes("Split by message"));
+
+  // A form on another site changes nothing.
+  const headers = { cookie, "sec-fetch-site": "cross-site" };
+  assert.equal((await ask("/errors", { action: "merge" }, headers)).status, 403);
+});
