@@ -632,6 +632,10 @@ nav small {
   flex-wrap: nowrap;
   justify-content: flex-end;
 }
+/* Its menu is over the buttons of the next rows. */
+.act .actions:has(.menu[open]) {
+  z-index: 2;
+}
 .list svg {
   height: 22px;
 }
@@ -888,7 +892,7 @@ p.state {
 .items > li:first-child {
   border: 0;
 }
-.items label {
+.items .actions label {
   white-space: nowrap;
   display: flex;
   gap: 8px;

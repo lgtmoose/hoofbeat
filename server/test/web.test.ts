@@ -1399,6 +1399,81 @@ test("the side bar counts what needs somebody, and its choice goes along with ev
   assert.match(one, /href="\/errors\?env=staging"/, "another choice leads to the list");
 });
 
+test("the choice goes along with older pages, searches, answers and the quick search", async (t) => {
+  const { store, ping, see, ask, alerts, cookie, time } = await start(t);
+  const own = "project=1&env=production";
+  const inside = own.replace("&", "&amp;");
+  await ping("a", "fail");
+  await store.write(() => {
+    const tags = { route: "/pay" };
+    for (let n = 0; n < 31; n++) {
+      store.addEvents(1, [event({ kind: "error", type: `E${"x".repeat(n)}`, data: { tags } })]);
+      alerts.group((time.now += HOUR));
+      store.run("UPDATE alerts SET closed = ?", time.now);
+    }
+  });
+  await store.write(() => {
+    for (let n = 0; n < 101; n++)
+      store.run("INSERT INTO activity (time, who, what) VALUES (?, 'Sam', 'did it')", n);
+  });
+  await store.flush();
+  const links = async (path: string, wanted: string) =>
+    assert.ok((await see(path)).includes(wanted), `${path} has no ${wanted}`);
+  await links(`/alerts?${own}`, `href="/alerts?${inside}&amp;before=`);
+  await links(`/activity?${own}`, `href="/activity?${inside}&amp;before=`);
+  await links(
+    `/errors/1?${own}`,
+    `href="/errors?${inside}&amp;text=route%3A%2Fpay&amp;status=open"`,
+  );
+  await links(`/status?${own}`, `href="/incidents?${inside}"`);
+  // The way back to all isn't changed.
+  await links("/errors?project=1&text=E", 'href="/errors?text=E"');
+  await links("/events?env=production", 'name="env" value="production"');
+  assert.deepEqual(JSON.parse(await see(`/find?text=a&${own}`))[0].to, `/jobs/1?${own}`);
+
+  await store.write(() => store.run("UPDATE alerts SET closed = NULL WHERE id = 1"));
+  await links(`/alerts?${own}`, `action="/alerts/1?${inside}"`);
+  for (const [path, form, to] of [
+    ["/alerts/1", { hours: "0" }, `/alerts/1?${own}`],
+    ["/errors/1", { status: "fixed" }, `/errors/1?${own}`],
+    ["/jobs/1", { action: "publish", public: "A" }, `/jobs/1?${own}&done=saved`],
+    ["/jobs/1", { action: "delete" }, `/?${own}`],
+  ] as [string, Record<string, string>, string][]) {
+    const answer = await ask(`${path}?${own}`, form, { cookie });
+    assert.equal(answer.headers.get("location"), to);
+  }
+  const login = await ask(`/login?${own}`, { name: "Sam", token: "admin", next: "//evil.example" });
+  assert.equal(login.headers.get("location"), `/?${own}`);
+});
+
+test("the side bar offers environments of deploys, and shows a choice that it doesn't know", async (t) => {
+  const { store, see } = await start(t);
+  const bar = async (path: string) => (await see(path)).split("<main")[0] ?? "";
+  assert.doesNotMatch(await bar("/errors"), /All environments/);
+  for (const [query, words] of [
+    ["env=gone", "gone"],
+    ["project=99", "Unknown project 99"],
+  ] as const) {
+    const text = await bar(`/errors?${query}`);
+    assert.match(text, new RegExp(`<summary>[^]*>${words}<[^]*</summary>`));
+    assert.match(text, /href="\/errors\?"/, "a way back");
+    assert.match(text, new RegExp(`aria-current="true"\\s*>${words}<`));
+  }
+  // As the pages read it.
+  assert.doesNotMatch(await bar("/errors?project=x&env="), /<summary>/);
+  await store.write(() => {
+    store.deploy(1, { release: "1", env: "preview", commits: [] }, Date.now());
+    store.deploy(1, { release: "1", env: "production", commits: [] }, Date.now());
+  });
+  assert.match(await bar("/errors"), /href="\/errors\?env=preview"/);
+});
+
+test("a search for a tag doesn't repeat by itself", async (t) => {
+  const { see } = await start(t);
+  assert.match(await see("/errors?text=slow"), /<main[^>]* data-live/);
+  assert.doesNotMatch(await see("/errors?text=route:/pay"), /<main[^>]* data-live/);
+});
+
 test("the list of errors draws their days, also of merged ones, and waits for no search", async (t) => {
   const { store, see, time } = await start(t);
   const at = (type: string, days: number) =>

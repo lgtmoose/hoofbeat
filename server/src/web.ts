@@ -12,6 +12,7 @@ import { eventPages, sentWith } from "./events.ts";
 import { ownCode, stepsOf, tagIn, whatWas } from "./example.ts";
 import {
   carry,
+  keep,
   filterOf,
   item,
   items,
@@ -957,8 +958,15 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           }
         </form>`
       }`;
-    const at = "/errors";
-    return page({ heading: "Errors", body, user, at, isLive: true, status: refused ? 400 : 200 });
+    return page({
+      heading: "Errors",
+      body,
+      user,
+      at: "/errors",
+      // A tag is looked for in every error, which is too much for every 30 seconds.
+      isLive: !tag,
+      status: refused ? 400 : 200,
+    });
   }
 
   /** The buttons that change errors with this status. */
@@ -1554,13 +1562,20 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const user = isLost && session(request);
     const found = isLost ? user && notFound(user) : await respond(request, own, read);
     if (!found) return undefined;
-    if (!found.layout) return found;
+    if (!found.layout) {
+      const { location } = found.headers;
+      if (typeof location !== "string") return found;
+      return {
+        ...found,
+        headers: { ...found.headers, location: keep(location, own.searchParams) },
+      };
+    }
     const { user: reader, at = "", isPublic } = found.layout;
     const side = !!reader && !isPublic && sideBar(store, reader, at, own);
     // A refused form is sent to the same address.
     const said = request.method === "POST" || found.status !== 200 ? undefined : words;
     const body = draw(found.layout, side, own, said);
-    return { ...found, body: side ? carry(body, own.searchParams) : body };
+    return { ...found, body: reader ? carry(body, own.searchParams) : body };
   };
 
   async function respond(
@@ -1635,7 +1650,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!user) return redirect(`/login?next=${encodeURIComponent(pathname + url.search)}`);
     if (pathname === "/") return home(user, searchParams);
     if (pathname === "/find") {
-      const found = JSON.stringify(quick(searchParams.get("text") ?? ""));
+      const found = JSON.stringify(quick(searchParams));
       return {
         status: 200,
         headers: { ...HEADERS, "content-type": "application/json" },
@@ -1706,18 +1721,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   /** What the quick search finds: jobs and open errors. */
-  function quick(text: string) {
-    const wanted = text.trim().slice(0, 100).toLowerCase();
+  function quick(params: URLSearchParams) {
+    const wanted = (params.get("text") ?? "").trim().slice(0, 100).toLowerCase();
     const jobs = store.jobs().filter(({ name }) => name.toLowerCase().includes(wanted));
     const places = placesOf(store, jobs);
     return [
       ...jobs.slice(0, MAX_QUICK).map((job) => ({
-        to: `/jobs/${job.id}`,
+        to: keep(`/jobs/${job.id}`, params),
         words: job.name,
         note: ["Job", places(job)].filter(Boolean).join(" · "),
       })),
       ...store.issues("open", { text: wanted }, MAX_QUICK).map((issue) => ({
-        to: `/errors/${issue.id}`,
+        to: keep(`/errors/${issue.id}`, params),
         words: issue.title,
         note: ["Error", issue.place].filter(Boolean).join(" · "),
       })),

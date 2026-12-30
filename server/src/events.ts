@@ -1,5 +1,17 @@
 // The pages that search what was sent: errors, logs and job runs.
-import { kept, menu, pages, panel, placesOf, search, split, table, tabs } from "./frame.ts";
+import {
+  filterOf,
+  kept,
+  menu,
+  pages,
+  panel,
+  placesOf,
+  search,
+  split,
+  table,
+  tabs,
+  whole,
+} from "./frame.ts";
 import { may, type User } from "./people.ts";
 import { sameEnv, StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
 import { html, isSaid, page, type Html, type Page } from "./web.ts";
@@ -47,11 +59,6 @@ const isoMinute = (time: number) => new Date(time).toISOString().slice(0, 16);
 const look = (level: string | undefined) => {
   if (level === "ok") return "good";
   return /^(?:fail|err|fatal|crit)/i.test(level ?? "") ? "bad" : "idle";
-};
-
-const whole = (value: string | null) => {
-  const number = Number(value);
-  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 };
 
 export function eventPages(
@@ -107,8 +114,7 @@ export function eventPages(
       to,
       kind,
       before,
-      project: whole(params.get("project")),
-      env: get("env"),
+      ...filterOf(params),
       service: get("service"),
       level: get("level"),
       text: get("text"),
@@ -185,8 +191,8 @@ export function eventPages(
         <details class="menu">
           <summary>More filters${count > 0 && ` (${count})`}</summary>
           <form class="sheet">
-            ${kept(params, more)} ${type("service", "Service")}
-            ${type("level", "Level, such as warn or fail")}
+            ${kept(params, [...more, "env"])} ${type("env", "Environment")}
+            ${type("service", "Service")} ${type("level", "Level, such as warn or fail")}
             <label
               >Until (UTC, empty is now)
               <input type="datetime-local" name="to" value="${get("to")}"
@@ -206,7 +212,7 @@ export function eventPages(
           ${found.length > PAGE ? `The ${before ? "next" : "newest"} ${PAGE}` : shown.length || "No"}
           ${before && !shown.length && "more"} ${shown.length === 1 ? "event" : "events"} in
           ${span}${get("to") && ` until ${get("to")?.replace("T", " ")}`}. Times are in UTC.
-          ${params.size > 0 && html`<a href="/events">Clear the search</a>`}
+          ${kept(params, ["project", "env"]).length > 0 && html`<a href="/events">Clear the search</a>`}
           ${watched.size > 0 && canWatch && watch}
         </p>`
       }

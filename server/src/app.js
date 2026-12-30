@@ -98,7 +98,10 @@ async function show(text) {
   if (!text.trim()) return;
   await new Promise((done) => setTimeout(done, 120));
   if (turn !== asked) return;
-  const answer = await fetch(`/find?${new URLSearchParams({ text })}`).catch(() => undefined);
+  // The project and environment of the page go along.
+  const query = new URLSearchParams(location.search);
+  query.set("text", text);
+  const answer = await fetch(`/find?${query}`).catch(() => undefined);
   const found = answer?.ok && !answer.redirected ? await answer.json() : [];
   if (turn === asked) draw([...pages, ...found]);
 }

@@ -165,71 +165,98 @@ export function placesOf(store: Store, all: { project: number; env: string }[]) 
     [isMany && store.projectName(project), areEnvs && env].filter(Boolean).join(" · ");
 }
 
+export const whole = (value: string | null) => {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+};
+/** The project and the environment that are chosen in an address. */
 export const filterOf = (params: URLSearchParams): Filter => ({
-  env: params.get("env") ?? undefined,
-  project: Number(params.get("project")) || undefined,
+  project: whole(params.get("project")),
+  env: params.get("env")?.trim().slice(0, 200) || undefined,
 });
 
 /** The project and the environment that all pages are narrowed to. */
 function switcher(store: Store, at: string, url: URL) {
   const projects = store.projects().map(({ id, name }): [string, string] => [String(id), name]);
-  const found = store.rows("SELECT env FROM jobs UNION SELECT env FROM issues ORDER BY env");
+  const found = store.rows(
+    "SELECT env FROM jobs UNION SELECT env FROM issues UNION SELECT env FROM deploys ORDER BY env",
+  );
   const envs = [...new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)])).values()];
+  // What is chosen is always shown, or nobody would see why so much is missing.
+  const chosen = filterOf(url.searchParams);
+  const env =
+    chosen.env && (envs.find((one) => sameEnv(one) === sameEnv(chosen.env ?? "")) ?? chosen.env);
+  if (env && !envs.includes(env)) envs.push(env);
+  const id = String(chosen.project ?? "");
+  if (id && !projects.some(([one]) => one === id)) projects.push([id, `Unknown project ${id}`]);
   // The page of one thing leads to the list that it is in.
-  const kept = url.pathname === at ? url.searchParams : filterParams(url.searchParams);
-  const choose = (key: string, words: string, all: [string, string][]) => {
-    const here = url.searchParams.get(key) ?? "";
+  const kept = url.pathname === at ? url.searchParams : choiceIn(url.searchParams);
+  const choose = (key: string, words: string, here: string, all: [string, string][]) => {
     const link = ([value, text]: [string, string]) => {
       const query = new URLSearchParams(kept);
       query.delete("before");
       if (value) query.set(key, value);
       else query.delete(key);
       return html`<a
+        data-choice
         href="${at}?${query.toString()}"
-        ${sameEnv(here) === sameEnv(value) && html`aria-current="true"`}
+        ${here === value && html`aria-current="true"`}
         >${text}</a
       >`;
     };
     return (
-      all.length > 1 &&
+      (all.length > 1 || here) &&
       html`<div role="group" aria-label="${words}">
         ${[["", `All ${words}`] as [string, string], ...all].map(link)}
       </div>`
     );
   };
-  const env = url.searchParams.get("env");
-  const project = projects.find(([id]) => id === url.searchParams.get("project"))?.[1];
+  const project = projects.find(([one]) => one === id)?.[1];
   const only = projects.length === 1 && projects[0]?.[1];
-  if (projects.length < 2 && envs.length < 2) return html`<p class="switch">${only}</p>`;
+  if (projects.length < 2 && envs.length < 2 && !env && !id)
+    return html`<p class="switch">${only}</p>`;
   return html`<details class="menu switch">
     <summary>
       <span>${project ?? (only || "All projects")}</span>
-      ${envs.length > 1 && html`<small>${env || "All environments"}</small>`}
+      ${(envs.length > 1 || env) && html`<small>${env || "All environments"}</small>`}
     </summary>
     <div>
-      ${choose("project", "projects", projects)}
+      ${choose("project", "projects", id, projects)}
       ${choose(
         "env",
         "environments",
+        env ?? "",
         envs.map((one) => [one, one]),
       )}
     </div>
   </details>`;
 }
-const filterParams = (params: URLSearchParams) =>
-  new URLSearchParams([...params].filter(([name]) => name === "project" || name === "env"));
-
-/** Links inside Hoofbeat take the chosen project and environment along. Text from outside can't
- * look like one, because its quotes are escaped. */
-export function carry(text: string, params: URLSearchParams) {
-  const kept = render(filterParams(params));
-  if (!kept) return text;
-  return text.replace(
-    /href="(\/(?:(?:jobs|errors|checks|alerts|releases|events|projects|channels|people|activity|account)(?:\/\d+)?)?)(#\w+)?"/g,
-    (_, path: string, place = "") => `href="${path}?${kept}${place}"`,
+const choiceIn = (params: URLSearchParams) =>
+  new URLSearchParams(
+    Object.entries(filterOf(params)).flatMap(([name, value]) =>
+      value ? [[name, String(value)] as [string, string]] : [],
+    ),
   );
+
+const OWN =
+  /^(\/(?:(?:jobs|errors|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?)?)(?:\?([^#]*))?(#\w+)?$/;
+/** An address inside Hoofbeat with the project and environment that are chosen in `params`, unless
+ * it names one itself. */
+export function keep(to: string, params: URLSearchParams): string {
+  const [, path, query = "", place = ""] = OWN.exec(to) ?? [];
+  const choice = choiceIn(params).toString();
+  if (!path || !choice || /(?:^|&)(?:project|env)=/.test(query)) return to;
+  return `${path}?${[choice, query].filter(Boolean).join("&")}${place}`;
 }
-const render = (query: URLSearchParams) => html`${query.toString()}`.text;
+
+/** The links and forms of a page take the choice along, but not the links that change it. Text from
+ * outside can't look like one, because its quotes are escaped. */
+export const carry = (text: string, params: URLSearchParams) =>
+  text.replace(
+    /(?<!data-choice\s+)(href|action)="(\/(?:[^"&]|&amp;)*)"/g,
+    (_, name: string, to: string) =>
+      html`${name}="${keep(to.replaceAll("&amp;", "&"), params)}"`.text,
+  );
 
 export function sideBar(store: Store, user: User, at: string, url: URL): Html {
   const counts = store.counts(filterOf(url.searchParams));
