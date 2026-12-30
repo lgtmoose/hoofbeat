@@ -731,40 +731,54 @@ const MAX_ATTRIBUTES = 50;
 /** What is cut from the pattern of an address. "/:lang?/about" and "PostsController#index" are ones. */
 const QUERY = /[?#][\w.[\]%-]+=.*/s;
 
-/** Databases that have names in double quotes. In others, those can be values. */
-const QUOTES_NAMES =
-  /postgres|redshift|cockroach|oracle|mssql|sql_server|sqlite|clickhouse|snowflake/i;
+const WORD = String.raw`[a-z_]\w*`;
 /**
- * The values in SQL become ?. Databases don't agree on what a backslash, a dollar and a quote in a
- * comment do, so nothing is kept after one.
+ * What is kept of SQL besides words and signs, for each database that is known to speak it: a name
+ * in the quotes that can only hold a name there, and $1 where that can't be an amount of money.
  */
-export const withoutValues = (sql: string, system = "") =>
-  sql
-    .replace(
-      /\/\*[^]*?(?:\*\/|$)|(?:--|#)[^\n'"]*(?:['"][^]*)?|\$(?:[a-z_]\w*)?\$[^]*|'(?:[^'\\]|'')*(?:'|\\[^]*|$)|"(?:[^"\\]|"")*(?:"|\\[^]*|$)/gi,
-      (found) => {
-        if (/^(?:\/\*|--[^'"]*$)/.test(found)) return " ";
-        if (/^#[^'"]*$/.test(found)) return found;
-        return /^"[^\\]*"$/.test(found) && QUOTES_NAMES.test(system) ? found : "?";
-      },
-    )
-    .replace(/(?<![\w$?:@.])-?\d[\w.]*/g, "?");
+const DIALECTS = (
+  [
+    [
+      /^(?:postgres(?:ql)?|cockroachdb|(?:aws\.)?redshift)$/i,
+      String.raw`"${WORD}"|\$\d+(?![\w$])|[[\]]`,
+    ],
+    [/^oracle(?:\.db)?$/i, `"${WORD}"`],
+    [/^(?:mysql|mariadb)$/i, `\`${WORD}\``],
+    [/^(?:mssql|microsoft\.sql_server|sqlite)$/i, String.raw`\[${WORD}\]`],
+  ] as const
+).map(([system, quoted]) => ({
+  system,
+  // The first group is kept. A word right before a quote, as in E'...', can change how it is read.
+  token: new RegExp(
+    String.raw`(\s+|${WORD}(?![\w'"\`])|-(?!-)|\/(?!\*)|[?:@%.,;()=<>!+*&|^~]|${quoted})|'[^'\\]*'(?!')|\d[\w.]*`,
+    "giy",
+  ),
+}));
 
 /**
- * What is stored of a span, without what a query string or SQL can give away. `clean` removes
+ * SQL with ? for each text and number. It ends with … at the first thing that isn't surely one of
+ * these, such as a backslash or a comment. Nothing, if the database isn't known to speak SQL.
+ */
+export function withoutValues(sql: string, system: string): string | undefined {
+  const token = DIALECTS.find((one) => one.system.test(system))?.token;
+  if (!token) return undefined;
+  let [kept, end] = ["", 0];
+  for (const [all, same] of sql.matchAll(token)) {
+    kept += same ?? "?";
+    end += all.length;
+  }
+  return end < sql.length ? `${kept}…` : kept;
+}
+
+/**
+ * What is stored of a span, without what a query string or a query can give away. `clean` removes
  * secrets. It comes before anything is cut, as half a secret can't be recognised.
  */
 function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
   const given = span.attributes();
-  const system = String(given["db.system.name"] ?? given["db.system"]);
-  // Sentry has the query in the name of the span.
-  const isDatabase =
-    /^db\b/.test(String(given["sentry.op"])) ||
-    Object.keys(given).some((name) => name.startsWith("db."));
-  const plain = (value: string, isSql: boolean) =>
-    isSql
-      ? withoutValues(value, system).replace(/(?<=\/[^\s?]*)\?\S*/g, "")
-      : value.replace(/(?<=\S)\?\S*/g, "");
+  const first = (...names: string[]) => names.map((name) => text(given[name])).find(Boolean);
+  const system = first("db.system.name", "db.system") ?? "";
+  const plain = (value: string) => value.replace(/(?<=\S)\?\S*/g, "");
   const cut = (value: string, most: number) => value.slice(0, most).toWellFormed();
   const kept = Object.entries(given)
     .filter(
@@ -776,20 +790,32 @@ function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
     )
     .slice(0, MAX_ATTRIBUTES)
     .map(([name, value]) => {
+      if (SQL.test(name)) return [name, withoutValues(String(value), system)];
       if (typeof value !== "string") return [name, value];
-      return [
-        name,
-        name === "http.route" ? value.replace(QUERY, "") : plain(value, SQL.test(name)),
-      ];
+      return [name, name === "http.route" ? value.replace(QUERY, "") : plain(value)];
     });
   const cleaned = Object.entries(clean(Object.fromEntries(kept) as Fields)).map(([name, value]) => {
-    const short = typeof value === "object" ? plain(JSON.stringify(value), false) : value;
+    const short = typeof value === "object" ? plain(JSON.stringify(value)) : value;
     return [cut(name, MAX_NAME), typeof short === "string" ? cut(short, 1000) : short];
   });
+  let name = text(span.name, Infinity) ?? "";
+  // It can be the whole query, above all from Sentry's SDKs.
+  const isQuery = system || /^db\b/.test(first("sentry.op") ?? "") || Object.keys(given).some((one) => SQL.test(one)); // prettier-ignore
+  if (!isQuery) name = plain(name);
+  else if (!/^[a-z_.-]+$/i.test(name))
+    name =
+      withoutValues(name, system) ??
+      ([
+        first("db.operation.name", "db.operation"),
+        first("db.collection.name", "db.sql.table", "db.mongodb.collection"),
+      ]
+        .filter(Boolean)
+        .join(" ") ||
+        "database");
   return {
     // Together, as an ID that is only digits could be taken for a card number.
     ids: `${String(span.id)}-${SPAN_ID.test(String(span.parent)) ? String(span.parent) : ""}`.toLowerCase(),
-    name: cut(clean(plain(text(span.name, Infinity) ?? "", isDatabase)), MAX_NAME),
+    name: cut(clean(name), MAX_NAME),
     at: Math.round((span.start - from) * 1000) / 1000,
     ms: Math.round((span.end - span.start) * 1000) / 1000,
     ...(span.hasFailed && { failed: true }),
@@ -908,8 +934,9 @@ export function parseOtlpTraces(input: Fields, now: number) {
   return partsOf(sent, now);
 }
 
-/** Sentry's names for what is the server's own fault. The others are those of a caller. */
-const FAULT = /^(?:internal_error|unknown_error|unavailable|deadline_exceeded|data_loss)$/;
+/** Sentry's names for what is the fault of a caller. Any other, also a text of the app's, is a failure. */
+const NO_FAULT =
+  /^(?:ok|unset|cancelled|invalid_argument|not_found|already_exists|permission_denied|resource_exhausted|failed_precondition|aborted|out_of_range|unauthenticated)$/;
 /** Where the name of a request comes from, when it is a pattern. */
 const PATTERNS = ["route", "view", "component"];
 const patternIn = (name: unknown, source: unknown) =>
@@ -936,7 +963,7 @@ function ofTransaction(input: Fields): Sent[] {
     end: sentryTime(span["timestamp"]),
     attributes: () => ({ ...more, ...fields(span["data"]), "sentry.op": span["op"] }),
     isServer: false,
-    hasFailed: FAULT.test(String(span["status"])),
+    hasFailed: !NO_FAULT.test(text(span["status"]) ?? "ok"),
   });
   const name = input["transaction"];
   const { start_timestamp, timestamp, transaction_info: info } = input;
@@ -976,7 +1003,6 @@ function ofSpan(span: Fields): Sent {
     isServer: get("sentry.op") === "http.server",
     route: patternIn(span["name"], get("sentry.segment.name.source")),
     hasFailed:
-      span["status"] === "error" &&
-      FAULT.test(text(get("sentry.status.message")) ?? "unknown_error"),
+      span["status"] === "error" && !NO_FAULT.test(text(get("sentry.status.message")) ?? ""),
   };
 }

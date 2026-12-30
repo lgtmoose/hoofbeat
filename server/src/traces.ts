@@ -40,8 +40,16 @@ export interface TracePart extends Place {
 const HOUR = 3_600_000;
 /** The most endpoints that a project may use in a day. A name with an ID in it would make more. */
 const MAX_ENDPOINTS = 1000;
-/** The most releases of an endpoint in an hour. */
+/** The most releases of an endpoint in an hour, and the most characters of one. */
 const MAX_RELEASES = 10;
+const MAX_RELEASE = 100;
+/**
+ * The most rows of an endpoint in 24 hours, enough for 2 releases in each. After that, an hour adds
+ * only one. Anyone with the public key could fill the disk otherwise.
+ */
+const MAX_ROWS = 48;
+/** All others beyond the most endpoints, from any environment, so it has none. */
+const OTHERS = "other endpoints";
 /** Of an endpoint, this many are kept each hour whatever they are, and this many that failed. */
 const FIRST = 3;
 const FAILED = 100;
@@ -75,11 +83,14 @@ interface Hour {
   /** What is new, for each release. */
   added: Map<string, { failed: number; steps: number[] }>;
   known: Set<string>;
+  /** How many more releases it may have. */
+  room: number;
 }
 
 export interface Endpoint {
   project: number;
-  env: string;
+  /** None for those beyond the most, which are counted together. */
+  env: string | null;
   service: string | null;
   endpoint: string;
   requests: number;
@@ -87,6 +98,11 @@ export interface Endpoint {
   /** In milliseconds. */
   p50: number;
   p95: number;
+}
+
+/** How many endpoints a project used in the last 24 hours. Counted once, as it can be asked often. */
+interface Today {
+  used?: number;
 }
 
 export class Traces {
@@ -99,15 +115,17 @@ export class Traces {
     const hours = new Map<string, Hour>();
     const known = new Map<string, number>();
     const events: Event[] = [];
-    const full = { is: false };
+    const today: Today = {};
     for (const { trace, time, env, service, release, requests, spans } of parts) {
       let isKept = parseInt(trace.slice(-8), 16) % SHARE === 0;
       for (const { endpoint, hasFailed, ...request } of requests) {
-        const hour = Math.floor(request.time / HOUR);
+        // What comes much later counts now, or it could make rows for each hour of the last week.
+        const current = Math.floor(now / HOUR);
+        const hour = Math.max(current - 1, Math.min(Math.floor(request.time / HOUR), current));
         const key = JSON.stringify([env, service, endpoint]);
         const id =
           known.get(key) ??
-          this.#endpoint(project, sameEnv(env), service ?? "", endpoint, now, full);
+          this.#endpoint(project, sameEnv(env), service ?? "", endpoint, now, today);
         known.set(key, id);
         // Two names can be one endpoint.
         const found = hours.get(`${id} ${hour}`) ?? this.#hour(id, hour);
@@ -117,8 +135,9 @@ export class Traces {
           found.requests < FIRST ||
           (hasFailed && found.failed < FAILED) ||
           step > stepAt(found.usual, 0.99);
-        const isKnown = found.known.has(release ?? "") || found.known.size < MAX_RELEASES;
-        const name = isKnown ? (release ?? "") : "other";
+        const given = release?.slice(0, MAX_RELEASE).toWellFormed() ?? "";
+        const name = found.known.has(given) || found.room > 0 ? given : "other";
+        if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, steps: STEPS.map(() => 0) };
         found.added.set(name, added);
         found.known.add(name);
@@ -160,6 +179,11 @@ export class Traces {
     );
     const usual = STEPS.map((step) => rows.reduce((sum, row) => sum + Number(row[step]), 0));
     const own = rows.filter((row) => row["hour"] === hour);
+    const [day] = this.#store.rows(
+      "SELECT count(*) AS n FROM requests WHERE endpoint = ? AND hour > ?",
+      endpoint,
+      hour - 24,
+    );
     const sum = (names: string[]) =>
       own.flatMap((row) => names.map((one) => Number(row[one]))).reduce((a, b) => a + b, 0);
     return {
@@ -169,6 +193,7 @@ export class Traces {
       requests: sum(STEPS),
       failed: sum(["failed"]),
       known: new Set(own.map(({ release }) => String(release))),
+      room: Math.min(MAX_RELEASES - own.length, MAX_ROWS - Number(day?.["n"])),
       added: new Map(),
     };
   }
@@ -180,40 +205,35 @@ export class Traces {
     service: string,
     name: string,
     now: number,
-    full: { is: boolean },
+    today: Today,
   ): number {
-    const today = Math.floor(now / HOUR);
+    const hour = Math.floor(now / HOUR);
     const place = [project, env, service, name];
     const [found] = this.#store.rows(
       "SELECT id, last FROM endpoints WHERE project = ? AND env = ? AND service = ? AND name = ?",
       ...place,
     );
+    if (name !== OTHERS && !(Number(found?.["last"]) > hour - 24)) {
+      const sql = "SELECT count(*) AS n FROM endpoints WHERE project = ? AND last > ?";
+      today.used ??= Number(this.#store.rows(sql, project, hour - 24)[0]?.["n"]);
+      if (today.used >= MAX_ENDPOINTS) {
+        this.#store.tellOnce(
+          project,
+          "endpoints",
+          `More than ${MAX_ENDPOINTS} endpoints were used in a day, so the new ones are counted together as "${OTHERS}". Is an ID in the name of a route?`,
+          now,
+        );
+        return this.#endpoint(project, "", "", OTHERS, now, today);
+      }
+      today.used++;
+    }
     if (found) {
-      if (found["last"] !== today)
-        this.#store.run("UPDATE endpoints SET last = ? WHERE id = ?", today, found["id"] as number);
+      if (found["last"] !== hour)
+        this.#store.run("UPDATE endpoints SET last = ? WHERE id = ?", hour, found["id"] as number);
       return Number(found["id"]);
     }
-    const count = () =>
-      Number(
-        this.#store.rows(
-          "SELECT count(*) AS n FROM endpoints WHERE project = ? AND last > ?",
-          project,
-          today - 24,
-        )[0]?.["n"],
-      );
-    const isOther = name === "other endpoints";
-    full.is ||= !isOther && count() >= MAX_ENDPOINTS;
-    if (full.is && !isOther) {
-      this.#store.tellOnce(
-        project,
-        "endpoints",
-        `More than ${MAX_ENDPOINTS} endpoints were used in a day, so the new ones are counted together as "other endpoints". Is an ID in the name of a route?`,
-        now,
-      );
-      return this.#endpoint(project, "other", "", "other endpoints", now, full);
-    }
     const sql = "INSERT INTO endpoints (project, env, service, name, last) VALUES (?, ?, ?, ?, ?)";
-    return Number(this.#store.run(sql, ...place, today).lastInsertRowid);
+    return Number(this.#store.run(sql, ...place, hour).lastInsertRowid);
   }
 
   /** The endpoints with the most requests since a time, by whole hours. */
@@ -226,18 +246,18 @@ export class Traces {
       .rows(
         `SELECT endpoints.*, sum(failed) AS failed, ${STEPS.map((one) => `sum(${one}) AS ${one}`).join(", ")}
          FROM endpoints CROSS JOIN requests ON endpoint = id AND hour >= ?1
-         WHERE (?2 IS NULL OR env = ?2) AND (?3 IS NULL OR project = ?3)
+         WHERE (?2 IS NULL OR env IN (?2, '')) AND (?3 IS NULL OR project = ?3)
            AND (?4 IS NULL OR release = ?4) GROUP BY id`,
         Math.floor(from / HOUR),
         env === undefined ? null : sameEnv(env),
         project ?? null,
-        release ?? null,
+        release?.slice(0, MAX_RELEASE) ?? null,
       )
       .map((row): Endpoint => {
         const counts = STEPS.map((step) => Number(row[step]));
         return {
           project: Number(row["project"]),
-          env: String(row["env"]),
+          env: String(row["env"]) || null,
           service: String(row["service"]) || null,
           endpoint: String(row["name"]),
           requests: counts.reduce((sum, n) => sum + n, 0),

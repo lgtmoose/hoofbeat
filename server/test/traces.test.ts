@@ -178,11 +178,11 @@ test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
         trace_id: first,
         span_id: "a".repeat(16),
         parent_span_id: ID,
-        op: "db",
+        op: "db.query",
         description: `SELECT * FROM users WHERE name = 'Sam Vimes' AND age > 42`,
         start_timestamp: seconds + 0.01,
         timestamp: seconds + 0.02,
-        data: {},
+        data: { "db.system": "postgresql" },
       },
     ],
     start_timestamp: seconds,
@@ -226,6 +226,16 @@ test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
   };
   assert.deepEqual(await envelope("span", { version: 2, items: [span] }), {});
   assert.deepEqual(await envelope("span", { items: [span, {}] }), { ignored: ["span"] });
+  // Only what Sentry calls the fault of a caller is none of the server's.
+  const failing = (message: string) => ({
+    ...span,
+    name: "/status",
+    attributes: {
+      ...span.attributes,
+      ...values({ "http.response.status_code": undefined, "sentry.status.message": message }),
+    },
+  });
+  await envelope("span", { items: ["connection refused", "not_found"].map(failing) });
   // Older browser SDKs send one by itself.
   assert.deepEqual(await envelope("span", { ...span, op: "ui.click" }), { ignored: ["span"] });
 
@@ -234,6 +244,7 @@ test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
     endpoints.map((one: Record<string, any>) => [one["endpoint"], one["requests"], one["failed"]]),
     [
       ["GET /orders/:id", 3, 1],
+      ["GET /status", 2, 1],
       ["GET without a route", 1, 1],
     ],
   );
@@ -273,7 +284,11 @@ test("what is kept of a span is short and has no secrets", async (t) => {
       name: "GET /a?code=hunter2",
       events: [{ name: "exception", attributes: thrown }],
     },
-    request("/a", { trace, "db.statement": "SELECT 1 FROM a WHERE b = 'hunter2'" }),
+    request("/a", {
+      trace,
+      "db.system": "mysql",
+      "db.statement": "SELECT 1 FROM a WHERE b = 'hunter2'",
+    }),
   ]);
   const [span, query] = (await read(`/traces/${trace}`))["spans"];
   assert.doesNotMatch(JSON.stringify(await store.query("FROM events")), /hunter2|sam@|at y/);
@@ -284,19 +299,49 @@ test("what is kept of a span is short and has no secrets", async (t) => {
   assert.equal(Object.keys(span.attributes).length, 50);
   assert.equal(span.attributes.n1.length, 1000);
 
-  for (const [sql, clean, system] of [
-    [`SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = 'it''s' AND e = -1.5`, `SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = ? AND e = ?`, "postgresql"], // prettier-ignore
-    [`a = 'cut off`, "a = ?"],
-    [`a = 'it''s' AND b = "x" AND c = 1`, "a = ? AND b = ? AND c = ?"],
-    // Whether these end the text depends on the database.
-    [String.raw`a = E'it\'s hunter2' AND b = 'x'`, "a = E?", "postgresql"],
-    [String.raw`a = "it\"s hunter2" AND b = 'x'`, "a = ?", "clickhouse"],
-    [`a = $$it's$$ AND b = $x$hunter2$x$`, "a = ?"],
-    ["a -- it's\n = 'hunter2'", "a ?"],
-    ["a # it's\n = 'hunter2'", "a ?"],
-    ["a /* it's */ = 'hunter2' -- so\n+ #b #> 1", "a   = ?  \n+ #b #> ?"],
-  ] as [string, string, string?][])
-    assert.equal(withoutValues(sql, system), clean);
+  for (const [system, sql, clean] of [
+    ["postgresql", `SELECT "a"."b1", c::text FROM t2 WHERE d = $1 AND e = 'x' AND f = -1.5 LIMIT %s`, `SELECT "a"."b1", c::text FROM t2 WHERE d = $1 AND e = ? AND f = -? LIMIT %s`], // prettier-ignore
+    ["mysql", "SELECT `a` FROM b WHERE c = 'x' AND d IN (?, :name, @name, 1e5)", "SELECT `a` FROM b WHERE c = ? AND d IN (?, :name, @name, ?)"], // prettier-ignore
+    ["microsoft.sql_server", "SELECT [a] FROM b WHERE c = 0x1F", "SELECT [a] FROM b WHERE c = ?"],
+    // From here on, what ends a text depends on the database, or it can be one.
+    ["postgresql", `a = 'it''s hunter2'`, "a = …"],
+    ["postgresql", String.raw`a = E'it\'s hunter2'`, "a = …"],
+    ["postgresql", "a = $$it's hunter2$$", "a = …"],
+    ["postgresql", `a = 'hunter2`, "a = …"],
+    ["postgresql", `a = "it's hunter2"`, "a = …"],
+    ["postgresql", "a -- it's\n = 'hunter2'", "a …"],
+    ["mysql", String.raw`a = 'it\'s hunter2'`, "a = …"],
+    ["mysql", `a = "hunter2"`, "a = …"],
+    ["mysql", "a # it's\n = 'hunter2'", "a …"],
+    ["mysql", "`it's` = 'hunter2'", "…"],
+    ["mysql", "a /* it's */ = 'hunter2'", "a …"],
+    ["oracle", "a = q'[it's hunter2]'", "a = …"],
+    ["sqlite", `a = "hunter2"`, "a = …"],
+    ["mssql", "[it's] = 'hunter2'", "…"],
+    ["mssql", "[a ' b] = ' hunter2 '", "…"],
+    ["mssql", "a = $4111", "a = …"],
+    // Not SQL, or not known to be.
+    ["mongodb", '{"find":"users","filter":{"pin":4111}}', undefined],
+    ["redis", "SET a hunter2", undefined],
+    ["", "SELECT 1", undefined],
+  ] as const)
+    assert.equal(withoutValues(sql, system), clean, sql);
+
+  // Nor does the name of a span have what isn't SQL.
+  const other = newTrace();
+  const commands = [
+    { "db.system": "redis", "db.statement": "SET a hunter2" },
+    { "db.system": "mongodb", "db.operation": "find", "db.mongodb.collection": "users" },
+    { "db.system": "mysql" },
+    { "db.query.text": "SELECT hunter2" },
+  ].map((more) => ({ ...request("/a", { trace: other, ...more }), name: "SET a 'hunter2'" }));
+  await send(commands);
+  const { spans } = await read(`/traces/${other}`);
+  assert.deepEqual(
+    spans.map((one: { name: string }) => one.name),
+    ["database", "find users", "SET a ?", "database"],
+  );
+  assert.doesNotMatch(JSON.stringify(spans), /hunter2/);
 });
 
 test("half a secret isn't left, nor what was given to a query", async (t) => {
@@ -327,6 +372,56 @@ test("half a secret isn't left, nor what was given to a query", async (t) => {
   assert.equal(attributes["http.route"], "/:lang?/about");
   assert.equal(attributes["db.name"], "shop");
   assert.equal(attributes.form, '{"password":"[password removed]","b":"c"}');
+});
+
+test("nobody can fill the disk with counts", async (t) => {
+  const { store } = await start(t);
+  const add = (now: number, time: number, names: string[], releases: number) =>
+    store.write(() =>
+      store.traces.add(
+        1,
+        names.flatMap((endpoint) =>
+          Array.from({ length: releases }, (_, n) => ({
+            trace: newTrace(),
+            env: "production",
+            release: `v${n}-`.padEnd(300, "x"),
+            time,
+            requests: [{ endpoint, time, ms: 1, hasFailed: false }],
+            spans: [],
+          })),
+        ),
+        now,
+      ),
+    );
+  const rows = () => Number(store.rows("SELECT count(*) AS n FROM requests")[0]?.["n"]);
+  // The hours of the last week, all at once.
+  for (let n = 0; n < 168; n++) await add(NOW, NOW - n * HOUR, ["GET /a"], 1);
+  assert.equal(rows(), 2);
+  assert.equal(store.rows("SELECT max(length(release)) AS n FROM requests")[0]?.["n"], 100);
+  for (let n = 1; n <= 24; n++) await add(NOW + n * HOUR, NOW + n * HOUR, ["GET /b"], 2);
+  assert.equal(store.traces.endpoints(NOW - HOUR, {}, 1)[0]?.requests, 168);
+  const others = () =>
+    store.rows("SELECT count(*) AS n FROM requests WHERE release = 'other'")[0]?.["n"];
+  assert.equal(others(), 0);
+  // 48 rows in a day are enough for 2 releases in each hour. Then an hour adds one.
+  for (let n = 1; n <= 24; n++) await add(NOW + n * HOUR, NOW + n * HOUR, ["GET /c"], 30);
+  assert.ok(rows() <= 2 + 48 + 48 + 24, `${rows()} rows`);
+
+  // One that was used long ago is new again.
+  const old = Array.from({ length: 1000 }, (_, n) => `GET /old-${n}`);
+  await add(NOW, NOW, old, 1);
+  const later = NOW + 50 * HOUR;
+  await add(later, later, old.map((name) => `${name}-new`), 1); // prettier-ignore
+  let counts = 0;
+  const real = store.rows.bind(store);
+  store.rows = (sql, ...values) => {
+    if (sql.includes("FROM endpoints WHERE project = ? AND last")) counts++;
+    return real(sql, ...values);
+  };
+  await add(later, later, old, 1);
+  assert.equal(counts, 1, "they are counted once for a message");
+  const [found] = store.traces.endpoints(later, {}, 1);
+  assert.deepEqual([found?.endpoint, found?.requests], ["other endpoints", 1000]);
 });
 
 test("the pattern of an address is kept as it is", async (t) => {
@@ -400,6 +495,10 @@ test("bad and too many spans are refused, and names have a limit", async (t) => 
   const { endpoints } = await read("/endpoints?limit=1000");
   assert.equal(endpoints.length, 1000, "the last 1 is behind the limit of the answer");
   assert.deepEqual([endpoints[0].endpoint, endpoints[0].requests], ["other endpoints", 1001]);
+  assert.equal(endpoints[0].env, null);
+  assert.deepEqual(store.environments(1), ["production"]);
+  const { endpoints: here } = await read("/endpoints?env=production&limit=1");
+  assert.equal(here[0].endpoint, "other endpoints", "they can be from this one");
   assert.deepEqual([endpoints[1].endpoint, endpoints[1].requests], ["GET /a", 14]);
   assert.equal(await traces(), 3 + 999 + 3, "a flood of names doesn't fill the disk");
   const told = store.issues("open");
@@ -451,7 +550,15 @@ test("traces go when they are old, and never cost an error its place", async (t)
     "DELETE FROM events WHERE kind = 'trace' AND seq < (SELECT max(seq) - 20 FROM events WHERE kind = 'trace')",
   );
   await store.makeRoom(NOW, 1);
-  assert.ok((await count("error")) < 4001, "a few traces don't save a flood of errors");
+  const left = await count("error");
+  assert.ok(left < 4001, "a few traces don't save a flood of errors");
+  // Each project has less than 1% in traces, but not all of them together.
+  await add(10, "trace");
+  await store.write(() => store.addProject("other"));
+  await store.flush();
+  await store.query("UPDATE events SET project = 2 WHERE kind = 'trace' AND seq % 2 = 0");
+  await store.makeRoom(NOW, 1);
+  assert.equal(await count("error"), left);
 
   await send([request("/a")]);
   await store.flush();
@@ -464,10 +571,10 @@ test("traces go when they are old, and never cost an error its place", async (t)
   await send([request("/b")], { "deployment.environment": "Preview" });
   assert.deepEqual(store.environments(1), ["preview", "production"]);
   await store.removeEnvironment(1, "preview");
-  const left = async () =>
+  const names = async () =>
     (await read("/endpoints"))["endpoints"].map((one: { endpoint: string }) => one.endpoint);
-  assert.deepEqual(await left(), ["GET /a"]);
+  assert.deepEqual(await names(), ["GET /a"]);
   await store.prune(1, NOW + 26 * HOUR);
-  assert.deepEqual([await left(), await traces()], [[], 0]);
+  assert.deepEqual([await names(), await traces()], [[], 0]);
   assert.deepEqual(store.rows("SELECT 1 FROM endpoints UNION SELECT 1 FROM requests"), []);
 });

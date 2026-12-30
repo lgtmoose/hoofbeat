@@ -330,7 +330,7 @@ export function api(
     },
     "GET /endpoints": {
       summary:
-        "Lists the endpoints with the most requests, with how many failed and the milliseconds that 50% and 95% of them took at most",
+        "Lists the endpoints with the most requests, with how many failed and the milliseconds that 50% and 95% of them took at most. Beyond the most endpoints of a project, the others are one, of no environment",
       fields: {
         env: setup.PLACE.name,
         project: setup.PLACE.project,

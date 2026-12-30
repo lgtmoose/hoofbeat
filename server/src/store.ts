@@ -568,6 +568,7 @@ const MIGRATIONS = [
      id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
      env TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, last INTEGER NOT NULL,
      UNIQUE (project, env, service, name));
+   CREATE INDEX endpoints_last ON endpoints (project, last);
    CREATE TABLE requests (
      endpoint INTEGER NOT NULL REFERENCES endpoints ON DELETE CASCADE, hour INTEGER NOT NULL,
      release TEXT NOT NULL, failed INTEGER NOT NULL,
@@ -882,7 +883,7 @@ export class Store {
     // Anyone can make some up, so only the latest of these.
     for (const table of ["visits", "endpoints"])
       from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM ${table} WHERE project = ?1
-        GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
+        AND env <> '' GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
   }
 
@@ -2340,7 +2341,8 @@ export class Store {
       `SELECT * FROM (
          SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE AS total, ${isTrace}::INTEGER AS traces
          FROM events GROUP BY ALL)
-       ORDER BY traces = 1 AND size > total / 100 DESC, size DESC LIMIT 1`,
+       ORDER BY traces = 1 AND sum(size) FILTER (traces = 1) OVER () > total / 100 DESC, size DESC
+       LIMIT 1`,
     );
     const whose = `project = ${project} AND ${isTrace} = ${Boolean(traces)}`;
     // Of the project with the most text, the oldest go. At most half of it, as another one may hold
