@@ -1090,8 +1090,10 @@ export class Store {
   async issuesWith(name: string, value: string, from: number, project?: number): Promise<number[]> {
     // DuckDB refuses NUL and half an emoji.
     const clean = (words: string) => words.replaceAll("\0", "").toWellFormed();
-    // An email address is stored as a code, unless a setting keeps it.
-    const wanted = [clean(value), clean(this.#redact.text(value))];
+    // An email address is stored as a code, unless a setting keeps it. What else is stored in place
+    // of a value, such as a shortened IP address, is the same for many people.
+    const code = this.#redact.text(value);
+    const wanted = [clean(value), /^\[email \w+\]$/.test(code) ? code : clean(value)];
     const key = clean(name).replaceAll("~", "~0").replaceAll("/", "~1");
     const paths = [`/tags/${key}`, `/attributes/${key}`, ...(name === "user" ? PERSON : [])];
     const list = paths.map((_, index) => `$${index + 7}`).join(", ");

@@ -831,7 +831,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         names.map((row) => String(row["env"])),
       )}
       <nav aria-label="Status">${STATUSES.map(link)}</nav>
-      ${!issues.length && html`<p>${text ? `No ${status} error has this text, tag or person.` : `No ${status} errors.`}</p>`}
+      ${!issues.length && !isPart && html`<p>${text ? `No ${status} error has this text, tag or person.` : `No ${status} errors.`}</p>`}
       ${issues.length === MAX_ISSUES && html`<p class="muted">These are the latest ${MAX_ISSUES}.</p>`}
       <form method="post">
         <ul>

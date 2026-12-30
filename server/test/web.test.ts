@@ -1049,7 +1049,9 @@ test("errors are found by a tag or a person, and as before by their text", async
   assert.equal(await store.people(1, 0), 1);
   store.searchMs = 0;
   assert.match(await see("/errors/1"), /These are too many errors to count/);
-  assert.match(await see("/errors?text=user:42"), /There is too much to look for/);
+  const cut = await see("/errors?text=user:42");
+  assert.match(cut, /There is too much to look for/);
+  assert.ok(!cut.includes("No open error has"), "that isn't known");
   time.now += 31 * 24 * HOUR;
   store.searchMs = 5000;
   assert.deepEqual(await found("user:42"), [], "only the last 30 days");
@@ -1194,6 +1196,12 @@ test("what was removed is no person and no link, and the people are counted last
   assert.ok(!one.includes("/errors?text="));
   assert.match(await see("/errors/2"), /text=user%3A%5Bemail/);
   assert.equal(await store.people(2, 0), 1);
+  // Many people share what these are stored as.
+  await store.write(() => store.addEvents(1, fromSentry("Three", { user: { id: "10.0.0.7" } })));
+  await store.flush();
+  for (const other of ["5555 5555 5555 4444", "10.0.0.8"])
+    assert.deepEqual(await store.issuesWith("user", other, 0), [], other);
+  assert.deepEqual(await store.issuesWith("user", "Jane@example.com", 0), [2]);
 
   const samples = store.samples.bind(store);
   const people = store.people.bind(store);

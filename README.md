@@ -425,7 +425,7 @@ The page of an error shows how many people it hit in the last 30 days, if your c
 - **Searches for a tag wait in the same line as those of the Events page:** one at a time, for at most 5 seconds. On 4 cores, 300,000 errors of 5 kB took under a second.
 - **The page of an error doesn't wait for them.** While one runs, the people aren't counted, and a count stops after a second. That is enough for hundreds of thousands of errors of 5 kB. The page and `get_issue` say so when there is no count.
 
-Not covered: a tag's value in another case or only a part of it, tags that an old Sentry SDK sends as a list of pairs, and trackers whose address takes other names than `title` and `body`, such as GitLab's.
+Not covered: a tag's value in another case or only a part of it, a value that was stored [shortened or removed](#secrets-and-personal-data), such as an IP address, tags that an old Sentry SDK sends as a list of pairs, and trackers whose address takes other names than `title` and `body`, such as GitLab's.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
 
