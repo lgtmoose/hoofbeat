@@ -235,6 +235,20 @@ function switcher(store: Store, at: string, url: URL) {
     </div>
   </details>`;
 }
+/** After something was deleted in a project, and maybe only in one environment: takes what is gone
+ * out of the choice, as every page would be empty. The rest of the choice stays. */
+export function forget(store: Store, params: URLSearchParams, project: number, env?: string) {
+  const chosen = filterOf(params);
+  if (chosen.project && chosen.project !== project) return;
+  if (env !== undefined && sameEnv(env) !== sameEnv(chosen.env ?? "")) return;
+  const all = store.projects().map(({ id }) => id);
+  const isThere = all.includes(project);
+  if (!isThere) params.delete("project");
+  const left = chosen.project && isThere ? [project] : all;
+  if (!left.some((id) => store.environments(id).includes(sameEnv(chosen.env ?? ""))))
+    params.delete("env");
+}
+
 const choiceIn = (params: URLSearchParams) =>
   new URLSearchParams(
     Object.entries(filterOf(params)).flatMap(([name, value]) =>

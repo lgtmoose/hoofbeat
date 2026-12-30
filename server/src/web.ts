@@ -14,6 +14,7 @@ import {
   carry,
   keep,
   filterOf,
+  forget,
   item,
   items,
   menu,
@@ -778,7 +779,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: job.name, body, actions, user, at, status: problem ? 400 : 200 });
   }
 
-  async function changeJob(job: Job, form: URLSearchParams, user: User): Promise<Page> {
+  async function changeJob(
+    job: Job,
+    form: URLSearchParams,
+    user: User,
+    params: URLSearchParams,
+  ): Promise<Page> {
     const { id } = job;
     const kind = job.site ? "check" : "job";
     const who = { by: user.name, now: clock() };
@@ -786,6 +792,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     try {
       if (action === "delete") {
         await setup.removeJob(store, kind, id, who);
+        forget(store, params, job.project, job.env);
         return redirect("/");
       }
       if (action === "pause") {
@@ -1542,7 +1549,11 @@ ${rules}</textarea>
     return page({ heading: "Projects", body, actions, user, at: "/projects", status });
   }
 
-  async function changeProject(form: URLSearchParams, user: User): Promise<Page> {
+  async function changeProject(
+    form: URLSearchParams,
+    user: User,
+    params: URLSearchParams,
+  ): Promise<Page> {
     const action = form.get("action");
     const id = Number(form.get("id"));
     try {
@@ -1565,12 +1576,16 @@ ${rules}</textarea>
       }
       if (action === "add-key") await setup.addKey(store, id);
       if (action === "delete-key") await setup.removeKey(store, id, form.get("key") ?? "");
-      if (action === "delete-environment")
-        await setup.removeEnvironment(store, id, form.get("name")?.trim());
+      if (action === "delete-environment") {
+        const env = form.get("name") ?? "";
+        await setup.removeEnvironment(store, id, env);
+        forget(store, params, id, env);
+      }
       if (action === "delete") {
         if (form.get("name")?.trim() !== setup.projectById(store, id).name)
           return projectsPage(user, "The name you typed is different.");
         await store.removeProject(id);
+        forget(store, params, id);
       }
     } catch (error) {
       return projectsPage(user, setup.refusal(error), action === "noise" ? { form } : undefined);
@@ -1779,7 +1794,8 @@ ${rules}</textarea>
     if (pathname === "/activity") return team.activity(user, searchParams);
     if (pathname === "/channels") return options.channels.answer(user, searchParams, form);
     if (pathname === "/account") return team.account(user, request, form);
-    if (pathname === "/projects") return form ? changeProject(form, user) : projectsPage(user);
+    if (pathname === "/projects")
+      return form ? changeProject(form, user, searchParams) : projectsPage(user);
     if (pathname === "/errors" && form) {
       const { to, ignored } = chosenIn(form);
       const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
@@ -1834,7 +1850,7 @@ ${rules}</textarea>
     }
     if (issue) return errorPage(issue, user);
     const job = kind === "jobs" ? store.job(Number(id)) : undefined;
-    if (job) return form ? changeJob(job, form, user) : jobPage(job, user);
+    if (job) return form ? changeJob(job, form, user, searchParams) : jobPage(job, user);
     return notFound(user);
   }
 

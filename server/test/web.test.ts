@@ -1492,6 +1492,60 @@ test("the side bar offers environments of deploys, and shows a choice that it do
   assert.match(await bar("/errors"), /href="\/errors\?env=preview"/);
 });
 
+test("what is deleted is no longer chosen, and the rest of the choice stays", async (t) => {
+  const { store, act, ping } = await start(t);
+  const add = (project: number, env: string) =>
+    store.write(() =>
+      store.addEvents(project, [event({ kind: "error", type: "E", env, message: "it broke" })]),
+    );
+  await store.write(() => ["second", "third"].map((name) => store.addProject(name)));
+  for (const env of ["Staging", "production"]) await add(1, env);
+  for (const env of ["staging", "only-here"]) await add(2, env);
+  await add(3, "production");
+  await ping("last", "ok", "short-lived");
+  await store.write(() => store.run("DELETE FROM alerts"));
+  const after = async (path: string, choice: string, form: Record<string, string>) => {
+    const answer = await act(`${path}?${choice}`, form);
+    assert.equal(answer.status, 303);
+    return String(answer.headers.get("location"))
+      .replace(/^[^?]*\??/, "")
+      .replace(/&?done=deleted/, "");
+  };
+  const environment = (id: string, name: string) => ({ action: "delete-environment", id, name });
+  const gone = (id: string, name: string) => ({ action: "delete", id, name });
+
+  assert.equal(
+    await after("/jobs/1", "project=1&env=short-lived", { action: "delete" }),
+    "project=1",
+  );
+  // Something else was deleted, or another project still has one.
+  const other = environment("1", "production");
+  assert.equal(await after("/projects", "project=1&env=staging", other), "project=1&env=staging");
+  await add(1, "production");
+  assert.equal(
+    await after("/projects", "project=2&env=production", other),
+    "project=2&env=production",
+  );
+  await add(1, "production");
+  assert.equal(await after("/projects", "env=production", other), "env=production");
+  assert.equal(
+    await after("/projects", "project=1&env=STAGING", environment("1", "staging ")),
+    "project=1",
+  );
+  assert.equal(await after("/projects", "env=staging", environment("2", "Staging")), "");
+  await add(1, "staging");
+  await add(2, "staging");
+  assert.equal(
+    await after("/projects", "project=2&env=staging", gone("2", "second")),
+    "env=staging",
+  );
+  assert.equal(
+    await after("/projects", "project=3&env=staging", gone("1", "test")),
+    "project=3&env=staging",
+  );
+  assert.equal(await after("/projects", "project=3&env=production", gone("3", "third")), "");
+});
+
 test("a new check belongs to the chosen project and environment", async (t) => {
   const { store, see, act } = await start(t);
   await store.write(() => store.addProject("other"));
