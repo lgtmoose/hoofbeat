@@ -1400,8 +1400,8 @@ export class Store {
       .flatMap((id) => this.issue(id) ?? []);
     const [main] = all;
     if (!main || all.length < 2) throw new StoreError("Choose two or more errors to merge.");
-    const isNear = ({ project, env }: Issue) =>
-      project === main.project && sameEnv(env) === sameEnv(main.env);
+    // Spelled the same too, because alerts and quiet environments go by that.
+    const isNear = ({ project, env }: Issue) => project === main.project && env === main.env;
     if (!all.every(isNear))
       throw new StoreError("Only errors of the same project and environment can be merged.");
     // Others would need rules for whose mark counts.
@@ -1474,6 +1474,9 @@ export class Store {
 
   /** From now on, each message of an issue is one of its own. */
   split(issue: number) {
+    // The messages of another would be told as new ones, though somebody has dealt with them.
+    if (this.issue(issue)?.status !== "open")
+      throw new StoreError("Only open errors can be split. Open it again first.");
     this.run("UPDATE issues SET split = 1 WHERE id = ?1 OR part = ?1", issue);
   }
 

@@ -1142,6 +1142,7 @@ test("only errors of one place can be merged, and not what Hoofbeat found", asyn
   });
   const merge = (...ids: number[]) => store.write(() => store.merge(ids, time.now));
   await assert.rejects(merge(1, 3), /same project and environment/);
+  await assert.rejects(merge(1, 4), /same project and environment/, "alerts tell them apart");
   await assert.rejects(merge(1, 5), /same project and environment/);
   await assert.rejects(merge(1, 2), /Hoofbeat itself/);
   // It is told once, so it would never open again.
@@ -1155,10 +1156,11 @@ test("only errors of one place can be merged, and not what Hoofbeat found", asyn
     );
   await store.write(() => store.resolve(6, "ignored", "Sam", time.now));
   await assert.rejects(merge(1, 1, 99, Number.NaN), /two or more/);
+  await step(["c"]);
+  assert.equal(store.countIssues({}), 6);
+  await merge(7, 1);
   assert.equal(store.countIssues({}), 5);
-  await merge(4, 1);
-  assert.equal(store.countIssues({}), 4);
-  await assert.rejects(merge(4, 1), /two or more/);
+  await assert.rejects(merge(7, 1), /two or more/);
   await store.removeProject(1);
   assert.deepEqual(store.rows("SELECT id FROM issues"), [{ __proto__: null, id: 5 }]);
 });
@@ -1206,6 +1208,14 @@ test("an error that was split is grouped by its message too", async (t) => {
       ),
     );
   assert.deepEqual(await send("order 1 is late", "card 7 was refused"), [1, 1]);
+  for (const status of ["fixed", "ignored"] as const) {
+    await store.write(() => store.resolve(1, status, "Sam", time.now));
+    await assert.rejects(
+      store.write(() => store.split(1)),
+      /Only open errors can be split/,
+    );
+  }
+  await store.write(() => store.resolve(1, "open", "Sam", time.now));
   await store.write(() => store.split(1));
   assert.deepEqual(
     await send("order 2 is late", "card 8 was refused", "order 3 is late"),

@@ -929,6 +929,12 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   const once = await act("/errors", [["id", "4"], ["status", "week"]]); // prettier-ignore
   assert.match(await once.text(), /role="alert"[^>]*>What Hoofbeat itself found/);
   assert.equal(once.status, 400);
+  // Its messages would be told as new ones, though somebody has dealt with it.
+  await act("/errors/5", { status: "ignored" });
+  assert.ok(!(await see("/errors/5")).includes("Split by message"));
+  const late = await act("/errors/5", { action: "split" });
+  assert.deepEqual([late.status, store.issue(5)?.split], [400, null]);
+  await act("/errors/5", { status: "open" });
   assert.match(await see("/errors/5"), /Split by message/);
   await act("/errors/5", { action: "split" });
   assert.match(await see("/errors/5"), /This was split\./);
