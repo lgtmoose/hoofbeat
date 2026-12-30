@@ -204,8 +204,8 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
   const shorter = all.length - shown.size;
   const tops = all.filter((row) => !parents.has(row));
   const requests = tops.filter(({ span }) => span.request);
-  const outermost = requests.length ? requests : tops.filter(({ span }) => !span.parent);
-  const failures = all.filter((row) => row.span.failed && !outermost.includes(row));
+  const outermost = new Set(requests.length ? requests : tops.filter(({ span }) => !span.parent));
+  const failures = all.filter((row) => row.span.failed && !outermost.has(row));
   const failure = failures.reduce<Row | undefined>((first, row) => {
     const isBefore = !first || row.span.time + row.span.ms < first.span.time + first.span.ms;
     return isBefore ? row : first;
@@ -219,7 +219,7 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     count: all.length,
     shorter,
     lost,
-    outermost: outermost.map(({ span }) => span),
+    outermost: [...outermost].map(({ span }) => span),
     failed: failures.length,
     failure: failure && shown.has(failure) ? failure.span : undefined,
   };

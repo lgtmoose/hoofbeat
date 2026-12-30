@@ -259,6 +259,8 @@ const BATCH = 5000;
 const BATCH_SIZE = 20_000_000;
 /** The bytes of one event. DuckDB takes 2,048 of them into its memory at once, or stops working. */
 export const MAX_DATA = 100_000;
+/** The most spans of a trace that are read. More would hold up everything else. */
+const MAX_SPANS = 20_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */
@@ -1602,23 +1604,24 @@ export class Store {
       [id],
     );
     let isCut = parts.length > 200;
-    const spans = parts
-      .slice(0, 200)
-      .flatMap(({ time, data, ...place }) => {
-        const { spans } = JSON.parse(String(data)) as { spans: (Span | string)[] };
-        // One that was too large says in between how many were cut.
-        return spans.flatMap((span) => {
-          if (typeof span === "string") {
-            isCut = true;
-            return [];
-          }
-          const { ids, at, ...rest } = span;
-          const [own, parent] = ids.split("-");
-          return [{ id: own, parent: parent || null, ...place, time: time + at, ...rest }];
-        });
-      })
-      .sort((a, b) => a.time - b.time);
-    return { spans: spans as unknown as TraceSpan[], ...(isCut && { cut: true }) };
+    const spans: object[] = [];
+    for (const { time, data, ...place } of parts.slice(0, 200)) {
+      if (spans.length >= MAX_SPANS) {
+        isCut = true;
+        break;
+      }
+      // One that was too large says in between how many were cut.
+      for (const span of (JSON.parse(String(data)) as { spans: (Span | string)[] }).spans) {
+        isCut ||= typeof span === "string" || spans.length >= MAX_SPANS;
+        if (typeof span === "string") continue;
+        if (spans.length >= MAX_SPANS) break;
+        const { ids, at, ...rest } = span;
+        const [own, parent] = ids.split("-");
+        spans.push({ id: own, parent: parent || null, ...place, time: time + at, ...rest });
+      }
+    }
+    const all = (spans as TraceSpan[]).sort((a, b) => a.time - b.time);
+    return { spans: all, ...(isCut && { cut: true }) };
   }
 
   /** For what nobody waits for. No page and no event waits for it either. */

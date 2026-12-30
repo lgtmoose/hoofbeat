@@ -105,20 +105,17 @@ export interface Came {
   hour: number;
   deploy?: number | undefined;
 }
-const cameAt = ({ hour, deploy }: Came) =>
-  // One that was counted before was deployed before, and that isn't known any more.
+/** Its first deploy. One that was counted before had another one, which isn't known any more. */
+const deployOf = ({ hour, deploy }: Came) =>
   deploy !== undefined && deploy < (hour + 1) * HOUR ? deploy : undefined;
-/**
- * For `sort`, the latest first. 0 when nobody can know: two that were first counted in the same hour,
- * or those without a name of their own.
- */
-export function cameLater(a: Came, b: Came): number {
-  if ([a, b].some(({ release }) => !release || release === OTHER_RELEASES)) return 0;
-  const [one, two] = [cameAt(a), cameAt(b)];
-  if (one !== undefined && two !== undefined) return two - one;
-  const hourOf = (came: Came, at?: number) =>
-    at === undefined ? came.hour : Math.floor(at / HOUR);
-  return hourOf(b, two) - hourOf(a, one);
+/** When it came, as near as is known. */
+export const cameAt = (came: Came) => deployOf(came) ?? came.hour * HOUR;
+/** Whether that is sure. It isn't without a name, or in the same hour without both deploys. */
+export function cameBefore(a: Came, b: Came): boolean {
+  if ([a, b].some(({ release }) => !release || release === OTHER_RELEASES)) return false;
+  const areDeployed = deployOf(a) !== undefined && deployOf(b) !== undefined;
+  const size = areDeployed ? 1 : HOUR;
+  return Math.floor(cameAt(a) / size) < Math.floor(cameAt(b) / size);
 }
 
 /** The fewest requests whose numbers say something. */

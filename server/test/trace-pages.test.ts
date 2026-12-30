@@ -9,7 +9,7 @@ import { serve } from "../src/http.ts";
 import { parseOtlpTraces } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
-import { cameLater, change, type Came, type Numbers } from "../src/traces.ts";
+import { cameBefore, change, type Came, type Numbers } from "../src/traces.ts";
 
 const HOUR = 3_600_000;
 const WEEK = 168 * HOUR;
@@ -283,14 +283,14 @@ test("which release came first is only said when it is known", async (t) => {
     hour,
     deploy,
   });
-  assert.ok(cameLater(came("b", 9), came("a", 5)) < 0);
-  assert.equal(cameLater(came("b", 9), came("a", 9)), 0);
-  assert.ok(cameLater(came("a", 9, 9.5 * HOUR), came("b", 9, 9.2 * HOUR)) < 0);
+  assert.ok(cameBefore(came("a", 5), came("b", 9)));
+  assert.ok(!cameBefore(came("a", 9), came("b", 9)));
+  assert.ok(cameBefore(came("b", 9, 9.2 * HOUR), came("a", 9, 9.5 * HOUR)));
   // One deploy says nothing about another release in the same hour.
-  assert.equal(cameLater(came("a", 9, 9.5 * HOUR), came("b", 9)), 0);
+  assert.ok(!cameBefore(came("b", 9), came("a", 9, 9.5 * HOUR)));
   // A later deploy of one that was counted before isn't its first.
-  assert.ok(cameLater(came("a", 5, 20 * HOUR), came("b", 9, 9.2 * HOUR)) > 0);
-  for (const name of ["", "other"]) assert.equal(cameLater(came("a", 9), came(name, 5)), 0);
+  assert.ok(cameBefore(came("a", 5, 20 * HOUR), came("b", 9, 9.2 * HOUR)));
+  for (const name of ["", "other"]) assert.ok(!cameBefore(came(name, 5), came("a", 9)));
 
   const { store, see, send } = await start(t);
   await send(many(60, "/a", { ms: 20 }), { "service.version": "b" });
@@ -303,6 +303,54 @@ test("which release came first is only said when it is known", async (t) => {
   await deploy("b", NOW - 20 * 60_000);
   await deploy("a", NOW - 10 * 60_000);
   assert.match(rowsOf(await see("/endpoints/1"), "Releases")[0]!, /^a slower than b/);
+});
+
+test("a release is compared with the latest that surely came before it", async (t) => {
+  const { store, see, send } = await start(t);
+  for (const [release, ms] of [
+    ["1.0", 20],
+    ["1.1", 20],
+    ["1.2", 300],
+  ] as const)
+    await send(many(60, "/a", { ms }), { "service.version": release });
+  // All came in the same hour, and nobody told Hoofbeat about 1.1.
+  for (const [release, ago] of [
+    ["1.0", 20],
+    ["1.2", 10],
+  ] as const) {
+    const deploy = { release, env: "Production", service: "shop", commits: [] };
+    await store.write(() => store.deploy(1, deploy, NOW - ago * 60_000));
+  }
+  const rows = rowsOf(await see("/endpoints/1"), "Releases");
+  assert.match(rows[0]!, /^1\.2 slower than 1\.0/);
+  assert.equal(rows.filter((row) => /(?:slower|faster) than/.test(row)).length, 1);
+});
+
+test("of a huge trace, the first 20,000 spans are read, and the page says so", async (t) => {
+  const { store, see, send } = await start(t);
+  // Its number is a multiple of 100, so all of it is kept.
+  const trace = "a".repeat(24) + "00000064";
+  const add = (count: number) => send(many(count, "/a", { trace, status: 500 }));
+  const read = async () => {
+    await store.flush();
+    const { spans, cut } = await store.trace(trace);
+    return [spans.length, cut];
+  };
+  await add(10_000);
+  await add(10_000);
+  assert.deepEqual(await read(), [20_000, undefined]);
+  let asked = 0;
+  const nameOf = store.projectName.bind(store);
+  store.projectName = (id) => {
+    asked++;
+    return nameOf(id);
+  };
+  assert.doesNotMatch(await see(`/traces/${trace}`), /reads at once/);
+  assert.ok(asked < 10, `${asked} queries for the name of one project`);
+
+  await add(1);
+  assert.deepEqual(await read(), [20_000, true]);
+  assert.match(await see(`/traces/${trace}`), /more spans than Hoofbeat reads at once/);
 });
 
 test("a trace with several requests failed when one of them did", async (t) => {
@@ -503,6 +551,17 @@ test("only what surely is the same query or operation is told as that", () => {
     all(() => ({ "db.statement": "SELECT 1" })),
     [["SELECT 1", true, 6]],
   );
+});
+
+test("a timeline of many failed spans without parents is quick", () => {
+  const failed = Array.from({ length: 100_000 }, (_, n) => ({
+    ...span(`f${n}`, null, 0, 1),
+    failed: true as const,
+  }));
+  const started = performance.now();
+  assert.equal(timelineOf(failed).outermost.length, 100_000);
+  // With a search through all of them for each, it takes many seconds.
+  assert.ok(performance.now() - started < 3000);
 });
 
 test("a timeline with too much shows the longest, opens a few, and is quick", () => {

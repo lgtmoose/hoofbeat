@@ -15,7 +15,8 @@ import { may, type User } from "./people.ts";
 import { StoreError, type Store } from "./store.ts";
 import { queryOf, timelineOf, type Row, type Timeline } from "./timeline.ts";
 import {
-  cameLater,
+  cameAt,
+  cameBefore,
   change,
   numbersOf,
   type Course,
@@ -311,11 +312,10 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
         ...numbersOf(some),
       }),
     );
-    const releases = byRelease.sort((a, b) => cameLater(a, b) || b.hour - a.hour);
+    const releases = byRelease.sort((a, b) => cameAt(b) - cameAt(a));
     const compare = (index: number) => {
       const here = releases[index]!;
-      // Which of two came first isn't always known.
-      const before = releases.slice(index + 1).find((one) => cameLater(here, one) < 0);
+      const before = releases.slice(index + 1).find((one) => cameBefore(one, here));
       if (!before) return false;
       const than = `than ${short(before.release)}`;
       return [
@@ -455,7 +455,14 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
       ],
       [
         ["Began", ago(all.from)],
-        ["Project", someOf(spans.flatMap(({ project }) => store.projectName(project) ?? []))],
+        [
+          "Project",
+          someOf(
+            [...new Set(spans.map(({ project }) => project))].flatMap(
+              (project) => store.projectName(project) ?? [],
+            ),
+          ),
+        ],
         ["Environment", servicesOf("env")],
         ["Services", servicesOf("service")],
         ["Release", servicesOf("release")],
