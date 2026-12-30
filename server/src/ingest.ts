@@ -523,6 +523,8 @@ export interface Batch {
   visits?: Visits[];
   /** Item types that Hoofbeat does not store yet. */
   ignored: string[];
+  /** All item types of an envelope. */
+  types?: string[];
 }
 
 /** Splits a Sentry envelope: a header line, then an item header and a payload for each item. */
@@ -537,6 +539,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   const id = text(parseJson(line())["event_id"]);
   const items: Record<string, Buffer[]> = { check_in: [], event: [], session: [], sessions: [] };
   const ignored = new Set<string>();
+  const types = new Set<string>();
   for (let count = 0; offset < body.length; count++) {
     if (count >= MAX_EVENTS) throw tooMany();
     const head = line();
@@ -551,6 +554,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
       offset += length + 1;
     }
     const type = String(header["type"]).slice(0, 50);
+    types.add(type);
     if (Object.hasOwn(items, type)) items[type]?.push(payload);
     else ignored.add(type);
   }
@@ -571,6 +575,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     events: events.map((payload) => sentryEvent(parseJson(payload), now)),
     visits,
     ignored: [...ignored],
+    types: [...types],
   };
 }
 

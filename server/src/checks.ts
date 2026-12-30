@@ -5,14 +5,19 @@ import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { lookup as askSystem, Resolver } from "node:dns/promises";
 import { once } from "node:events";
-import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
+import {
+  type Agent,
+  request as httpRequest,
+  type IncomingMessage,
+  type RequestOptions,
+} from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, connect, isIP, isIPv4, isIPv6, type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
-import type { Send } from "./channels.ts";
+import type { Init } from "./channels.ts";
 import { VERSION } from "./health.ts";
 import { duration, isQuiet, nextDue } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
@@ -146,16 +151,19 @@ export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "re
 const AGENT = "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)";
 
 /** As fetch() does it, so it also knows /etc/hosts. */
-const ofSystem: Lookup = async (host) =>
+export const ofSystem: Lookup = async (host) =>
   (await askSystem(host, { all: true })).map(({ address }) => address);
 
 /** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
 export const safeFetch =
-  (allowPrivate: boolean, lookup: Lookup = ofSystem): Send =>
-  async (address, { headers, body, signal, method }) => {
+  (allowPrivate: boolean, lookup: Lookup = ofSystem, agent: Agent | false = false) =>
+  async (
+    address: string,
+    { headers, body, signal, method }: Omit<Init, "body"> & { body: string | Buffer },
+  ): Promise<Response> => {
     const url = new URL(address);
     const host = url.hostname.replace(/^\[|\]$/g, "");
-    const lost = (cause: unknown) => {
+    const lost = (cause: unknown): never => {
       signal.throwIfAborted();
       throw new Error("It can't be reached", { cause });
     };
@@ -166,22 +174,29 @@ export const safeFetch =
       const reason = "a private address, which HOOFBEAT_CHECK_PRIVATE=true allows";
       throw new Error(`This leads to ${reason}`, { cause: { code: reason } });
     }
-    const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
-      method,
-      headers: { "user-agent": AGENT, ...headers, "content-length": Buffer.byteLength(body) },
-      signal,
-      agent: false,
-      autoSelectFamily: true,
-      // Usually Node gives up after 250 ms, which is too short for another continent.
-      autoSelectFamilyAttemptTimeout: 2000,
-      lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) => done(null, list),
-    } as RequestOptions);
-    // Also for what goes wrong after the answer began, which would otherwise stop Hoofbeat.
-    request.on("error", () => undefined).end(body);
-    // Not every end of a request is an error, such as an answer that wants another protocol.
-    const [response] = (await once(request, "response", { signal }).catch(lost)) as [
-      IncomingMessage,
-    ];
+    const ask = async (by: Agent | false): Promise<IncomingMessage> => {
+      const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+        method,
+        headers: { "user-agent": AGENT, ...headers, "content-length": Buffer.byteLength(body) },
+        signal,
+        agent: by,
+        autoSelectFamily: true,
+        // Usually Node gives up after 250 ms, which is too short for another continent.
+        autoSelectFamilyAttemptTimeout: 2000,
+        lookup: (_host: string, _options: unknown, done: (...all: any[]) => void) =>
+          done(null, list),
+      } as RequestOptions);
+      // Also for what goes wrong after the answer began, which would otherwise stop Hoofbeat.
+      request.on("error", () => undefined).end(body);
+      // Not every end of a request is an error, such as an answer that wants another protocol.
+      try {
+        return ((await once(request, "response", { signal })) as [IncomingMessage])[0];
+      } catch (error) {
+        // The other side can close an open connection just when it is used again.
+        return request.reusedSocket && !signal.aborted ? ask(false) : lost(error);
+      }
+    };
+    const response = await ask(agent);
     // Its status is known, so an answer that breaks off is no reason to send it again.
     const text = await readPage(response).catch(() => "");
     const { statusCode: status = 500, headers: got } = response;
@@ -207,7 +222,7 @@ const WORDS = new Map([
   ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "The server doesn't send the whole certificate chain"],
   ["CERT_HAS_EXPIRED", "A certificate that signs the site's own has expired"],
 ]);
-function words(error: unknown): string {
+export function words(error: unknown): string {
   if (error instanceof Failed) return error.message;
   if (error instanceof RangeError) return "The answer is nested too deeply";
   const { code = "unknown" } = error as NodeJS.ErrnoException;
