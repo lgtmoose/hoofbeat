@@ -500,8 +500,16 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     store.ping(1, { job: "gone", env: "production", state: "ok" }, now);
     store.ping(1, { job: "a", env: "staging", state: "fail" }, now);
     const id = store.addCheck(1, { job: "shop", env: "production", state: "ok" }, site, now);
-    const error = { time: now, kind: "error" as const, message: "x" };
-    const [issue] = store.addEvents(1, [error]);
+    const worse =
+      "1.4.2 does worse: 240 times in 20 minutes, and at most 12 in half an hour before: E";
+    const [issue] = store.addEvents(
+      1,
+      ["x", worse, "1.4.2 does worse: 240 times"].map((message) => ({
+        time: now,
+        kind: "error" as const,
+        message,
+      })),
+    );
     store.run("INSERT INTO warnings VALUES (?, ?, 'shop.example', 1)", Number(issue), id);
     store.publish(store.job(1) as Job, "Public");
     store.remove(store.job(2) as Job, now);
@@ -510,7 +518,10 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
   // The steps before didn't keep these.
   await store.write(() => {
     store.run("UPDATE changes SET broke = NULL, noticed = NULL");
-    store.run("UPDATE issues SET sure = NULL");
+    store.run(
+      // The next step knows the first two as Hoofbeat's own.
+      "UPDATE issues SET sure = NULL, owner = iif(id < 3, 0, NULL)",
+    );
   });
   await store.close();
 
@@ -536,7 +547,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
     ALTER TABLE issues DROP COLUMN came;
-    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; DROP TABLE visits; DROP TABLE crashes; ALTER TABLE issues DROP COLUMN back; ALTER TABLE projects DROP COLUMN sentry;
+    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; DROP TABLE visits; DROP TABLE crashes; ALTER TABLE issues DROP COLUMN back; DROP INDEX issues_part; ALTER TABLE issues DROP COLUMN until; ALTER TABLE issues DROP COLUMN times; ALTER TABLE issues DROP COLUMN more; ALTER TABLE issues DROP COLUMN split; ALTER TABLE issues DROP COLUMN part; ALTER TABLE projects DROP COLUMN sentry;
     PRAGMA user_version = 6;`);
   // The next steps make them.
   for (const name of [
@@ -552,7 +563,7 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
   old.close();
   assert.deepEqual(
     before.rows.map((rows) => rows.length),
-    [1, 3, 1, 2, 1, 1, 1],
+    [1, 3, 1, 2, 3, 1, 1],
   );
 
   await (await Store.open(path)).close();

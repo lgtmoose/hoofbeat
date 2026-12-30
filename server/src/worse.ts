@@ -75,14 +75,18 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   const isCut = () => store.cutUntil(project, env) > time - 7 * DAY - EARLY;
   if (isCut()) return [];
   // The same goes for an error that is new, or came back, since then.
-  const known = store.rows(
-    `SELECT id FROM issues WHERE project = ? AND same_env(env) = same_env(?) AND status = 'open' AND max(created, coalesce(back, 0)) < ?
+  const all = store.rows(
+    `SELECT id, coalesce(part, id) AS main, status FROM issues WHERE project = ? AND same_env(env) = same_env(?)
+       AND (status = 'open' OR part IS NOT NULL) AND max(created, coalesce(back, 0)) < ?
        AND deploy IS NOT ? AND owner IS NULL`,
     project,
     env,
     time - DAY,
     id,
   );
+  // What was merged into an error counts for it.
+  const open = new Set(all.filter(({ status }) => status === "open").map((row) => row["id"]));
+  const known = all.filter(({ main }) => open.has(main));
   if (!known.length) return [];
   // A name such as "latest" is that of the version before too. One of another service that is an
   // hour old at most can be from the same rollout.
@@ -123,13 +127,14 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   // The day before says what is usual, and the same day a week ago what is after a weekend.
   const rows = await store.count(
     `WITH parts AS (
-       SELECT issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
+       SELECT main AS issue, floor((epoch_ms(time) - $2) / ${PART}) AS part, count(*) AS n,
          -- How often it came just before the version ran, and in the others before the deploy.
          count(*) FILTER (epoch_ms(time) >= $7 - ${2 * MINUTE} AND epoch_ms(time) < $7) AS early,
          count(*) FILTER (epoch_ms(time) >= $2 - ${2 * MINUTE} AND epoch_ms(time) < $2) AS late
-       FROM events
+       FROM events JOIN (
+         SELECT unnest(from_json($3::JSON, '[{"id": "INTEGER", "main": "INTEGER"}]'), recursive := true)
+       ) ON issue = id
        WHERE time >= epoch_ms($2::BIGINT - ${7 * DAY + EARLY}) AND kind = 'error' AND project = $1
-         AND issue IN (SELECT unnest(from_json($3::JSON, '["INTEGER"]')))
          AND CASE WHEN time >= epoch_ms($2::BIGINT)
            -- The version before can still run somewhere, such as in open pages.
            THEN time <= epoch_ms($6::BIGINT) AND (release IS NULL OR release = $5)
@@ -149,7 +154,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
     [
       project,
       time,
-      JSON.stringify(known.map((row) => row["id"])),
+      JSON.stringify(known.map(({ id: one, main }) => ({ id: one, main }))),
       service,
       release,
       now,

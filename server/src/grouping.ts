@@ -226,7 +226,8 @@ export interface Problem {
   place: string;
 }
 
-export function describe(event: Event): Problem {
+/** With `isSplit`, the message counts wherever the error happened. */
+export function describe(event: Event, isSplit = false): Problem {
   const frames = framesOf(event);
   const own = frames.filter((frame) => frame.own);
   const names = (own.length ? own : frames)
@@ -236,7 +237,8 @@ export function describe(event: Event): Problem {
   const message = event.message ?? "";
   const data = event.data as Fields | undefined;
   // "payment failed %s", as Sentry's SDKs send what was logged.
-  const template = short(data?.["logentry"]?.["message"]);
+  const logged = data?.["logentry"] as Fields | undefined;
+  const template = short(logged?.["message"]);
   // "Error: %s" says too little: the error itself is in the message.
   const words = template.replace(/%[^a-z\s]{0,20}[a-z]|\{[^}]{0,50}\}/gi, "").match(/\p{L}{2,}/gu);
   // Some scripts have no spaces between words.
@@ -253,18 +255,21 @@ export function describe(event: Event): Problem {
   const [place = ""] = names;
   // Sentry's frames have the function that the line is in, and PHP's text the one that it calls.
   const isClosure = typeof stack !== "string" && /^[^(]*\{closure/.test(place);
-  if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? "")) {
-    const said = isClear ? template : message;
-    // One line for each error, and how many there are changes each time.
-    const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
-    usual.push(event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
-  }
+  // What was logged with an exception can be the same for all, and people see the exception's message.
+  const isLogged = short(logged?.["formatted"] ?? logged?.["message"]) === short(message);
+  const said = isClear && (isLogged || !isSplit) ? template : message;
+  // One line for each error, and how many there are changes each time.
+  const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
+  const normal = () => (event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
+  if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? ""))
+    usual.push(normal());
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = data?.["fingerprint"];
   const parts: unknown[] =
     Array.isArray(chosen) && chosen.length
       ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(short(part)) ? usual : [part]))
       : usual;
+  if (isSplit) parts.push(normal());
   const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
   return {
     hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),

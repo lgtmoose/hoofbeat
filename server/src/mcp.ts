@@ -184,7 +184,7 @@ export function mcp(
     const issue = store.issue(id);
     if (!issue) throw new Refused(`There is no issue ${id}.`);
     return {
-      id,
+      id: issue.id,
       project: store.projectName(issue.project),
       title: issue.title,
       place: issue.place,
@@ -195,7 +195,7 @@ export function mcp(
       count: issue.count,
       first: iso(issue.first),
       last: iso(issue.last),
-      link: link("errors", id),
+      link: link("errors", issue.id),
     };
   };
 
@@ -338,7 +338,7 @@ export function mcp(
             level: event.level,
             [event.kind === "ping" ? "job" : "type"]: event.type ?? undefined,
             message: event.message?.slice(0, MAX_SHORT),
-            issue: event.issue ?? undefined,
+            issue: event.issue ? store.issue(event.issue)?.id : undefined,
             link: link("events", event.seq),
           })),
           next_before: found.length > limit ? shown.at(-1)?.seq : undefined,
