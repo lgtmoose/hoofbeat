@@ -995,11 +995,14 @@ export class Store {
     let { hash, title, place } = describe(event);
     let isShared = false;
     let isSplit = false;
+    /** The releases that had the error before it was split. */
+    let had: string[] = [];
     const find = (): Issue | undefined => {
       const sql = "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?";
       const [one] = this.rows(sql, project, env, hash) as unknown as Issue[];
       if (!one?.split || isSplit || isShared) return one;
       isSplit = true;
+      had = JSON.parse(this.issue(one.id)?.releases ?? "[]") as string[];
       ({ hash, title, place } = describe(event, true));
       return find();
     };
@@ -1021,6 +1024,7 @@ export class Store {
         env = "production";
         // That there are too many is news, whichever job it was.
         job = undefined;
+        had = [];
         isShared = true;
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env) && !counts.isOwn)
         env = "other";
@@ -1059,7 +1063,8 @@ export class Store {
         ["New", place && `at ${place}`, where && `from ${where}`].filter(Boolean).join(" "),
         time,
         time,
-        JSON.stringify(release ? [release] : []),
+        // After a fix, one of them doesn't bring it back.
+        JSON.stringify([...new Set([...had, ...(release ? [release] : [])])].slice(-MAX_RELEASES)),
         Date.now(),
         job ?? null,
         job ? Date.now() : null,

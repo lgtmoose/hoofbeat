@@ -206,7 +206,8 @@ export function describe(event: Event, isSplit = false): Problem {
   const message = event.message ?? "";
   const data = event.data as Fields | undefined;
   // "payment failed %s", as Sentry's SDKs send what was logged.
-  const template = short(data?.["logentry"]?.["message"]);
+  const logged = data?.["logentry"] as Fields | undefined;
+  const template = short(logged?.["message"]);
   // "Error: %s" says too little: the error itself is in the message.
   const words = template.replace(/%[^a-z\s]{0,20}[a-z]|\{[^}]{0,50}\}/gi, "").match(/\p{L}{2,}/gu);
   // Some scripts have no spaces between words.
@@ -223,7 +224,9 @@ export function describe(event: Event, isSplit = false): Problem {
   const [place = ""] = names;
   // Sentry's frames have the function that the line is in, and PHP's text the one that it calls.
   const isClosure = typeof stack !== "string" && /^[^(]*\{closure/.test(place);
-  const said = isClear ? template : message;
+  // What was logged with an exception can be the same for all, and people see the exception's message.
+  const isLogged = short(logged?.["formatted"] ?? logged?.["message"]) === short(message);
+  const said = isClear && (isLogged || !isSplit) ? template : message;
   // One line for each error, and how many there are changes each time.
   const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
   const normal = () => (event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));

@@ -1245,6 +1245,47 @@ test("an error in the shared environment is split too", async (t) => {
   assert.deepEqual(await send("order 3 is late"), [late]);
 });
 
+test("a release from before a split doesn't bring its messages back", async (t) => {
+  const { store, step, time } = await setup(t);
+  const send = (message: string, release: string) =>
+    step([], HOUR).then(() =>
+      store.write(() =>
+        store.addEvents(1, [{ ...traced("E", message, js(1)), time: time.now, release }]),
+      ),
+    );
+  await send("order 1 is late", "1.0");
+  await send("card 7 was refused", "1.1");
+  await store.write(() => store.split(1));
+  assert.deepEqual(await send("order 2 is late", "1.2"), [2]);
+  assert.equal(store.issue(2)?.releases, '["1.0","1.1","1.2"]');
+  await store.write(() => store.resolve(2, "fixed", "Sam", time.now));
+  await send("order 3 is late", "1.0");
+  assert.equal(store.issue(2)?.status, "fixed");
+  await send("order 4 is late", "1.3");
+  assert.equal(store.issue(2)?.status, "open");
+});
+
+test("a split goes by the message of an exception, and else by what was logged", () => {
+  const hash = (value: string | undefined, formatted = "job import failed") => {
+    const frames = [{ filename: "/app/a.py", function: "run", lineno: 1 }];
+    const event = {
+      logentry: { message: "job %s failed", formatted },
+      ...(value && { exception: { values: [{ type: "E", value, stacktrace: { frames } }] } }),
+    };
+    const body = Buffer.from(
+      `{}\n{"type":"event"}\n${JSON.stringify({ level: "error", ...event })}`,
+    );
+    const [found] = parseEnvelope(body, Date.now()).events;
+    assert.ok(found);
+    return [describe(found).hash, describe(found, true).hash];
+  };
+  const [[whole, late], [other, refused]] = [hash("order 1 is late"), hash("card refused")];
+  assert.equal(whole, other);
+  assert.notEqual(late, refused);
+  assert.equal(late, hash("order 2 is late", "job export failed")[1]);
+  assert.deepEqual(hash(undefined), hash(undefined, "job export failed"));
+});
+
 test("a split doesn't count how many errors Go joined", () => {
   const hash = (message: string) =>
     describe(traced("*errors.joinError", message, go(1)), true).hash;
