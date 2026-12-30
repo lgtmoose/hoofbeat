@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import {
+  Agent,
   createServer,
   type IncomingHttpHeaders,
   type IncomingMessage,
@@ -247,6 +248,41 @@ test("a refusal is counted, and after a 429 only the same kind waits", async (t)
   await post(envelope(key, "check_in", { monitor_slug: "a", status: "ok" }));
   assert.equal((await after(7)).passed, 4, "nothing else waits");
   assert.equal(got.length, 6);
+
+  // Sessions count as a type too.
+  status = 429;
+  await post(`${envelope(key)}\n{"type":"session"}\n{}`);
+  await after(8);
+  status = 200;
+  await post(envelope(key));
+  assert.equal((await after(9)).passed, 5);
+});
+
+test("a copy is sent again when an open connection was closed just before", async (t) => {
+  let asked = 0;
+  const server = createServer((request, response) => {
+    // Each connection answers once, and is closed when it is used again.
+    const { socket } = request as { socket: { wasUsed?: boolean } & typeof request.socket };
+    asked++;
+    if (socket.wasUsed) return void socket.destroy();
+    socket.wasUsed = true;
+    request.resume().on("end", () => response.end("{}"));
+  }).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const send = safeFetch(true, undefined, new Agent({ keepAlive: true }));
+  const post = () =>
+    send(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`, {
+      method: "POST",
+      headers: {},
+      body: "a",
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    });
+  assert.equal((await post()).status, 200);
+  await sleep(20);
+  assert.equal((await post()).status, 200);
+  assert.equal(asked, 3);
 });
 
 test("the sender's address is known also when it left before the envelope was stored", async (t) => {

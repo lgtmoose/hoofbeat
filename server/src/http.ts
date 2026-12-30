@@ -186,16 +186,14 @@ export function serve(
       // A tunnel sends no key of its own: the envelope's header names the DSN.
       const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
       const owner = known ?? project(dsn());
-      let kind = "unknown";
+      let batch: ingest.Batch | undefined;
       try {
-        const batch = ingest.parseEnvelope(body, clock());
-        const { pings, events, ignored } = batch;
-        const own = [pings.length ? "check_in" : "", events.length ? "event" : ""];
-        kind = [...ignored, ...own].sort().join();
+        batch = ingest.parseEnvelope(body, clock());
         return await record(owner, batch);
       } finally {
         // Also what can't be read or stored here: the SDK won't send it again.
-        setImmediate(() => void relay.pass(owner, kind, request, from, body));
+        const types = batch?.types?.sort().join() ?? "";
+        setImmediate(() => void relay.pass(owner, types, request, from, body));
       }
     });
     return answer.catch((error: unknown) => {

@@ -1067,8 +1067,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           </p>`
         }
         <small>
-          What Sentry's SDKs send to this project also goes there, as your apps sent it. Hoofbeat
-          doesn't remove personal data from this copy. Empty turns it off.
+          The envelopes that Sentry's SDKs send to this project also go there, as your apps sent
+          them. Hoofbeat doesn't remove personal data from this copy. Empty turns it off.
         </small>
       </details>`;
     };
