@@ -89,8 +89,8 @@ importers:
         specifier: 2.0.1-r.1
         version: 2.0.1-r.1
       croner:
-        specifier: ^11.2.0
-        version: 11.2.0
+        specifier: ^11.2.1
+        version: 11.2.1
       nodemailer:
         specifier: ^10.6.8
         version: 10.6.8
@@ -697,8 +697,8 @@ packages:
     resolution: {integrity: sha512-xdyeE3iQWwgRPaS3DJfVD/ZJ5doAdR6xZ8nSXxwWhfupKAUJ32kJKSYGycYl7BWNWoZUXsXKnizs/GcR2DkHyA==}
     engines: {node: '>=18'}
 
-  croner@11.2.0:
-    resolution: {integrity: sha512-+Aq6/3KuXdJLKVS7sjykUMyqgfIOogCJwcaqhB/6QU/toTrOnEWNhr5EPblhms5Wx+rlOr63N9m7al6lQR0NrQ==}
+  croner@11.2.1:
+    resolution: {integrity: sha512-hjI6YpuuHXKEuNp6JvNqqtz0KUxgTFGBoqQQ9A77kN5kF+INZdQoqFI9J7nQF8H9LXK/vKMVBt27X2qSljrd5A==}
     engines: {node: '>=18.0'}
 
   date.js@0.3.3:
@@ -1762,7 +1762,7 @@ snapshots:
     dependencies:
       luxon: 3.7.2
 
-  croner@11.2.0: {}
+  croner@11.2.1: {}
 
   date.js@0.3.3:
     dependencies:
