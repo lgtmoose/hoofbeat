@@ -60,7 +60,7 @@ export const text = (value: unknown, max = MAX_NAME): string | undefined => {
 const isPlain = (value: unknown) => ["string", "number", "boolean"].includes(typeof value);
 /** Any value as text, and nothing for what isn't plain: String({ toString: 1 }) throws. */
 const plain = (value: unknown): string => (isPlain(value) ? String(value) : "");
-const numberOf = (value: unknown): number => (isPlain(value) ? Number(value) : NaN);
+export const numberOf = (value: unknown): number => (isPlain(value) ? Number(value) : NaN);
 const number = (value: unknown): number | undefined =>
   value !== "" && Number.isFinite(numberOf(value)) ? numberOf(value) : undefined;
 
@@ -270,7 +270,7 @@ export function parseConfig(input: Fields, shortest?: number): Settings {
   const { config, warning } = parseTimes(input, shortest);
   const rules = [input["rules"] ?? []]
     .flat()
-    .map((rule) => (typeof rule === "string" ? rule : JSON.stringify(rule)))
+    .map((rule) => (isPlain(rule) ? plain(rule) : "[not a text]"))
     .join(", ")
     .trim();
   let problem: string | undefined;
@@ -397,8 +397,8 @@ function sentryConfig(value: unknown): Fields {
     return amount === undefined ? undefined : amount * 60;
   };
   const months: Record<string, number> = { month: 30, year: 365 };
-  const unit = String(schedule["unit"]);
-  const every = Number(schedule["value"]) * (months[unit] ?? 1);
+  const unit = plain(schedule["unit"]);
+  const every = numberOf(schedule["value"]) * (months[unit] ?? 1);
   const given = {
     schedule:
       schedule["type"] === "interval"
@@ -452,7 +452,7 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
       url: log_url || target_url,
       repo: fields(sent["repository"])["html_url"],
       ...given,
-      time: Date.parse(String(created_at)) || undefined,
+      time: Date.parse(plain(created_at)) || undefined,
     };
   }
   const release = text(input["release"]);
@@ -473,7 +473,7 @@ export function parseDeploy(sent: Fields, given: Fields, event?: string): Deploy
             id: known,
             author: text(author) ?? "",
             message: text(message, MAX_MESSAGE) ?? "",
-            ...(Array.isArray(parents) && { parents: parents.slice(0, 20).map(String) }),
+            ...(Array.isArray(parents) && { parents: parents.slice(0, 20).map(plain) }),
           }
         : [];
     }),
@@ -511,7 +511,7 @@ function sentryVisits(input: Fields): Visits[] {
       MAX_VISITS,
     );
   const isOne = !Array.isArray(input["aggregates"]);
-  const crashed = isOne ? Number(CRASHES.includes(String(input["status"]))) : sum(...CRASHES);
+  const crashed = isOne ? Number(CRASHES.includes(plain(input["status"]))) : sum(...CRASHES);
   // The later reports of a session aren't its first.
   const count = isOne
     ? Number(input["init"] === true)
@@ -575,11 +575,21 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   const { span = [], transaction = [] } = items;
   if (pings.length > MAX_PINGS) throw tooMany();
   checkSize(Buffer.concat([...pings, ...events]));
+  /** One item that can't be read is named, and costs no other. */
+  const each = <T>(type: string, read: (input: Fields) => T): T[] =>
+    (items[type] ?? []).flatMap((payload) => {
+      try {
+        return [read(parseJson(payload))];
+      } catch (error) {
+        if (!(error instanceof BadInput)) console.error(`Can't read this ${type}:`, error);
+        ignored.add(type);
+        return [];
+      }
+    });
   let visits: Visits[] = [];
   try {
-    const all = [...session, ...sessions];
-    checkSize(Buffer.concat(all));
-    visits = all.map(parseJson).flatMap(sentryVisits);
+    checkSize(Buffer.concat([...session, ...sessions]));
+    visits = [...each("session", sentryVisits), ...each("sessions", sentryVisits)].flat();
   } catch {
     ignored.add("session"); // An error in the same envelope matters more.
   }
@@ -601,8 +611,8 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   }
   return {
     ...(id && { id }),
-    pings: pings.map(parseJson).map((input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
-    events: events.map((payload) => sentryEvent(parseJson(payload), now)),
+    pings: each("check_in", (input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
+    events: each("event", (input) => sentryEvent(input, now)),
     visits,
     traces,
     ignored: [...ignored],
@@ -614,13 +624,11 @@ function sentryEvent(input: Fields, now: number): Event {
   const exception = input["exception"];
   const exceptions = list(fields(exception)["values"] ?? exception).map(fields);
   const last = exceptions.at(-1);
-  const sent = input["timestamp"];
-  const time = typeof sent === "number" ? sent * 1000 : Date.parse(String(sent));
   const trace = fields(fields(input["contexts"])["trace"]);
   const logged = fields(input["logentry"]);
   const level = text(input["level"]) ?? "error";
   return {
-    time: plausible(time, now),
+    time: plausible(sentryTime(input["timestamp"]), now),
     // Loggers and captureMessage() send errors without an exception.
     kind: last || level === "error" || level === "fatal" ? "error" : "log",
     env: text(input["environment"]) ?? "production",
@@ -639,14 +647,17 @@ function sentryEvent(input: Fields, now: number): Event {
 }
 
 /** OpenTelemetry's typed value, as plain JSON. */
-function otlpValue(input: unknown): unknown {
+function otlpValue(input: unknown, depth = 0): unknown {
   const value = fields(input);
-  if (value["arrayValue"]) return list(fields(value["arrayValue"])["values"]).map(otlpValue);
-  if (value["kvlistValue"]) return attributes(fields(value["kvlistValue"])["values"]);
-  return Object.values(value)[0] ?? null;
+  // What is this deep isn't stored either: see redact.ts.
+  const read = (inner: unknown) => (depth < 50 ? otlpValue(inner, depth + 1) : null);
+  if (value["arrayValue"]) return list(fields(value["arrayValue"])["values"]).map(read);
+  if (value["kvlistValue"]) return attributes(fields(value["kvlistValue"])["values"], read);
+  const [found] = Object.values(value);
+  return isPlain(found) ? found : null;
 }
 
-const attributes = (input: unknown, read = otlpValue): Fields =>
+const attributes = (input: unknown, read: (value: unknown) => unknown = otlpValue): Fields =>
   Object.fromEntries(
     list(input)
       .map(fields)
@@ -685,7 +696,7 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
         const type = text(own["exception.type"]);
         const problem = text(own["exception.message"], MAX_MESSAGE);
         const body = otlpValue(record["body"]);
-        const time = Number(record["timeUnixNano"] ?? record["observedTimeUnixNano"]) / 1e6;
+        const time = numberOf(record["timeUnixNano"] ?? record["observedTimeUnixNano"]) / 1e6;
         return {
           time: plausible(time, now),
           kind: type || problem ? "error" : "log",

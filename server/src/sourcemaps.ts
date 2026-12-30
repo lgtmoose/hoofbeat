@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { statfsSync } from "node:fs";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { MIN_FREE } from "./health.ts";
-import { BadInput } from "./ingest.ts";
+import { BadInput, numberOf } from "./ingest.ts";
 import type { Event, Store } from "./store.ts";
 
 type Fields = Record<string, any>;
@@ -541,12 +541,13 @@ function withPlaces(data: Fields | undefined, resolve: Resolve): Fields | undefi
     inner.map((frame) => {
       const { function: name, abs_path, filename, lineno, colno } = frame ?? {};
       const file = [abs_path, filename].find((one) => typeof one === "string" && pathOf(one));
-      return file && Number(lineno) && Number(colno)
+      const [line, column] = [numberOf(lineno), numberOf(colno)];
+      return file && line && column
         ? {
             name: typeof name === "string" ? name : "",
             file,
-            line: Number(lineno),
-            column: Number(colno),
+            line,
+            column,
           }
         : undefined;
     }),

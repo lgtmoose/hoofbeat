@@ -36,6 +36,8 @@ const ODD: unknown[] = [
   [null, true, 0, -1, 1.5, 1e308, -1e21, 2 ** 53, "", " ", "\0", "\ud800"],
   ["* * * * *", "*/0 * * * *", "every 0 seconds", "x".repeat(5000), "(".repeat(500)],
   ["a@".repeat(500), [], {}, [[]], [null], { a: null }],
+  // String() and Number() throw for these.
+  [{ toString: 1 }, { valueOf: 1, toString: 1 }] as unknown[],
 ].flat();
 type Dice = ReturnType<typeof dice>;
 
@@ -138,7 +140,7 @@ const CHECK_IN = {
   status: "in_progress",
   duration: 1.5,
   monitor_config: {
-    schedule: { type: "crontab", value: "0 2 * * *" },
+    schedule: { type: "crontab", value: "0 2 * * *", unit: "day" },
     checkin_margin: 3,
     max_runtime: 10,
     timezone: "Europe/Amsterdam",
@@ -245,6 +247,22 @@ const SPANS = {
     },
   ],
 };
+/** Each part that is read of an error in a browser. */
+const PAGE = {
+  ...EVENT,
+  platform: "javascript",
+  logentry: { message: "a %s", formatted: "a b", params: ["b"] },
+  request: { url: "https://shop.example/", headers: { "User-Agent": "Mozilla/5.0" } },
+};
+const GITHUB = {
+  deployment_status: {
+    state: "success",
+    log_url: "https://ci.example/7",
+    created_at: "2026-12-24T10:00:00Z",
+  },
+  deployment: { sha: "abc", environment: "staging", creator: { login: "kim" } },
+  repository: { html_url: "https://github.com/a/b" },
+};
 const MAP = {
   version: 3,
   file: "a.js",
@@ -255,7 +273,7 @@ const MAP = {
 const DEPLOY = {
   release: "1.0.0",
   environment: "production",
-  commits: [{ id: "abc", message: "x" }],
+  commits: [{ id: "abc", author: "Sam", message: "x", parents: ["abd"] }],
 };
 const CALLS = {
   search_events: { text: "x", kind: "error", env: "production", from: now(), limit: 5 },
@@ -390,7 +408,7 @@ test("broken input is answered, and never as a fault of the server", async (t) =
 const encode = (value: unknown) =>
   encodeURIComponent((typeof value === "string" ? value : JSON.stringify(value)).toWellFormed());
 
-test("no span costs the error that comes with it, whatever is in it", async (t) => {
+test("nothing that is sent costs what comes with it, whatever is in it", async (t) => {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(join(folder, "default"));
   await store.write(() => store.addProject("test"));
@@ -409,46 +427,94 @@ test("no span costs the error that comes with it, whatever is in it", async (t) 
   t.mock.method(console, "error", (...all: unknown[]) => void printed.push(all));
 
   const headers = { "content-type": "application/json", authorization: `Bearer ${key}` };
-  const post = async (path: string, body: string) => {
-    const response = await fetch(origin + path, { method: "POST", headers, body });
+  const post = async (path: string, body: string, isRefusable = false, more = {}) => {
+    const all = { ...headers, ...more };
+    const response = await fetch(origin + path, { method: "POST", headers: all, body });
     const text = await response.text();
-    assert.equal(response.status, 200, `${path}: ${text} for ${body.slice(0, 3000)}`);
+    const isFine = response.status < (isRefusable ? 500 : 300);
+    assert.ok(isFine, `${path}: ${response.status} ${text} for ${body.slice(0, 3000)}`);
     return text;
   };
-  const beside = `{"type":"event"}\n${JSON.stringify(EVENT)}`;
+  const beside = `{"type":"event"}\n${JSON.stringify({ ...EVENT, exception: { values: [{ type: "Beside" }] } })}`;
   let errors = 0;
   const envelope = (head: string, payload: string) => {
     const parts = [`${head}\n${payload}`, beside];
     if (errors++ % 2) parts.reverse();
     return post(`/api/1/envelope/?sentry_key=${key}`, ["{}", ...parts].join("\n"));
   };
+  await envelope("{}", "{}");
   const all: (() => Promise<unknown>)[] = [];
+  const items = Object.entries({
+    transaction: TRANSACTION,
+    span: SPANS,
+    event: PAGE,
+    check_in: CHECK_IN,
+    session: SESSION,
+    sessions: SESSIONS,
+  });
+  const [group] = LOGS.resourceLogs;
+  const [log] = group!.scopeLogs[0]!.logRecords;
+  const said = [{ key: "exception.type", value: { stringValue: "Beside" } }];
+  const near = JSON.stringify({ ...log, attributes: said });
+  const owner = store.deployKey(key);
+  const github = { "x-github-event": "deployment_status" };
+  const places = { ...PING, numbers: { rows: 5 }, rules: ["rows > 1"], run: "1", message: "x" };
+  const others: [string, unknown, object?][] = [
+    ["/v1/traces", TRACES],
+    ["/v1/logs", LOGS],
+    ["/v1/sessions", { release: "1.0", env: "a", crashed: true }],
+    [`/p/${key}/job`, places],
+    [`/deploy/${owner}`, DEPLOY],
+    [`/deploy/${owner}`, GITHUB, github],
+    [`/sourcemaps/${owner}/1.0.0?file=a.js`, { ...MAP, sourceRoot: "a" }],
+  ];
   for (const odd of HOSTILE) {
-    for (const type of ["transaction", "span"])
-      for (const payload of everywhere(type === "span" ? SPANS : TRANSACTION, odd))
-        all.push(() => envelope(JSON.stringify({ type }), payload));
-    for (const body of everywhere(TRACES, odd))
-      if (body.startsWith("{")) all.push(() => post("/v1/traces", body));
+    for (const [type, value] of items)
+      for (const payload of everywhere(value, odd))
+        all.push(async () => {
+          const answer = await envelope(JSON.stringify({ type }), payload);
+          // These need nothing, so they are always stored.
+          if (type.startsWith("event") || type.startsWith("session")) assert.equal(answer, "{}");
+        });
+    for (const [path, value, more] of others)
+      for (const body of everywhere(value, odd)) all.push(() => post(path, body, true, more));
+    for (const record of everywhere(log, odd)) {
+      errors++;
+      const body = `{"resourceLogs":[{"scopeLogs":[{"logRecords":[${record},${near}]}]}]}`;
+      all.push(() => post("/v1/logs", body));
+    }
   }
   // An item that says a wrong length can't be told from the next one, but these are no length.
   for (const odd of HOSTILE.filter((one) => /^[[{]/.test(one)))
     for (const head of [`{"type":"span","length":${odd}}`, `{"type":${odd}}`])
       all.push(() => envelope(head, JSON.stringify(SPANS)));
   const cases = all.length;
+  // A failed one stops the others, as the server is closed after it.
+  const failed: unknown[] = [];
   await Promise.all(
     Array.from({ length: 20 }, async () => {
-      for (let next = all.pop(); next; next = all.pop()) await next();
+      for (let next = all.pop(); next && !failed.length; next = all.pop())
+        await next().catch((error: unknown) => failed.push(error));
     }),
   );
+  if (failed.length) throw failed[0];
   assert.deepEqual(printed, []);
-  assert.deepEqual(
-    store.issues("open").map(({ count }) => count),
-    [errors],
-  );
+  const counts = () =>
+    store.issues("open", { text: "Beside" }).reduce((sum, { count }) => sum + count, 0);
+  assert.equal(counts(), errors);
   await store.flush();
-  const [stored] = await store.query("SELECT count(*)::INT AS n FROM events WHERE kind = 'error'");
+  const [stored] = await store.query("SELECT count(*)::INT AS n FROM events WHERE type = 'Beside'");
   assert.equal(stored?.["n"], errors);
   t.diagnostic(`${cases} cases, ${errors} of them with an error`);
+  // One that can't be read is named.
+  for (const [type, payload] of [
+    ["event", "{"],
+    ["session", "{"],
+    ["check_in", '{"monitor_slug":"a","status":"what"}'],
+  ] as const)
+    assert.deepEqual(JSON.parse(await envelope(JSON.stringify({ type }), payload)), {
+      ignored: [type],
+    });
 
   // Also when the fault is in the store itself.
   const add = store.traces.add.bind(store.traces);
@@ -466,7 +532,7 @@ test("no span costs the error that comes with it, whatever is in it", async (t) 
   assert.deepEqual(JSON.parse(await post("/v1/traces", JSON.stringify(TRACES))), {
     partialSuccess: { rejectedSpans: "1", errorMessage: "The spans could not be stored." },
   });
-  assert.equal(store.issues("open")[0]?.count, errors);
+  assert.equal(counts(), errors);
   assert.equal(counted(), before);
   assert.equal(printed.length, 2);
 });
