@@ -906,6 +906,44 @@ test("a merge or a split blames no deploy later either", async (t) => {
   assert.deepEqual(brought()[0], ["Main"]);
 });
 
+test("a merged error doesn't name its old deploy when the other one came back", async (t) => {
+  const { store, time, fail, project, alerts } = await start(t);
+  const deploy = (release: string) => {
+    const sent = { release, service: "", env: "production", commits: [], by: "Kim" };
+    return store.write(() => store.deploy(project, sent, time.now));
+  };
+  const group = () => store.write(() => alerts.group(time.now));
+  const deployed = () => alerts.open().map(({ jobs }) => jobs.map((job) => job.deployed?.length));
+  await deploy("1.0");
+  await fail("Main", "1.0");
+  await fail("Part", "1.0");
+  await group();
+  assert.deepEqual(deployed(), [[1, 1]]);
+  await store.write(() => {
+    for (const id of [1, 2]) store.resolve(id, "fixed", "Sam", time.now);
+    store.resolve(1, "open", "Sam", time.now);
+  });
+  time.now += DAY;
+  await deploy("2.0");
+  await fail("Part", "2.0");
+  // Both still have the alert from before, and nobody was told yet that the second came back.
+  await store.write(() => store.merge([1, 2], time.now));
+  await group();
+  assert.deepEqual(deployed(), [[undefined]]);
+
+  // Two that nobody was told of. What was taken out doesn't wait for its release any more.
+  time.now += DAY;
+  await fail("Third", "2.0");
+  await fail("Fourth", "3.0");
+  await store.write(() => {
+    store.merge([3, 4], time.now);
+    store.takeOut(3, 4);
+  });
+  await deploy("3.0");
+  await group();
+  assert.deepEqual(deployed()[0], [1, undefined]);
+});
+
 test("a part that comes back with the whole doesn't name its old deploy", async (t) => {
   const { store, time, fail, project, alerts } = await start(t);
   const deploy = (release: string) => {
