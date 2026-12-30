@@ -1364,35 +1364,30 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const { form, found, rules: next = [] } = Number(draft?.form.get("id")) === id ? draft! : {};
       const rules = form?.get("drop") ?? setup.rulesOf(store, id).join("\n");
       const total = all.reduce((sum, { dropped }) => sum + dropped, 0);
-      return html`<details ${form && "open"}>
+      return html`<details class="part" ${form && "open"}>
         <summary>Errors to drop: ${total} so far</summary>
-        <ul>
-          ${all.map(
-            ({ rule, off, dropped, last }) =>
-              html`<li>
-                <form method="post" class="row">
-                  <span
-                    >${BUILT_IN[rule as keyof typeof BUILT_IN] ?? html`<code>${rule}</code>`}:
-                    ${off ? "kept, " : ""}${dropped} dropped${last && html`, last ${ago(last)}`}
-                    ${
-                      rule === "extensions" &&
-                      html`<small>
-                        Keep these if this project is a browser extension, or its own errors are
-                        lost. Our browser SDK never sends them.
-                      </small>`
-                    }</span
-                  >
-                  ${
-                    rule in BUILT_IN &&
-                    html`<input type="hidden" name="id" value="${id}" />
-                      <input type="hidden" name="${rule}" value="${off ? "drop" : "keep"}" />
-                      ${button("usual", off ? "Drop them" : "Keep them")}`
-                  }
-                </form>
-              </li>`,
-          )}
-        </ul>
+        ${items(
+          all.map(({ rule, off, dropped, last }) =>
+            item(
+              BUILT_IN[rule as keyof typeof BUILT_IN] ?? html`<code>${rule}</code>`,
+              html`${off ? "Kept, " : ""}${dropped}
+              dropped${last && html`, last ${ago(last)}`}${
+                rule === "extensions" &&
+                html`. Keep these if this project is a browser extension, or its own errors are
+                lost. Our browser SDK never sends them.`
+              }`,
+              rule in BUILT_IN &&
+                isAdmin &&
+                html`<form method="post">
+                  <input type="hidden" name="id" value="${id}" />
+                  <input type="hidden" name="${rule}" value="${off ? "drop" : "keep"}" />
+                  ${button("usual", off ? "Drop them" : "Keep them")}
+                </form>`,
+            ),
+          ),
+        )}
         ${found && wouldDrop(found)}
+        ${form && problem && html`<p role="alert" class="bad">${problem}</p>`}
         ${
           isAdmin &&
           html`<form method="post" class="fields">
@@ -1401,7 +1396,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               found &&
               html`<input type="hidden" name="seen" value="${setup.stampOf(store, id, next)}" />`
             }
-            <label
+            <label class="all"
               >Your own rules, one on each line
               <textarea
                 name="drop"
@@ -1412,7 +1407,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               >
 ${rules}</textarea>
             </label>
-            ${button("noise", found ? "Save" : "Check")}
+            ${button("noise", found ? "Save" : "Check", found ? "" : "quiet")}
           </form>`
         }
         <small>
@@ -1429,16 +1424,21 @@ ${rules}</textarea>
           ${issues.reduce((sum, { errors }) => sum + errors, 0)}, from
           ${new Set(issues.map(({ issue }) => issue)).size} issues.
         </p>
-        <ul>
-          ${issues
-            .slice(0, 20)
-            .map(
+        ${
+          issues.length > 0 &&
+          table(
+            "What these rules would have dropped",
+            ["Issue", "Rule", ["Errors", "num"]],
+            issues.slice(0, 20).map(
               ({ issue, title, errors, rule }) =>
-                html`<li>
-                  <a href="/errors/${issue}">${title}</a>: ${errors}, by <code>${rule}</code>
-                </li>`,
-            )}
-        </ul>
+                html`<tr>
+                  <td class="full"><a href="/errors/${issue}">${title}</a></td>
+                  <td class="full"><code>${rule}</code></td>
+                  <td class="num">${errors}</td>
+                </tr>`,
+            ),
+          )
+        }
         ${issues.length > 20 && html`<p>And ${issues.length - 20} more.</p>`}
       </div>`;
     // Whoever saw the shared tokens could still use them after being removed.
@@ -1461,7 +1461,9 @@ ${rules}</textarea>
         <p>Only reads:</p>
         <pre>${agentToken(token, "read")}</pre>
       </details>`;
-    const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
+    // What is wrong with the rules of a project is said next to them.
+    const isBeside = projects.some(({ id }) => id === Number(draft?.form.get("id")));
+    const body = html`${problem && !isBeside && html`<p role="alert" class="bad">${problem}</p>`}
       <p class="muted">
         A key only sends data, so it may be public. To replace one, add a second key, change your
         apps, and delete the old one when it is no longer used.

@@ -384,7 +384,10 @@ test("before rules are saved, they show which stored issues they would have drop
   assert.match(page, /Not saved yet\.[^]*last\s+4 errors/);
   assert.match(page, /TypeError: &lt;b&gt;odd/);
   assert.deepEqual(own(), []);
-  assert.match(await save({ drop: "nonsense" }), /is not a rule[^]*nonsense<\/textarea/);
+  const refused = await save({ drop: "nonsense" });
+  assert.match(refused, /is not a rule[^]*nonsense<\/textarea/);
+  assert.match(refused, /Errors to drop[^]*role="alert"/, "it is said next to the rules");
+  assert.match(await save({ id: "99", drop: "nonsense" }), /role="alert"[^]*is not a rule/);
   // What is saved has to be what was shown.
   assert.match(await save({ drop: "env: other", seen: seenIn(page) }), /Not saved yet/);
   await save({ drop: lines, seen: seenIn(page) });

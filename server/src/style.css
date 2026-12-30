@@ -988,6 +988,9 @@ ul > li {
 .part > summary {
   font-weight: 550;
 }
+.part > form {
+  margin: 12px 0;
+}
 /* The state of something, as a colour and a sign. */
 .good::before,
 .bad::before,
