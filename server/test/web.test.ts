@@ -531,9 +531,19 @@ test("the pages say what became of each message, and home names a channel that f
     /Nothing is open[^]*<strong>Sam<\/strong>\s+was on it[^]*<td class="when">\s*1 hour</,
   );
 
+  await ping("c", "fail");
+  assert.match(await see("/alerts"), /good-one: waiting[^]*Messages not sent: 2\./);
+  // Nobody was told, and why isn't known.
+  await store.write(() => store.run("DELETE FROM deliveries"));
+  const none = await see("/alerts");
+  assert.equal(none.split("No message was sent.").length, 3, "of the open one and of the past one");
+  assert.doesNotMatch(none, /quiet environment/);
   await ping("b", "fail", "laptop");
-  assert.match(await see("/alerts"), /<strong>laptop<\/strong> is a quiet environment/);
-  assert.match(await see("/alerts/2"), /<strong>laptop<\/strong> is a quiet environment/);
+  assert.match(
+    await see("/alerts"),
+    /No message was sent\.\s+<strong>laptop<\/strong> is a quiet environment/,
+  );
+  assert.match(await see("/alerts/3"), /<strong>laptop<\/strong> is a quiet environment/);
 });
 
 test("an alert whose job was deleted is not shown as sent", async (t) => {
@@ -544,6 +554,20 @@ test("an alert whose job was deleted is not shown as sent", async (t) => {
   const alert = await see("/alerts/1");
   assert.doesNotMatch(alert, /one: sent/);
   assert.match(alert, /No message was sent\./);
+});
+
+test("an error of a job's alert says what was deployed, and nothing when nothing was", async (t) => {
+  const { store, time, ping, see } = await start(t);
+  await ping("a", "fail");
+  await store.write(() => {
+    store.deploy(1, { release: "1.4", env: "production", commits: [] }, time.now);
+    const errors = ["Early", "Late"].map((type) => event({ kind: "error", type }));
+    store.addEvents(1, errors);
+    store.run("UPDATE issues SET alert = 1, deploy = nullif(id, 1) - 1, sure = 1");
+  });
+  const page = (await see("/alerts/1")).split("<h2>Errors</h2>")[1] ?? "";
+  assert.match(page, /Early<\/a>\s*<\/td>/);
+  assert.match(page, /Late<\/a>\s*<small class="sub">Deployed at [^<]*: 1\.4\.<\/small>/);
 });
 
 test("with no jobs, home still names a channel that fails", async (t) => {
@@ -1468,6 +1492,41 @@ test("the side bar offers environments of deploys, and shows a choice that it do
   assert.match(await bar("/errors"), /href="\/errors\?env=preview"/);
 });
 
+test("a new check belongs to the chosen project and environment", async (t) => {
+  const { store, see, act } = await start(t);
+  await store.write(() => store.addProject("other"));
+  const own = "/checks?project=2&env=staging";
+  const page = await see(own);
+  assert.match(page, /<option value="2" selected>other</);
+  assert.match(page, /name="env" value="staging"/);
+  assert.match(
+    await see("/checks?project=2"),
+    /<option value="2" selected>[^]*name="env" value="production"/,
+  );
+  // One that is refused still says where it would be, and so does the list.
+  const refused = await (await act(own, { url: "nonsense" })).text();
+  assert.match(refused, /role="alert"[^]*Nothing is checked here[^]*name="env" value="staging"/);
+  await act(own, { url: "https://a.example", name: "", project: "2", env: "staging" });
+  assert.match(await see(own), /href="\/jobs\/1\?project=2&amp;env=staging">a\.example</);
+  assert.match(await see("/checks?project=1"), /Nothing is checked here/);
+});
+
+test("the tab of Home says how the jobs are, and long headings are whole", async (t) => {
+  const { store, ping, see } = await start(t);
+  await ping("a", "ok");
+  assert.match(await see("/"), /<title>Your job is fine · Hoofbeat</);
+  await ping("b", "fail");
+  assert.match(await see("/"), /<title>1 of 2 jobs needs attention · Hoofbeat</);
+  // It isn't up to date while somebody searches in another tab.
+  assert.match(await see("/?text=a"), /<title>Jobs · Hoofbeat</);
+  const message = `It failed ${"very ".repeat(20)}badly`;
+  await store.write(() => store.addEvents(1, [event({ kind: "error", type: "E", message })]));
+  await store.flush();
+  const page = await see("/errors/1");
+  assert.match(page, new RegExp(`class="bar long">[^]*<h1>E: ${message}</h1>`));
+  assert.doesNotMatch(page, /class="lead"/);
+});
+
 test("a search for a tag doesn't repeat by itself", async (t) => {
   const { see } = await start(t);
   assert.match(await see("/errors?text=slow"), /<main[^>]* data-live/);
@@ -1489,6 +1548,12 @@ test("the list of errors draws their days, also of merged ones, and waits for no
   // Both start in this turn, so the first still runs when the second is asked for.
   const [first, second] = [store.trends([1], 4, time.now), store.trends([1], 4, time.now)];
   assert.deepEqual([(await first).size, (await second).size], [1, 0]);
+  // Whatever is wrong with DuckDB, the list needs only SQLite.
+  const said = t.mock.method(console, "error", () => {});
+  await store.query("ALTER TABLE events RENAME TO gone");
+  assert.match(await see("/errors"), /One/);
+  assert.match(String(said.mock.calls[0]?.arguments[0]), /Can't count the errors of each day/);
+  await store.query("ALTER TABLE gone RENAME TO events");
 });
 
 test("the quick search finds jobs and open errors, for whoever is signed in", async (t) => {

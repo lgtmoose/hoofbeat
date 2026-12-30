@@ -30,6 +30,11 @@ export function lookOf({ closed, acked }: Pick<Alert, "closed" | "acked">) {
   return acked ? "idle" : "bad";
 }
 
+const over = ({ closed, acked }: Alert) => {
+  if (closed) return "over";
+  return acked ? "somebody is on it" : "nobody is on it";
+};
+
 export function historyPages(store: Store, alerts: Alerts, clock: () => number, kit: Kit) {
   const { ago, soon, answered, answer } = kit;
   const fate = ({ channel, done, error, attempts, next, created }: Sent): Html => {
@@ -63,10 +68,13 @@ export function historyPages(store: Store, alerts: Alerts, clock: () => number, 
         ),
       );
     // Why is not kept: no channel hears about it, the environment was quiet, or its jobs are gone.
-    return html`<p>No message was sent. ${quiet(alert)}</p>`;
+    return unsent(alert);
   }
-  const quiet = ({ env }: Alert) =>
-    alerts.isQuiet(env) && html`<strong>${env}</strong> is a quiet environment.`;
+  const unsent = ({ env }: Alert) =>
+    html`<p>
+      No message was sent.
+      ${alerts.isQuiet(env) && html`<strong>${env}</strong> is a quiet environment.`}
+    </p>`;
 
   /** What is wrong, who is on it, and the buttons to answer. Of past ones, how long they took. */
   function lines(name: string, all: Listed[], user: User, isPast = false) {
@@ -75,17 +83,18 @@ export function historyPages(store: Store, alerts: Alerts, clock: () => number, 
       const { id, jobs, opened, closed, deliveries } = alert;
       const broken = jobs.filter((job) => isBroken(job.status));
       const [only] = broken;
-      const lost = deliveries?.find(({ done, error }) => !done || error);
+      const lost = deliveries?.filter(({ done, error }) => !done || error) ?? [];
       const look = lookOf(alert);
       return html`<tr>
         <td>
-          <span class="mark ${look}"></span>
+          <span class="mark ${look}" role="img" title="${over(alert)}"></span>
           <a href="/alerts/${id}">${title(jobs)}</a> <small>${places(alert)}</small>
           <small class="sub"
             >${broken.length > 1 ? broken.map(({ job }) => job).join(", ") : only && why(only)}</small
           >
-          ${answered(alert)} ${lost && html`<p>${fate(lost)}</p>`}
-          ${deliveries?.length === 0 && alerts.isQuiet(alert.env) && html`<p>${quiet(alert)}</p>`}
+          ${answered(alert) || (!closed && !may(user, "member") && html`<p>Nobody has answered yet.</p>`)}
+          ${lost[0] && html`<p>${fate(lost[0])}${lost.length > 1 && ` Messages not sent: ${lost.length}.`}</p>`}
+          ${deliveries?.length === 0 && unsent(alert)}
         </td>
         ${isPast && html`<td class="when">${closed && duration(Math.max(1, Math.round((closed - opened) / 1000)))}</td>`}
         <td class="when">${soon(opened)}</td>

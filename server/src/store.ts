@@ -1271,7 +1271,9 @@ export class Store {
         found.set(id, counts);
       }
     } catch (error) {
-      if (!(error instanceof StoreError)) throw error;
+      // A list of errors comes without it, whatever is wrong.
+      if (!(error instanceof StoreError))
+        console.error("Can't count the errors of each day:", error);
     }
     return found;
   }

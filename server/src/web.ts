@@ -135,6 +135,8 @@ export const redirect = (to: string, headers = {}): Page => ({
 
 interface Layout {
   heading: string;
+  /** What the tab of the browser says, if not the heading. */
+  title?: string | undefined;
   body: Html;
   /** The main buttons of the page, which stay in sight. */
   actions?: Html | false;
@@ -183,13 +185,24 @@ export function page(layout: Layout): Page {
 
 /** `side` is the side bar, on the pages for whoever is signed in. */
 function draw(layout: Layout, side: Html | false, url: URL, said?: string): string {
-  const { heading, body, actions, refresh, isLive, at = "", isDoor, isPublic, script } = layout;
+  const {
+    heading,
+    title: name = heading,
+    body,
+    actions,
+    refresh,
+    isLive,
+    at = "",
+    isDoor,
+    isPublic,
+    script,
+  } = layout;
   const section = url.pathname !== at && SECTIONS[at];
   const reload = refresh && html`<meta http-equiv="refresh" content="${refresh}" />`;
   const told = said && html`<p role="status" class="good">${said}</p>`;
   const main = side
     ? html`<main id="main" ${(isLive || refresh) && html`data-live="${refresh}"`}>
-        <div class="bar">
+        <div class="bar ${heading.length > 60 && "long"}">
           ${section && html`<a class="up" href="${at}">${section}</a>`}
           <h1>${heading}</h1>
           ${actions}
@@ -207,7 +220,7 @@ function draw(layout: Layout, side: Html | false, url: URL, said?: string): stri
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
         ${reload && (side ? html`<noscript>${reload}</noscript>` : reload)}
-        <title>${heading.slice(0, 100)} · Hoofbeat</title>
+        <title>${name.slice(0, 100)} · Hoofbeat</title>
         <link rel="icon" href="/icon.svg" />
         <link rel="stylesheet" href="/style.css" />
         ${isPublic && html`<link rel="alternate" type="application/atom+xml" href="/status.xml" />`}
@@ -251,9 +264,9 @@ const dayOf = (time: number) =>
   new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" }).format(
     time,
   );
-/** The top bar has room for so much. On a phone it has not, so there the text stays. */
+/** The heading is never cut, so what is in it isn't said twice. */
 export const isSaid = (text: string | null | undefined, heading: string) =>
-  !!text && heading.length < 80 && heading.includes(text);
+  !!text && heading.includes(text);
 const times = (count: number) => (count === 1 ? "once" : `${count.toLocaleString("en")} times`);
 
 const planned = (config: JobConfig, { from, until }: Window) =>
@@ -443,7 +456,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const runs = now.last ?? [];
       return html`<tr>
         <td>
-          <span class="mark ${LOOK[now.status]}" title="${now.status}"></span>
+          <span class="mark ${LOOK[now.status]}" role="img" title="${now.status}"></span>
           <a href="/jobs/${job.id}">${job.name}</a> <small>${places(job)}</small>
           ${isOdd && html`<small class="sub">${now.reason}</small>`}
         </td>
@@ -484,7 +497,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         ${history.table("Open alerts", open, user)}`
     }
     ${jobs.length > 0 && html`<p class="state ${broken.length ? "bad" : "good"}">${state}</p>`}
-    ${!jobs.length && html`<p>No jobs yet. Errors are on <a href="/errors">their own page</a>.</p>`}
+    ${!jobs.length && html`<p>No jobs ${all.length ? "here" : "yet"}. Errors are on <a href="/errors">their own page</a>.</p>`}
     ${
       jobs.length > 0 &&
       html`<div class="tools">
@@ -538,8 +551,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           changes.map(
             ({ job, status: to, reason, time, ...at }) =>
               html`<tr>
-                <td>
-                  <span class="mark ${LOOK[to]}" title="${to}"></span> ${job}
+                <td class="full">
+                  <span class="mark ${LOOK[to]}" role="img" title="${to}"></span> ${job}
                   <small>${places(at)}</small>
                   <small class="sub">${reason}</small>
                 </td>
@@ -550,6 +563,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     }`;
     return page({
       heading: "Jobs",
+      // It is seen while another tab is open, so only when the page also reloads there.
+      title: jobs.length && !text ? state : undefined,
       body,
       user,
       at: "/",
@@ -620,7 +635,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ],
       [
         ...asks(job),
-        ["Schedule", html`<code>${config.schedule ?? "–"}</code>`],
+        ["Schedule", html`<code>${config.schedule ?? "none"}</code>`],
         ["Last heard from", state.lastPing ? ago(state.lastPing, config.timezone) : "never"],
         ["Next run", state.due ? ago(state.due, config.timezone) : ""],
         ["Resumes", state.until ? ago(state.until, config.timezone) : ""],
@@ -633,7 +648,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const isGood = run.level === "ok" && !run.broke;
       const said = run.broke ? `It finished, but ${run.broke}.` : run.message?.split("\n")[0];
       return html`<tr>
-        <td>
+        <td class="${run.broke && "full"}">
           <span class="mark ${isGood ? "good" : "bad"}" title="${run.level}"></span>
           <a href="/events/${run.seq}#around">${said?.slice(0, 300) || run.level}</a>
           ${run.numbers.size > 0 && html`<small class="sub">${[...run.numbers].map((one) => one.join(": ")).join(", ")}</small>`}
@@ -683,7 +698,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         html`<h2>Output of the last run</h2>
           <pre>${newest.message}</pre>`
       }
-      <h2>Last ${runs.length} runs <small>Taller bars took longer.</small></h2>
+      <h2>Last ${runs.length} runs <small>Taller bars took longer. Newest on the right.</small></h2>
       ${runs.length > 0 && bars(runs)}
       ${job.site && job.site.kind !== "events" ? responseTime(charted) : numberCharts(job, runs, canChange && !job.site && !isKept("rules"))}
       ${
@@ -795,9 +810,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const line = (change: (typeof all)[number]) =>
       html`<tr>
         <td class="full">
-          <span class="mark ${LOOK[change.status]}" title="${change.status}"></span>
+          <span class="mark ${LOOK[change.status]}" role="img" title="${change.status}"></span>
           ${user && change.issue ? html`<a href="/errors/${change.issue}">${label(change)}</a>` : html`<b>${label(change)}</b>`}
-          <small class="sub">${why(change)}</small>
+          ${why(change) && html`<small class="sub">${why(change)}</small>`}
         </td>
         <td class="when">${soon(change.time)}</td>
       </tr>`;
@@ -1132,7 +1147,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     );
     const first =
       newest &&
-      html`<p class="lead ${isSaid(newest.message, issue.title) && "said"}">${newest.message}</p>
+      html`${!isSaid(newest.message, issue.title) && html`<p class="lead">${newest.message}</p>`}
         <p class="muted">
           ${[issue.place, newest.service, newest.release && short(newest.release)].filter(Boolean).join(" · ")}
           · ${ago(newest.time)} · <a href="/events/${newest.seq}#around">Around this</a>
@@ -1188,7 +1203,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               (row) =>
                 html`<tr>
                   <td>
-                    <a href="/events/${row.seq}#around">${row.message}</a>
+                    <a href="/events/${row.seq}#around">${row.message || "No message"}</a>
                     <small>${row.service}</small>
                   </td>
                   <td class="release">${row.release && short(row.release)}</td>

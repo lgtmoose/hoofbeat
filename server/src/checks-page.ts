@@ -49,10 +49,18 @@ export const restricted = ({ site }: Job) =>
   </p>`;
 
 /** `sent` is what was filled in before, when it was refused. */
-function fields(store: Store, job: Job | undefined, sent: URLSearchParams | undefined): Html {
+function fields(
+  store: Store,
+  job: Job | undefined,
+  filter: Filter,
+  sent: URLSearchParams | undefined,
+): Html {
   // The fields have the names that `Site` and `JobConfig` use.
   const saved: object = {
     ...USUAL,
+    // A new one belongs to what is chosen.
+    ...(!job && filter.env && { env: filter.env }),
+    ...(!job && filter.project && { project: filter.project }),
     ...job?.site,
     ...job?.config,
     headers: job?.site?.headers?.map((name) => `${name}: ${SAVED}`).join("\n"),
@@ -114,11 +122,11 @@ ${value(name)}</textarea>
     <div class="all">
       ${input("url", "Address", html`required maxlength="2000" inputmode="url" placeholder="https://example.com/health"`)}
     </div>
-    ${!job && input("name", "Name (empty is the host)", html`maxlength="100"`)} ${where}
+    ${!job && input("name", "Name (empty is the host)", html`maxlength="100"`)} ${where} ${env}
     <details class="all" ${(job || sent) && html`open`}>
       <summary>More: how often, own headers, what is right, and other kinds of checks</summary>
       <div class="fields">
-        ${select("schedule", "How often", every)} ${env}
+        ${select("schedule", "How often", every)}
         ${input("timeout", "Give up after (seconds)", whole)}
         ${input("slowest", "Slowest right answer, in seconds (optional)", whole)}
         ${input("failures", "Failures in a row before an alert", whole)}
@@ -167,15 +175,16 @@ function show(
   store: Store,
   user: User,
   job: Job | undefined,
+  filter: Filter,
   sent?: URLSearchParams,
   problem?: string,
   found?: Html,
-  { env, project }: Filter = {},
 ): Page {
+  const { env, project } = filter;
   const wrong = problem ? html`<p role="alert" class="bad">${problem}</p>` : found;
   const shared = { user, at: "/checks", status: problem ? 400 : 200 };
   if (job) {
-    const body = html`${wrong} ${restricted(job)} ${fields(store, job, sent)}
+    const body = html`${wrong} ${restricted(job)} ${fields(store, job, filter, sent)}
       <p><a href="/jobs/${job.id}">See how it is doing, pause it or delete it</a></p>`;
     return page({ heading: `Change ${job.name}`, body, ...shared });
   }
@@ -194,7 +203,7 @@ function show(
     const isOdd = LOOK[state.status] !== "good";
     return html`<tr>
       <td>
-        <span class="mark ${LOOK[state.status]}" title="${state.status}"></span>
+        <span class="mark ${LOOK[state.status]}" role="img" title="${state.status}"></span>
         <a href="/jobs/${id}">${name}</a> <small>${places(job)}</small>
         <small class="sub">${site && wordsOf(site)}</small>
         ${isOdd && html`<small class="sub">${state.reason}</small>`}
@@ -213,14 +222,15 @@ function show(
           checks.map(line),
         )
       : html`<section class="empty">
-          <h2>Nothing is checked yet</h2>
+          <h2>Nothing is checked ${env || project ? "here" : "yet"}</h2>
           <p>
             Hoofbeat asks for a web page or an API again and again, and alerts you when the answer
             is wrong, slow or missing.
           </p>
         </section>`
   }
-  ${canChange && html`<h2 id="new">New check</h2>`} ${canChange && fields(store, undefined, sent)}`;
+  ${canChange && html`<h2 id="new">New check</h2>`}
+  ${canChange && fields(store, undefined, filter, sent)}`;
   const actions =
     canChange && checks.length > 0 && html`<a class="button" href="#new">New check</a>`;
   return page({ heading: "Website checks", body, actions, ...shared });
@@ -271,16 +281,8 @@ export async function checksPage(
   const job = id ? store.job(id) : undefined;
   if (id && !job?.site) return undefined;
   if (id && !may(user, "member")) return redirect(`/jobs/${id}`);
-  if (!form)
-    return show(
-      store,
-      user,
-      job,
-      query.has("url") ? query : undefined,
-      undefined,
-      undefined,
-      filterOf(query),
-    );
+  const filter = filterOf(query);
+  if (!form) return show(store, user, job, filter, query.has("url") ? query : undefined);
   const shape = SHAPES.check;
   // An empty field is the default, also when it wasn't sent.
   const none = Object.fromEntries(Object.keys(SITE).map((name) => [name, null]));
@@ -305,11 +307,11 @@ export async function checksPage(
         { by: user.name, now },
         target,
       );
-      return show(store, user, job, form, undefined, await previewOf(store, dry.job, now));
+      return show(store, user, job, filter, form, undefined, await previewOf(store, dry.job, now));
     }
     const saved = await save(store, "check", given, { by: user.name, now }, target);
     return redirect(`/jobs/${saved.job.id}`);
   } catch (error) {
-    return show(store, user, job, form, refusal(error));
+    return show(store, user, job, filter, form, refusal(error));
   }
 }

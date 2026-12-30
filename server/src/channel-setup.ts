@@ -1,6 +1,6 @@
 // Channels that admins add on the Channels page or over the API, next to those of the environment
 // variables. Each is stored in the terms of those variables, so both go through the same code.
-import { item, items, tabs } from "./frame.ts";
+import { filterOf, item, items, tabs } from "./frame.ts";
 import { channelsFrom, type Alerts, type Channel } from "./alerts.ts";
 import { SERVICES, type Send } from "./channels.ts";
 import { safeFetch } from "./checks.ts";
@@ -262,8 +262,17 @@ export function channelSetup(
 
   const test = async (id: number) => alerts.test(rowOf(id).name);
 
-  function show(user: User, kind: string | null, problem?: string, sent?: URLSearchParams): Page {
+  /** `params` are of the address. A new channel belongs to what is chosen there. */
+  function show(
+    user: User,
+    params: URLSearchParams,
+    kind: string | null,
+    problem?: string,
+    sent?: URLSearchParams,
+  ): Page {
     const projects = store.projects();
+    const { env = "", project: wanted } = filterOf(params);
+    const place = String(projects.find(({ id }) => id === wanted)?.id ?? "");
     const failing = alerts.failing();
     const chosen = Object.hasOwn(KINDS, kind ?? "") ? KINDS[kind ?? ""] : undefined;
     const lines = (name: string, words: string, all: string) =>
@@ -382,7 +391,7 @@ export function channelSetup(
             >Name <input name="name" required maxlength="60" value="${sent?.get("name")}"
           /></label>
           ${settings(chosen, true)}
-          ${hears(sent?.get("envs") ?? "", sent?.get("jobs") ?? "", sent?.get("project") ?? "")}
+          ${hears(sent?.get("envs") ?? env, sent?.get("jobs") ?? "", sent?.get("project") ?? place)}
           <button name="action" value="add">Add</button>
         </form>`
       }
@@ -396,7 +405,7 @@ export function channelSetup(
   }
 
   async function answer(user: User, params: URLSearchParams, form?: URLSearchParams) {
-    if (!form) return show(user, params.get("kind"));
+    if (!form) return show(user, params, params.get("kind"));
     const action = form.get("action");
     const id = Number(form.get("id"));
     try {
@@ -421,7 +430,13 @@ export function channelSetup(
         );
       await save(check(CHANNEL, ["name"], given), action === "add");
     } catch (error) {
-      return show(user, form.get("kind"), refusal(error), action === "add" ? form : undefined);
+      return show(
+        user,
+        params,
+        form.get("kind"),
+        refusal(error),
+        action === "add" ? form : undefined,
+      );
     }
     return redirect("/channels?done=saved");
   }

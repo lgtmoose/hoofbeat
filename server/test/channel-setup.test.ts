@@ -264,6 +264,16 @@ test("a message on its way doesn't tie the old thread to new settings", async (t
   assert.equal(store.rows("SELECT * FROM threads").length, 1);
 });
 
+test("a new channel starts with the chosen project and environment", async (t) => {
+  const { store, page } = await start(t);
+  await store.write(() => store.addProject("other"));
+  const chosen = (await page("/channels?kind=slack&project=2&env=staging")).text;
+  assert.match(chosen, /name="envs"[^>]*>staging<[^]*<option value="2" selected>other</);
+  const all = (await page("/channels?kind=slack&project=9")).text;
+  assert.match(all, /name="envs"[^>]*><[^]*<option value="">All</);
+  assert.doesNotMatch(all, /<option [^>]*selected/);
+});
+
 test("secrets are never shown again", async (t) => {
   const { api, slack, page } = await start(t);
   const url = `https://hooks.example/${SECRET}`;

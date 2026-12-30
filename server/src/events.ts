@@ -250,8 +250,7 @@ export function eventPages(
         ["Part of", owner(event) ?? ""],
       ],
     );
-    const first =
-      !!message && html`<pre class="${isSaid(message, heading) && "said"}">${message}</pre>`;
+    const first = !!message && !isSaid(message, heading) && html`<pre>${message}</pre>`;
     const rest = html`<h2 id="around">Around this</h2>
       <p class="muted">
         What

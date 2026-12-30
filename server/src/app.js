@@ -21,26 +21,53 @@ function isChanged(field) {
   return field.value !== field.defaultValue;
 }
 const isBusy = (main) =>
-  document.hidden ||
   $("dialog[open]") ||
   main.contains(document.activeElement) ||
   !getSelection().isCollapsed ||
   all("details[open]", main).some((one) => !born.has(one)) ||
   all("input, select, textarea", main).some(isChanged);
 
+/** When the page was as it is now. */
+let fresh = new Date();
+let isAsking = false;
+async function next() {
+  // Without an end, a server that is gone could keep the page waiting for minutes.
+  const answer = await fetch(location.href, { signal: AbortSignal.timeout(10_000) });
+  if (answer.redirected) return location.reload();
+  const page = new DOMParser().parseFromString(await answer.text(), "text/html");
+  if (!answer.ok || !$("main[data-live]", page)) throw new Error("This is not the page.");
+  return page;
+}
 async function renew() {
   const main = $("main[data-live]");
-  if (!main || isBusy(main)) return;
-  const answer = await fetch(location.href);
-  if (answer.redirected) return location.reload();
-  const next = new DOMParser().parseFromString(await answer.text(), "text/html");
-  if (!answer.ok || !$("main", next) || isBusy(main)) return;
-  main.replaceChildren(...$("main", next).childNodes);
+  // One that also reloads without the script says how things are in its tab.
+  if (!main || isAsking || (document.hidden && !main.dataset.live)) return;
+  isAsking = true;
+  // Somebody who types should also know that nothing is new. Only the page waits for them.
+  const page = await next().catch(() => false);
+  isAsking = false;
+  if (page === false) return warn(main);
+  if (!page || isBusy(main)) return;
+  main.replaceChildren(...$("main", page).childNodes);
   all("details[open]", main).forEach((one) => born.add(one));
-  $("#pages").replaceChildren(...$("#pages", next).childNodes);
+  $("#pages").replaceChildren(...$("#pages", page).childNodes);
+  document.title = page.title;
+  fresh = new Date();
+}
+/** Says that the page is old. It goes away with the next one that comes. */
+function warn(main) {
+  if ($(".stale", main)) return;
+  const isToday = fresh.toDateString() === new Date().toDateString();
+  const day = isToday ? {} : { dateStyle: "medium" };
+  const words = `Not updated since ${fresh.toLocaleString([], { ...day, timeStyle: "short" })}`;
+  const box = make("p", `${words}. Hoofbeat doesn't answer as it should.`, "stale");
+  box.setAttribute("role", "alert");
+  main.append(box);
+  document.title = `${words} · Hoofbeat`;
 }
 const every = Math.min(parseInt($("main").dataset.live, 10) || 30, 30);
-setInterval(() => void renew().catch(() => {}), every * 1000);
+setInterval(() => void renew(), every * 1000);
+document.addEventListener("visibilitychange", () => void (document.hidden || renew()));
 
 const make = (tag, text, className = "") =>
   Object.assign(document.createElement(tag), { textContent: text, className });

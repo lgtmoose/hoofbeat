@@ -272,19 +272,21 @@ kbd {
   display: flex;
   gap: 8px;
   align-items: center;
-  height: var(--bar);
+  min-height: var(--bar);
   border-bottom: 1px solid var(--line);
   background: var(--surface);
-  padding: 0 24px;
+  padding: 8px 24px;
+}
+/* It would take too much of the window. */
+.bar.long {
+  position: static;
 }
 h1 {
-  overflow: hidden;
   font-size: 16px;
   font-weight: 600;
   line-height: 24px;
   margin: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .up {
   flex: none;
@@ -694,6 +696,23 @@ td :checked {
 .empty > h2 {
   margin-top: 0;
 }
+/* What the page says may be over: it stays in sight. */
+.stale {
+  position: fixed;
+  z-index: 6;
+  bottom: 16px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  border-radius: 6px;
+  background: var(--bad);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 25%);
+  color: var(--surface);
+  font-weight: 600;
+  margin: 0;
+  padding: 10px 16px;
+  transform: translateX(-50%);
+}
 .note {
   border-radius: 6px;
   background: var(--raised);
@@ -785,12 +804,6 @@ p.state {
 }
 .lead + p {
   margin-top: 2px;
-}
-.said {
-  display: none;
-}
-.lead.said + p {
-  margin-top: 0;
 }
 .frames,
 .steps {
@@ -1492,7 +1505,17 @@ svg g:hover {
     height: 36px;
   }
   .bar {
-    padding: 0 12px 0 16px;
+    padding: 8px 12px 8px 16px;
+  }
+  .stale {
+    bottom: calc(72px + env(safe-area-inset-bottom));
+  }
+  .bar:has(.up) {
+    position: static;
+    flex-wrap: wrap;
+  }
+  .bar:has(.up) h1 {
+    flex: 1 1 200px;
   }
   .bar .actions {
     flex-wrap: nowrap;
@@ -1543,11 +1566,8 @@ svg g:hover {
   .mark ~ p {
     margin-left: 0;
   }
-  .said {
-    display: block;
-  }
-  .list td > a:not(.mark ~ a),
-  .list .sub {
+  .list td:not(.full) > a:not(.mark ~ a),
+  .list td:not(.full) > .sub {
     display: -webkit-box;
     overflow: hidden;
     -webkit-box-orient: vertical;
@@ -1590,7 +1610,7 @@ svg g:hover {
     width: 28px;
     font-size: 0;
   }
-  .list td > a + small {
+  .list td:not(.full) > a + small {
     white-space: nowrap;
   }
   .items > li,
@@ -1643,10 +1663,10 @@ svg g:hover {
   .tools {
     position: relative;
   }
-  .tools .menu {
+  .tools .menu:not(.hint) {
     position: static;
   }
-  .tools .menu > :not(summary) {
+  .tools .menu:not(.hint) > :not(summary) {
     left: 0;
     right: 0;
     top: 100%;
