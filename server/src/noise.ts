@@ -18,7 +18,8 @@ const EXTENSION = /^(?:[a-z-]{1,40}-extension|webkit-masked-url):/;
 const EXTENSION_LINE = new RegExp(
   `^(?:\\s*at (?:async |[^(]*\\()?|[^@]*@)?${EXTENSION.source.slice(1)}`,
 );
-/** What is built into the browser, such as JSON.parse. */
+/** What is built into the browser, such as JSON.parse. A script that a page adds is anonymous too,
+ * but has a line. */
 const BROWSER_FILE = /^(?:<anonymous>|native|\[native code\])?$/;
 const BROWSER_LINE =
   /\((?:<anonymous>|native|index \d+)\)$|^\s*at <anonymous>$|(?:^|@)\[native code\]$/;
@@ -94,15 +95,20 @@ function throwerIn(stack: string): string | undefined {
 function isFromExtension(event: Event, data: Fields | undefined): boolean {
   const stack: unknown = data?.["attributes"]?.["exception.stacktrace"];
   if (typeof stack === "string") return EXTENSION_LINE.test(throwerIn(stack) ?? "");
-  const thrown = framesOf(event).find(({ file }) => !BROWSER_FILE.test(file));
+  const thrown = framesOf(event).find(({ file, line }) => line || !BROWSER_FILE.test(file));
   return EXTENSION.test(thrown?.file ?? "");
 }
 
 /** Only in browsers: what a server gets wrong for a crawler is a bug like any other. */
 function isFromCrawler(data: Fields | undefined, agent = ""): boolean {
-  const headers: unknown = data?.["platform"] === "javascript" && data["request"]?.["headers"];
+  const platform = data?.["platform"];
+  if (platform && platform !== "javascript") return false;
+  const headers: unknown = platform && data["request"]?.["headers"];
   const sent = headers && typeof headers === "object" ? (headers as Fields)["User-Agent"] : "";
-  return CRAWLER.test(agent.slice(0, 1000)) || CRAWLER.test(textOf(sent)?.slice(0, 1000) ?? "");
+  // Every crawler that runs scripts calls itself Mozilla. The server of a chat bot doesn't.
+  return [agent, textOf(sent) ?? ""].some(
+    (one) => one.startsWith("Mozilla/") && CRAWLER.test(one.slice(0, 1000)),
+  );
 }
 
 /** The first of the rules that drops this error. `agent` is the browser that sent it. */

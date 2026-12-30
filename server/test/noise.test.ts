@@ -134,6 +134,10 @@ test("only what an extension throws, or a crawler's browser, is dropped", () => 
     [frames(), false],
   ] as const)
     assert.equal(dropping(event, ["extensions"]) === "extensions", is, JSON.stringify(event.data));
+  // A script that a tag manager adds has no name, but a line.
+  const added = [{ filename: theirs }, { filename: "<anonymous>", lineno: 12 }];
+  const inline = { exception: { values: [{ stacktrace: { frames: added } }] } };
+  assert.equal(dropping({ ...frames(), data: inline }, ["extensions"]), undefined);
 
   const seen = (platform: string) => ({
     ...frames(ours),
@@ -143,6 +147,8 @@ test("only what an extension throws, or a crawler's browser, is dropped", () => 
   assert.equal(dropping(seen("node"), ["crawlers"]), undefined, "a server's bug stays one");
   assert.equal(dropping(frames(ours), ["crawlers"], GOOGLE), "crawlers");
   assert.equal(dropping(frames(ours), ["crawlers"], "Mozilla/5.0 Firefox/140.0"), undefined);
+  assert.equal(dropping(frames(ours), ["crawlers"], "acme-slackbot/1.0"), undefined, "a server");
+  assert.equal(dropping(seen("python"), ["crawlers"], GOOGLE), undefined, "it says what it is");
   assert.equal(
     dropping({ ...frames(theirs), data: "text" }, ["crawlers", "extensions"]),
     undefined,
