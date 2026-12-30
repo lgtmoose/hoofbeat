@@ -366,7 +366,7 @@ export function api(
     },
     "GET /vitals": {
       summary:
-        "Lists the pages with the most loads, and how fast they were for their visitors: the value that 75% of the loads didn't go past, and how many loads it is of. LCP and INP are in milliseconds. Null when that isn't known. Beyond the most pages of a project, the others are one, of no environment",
+        "Lists the pages with the most loads, and how fast they were for their visitors: the value that 75% of the loads didn't go past, and how many loads it is of. LCP and INP are in milliseconds. Null when that isn't known. Beyond the most pages of a project, the others are one, of no environment. With `cut`, a page had more releases than are told",
       fields: {
         env: setup.PLACE.name,
         project: setup.PLACE.project,
@@ -378,13 +378,13 @@ export function api(
           enum: ["page", "device", "release"],
           default: "page",
           description:
-            "With device or release, a page has a row for each of them. By release, only the pages with the most loads are looked at, as many as the limit",
+            "With device or release, a page has a row for each of them, and `limit` still counts pages. For each page, 10 releases are told: the newest, and those with the most loads",
         },
         hours: HOURS,
         limit: LIMIT,
       },
       run: async ({ input: { project, by, hours = 24, limit = 100, ...only } }) => {
-        const pages = await store.vitals.pages(
+        return store.vitals.pages(
           clock() - Number(hours) * 3_600_000,
           {
             ...only,
@@ -393,7 +393,6 @@ export function api(
           by as "page" | undefined,
           Number(limit),
         );
-        return { pages };
       },
     },
     "GET /traces/{trace}": {

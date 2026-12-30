@@ -66,7 +66,9 @@ async function start(t: TestContext) {
     );
   const count = (table: string) =>
     Number(store.rows(`SELECT count(*) AS n FROM ${table}`)[0]?.["n"]);
-  return { store, send, envelope, read, add, count };
+  const list = async (...input: Parameters<typeof store.vitals.pages>) =>
+    (await store.vitals.pages(...input)).pages;
+  return { store, send, envelope, read, add, count, list };
 }
 
 test("each load is counted by page, device and release", async (t) => {
@@ -114,7 +116,7 @@ test("each load is counted by page, device and release", async (t) => {
 });
 
 test("it is sure on which side of Google's borders a number is", async (t) => {
-  const { add, store } = await start(t);
+  const { add, list } = await start(t);
   const borders = { lcp: [2500, 4000], inp: [200, 500], cls: [0.1, 0.25] } as const;
   for (const [vital, both] of Object.entries(borders))
     for (const border of both)
@@ -125,7 +127,7 @@ test("it is sure on which side of Google's borders a number is", async (t) => {
         // prettier-ignore
         const page = `${vital} ${value}`;
         await add(NOW, { page, values: { [vital]: value } });
-        const [found] = await store.vitals.pages(NOW, { page });
+        const [found] = await list(NOW, { page });
         const p75 = found?.[vital as "lcp"].p75 ?? NaN;
         assert.equal(p75 > border, isOver, `${p75} for ${page}`);
         assert.ok(Math.abs(p75 / value - 1) < 0.09, `${p75} for ${page}`);
@@ -173,7 +175,11 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
     ["/reset/kqzjxvwpkqzjxvwpkqzjxvwpk", "/reset/:id"],
     ["/reset/KQZJXVWPKQZJXVWP", "/reset/:id"],
     ["/invite/jane@example.com", "/invite/:id"],
-    ["/v2/docs/oauth2/covid-19", "/v2/docs/oauth2/covid-19"],
+    // A number needs two words with it, and only one word can end in digits.
+    ["/a/ABC-123/INV-17/AB-CD-17/covid-19", "/a/:id/:id/:id/:id"],
+    ["/a/ab12-cd34/QKZPLM", "/a/:id/:id"],
+    ["/v2/docs/oauth2/top-10-tips", "/v2/docs/oauth2/top-10-tips"],
+    ["/recap-2026/FAQ", "/recap-2026/FAQ"],
     ["/wiki/2024_Summer_Olympics", "/wiki/2024_Summer_Olympics"],
     ["/blog/how-to-ship-in-2026", "/blog/how-to-ship-in-2026"],
     [
@@ -211,7 +217,7 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
 });
 
 test("whatever the numbers are, only a few statements are kept", async (t) => {
-  const { store, add } = await start(t);
+  const { store, add, list } = await start(t);
   const texts = new Set<string>();
   const run = store.run.bind(store);
   store.run = (sql, ...values) => {
@@ -223,14 +229,14 @@ test("whatever the numbers are, only a few statements are kept", async (t) => {
   }));
   await add(NOW, ...loads);
   assert.ok(texts.size <= 5, `${texts.size} statements`);
-  const [found] = await store.vitals.pages(NOW, {});
+  const [found] = await list(NOW, {});
   assert.deepEqual([found?.lcp.count, found?.inp.count, found?.cls.count], [200, 100, 200]);
   // Nor is a page listed that had no loads of what was asked for.
-  assert.deepEqual(await store.vitals.pages(NOW, { release: "9" }), []);
+  assert.deepEqual(await list(NOW, { release: "9" }), []);
 });
 
 test("nobody can fill the disk with pages or releases", async (t) => {
-  const { store, add, count, read } = await start(t);
+  const { store, add, count, read, list } = await start(t);
   const old = Array.from({ length: 1000 }, (_, n) => ({ page: `/old-${n}` }));
   await add(NOW - 50 * HOUR, ...old);
   await add(NOW, ...old.map(({ page }) => ({ page: `${page}-new` })));
@@ -238,11 +244,11 @@ test("nobody can fill the disk with pages or releases", async (t) => {
   // One that was seen long ago is new again.
   await add(NOW, ...old.slice(0, 500), { page: "/x", device: "tablet", values: { lcp: 900 } });
   assert.equal(count("pages"), 2002);
-  const [others] = await store.vitals.pages(NOW, {});
+  const [others] = await list(NOW, {});
   assert.deepEqual([others?.page, others?.env, others?.cls.count], ["other pages", null, 500]);
   assert.equal((await read("/vitals?env=staging"))["pages"][0].page, "other pages");
   await add(NOW, { page: "/old-1-new" });
-  const [known] = await store.vitals.pages(NOW, { page: "/old-1-new" });
+  const [known] = await list(NOW, { page: "/old-1-new" });
   assert.equal(known?.cls.count, 2, "a page that is known goes on");
   await store.flush();
   const told = await store.query("SELECT message FROM events WHERE kind = 'error'");
@@ -256,64 +262,66 @@ test("nobody can fill the disk with pages or releases", async (t) => {
 });
 
 test("nobody can fill the disk with releases of one page", async (t) => {
-  const { store, add, count } = await start(t);
+  const { store, add, count, list } = await start(t);
   const releases = (many: number) =>
     Array.from({ length: many }, (_, n) => ({ release: `v${n}-`.padEnd(300, "x") }));
   await add(NOW, ...releases(30));
   assert.equal(count("vitals"), 11);
   assert.equal(store.rows("SELECT max(length(release)) AS n FROM vitals")[0]?.["n"], 100);
-  const all = await store.vitals.pages(NOW, {}, "release");
+  const all = await list(NOW, {}, "release");
   assert.deepEqual([all[0]?.release, all[0]?.cls.count], ["other", 20]);
   const more = Array.from({ length: 23 }, (_, n) => NOW + (n + 1) * HOUR);
   for (const time of more) await add(time, ...releases(30));
   assert.ok(count("vitals") <= 48 + 24, `${count("vitals")} rows`);
-  assert.equal((await store.vitals.pages(NOW, {}))[0]?.cls.count, 24 * 30, "all are counted");
+  assert.equal((await list(NOW, {}))[0]?.cls.count, 24 * 30, "all are counted");
 });
 
-test("many releases of many pages never are in memory at once, and others get their turn", async (t) => {
+test("the limit is about pages, and each has its releases, the newest one too", async (t) => {
   const { store, add, read } = await start(t);
-  // The page n has n + 1 loads of each of its 10 releases, on two devices.
-  for (let n = 0; n < 6; n++)
+  // The page n has n + 1 loads of each release, on two devices.
+  for (const [n, page] of ["/a", "/b", "/c", "/d"].entries())
     for (const device of ["phone", "desktop"] as const)
       for (let release = 0; release < 10; release++)
-        await add(NOW, ...Array(n + 1).fill({ page: `/${"abcdef"[n]}`, device, release: `v${release}` })); // prettier-ignore
+        await add(NOW - HOUR, ...Array(n + 1).fill({ page, device, release: `v${release}` })); // prettier-ignore
+  const all = await store.vitals.pages(NOW - HOUR, {}, "release", 2);
+  assert.equal(all.cut, false);
+  assert.deepEqual(
+    all.pages.map(({ page, cls }) => [page, cls.count]),
+    [...Array(10).fill(["/d", 8]), ...Array(10).fill(["/c", 6])],
+  );
+  // One that just went out, with fewer loads than those before. "quiet" has the fewest of all.
+  const [quiet, fresh] = ["quiet", "new"].map((release) => ({ page: "/d", release }));
+  await add(NOW, quiet!, fresh!, fresh!, ...Array(4).fill({ page: "/d", release: "v3" }));
+  const { pages, cut } = await read("/vitals?by=release&limit=1");
+  const told = pages.map((one: any) => `${one.page} ${one.release} ${one.cls.count}`);
+  assert.deepEqual([cut, told.length, told[0], told[9]], [true, 10, "/d v3 12", "/d new 2"]);
+  assert.equal((await read("/vitals?by=release&limit=1&release=new"))["cut"], false);
+  const devices = (await read("/vitals?by=device&limit=2"))["pages"];
+  assert.deepEqual(
+    devices.map((one: any) => `${one.page} ${one.device} ${one.cls.count}`),
+    ["/d phone 47", "/d desktop 40", "/c desktop 30", "/c phone 30"],
+  );
+});
+
+test("others get their turn while many pages are read", async (t) => {
+  const { store, add, list } = await start(t);
+  await add(NOW, ...["/a", "/b", "/c"].map((page) => ({ page })));
   const rows = store.rows.bind(store);
-  let split = 0;
   let isBetween = false;
   let turns = 0;
   store.rows = (sql, ...values) => {
-    if (!sql.includes("GROUP BY release")) return rows(sql, ...values);
-    split++;
     turns += Number(isBetween);
     isBetween = false;
     setImmediate(() => (isBetween = true));
     for (const end = performance.now() + 11; performance.now() < end;);
     return rows(sql, ...values);
   };
-  const sizes: number[] = [];
-  const { sort } = Array.prototype;
-  const setSort = (value: unknown) =>
-    Object.defineProperty(Array.prototype, "sort", { value, configurable: true, writable: true });
-  t.after(() => setSort(sort));
-  setSort(function (this: unknown[], order?: () => number) {
-    sizes.push(this.length);
-    return sort.call(this, order);
-  });
-  const found = await store.vitals.pages(NOW, {}, "release", 4);
-  setSort(sort);
-  assert.equal(split, 4, "only the pages with the most loads are split");
-  assert.equal(turns, 3);
-  assert.ok(Math.max(...sizes) <= 3 * 4 + 10, sizes.join());
-  assert.deepEqual(
-    found.map(({ page, cls }) => [page, cls.count]),
-    Array(4).fill(["/f", 12]),
-  );
-  const { pages } = await read("/vitals?by=release&limit=1");
-  assert.deepEqual([pages.length, pages[0].page, split], [1, "/f", 5]);
+  await list(NOW, {}, "release");
+  assert.equal(turns, 5, "between the pages, and between their releases");
 });
 
 test("what is old, deleted or in the future goes", async (t) => {
-  const { store, add, count } = await start(t);
+  const { store, add, count, list } = await start(t);
   await add(NOW - 50 * HOUR, { page: "/a" }, { page: "/b" });
   await add(NOW, { page: "/a" }, { page: "/c", env: "staging" });
   await store.traces.prune(NOW - 40 * HOUR);
@@ -322,7 +330,7 @@ test("what is old, deleted or in the future goes", async (t) => {
   await store.write(() => store.tick(NOW + 90 * HOUR));
   await store.write(() => store.tick(NOW));
   const counts = async () =>
-    (await store.vitals.pages(NOW, {})).map(({ page, cls }) => `${page} ${cls.count}`).toSorted();
+    (await list(NOW, {})).map(({ page, cls }) => `${page} ${cls.count}`).toSorted();
   assert.deepEqual(await counts(), ["/a 1", "/c 1"]);
   await store.removeEnvironment(1, "staging");
   assert.deepEqual(await counts(), ["/a 1"]);
@@ -332,7 +340,7 @@ test("what is old, deleted or in the future goes", async (t) => {
 });
 
 test("the spans that Sentry's browser SDK sends for these numbers count too", async (t) => {
-  const { envelope, read, store } = await start(t);
+  const { envelope, read, list } = await start(t);
   const agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 Safari/604.1";
   const span = (vital: string, value: unknown, more = {}) => ({
     trace_id: "a".repeat(32),
@@ -376,12 +384,18 @@ test("the spans that Sentry's browser SDK sends for these numbers count too", as
   };
   for (const [route, page] of Object.entries(routes)) {
     await envelope([span("cls", 0, { "sentry.segment.name": route })]);
-    assert.equal((await store.vitals.pages(NOW, { page })).length, 1, route);
+    assert.equal((await list(NOW, { page })).length, 1, route);
   }
+  // Another page of a single-page app, or one that came back, wasn't loaded.
+  for (const type of ["soft-navigation", "back-forward-cache", "navigate", "prerender", 5])
+    await envelope([
+      span("inp", 90, { "sentry.segment.name": "/types", "browser.navigation.type": type }),
+    ]);
+  assert.equal((await list(NOW, { page: "/types" }))[0]?.inp.count, 3);
   // Each takes a moment, so an envelope can't bring thousands.
   const many = Array.from({ length: 5000 }, () => span("inp", 90));
   assert.deepEqual(await envelope(many), { ignored: ["span"] });
-  assert.equal((await store.vitals.pages(NOW, {}))[0]?.inp.count, 101);
+  assert.equal((await list(NOW, {}))[0]?.inp.count, 101);
   // Nor is an address read when the span has no such number, or beyond those that count.
   const parts = t.mock.method(String.prototype, "normalize").mock;
   const long = { "sentry.segment.name": "/a".repeat(50) };

@@ -501,13 +501,25 @@ export function parseVisit({ release, env, crashed }: Fields): Visits {
 const MAX_PATH = 2000;
 /**
  * A word of a name in an address: a short number or a year, letters of one case, also with a capital
- * first, as in "JavaScript", or with a short number after them, as in "oauth2".
+ * first, as in "JavaScript", or with a short number after them, as in "oauth2". What else can be a
+ * name is for the option `page` of the SDK, so this need not grow.
  */
 const PLAIN_WORD =
-  /^(?:\d{1,3}|(?:19|20)\d\d|\p{Lu}{1,12}|[\p{Lo}\p{Lm}\p{M}]+|(?=.{1,24}$)\p{Lu}?[\p{Ll}\p{M}]+(?:\p{Lu}[\p{Ll}\p{M}]{2,})*\d{0,2})$/u;
-/** Whether a part of an address reads like a name. Any other can be an ID or a secret. */
-const isName = (part: string) =>
-  /\p{L}/u.test(part) && part.split(/[-_. ]/).every((one) => PLAIN_WORD.test(one));
+  /^(?:\d{1,3}|(?:19|20)\d\d|\p{Lu}{1,5}|[\p{Lo}\p{Lm}\p{M}]+|(?=.{1,24}$)\p{Lu}?[\p{Ll}\p{M}]+(?:\p{Lu}[\p{Ll}\p{M}]{2,})*\d{0,2})$/u;
+/**
+ * Whether a part of an address reads like a name. Any other can be an ID or a secret, such as
+ * "INV-17", where a number needs two words that aren't in capitals, or "ab12-cd34".
+ */
+function isName(part: string): boolean {
+  const words = part.split(/[-_. ]/);
+  const count = (kind: RegExp) => words.filter((one) => kind.test(one)).length;
+  return (
+    /\p{L}/u.test(part) &&
+    words.every((one) => PLAIN_WORD.test(one)) &&
+    count(/\p{L}\d+$/u) < 2 &&
+    (!count(/^\d{1,3}$/) || count(/[^\d\p{Lu}]$/u) > 1)
+  );
+}
 
 /** A path with :id for each part that doesn't read like a name, or each order would be a page. */
 export const patternOf = (path: string) =>
@@ -568,9 +580,13 @@ function sentryVitals(span: Fields): Load[] {
   const sent = fields(span["attributes"]);
   const get = (name: string) => fields(sent[name])["value"];
   const values = vitalsIn((vital) => get(`browser.web_vital.${vital}.value`));
+  // Another page of a single-page app, or one that came back without being loaded.
+  const isLoad = !["soft-navigation", "back-forward-cache"].includes(
+    plain(get("browser.navigation.type")),
+  );
   const route = text(get("sentry.segment.name"), MAX_PATH);
   const agent = text(get("user_agent.original"), 1000);
-  if (!route?.startsWith("/") || !agent || !Object.keys(values).length) return [];
+  if (!isLoad || !route?.startsWith("/") || !agent || !Object.keys(values).length) return [];
   const [env, release] = [get("sentry.environment"), get("sentry.release")].map((one) => text(one));
   const page = routeOf(route);
   return [{ page, device: deviceOf(agent), values, env: env ?? "production", release }];
