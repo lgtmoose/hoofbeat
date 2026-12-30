@@ -1,8 +1,9 @@
 // Makes the data of one error readable: the app's own code, the steps before it, the request, the
 // person and the tags. It comes from our SDKs or from Sentry's, and can be anything.
 import { facts } from "./frame.ts";
-import { framesOf } from "./grouping.ts";
+import { framesOf, withoutLibraries } from "./grouping.ts";
 import { fields, list } from "./ingest.ts";
+import { SHARED } from "./redact.ts";
 import type { Event } from "./store.ts";
 import { html, type Html } from "./web.ts";
 
@@ -38,27 +39,33 @@ export function tagIn(text: string) {
   return name && value ? { name, value } : undefined;
 }
 
-const where = ({ function: name, file, line }: ReturnType<typeof framesOf>[number]) =>
-  name ? `${name} (${file}:${line ?? "?"})` : `${file}:${line ?? "?"}`;
-
-/** Where the app's own code was, innermost first. Nothing if there is no library to leave out. */
+/** The stack trace without libraries. Nothing if there is none to leave out, or nothing else. */
 export function ownCode(event: Event) {
+  const sent = fields(fields(event.data)["attributes"])["exception.stacktrace"];
+  const { shown, own, others } = typeof sent === "string" ? withoutThem(sent) : ownFrames(event);
+  if (!own || !others) return undefined;
+  return { shown, others: `${others} ${others === 1 ? "line" : "lines"}` };
+}
+
+const withoutThem = (stack: string) => {
+  const { text, own, others } = withoutLibraries(stack);
+  return { shown: html`<pre>${text}</pre>`, own, others };
+};
+
+/** The frames of Sentry's SDKs, innermost first. */
+function ownFrames(event: Event) {
   const frames = framesOf(event);
   const own = frames.filter((frame) => frame.own && frame.file);
-  const others = frames.length - own.length;
-  if (!own.length || !others) return undefined;
-  // A cause was called from the same places as its error.
-  const places = [...new Map(own.map((frame) => [where(frame) + frame.code, frame])).values()];
   const shown = html`<ol class="frames">
-    ${places.slice(0, MAX_PLACES).map((frame) => {
+    ${own.slice(0, MAX_PLACES).map((frame) => {
       const { function: name, file, line = "?", code } = frame;
       return html`<li>
-        ${name ? html`<strong>${name}</strong> <span>(${file}:${line})</span>` : where(frame)}
+        ${name ? html`<strong>${name}</strong> <span>(${file}:${line})</span>` : html`${file}:${line}`}
         ${code && html`<code data-line="${line}">${code}</code>`}
       </li>`;
     })}
   </ol>`;
-  return { shown, others: `${others} ${others === 1 ? "line" : "lines"}` };
+  return { shown, own: own.length, others: frames.length - own.length };
 }
 
 /** What happened before the error, oldest first. */
@@ -96,19 +103,20 @@ export function stepsOf(data: unknown) {
   );
 }
 
-/** Who was affected, what was asked for, and the tags. */
-export function whatWas(data: unknown) {
+/** Who was affected, what was asked for, and the tags. Their links lead to errors with this status. */
+export function whatWas(data: unknown, status: string) {
   const sent = fields(data);
   const own = fields(sent["attributes"]);
   const [user, request] = [fields(sent["user"]), fields(sent["request"])];
   const response = fields(fields(sent["contexts"])["response"]);
   const names = [own["user.id"], user["id"], user["email"], user["username"]];
-  const person = names.find((name) => print(name));
+  const person =
+    names.find((name) => print(name) && !SHARED.test(print(name))) ?? names.find(print);
   const asked = [
     own["http.request.method"] ?? request["method"],
     own["http.route"] ?? request["url"],
   ];
-  const status = print(own["http.response.status_code"] ?? response["status_code"]);
+  const answered = print(own["http.response.status_code"] ?? response["status_code"]);
   const tags = [
     ...Object.entries(fields(sent["tags"])),
     ...Object.entries(own).filter(([name]) => !SHOWN.has(name)),
@@ -117,14 +125,15 @@ export function whatWas(data: unknown) {
   const link = (name: string, value: unknown) => {
     const shown = print(value);
     const text = `${name}:${shown}`;
-    const isWhole = typeof value !== "object" && shown.length <= 200 && name.length <= 200;
+    const isWhole =
+      !SHARED.test(shown) && typeof value !== "object" && shown.length <= 200 && name.length <= 200;
     return isWhole && text === text.trim() && tagIn(text)?.name === name
-      ? html`<a href="/errors?${new URLSearchParams({ text }).toString()}">${shown}</a>`
+      ? html`<a href="/errors?${new URLSearchParams({ text, status }).toString()}">${shown}</a>`
       : shown;
   };
   const all: [string, Html | string][] = [
     ["Request", asked.map(print).join(" ").trim()],
-    ["Status", status],
+    ["Status", answered],
     ["User", link("user", person)],
     ...tags
       .slice(0, MAX_TAGS)

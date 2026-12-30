@@ -857,6 +857,117 @@ test("a merged error doesn't name the deploy of another alert", async (t) => {
   assert.deepEqual(brought(), [["Main"], ["Part"], []]);
 });
 
+test("a merge or a split blames no deploy later either", async (t) => {
+  const { store, time, fail, project, alerts, brought } = await start(t);
+  const deploy = (release: string) => {
+    const sent = { release, service: "", env: "production", commits: [], by: "Kim" };
+    return store.write(() => store.deploy(project, sent, time.now));
+  };
+  const deployed = async () => {
+    await store.write(() => alerts.group(time.now));
+    return alerts.open().map(({ jobs }) => jobs.map((job) => job.deployed?.length ?? 0));
+  };
+  // Both wait for the deploys of their releases, and are in alerts of their own.
+  await fail("Main", "1.0");
+  await deployed();
+  time.now += 10 * MINUTE;
+  await fail("Part", "1.1");
+  await deployed();
+  await store.write(() => {
+    store.resolve(1, "fixed", "Sam", time.now);
+    store.resolve(1, "open", "Sam", time.now);
+    store.merge([1, 2], time.now);
+  });
+  await deploy("1.0");
+  assert.deepEqual(await deployed(), [[0]]);
+  assert.deepEqual(brought(), [[]]);
+
+  // The other way around: taken out, it is in the alert of the whole.
+  time.now += 10 * MINUTE;
+  await fail("Third", "1.2");
+  await deployed();
+  await store.write(() => {
+    store.merge([1, 3], time.now);
+    store.takeOut(1, 3);
+  });
+  await deploy("1.2");
+  assert.deepEqual(await deployed(), [[0, 0]]);
+
+  // What a split makes isn't new, but it can come back.
+  await store.write(() => store.split(1));
+  await fail("Main", "1.2");
+  assert.deepEqual(brought()[0], []);
+  const [last] = store.rows("SELECT max(id) AS id FROM issues");
+  const id = Number(last?.["id"]);
+  await store.write(() => store.resolve(id, "fixed", "Sam", time.now));
+  time.now += 10 * MINUTE;
+  await deploy("1.3");
+  await fail("Main", "1.3");
+  assert.deepEqual(brought()[0], ["Main"]);
+});
+
+test("a merged error doesn't name its old deploy when the other one came back", async (t) => {
+  const { store, time, fail, project, alerts } = await start(t);
+  const deploy = (release: string) => {
+    const sent = { release, service: "", env: "production", commits: [], by: "Kim" };
+    return store.write(() => store.deploy(project, sent, time.now));
+  };
+  const group = () => store.write(() => alerts.group(time.now));
+  const deployed = () => alerts.open().map(({ jobs }) => jobs.map((job) => job.deployed?.length));
+  await deploy("1.0");
+  await fail("Main", "1.0");
+  await fail("Part", "1.0");
+  await group();
+  assert.deepEqual(deployed(), [[1, 1]]);
+  await store.write(() => {
+    for (const id of [1, 2]) store.resolve(id, "fixed", "Sam", time.now);
+    store.resolve(1, "open", "Sam", time.now);
+  });
+  time.now += DAY;
+  await deploy("2.0");
+  await fail("Part", "2.0");
+  // Both still have the alert from before, and nobody was told yet that the second came back.
+  await store.write(() => store.merge([1, 2], time.now));
+  await group();
+  assert.deepEqual(deployed(), [[undefined]]);
+
+  // Two that nobody was told of. What was taken out doesn't wait for its release any more.
+  time.now += DAY;
+  await fail("Third", "2.0");
+  await fail("Fourth", "3.0");
+  await store.write(() => {
+    store.merge([3, 4], time.now);
+    store.takeOut(3, 4);
+  });
+  await deploy("3.0");
+  await group();
+  assert.deepEqual(deployed()[0], [1, undefined]);
+});
+
+test("a part that comes back with the whole doesn't name its old deploy", async (t) => {
+  const { store, time, fail, project, alerts } = await start(t);
+  const deploy = (release: string) => {
+    const sent = { release, service: "", env: "production", commits: [], by: "Kim" };
+    return store.write(() => store.deploy(project, sent, time.now));
+  };
+  await deploy("1.0");
+  await fail("Main", "1.0");
+  await fail("Part", "1.0");
+  await store.write(() => alerts.group(time.now));
+  await store.write(() => {
+    store.merge([1, 2], time.now);
+    store.resolve(1, "fixed", "Sam", time.now);
+  });
+  time.now += DAY;
+  await deploy("2.0");
+  await fail("Main", "2.0");
+  // Nobody was told yet.
+  await store.write(() => store.takeOut(1, 2));
+  await store.write(() => alerts.group(time.now));
+  const [alert] = alerts.open();
+  assert.deepEqual(alert?.jobs.map((job) => job.deployed?.length ?? 0), [1, 0]); // prettier-ignore
+});
+
 test("what was merged into an error counts for it when releases are compared", async (t) => {
   const { store, time, fail, project, brought } = await start(t);
   const now = time.now;

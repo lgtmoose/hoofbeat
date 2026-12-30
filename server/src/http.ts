@@ -181,21 +181,25 @@ export function serve(
     const header = String(request.headers["x-sentry-auth"] ?? "");
     const given = /sentry_key=(\w+)/.exec(header)?.[1] ?? url.searchParams.get("sentry_key");
     const known = given ? project(given) : undefined;
-    return withBody(request, async (body) => {
+    let isWhole = false;
+    const answer = withBody(request, async (body) => {
+      isWhole = true;
       // A tunnel sends no key of its own: the envelope's header names the DSN.
       const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
       const owner = known ?? project(dsn());
-      let kind = "unknown";
+      let batch: ingest.Batch | undefined;
       try {
-        const batch = ingest.parseEnvelope(body, clock());
-        const { pings, events, ignored } = batch;
-        const own = [pings.length ? "check_in" : "", events.length ? "event" : ""];
-        kind = [...ignored, ...own].sort().join();
+        batch = ingest.parseEnvelope(body, clock());
         return await record(owner, batch);
       } finally {
         // Also what can't be read or stored here: the SDK won't send it again.
-        setImmediate(() => void relay.pass(owner, kind, request, from, body));
+        const types = batch?.types?.sort().join() ?? "";
+        setImmediate(() => void relay.pass(owner, types, request, from, body));
       }
+    });
+    return answer.catch((error: unknown) => {
+      if (known && !isWhole && error instanceof BadInput) relay.refused(known, request, error);
+      throw error;
     });
   }
 
@@ -371,6 +375,13 @@ export function serve(
     if (match && ["GET", "HEAD", "POST"].includes(method ?? "")) {
       response.statusCode = 202;
       return ping(request, url, match);
+    }
+    if (method === "GET" && request.headers.accept?.includes("text/html")) {
+      const lost = await pages(request, url, unpacked, true);
+      if (lost) {
+        response.removeHeader("access-control-allow-origin");
+        return lost;
+      }
     }
     throw new BadInput("Not found.", 404);
   }

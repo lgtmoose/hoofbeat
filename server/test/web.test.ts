@@ -5,17 +5,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
+import { withoutLibraries } from "../src/grouping.ts";
 import { serve } from "../src/http.ts";
 import { parseEnvelope } from "../src/ingest.ts";
+import type { RedactOptions } from "../src/redact.ts";
 import { save } from "../src/setup.ts";
 import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
 
-async function start(t: TestContext, channels: Channel[] = [], tracker?: string) {
+async function start(
+  t: TestContext,
+  channels: Channel[] = [],
+  tracker?: string,
+  options: RedactOptions = {},
+) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
-  const store = await Store.open(folder);
+  const store = await Store.open(folder, options);
   await store.write(() => store.addProject("test"));
   const alerts = new Alerts(store, channels, { quiet: ["laptop"] });
   const time = { now: Date.now() };
@@ -87,6 +94,22 @@ test("only a signed-in person sees the pages", async (t) => {
     const response = await ask("/login", { name: "x", token: "admin", next });
     assert.equal(response.headers.get("location"), "/", next);
   }
+});
+
+test("an address that nothing answers is a page in a signed-in browser only", async (t) => {
+  const { ask, cookie, store } = await start(t);
+  const accept = "text/html,*/*;q=0.8";
+  const lost = await ask("/nope", undefined, { cookie, accept });
+  assert.equal(lost.status, 404);
+  assert.equal(lost.headers.get("access-control-allow-origin"), null);
+  assert.match(await lost.text(), /<h1>Not found<\/h1>/);
+  for (const headers of [{ cookie }, { accept }]) {
+    const plain = await ask("/nope", undefined, headers as Record<string, string>);
+    assert.equal(plain.status, 404);
+    assert.deepEqual(await plain.json(), { error: "Not found." });
+  }
+  const key = store.projects()[0]?.keys[0]?.key;
+  assert.equal((await ask(`/p/${key}/backup`, undefined, { cookie, accept })).status, 202);
 });
 
 /** The page without the script of its frame. */
@@ -505,7 +528,7 @@ test("the pages say what became of each message, and home names a channel that f
   const past = await see("/alerts");
   assert.match(
     past,
-    /Nothing is open[^]*<strong>Sam<\/strong>\s+is on it[^]*<td class="when">\s*1 hour</,
+    /Nothing is open[^]*<strong>Sam<\/strong>\s+was on it[^]*<td class="when">\s*1 hour</,
   );
 
   await ping("b", "fail", "laptop");
@@ -1002,14 +1025,14 @@ test("the page of an error shows its own code, the steps, the request, the perso
   assert.match(one, /4 events 2 people/);
   assert.match(
     one,
-    /total \(\/app\/cart\.js:12\) pay \(\/app\/pay\.js:3\) The whole stack trace, with 1 line of libraries TypeError/,
+    /TypeError: no price at total \(\/app\/cart\.js:12:7\) at pay \(\/app\/pay\.js:3:1\) The whole stack trace, with 1 line of libraries TypeError/,
   );
   assert.match(one, / 10:31:04 y{200} 10:31:04 fetch POST \/api\/orders 503 without a time/);
   assert.match(
     one,
     /Request POST \/orders\/:id Status 500 User 7 route \/checkout user\.plan pro http\.version 2 two words a a:b c list \[&quot;d&quot;\] long z{200}… Everything/,
   );
-  const links = [...(await see("/errors/1")).matchAll(/errors\?text=([^"]+)/g)];
+  const links = [...(await see("/errors/1")).matchAll(/errors\?text=([^"&]+)/g)];
   const linked = links.map(([, text = ""]) => decodeURIComponent(text));
   assert.deepEqual(linked, ["user:7", "route:/checkout", "user.plan:pro", "http.version:2"]);
   const two = await words("/errors/2");
@@ -1064,7 +1087,14 @@ test("errors are found by a tag or a person, and as before by their text", async
     assert.deepEqual(await found(text), [], text);
   const page = await see("/errors/1");
   assert.match(page, /linear\.app\/acme\/team\/ENG\/new\?title=One%3A\+boom&amp;description=/);
-  assert.match(page, /href="\/errors\?text=route%3A%2Fpay"/, "a tag leads to all errors with it");
+  assert.match(
+    page,
+    /href="\/errors\?text=route%3A%2Fpay&amp;status=open"/,
+    "a tag leads to all errors with it",
+  );
+  await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
+  assert.match(await see("/errors/1"), /route%3A%2Fpay&amp;status=fixed"/, "it is among these");
+  await store.write(() => store.resolve(1, "open", "Sam", time.now));
 
   // The page of an error waits for no search, and says why something is missing.
   const searches = [found("route:/pay"), found("user:42")];
@@ -1072,11 +1102,22 @@ test("errors are found by a tag or a person, and as before by their text", async
   assert.match(String(await store.people(1, 0)), /a search is running/);
   await Promise.all(searches);
   assert.equal(await store.people(1, 0), 1);
+  // A fast computer can still be done before it is stopped.
   store.searchMs = 0;
-  assert.match(await see("/errors/1"), /These are too many errors to count/);
-  assert.match(await see("/errors?text=user:42"), /There is too much to look for/);
-  time.now += 31 * 24 * HOUR;
+  const until = async (path: string, words: RegExp) => {
+    for (;;) {
+      const page = await see(path);
+      if (words.test(page)) return page;
+    }
+  };
+  await until("/errors/1", /These are too many errors to count/);
+  const cut = await until("/errors?text=user:42", /There is too much to look for/);
+  assert.ok(!cut.includes("No open error has"), "that isn't known");
   store.searchMs = 5000;
+  await store.write(() => store.merge([1, 2], time.now));
+  assert.deepEqual(await found("user:Jane@example.com"), ["One"], "it is part of that one now");
+  assert.equal(await store.people(1, 0), 2);
+  time.now += 31 * 24 * HOUR;
   assert.deepEqual(await found("user:42"), [], "only the last 30 days");
 });
 
@@ -1141,6 +1182,122 @@ test("whatever an error holds, its page is short and holds no markup from it", a
   }
 });
 
+test("the short stack trace leaves out libraries and nothing else", async (t) => {
+  const { see, store } = await start(t);
+  const traces: [string, string][] = [
+    [
+      "RuntimeException: no total in /app/src/Cart.php:12\nStack trace:\n#0 /app/vendor/laravel/Kernel.php(5): Cart->total()\n#1 /app/index.php(3): handle()\n#2 {main}\nCaused by: PDOException: gone",
+      "RuntimeException: no total in /app/src/Cart.php:12\nStack trace:\n#1 /app/index.php(3): handle()\n#2 {main}\nCaused by: PDOException: gone",
+    ],
+    [
+      "Error: a\n    at total (/app/cart.js:1:1)\n    at next (/app/node_modules/x.js:1:1)\nCaused by: Error: root\n    at query (/app/node_modules/pg.js:1:1)",
+      "Error: a\n    at total (/app/cart.js:1:1)\nCaused by: Error: root",
+    ],
+    [
+      'Traceback (most recent call last):\n  File "/usr/lib/python3/dist-packages/x.py", line 1, in run\n    hidden()\n    ~~~~~~^^\n  [Previous line repeated 977 more times]\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+      'Traceback (most recent call last):\n  File "/app/cart.py", line 2, in total\n    price()\nKeyError: 1',
+    ],
+    [
+      "*fs.PathError: x\nshop.Total(0x1)\n\t/app/cart.go:12 +0x1d\nnet/http.serve(0x2)\n\t/usr/local/go/src/net/http/server.go:5 +0x1\nCaused by: *errors.errorString: no disk",
+      "*fs.PathError: x\nshop.Total(0x1)\n\t/app/cart.go:12 +0x1d\nCaused by: *errors.errorString: no disk",
+    ],
+  ];
+  const ruby = "/usr/lib/ruby/gems/3.3.0/gems/pg-1.5/lib/pg.rb";
+  traces.push([
+    `app/cart.rb:2:in 'total': no total (Lost)\n\tfrom ${ruby}:9:in 'each'\n${ruby}:7:in 'query': gone (PG::Error)\n\tfrom ${ruby}:8:in 'run'`,
+    `app/cart.rb:2:in 'total': no total (Lost)\n${ruby}:7:in 'query': gone (PG::Error)`,
+  ]);
+  const errors = traces.map(([stack], index): Event => {
+    const data = { attributes: { "exception.stacktrace": stack } };
+    return { time: Date.now(), kind: "error", type: `E${"x".repeat(index)}`, message: "a", data };
+  });
+  const issues = await store.write(() => store.addEvents(1, errors));
+  await store.flush();
+  for (const [index, [stack, short]] of traces.entries()) {
+    const page = (await see(`/errors/${issues[index]}`))
+      .replaceAll("&quot;", '"')
+      .replaceAll("&gt;", ">")
+      .replaceAll("&#39;", "'");
+    assert.ok(page.includes(`<pre>${short}</pre>`), short);
+    assert.ok(page.includes(`<pre>${stack}</pre>`), "the whole one is there too");
+  }
+});
+
+test("a stack trace of libraries only is shown whole, and a long line is read fast", () => {
+  const waiting =
+    "Error: a\n    at query (/app/node_modules/pg.js:1:1)\n    at async Promise.all (index 0)";
+  assert.equal(withoutLibraries(waiting).own, 0, "waiting for several is no place in the code");
+  assert.equal(
+    withoutLibraries(waiting.replace("async Promise.all (index", "eval (eval at x")).own,
+    0,
+  );
+  const started = performance.now();
+  withoutLibraries(":in `".repeat(20_000));
+  assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+});
+
+test("a person is found by an address that a setting keeps", async (t) => {
+  const { store } = await start(t, [], undefined, { keep: ["email"] });
+  const jane = fromSentry("One", { user: { email: "jane@example.com" } });
+  await store.write(() => store.addEvents(1, jane));
+  await store.flush();
+  assert.deepEqual(await store.issuesWith("user", "jane@example.com", 0), [1]);
+});
+
+test("what was removed is no person and no link, and the people are counted last", async (t) => {
+  const { see, store } = await start(t);
+  const card = "4111 1111 1111 1111";
+  await store.write(() =>
+    store.addEvents(1, [
+      ...fromSentry("One", { user: { id: card }, tags: { paid: card } }),
+      ...fromSentry("Two", { user: { id: card, email: "jane@example.com" } }),
+    ]),
+  );
+  await store.flush();
+  const one = await see("/errors/1");
+  assert.match(one, /<small>once<\/small>/);
+  assert.doesNotMatch(one, /person<|people</);
+  assert.match(one, /<dd>\[card number removed\]<\/dd>/);
+  assert.ok(!one.includes("/errors?text="));
+  assert.match(await see("/errors/2"), /text=user%3A%5Bemail/);
+  assert.equal(await store.people(2, 0), 1);
+  // Many people share what these are stored as.
+  await store.write(() => store.addEvents(1, fromSentry("Three", { user: { id: "10.0.0.7" } })));
+  await store.flush();
+  for (const other of ["5555 5555 5555 4444", "10.0.0.8", "jane@example.com 10.0.0.8"])
+    assert.deepEqual(await store.issuesWith("user", other, 0), [], other);
+  assert.deepEqual(await store.issuesWith("user", "Jane@example.com", 0), [2]);
+
+  const addresses = ["10.0.0.7", "2001:db8:1:2::7", "fd00::7"];
+  const [first] = await store.write(() =>
+    store.addEvents(1, [
+      ...addresses.flatMap((id) => fromSentry("Four", { user: { id } })),
+      ...fromSentry("Five", { user: { id: "o'brien@example.com" } }),
+      ...fromSentry("Six", { user: { id: "jane@example.com 10.0.0.7" } }),
+    ]),
+  );
+  await store.flush();
+  assert.equal(await store.people(Number(first), 0), 0, "nobody knows how many share an address");
+  const four = await see(`/errors/${first}`);
+  assert.match(four, /<dd>fd00::<\/dd>/);
+  assert.ok(!four.includes("/errors?text="));
+  assert.deepEqual(await store.issuesWith("user", "o'Brien@example.com", 0), [Number(first) + 1]);
+  assert.deepEqual(await store.issuesWith("user", "jane@example.com 10.0.0.9", 0), []);
+  const samples = store.samples.bind(store);
+  const people = store.people.bind(store);
+  let isReading = false;
+  store.samples = async (...input) => {
+    isReading = true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return samples(...input).finally(() => (isReading = false));
+  };
+  store.people = (...input) => {
+    assert.ok(!isReading, "both at once can take too much memory");
+    return people(...input);
+  };
+  assert.match(await see("/errors/2"), /<strong>1<\/strong>\s*(<[^>]*>)?\s*person/);
+});
+
 test("errors can be ignored for a while, merged, taken out and split on the pages", async (t) => {
   const { store, see, act, ask, time, cookie } = await start(t);
   const stack = "E: x\n    at total (/app/cart.js:1:2)";
@@ -1188,9 +1345,25 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   const once = await act("/errors", [["id", "4"], ["status", "week"]]); // prettier-ignore
   assert.match(await once.text(), /role="alert"[^>]*>What Hoofbeat itself found/);
   assert.equal(once.status, 400);
+  // Its messages would be told as new ones, though somebody has dealt with it.
+  await act("/errors/5", { status: "ignored" });
+  assert.ok(!(await see("/errors/5")).includes("Split by message"));
+  const late = await act("/errors/5", { action: "split" });
+  assert.deepEqual([late.status, store.issue(5)?.split], [400, null]);
+  await act("/errors/5", { status: "open" });
   assert.match(await see("/errors/5"), /Split by message/);
   await act("/errors/5", { action: "split" });
   assert.match(await see("/errors/5"), /This was split\./);
+  // Its messages are issues now. Merged again or alone, there is nothing left to split.
+  const again = ["order 2 is late", "card 8 was refused"].map((message) =>
+    event({ kind: "error", type: "Many", message, data }),
+  );
+  await store.write(() => store.merge(store.addEvents(1, again).map(Number), time.now));
+  await store.flush();
+  assert.match(await see("/errors/6"), /Merged into this/);
+  assert.ok(!(await see("/errors/6")).includes("Split by message"));
+  await merge("5", "6");
+  assert.ok(!(await see("/errors/5")).includes("Split by message"));
 
   // A form on another site changes nothing.
   const headers = { cookie, "sec-fetch-site": "cross-site" };

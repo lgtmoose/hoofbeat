@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type IncomingHttpHeaders, type RequestListener } from "node:http";
+import { randomBytes } from "node:crypto";
+import dns from "node:dns/promises";
+import {
+  Agent,
+  createServer,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type RequestListener,
+} from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { Alerts } from "../src/alerts.ts";
 import { safeFetch } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
@@ -194,8 +203,13 @@ test("a copy goes to Sentry also when Hoofbeat can't store the envelope", async 
 test("a slow Sentry holds nothing up, and copies are dropped when too many wait", async (t) => {
   const { store, got, key, api, point, post, after, counts } = await start(t, () => undefined);
   await point(DSN);
-  const large = envelope(key, "attachment", { x: "a".repeat(19_000_000) });
-  for (const body of [large, large]) assert.equal((await post(body)).status, 200);
+  // It can't be packed any smaller.
+  const large = (from: string) =>
+    Buffer.concat([
+      Buffer.from(`${envelope(from, "other")}\n{"type":"attachment","length":19000000}\n`),
+      randomBytes(19_000_000),
+    ]);
+  for (const body of [large(key), large(key)]) assert.equal((await post(body)).status, 200);
   assert.deepEqual((await after(1)).dropped, 1, "too many bytes");
   const all = await Promise.all(Array.from({ length: 105 }, () => post(envelope(key))));
   assert.ok(all.every(({ status }) => status === 200));
@@ -207,7 +221,7 @@ test("a slow Sentry holds nothing up, and copies are dropped when too many wait"
   assert.equal(store.issues("open")[0]?.count, 105);
   // Another project has its own places.
   await api("POST", "/projects", { name: "blog", sentryDsn: DSN });
-  await post(envelope(store.projects()[1]?.keys[0]?.key as string));
+  await post(large(store.projects()[1]?.keys[0]?.key as string));
   for (let tries = 0; got.length < 101 && tries < 300; tries++) await sleep(10);
   assert.equal(got.length, 101);
   // Those on their way belong to the DSN that they had.
@@ -237,6 +251,41 @@ test("a refusal is counted, and after a 429 only the same kind waits", async (t)
   await post(envelope(key, "check_in", { monitor_slug: "a", status: "ok" }));
   assert.equal((await after(7)).passed, 4, "nothing else waits");
   assert.equal(got.length, 6);
+
+  // Sessions count as a type too.
+  status = 429;
+  await post(`${envelope(key)}\n{"type":"session"}\n{}`);
+  await after(8);
+  status = 200;
+  await post(envelope(key));
+  assert.equal((await after(9)).passed, 5);
+});
+
+test("a copy is sent again when an open connection was closed just before", async (t) => {
+  let asked = 0;
+  const server = createServer((request, response) => {
+    // Each connection answers once, and is closed when it is used again.
+    const { socket } = request as { socket: { wasUsed?: boolean } & typeof request.socket };
+    asked++;
+    if (socket.wasUsed) return void socket.destroy();
+    socket.wasUsed = true;
+    request.resume().on("end", () => response.end("{}"));
+  }).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const send = safeFetch(true, undefined, new Agent({ keepAlive: true }));
+  const post = () =>
+    send(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`, {
+      method: "POST",
+      headers: {},
+      body: "a",
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    });
+  assert.equal((await post()).status, 200);
+  await sleep(20);
+  assert.equal((await post()).status, 200);
+  assert.equal(asked, 3);
 });
 
 test("the sender's address is known also when it left before the envelope was stored", async (t) => {
@@ -259,6 +308,76 @@ test("the sender's address is known also when it left before the envelope was st
   resolve();
   await after(1);
   assert.equal(got[0]?.headers["x-forwarded-for"], "127.0.0.1");
+});
+
+test("what is refused before it is unpacked is counted, if its key is known", async (t) => {
+  const { got, key, point, post, counts } = await start(t);
+  await post("nonsense", { "content-encoding": "gzip" }, `?sentry_key=${key}`);
+  await point(DSN);
+  const broken = await post("nonsense", { "content-encoding": "gzip" }, `?sentry_key=${key}`);
+  assert.equal(broken.status, 400);
+  const { at, ...now } = await counts();
+  assert.deepEqual(now, { passed: 0, failed: 0, dropped: 1, reason: "Can't decompress" });
+  assert.ok(at);
+  const bomb = gzipSync(Buffer.alloc(21 * 1024 * 1024));
+  assert.equal(
+    (await post(bomb, { "content-encoding": "gzip" }, `?sentry_key=${key}`)).status,
+    413,
+  );
+  assert.equal((await counts()).dropped, 2);
+  assert.equal(got.length, 0);
+});
+
+test("a large copy is packed, and a pause that is over makes room for others", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const sent: { headers: Record<string, string>; body: string | Buffer }[] = [];
+  let wait = "";
+  const store = {
+    rows: (sql: string) => (sql.includes("sentry") ? [{ sentry: DSN }] : []),
+  } as unknown as Store;
+  const relay = new Relay(store, new URL("https://hoof.example"), false, async (_, init) => {
+    sent.push(init);
+    return new Response(null, wait ? { status: 429, headers: { "retry-after": wait } } : {});
+  });
+  const request = { headers: {}, url: "/" } as IncomingMessage;
+  const pass = (types: string, body = "{}\n") =>
+    relay.pass(1, types, request, undefined, Buffer.from(body));
+
+  // 16 MB that came as a few KB also leaves as a few.
+  const rest = "a".repeat(16_000_000);
+  await pass("other", `{"dsn":"x"}\n${rest}`);
+  assert.equal(sent[0]?.headers["content-encoding"], "gzip");
+  assert.ok(Number(sent[0]?.body.length) < 100_000);
+  assert.equal(
+    gunzipSync(sent[0]?.body ?? "").toString(),
+    `${JSON.stringify({ dsn: DSN })}\n${rest}`,
+  );
+  await pass("small");
+  assert.equal(sent[1]?.headers["content-encoding"], undefined);
+
+  wait = "3000";
+  await pass("replay");
+  wait = "1";
+  for (let made = 0; made < 99; made++) await pass(`made-up-${made}`);
+  t.mock.timers.tick(2000);
+  await pass("one-more");
+  const before = sent.length;
+  await pass("replay");
+  assert.equal(sent.length, before, "it still waits");
+});
+
+test("a private host can also have a name that only the system knows", async (t) => {
+  t.mock.method(dns, "lookup", () => Promise.resolve([{ address: "127.0.0.1", family: 4 }]));
+  syncBuiltinESMExports();
+  t.after(() => (t.mock.restoreAll(), syncBuiltinESMExports()));
+  const dsn = "https://abc@sentry.invalid:1/1";
+  const store = {
+    rows: (sql: string) => (sql.includes("sentry") ? [{ sentry: dsn }] : []),
+  } as unknown as Store;
+  const relay = new Relay(store, new URL("https://hoof.example"), true);
+  const request = { headers: {}, url: "/" } as IncomingMessage;
+  await relay.pass(1, "event", request, undefined, Buffer.from("{}\n"));
+  assert.equal(relay.counts(1, dsn)?.reason, "The connection was refused");
 });
 
 test("a name is looked up once in 30 seconds, and again after it failed", async (t) => {
@@ -306,6 +425,10 @@ test("only a public DSN of another server is taken, and copies never go in circl
     assert.match(error, why, dsn);
   }
   assert.equal(await counts(), null);
+  const own = new Relay(store, new URL("https://hoof.example"), true);
+  for (const dsn of ["https://abc@sentry/1", "https://abc@10.0.0.1:9000/1"])
+    assert.equal(own.check(dsn), dsn, "with HOOFBEAT_CHECK_PRIVATE=true");
+  assert.throws(() => own.check("https://abc@169.254.169.254/1"), /public/);
   await point("https://abc:oldsecret@sentry.example/1");
   assert.equal(store.projects()[0]?.sentryDsn, "https://abc@sentry.example/1");
   assert.equal(store.projects()[0]?.name, "shop");

@@ -193,7 +193,7 @@ export const PROJECT = {
   name: { type: "string", maxLength: 60 },
   sentryDsn: text(
     500,
-    "A copy of all that Sentry's SDKs send to this project goes to this DSN, with personal data. Null stops it",
+    "A copy of each envelope that Sentry's SDKs send to this project goes to this DSN, with personal data. Null stops it",
   ),
 } satisfies Shape;
 export const UNTIL: Field = {

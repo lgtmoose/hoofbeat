@@ -340,6 +340,13 @@ h1 {
 .plain .split {
   display: block;
 }
+.plain .actions {
+  align-items: end;
+}
+.plain .about {
+  position: static;
+  margin: 24px 0 28px;
+}
 .door form.fields {
   grid-template-columns: 1fr;
 }
@@ -615,7 +622,7 @@ nav small {
   overflow: visible;
 }
 .act .actions > button {
-  border-color: color-mix(in srgb, var(--line-strong) 55%, var(--line));
+  border-color: var(--line-strong);
   background: var(--surface);
   color: var(--ink);
 }
@@ -1082,7 +1089,7 @@ button:hover,
 .quiet,
 .danger,
 .menu > summary {
-  border-color: color-mix(in srgb, var(--line-strong) 55%, var(--line));
+  border-color: var(--line-strong);
   background: var(--surface);
   color: var(--ink);
 }
@@ -1595,6 +1602,7 @@ svg g:hover {
   }
   .list .when {
     width: 82px;
+    white-space: normal;
   }
   .list .chart {
     width: 84px;

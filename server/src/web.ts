@@ -359,7 +359,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   const answered = (alert: Alert) =>
     alert.acked !== null &&
     html`<p>
-      <strong>${alert.acked_by}</strong> ${alert.remind ? "snoozed this" : "is on it"}
+      <strong>${alert.acked_by}</strong>
+      ${alert.remind ? "snoozed this" : `${alert.closed ? "was" : "is"} on it`}
       (${ago(alert.acked)}).
       ${alert.remind && !alert.closed && html`The next reminder is ${ago(alert.remind)}.`}
     </p>`;
@@ -927,7 +928,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </p>`
       }
       ${issues.length === MAX_ISSUES && html`<p class="muted">These are the latest ${MAX_ISSUES}.</p>`}
-      ${!issues.length && html`<section class="empty">${none}</section>`}
+      ${!issues.length && !isPart && html`<section class="empty">${none}</section>`}
       ${
         issues.length > 0 &&
         html`<form method="post">
@@ -995,14 +996,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     link.searchParams.set(name, lines.filter(Boolean).join("\n\n"));
     return link.href;
   };
+
   /** What was merged into an error, and whether its messages go apart. */
   function groups(issue: Issue, samples: Event[], user: User) {
     const parts = store.parts(issue.id);
     const canChange = may(user, "member");
     const isMixed = samples.some(({ message }) => message !== samples[0]?.message);
-    const canSplit = canChange && ![issue, ...parts].every(({ split }) => split) && isMixed;
-    // As they are grouped when they arrive. Is there one whose events say different things?
-    const all = canSplit ? samples.map((one) => store.maps.resolve(issue.project, one).event) : [];
+    const whole = new Set([issue, ...parts].flatMap(({ split, hash }) => (split ? [] : hash)));
+    // As they are grouped when they arrive, and only those that a split would change.
+    const all =
+      canChange && isMixed && issue.status === "open"
+        ? samples
+            .map((one) => store.maps.resolve(issue.project, one).event)
+            .filter((one) => whole.has(describe(one).hash))
+        : [];
+    // Is there one whose events say different things?
     const kinds = (isSplit: boolean) => new Set(all.map((one) => describe(one, isSplit).hash)).size;
     return html`${
       parts.length > 0 &&
@@ -1011,7 +1019,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           parts.map((part) =>
             item(
               part.title,
-              html`${tags(part)} ${part.place} ${times(part.count)}`,
+              html`${[tags(part), part.place, times(part.count)].filter(Boolean).flatMap((one, index) => (index ? [" · ", one] : [one]))}`,
               canChange &&
                 html`<form method="post">
                   <button name="part" value="${part.id}" class="quiet">Take out again</button>
@@ -1040,9 +1048,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const [size, bars] = isNew ? [DAY / 24, 48] : [DAY, 30];
     const since = (Math.floor(now / size) - bars + 1) * size;
     const span = `Last ${bars} ${isNew ? "hours" : "days"}`;
-    const [samples, people, counts] = await Promise.all([
+    const [samples, counts] = await Promise.all([
       store.samples(issue.id, 10),
-      store.people(issue.id, month),
       store.query(
         `SELECT (epoch_ms(time) // ${size})::INTEGER AS bar, count(*)::INTEGER AS n
          FROM events WHERE issue IN (${store.family(issue.id)}) AND time >= epoch_ms($1::BIGINT)
@@ -1050,6 +1057,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         [since],
       ),
     ]);
+    // Not at the same time: together they could take more memory than there is.
+    const people = await store.people(issue.id, month);
     const perBar = new Map(counts.map((row) => [Number(row["bar"]), Number(row["n"])]));
     const most = Math.max(1, ...perBar.values());
     const marked = Array.from({ length: bars }, (_, index) => {
@@ -1155,7 +1164,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       }
       ${
         newest &&
-        html`${stepsOf(newest.data)} ${whatWas(newest.data)}
+        html`${stepsOf(newest.data)} ${whatWas(newest.data, issue.status)}
           <details>
             <summary>Everything that was sent</summary>
             ${sentWith(newest.data)}
@@ -1314,8 +1323,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           </p>`
         }
         <small>
-          What Sentry's SDKs send to this project also goes there, as your apps sent it. Hoofbeat
-          doesn't remove personal data from this copy. Empty turns it off.
+          The envelopes that Sentry's SDKs send to this project also go there, as your apps sent
+          them. Hoofbeat doesn't remove personal data from this copy. Empty turns it off.
         </small>
       </details>`;
     };
@@ -1522,16 +1531,32 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (!isOwn) throw new BadInput("This form was sent from another site.", 403);
   }
 
-  /** Answers a request for a page. `undefined` means that it is not one. */
-  return async (request: IncomingMessage, url: URL, read: () => Promise<Buffer>) => {
+  const notFound = (user: User) =>
+    page({
+      heading: "Not found",
+      body: html`<p>It may have been deleted, or the address is wrong.</p>`,
+      user,
+      status: 404,
+    });
+
+  /** Answers a request for a page. `undefined` means that it is not one. `isLost` is an address that
+   * nothing answers, which is a page for whoever is signed in. */
+  return async (
+    request: IncomingMessage,
+    url: URL,
+    read: () => Promise<Buffer>,
+    isLost = false,
+  ) => {
     const words = DONE.get(url.searchParams.get("done") ?? "");
     // The links and forms of the page don't take it along.
     const own = new URL(url);
     own.searchParams.delete("done");
-    const found = await respond(request, own, read);
-    if (!found?.layout) return found;
-    const { user, at = "", isPublic } = found.layout;
-    const side = !!user && !isPublic && sideBar(store, user, at, own);
+    const user = isLost && session(request);
+    const found = isLost ? user && notFound(user) : await respond(request, own, read);
+    if (!found) return undefined;
+    if (!found.layout) return found;
+    const { user: reader, at = "", isPublic } = found.layout;
+    const side = !!reader && !isPublic && sideBar(store, reader, at, own);
     // A refused form is sent to the same address.
     const said = request.method === "POST" || found.status !== 200 ? undefined : words;
     const body = draw(found.layout, side, own, said);
@@ -1677,12 +1702,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (issue) return errorPage(issue, user);
     const job = kind === "jobs" ? store.job(Number(id)) : undefined;
     if (job) return form ? changeJob(job, form, user) : jobPage(job, user);
-    return page({
-      heading: "Not found",
-      body: html`<p>It may have been deleted.</p>`,
-      user,
-      status: 404,
-    });
+    return notFound(user);
   }
 
   /** What the quick search finds: jobs and open errors. */

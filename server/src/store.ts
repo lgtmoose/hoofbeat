@@ -13,7 +13,7 @@ import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
-import { redactor, type RedactOptions } from "./redact.ts";
+import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import {
   DEFAULTS,
@@ -164,6 +164,7 @@ export interface Issue {
   id: number;
   project: number;
   env: string;
+  hash: string;
   title: string;
   place: string;
   service: string | null;
@@ -549,14 +550,16 @@ const MIGRATIONS = [
    CREATE INDEX crashes_project ON crashes (project, seq);`,
   // The DSN that copies go to.
   "ALTER TABLE projects ADD COLUMN sentry TEXT;",
-  // What was merged into an error goes away with it.
+  // What was merged into an error goes away with it. Hoofbeat's own errors get an owner. Of those
+  // that a deploy brought, only the title tells.
   `ALTER TABLE issues ADD COLUMN until INTEGER;
    ALTER TABLE issues ADD COLUMN times INTEGER;
    ALTER TABLE issues ADD COLUMN more INTEGER;
    ALTER TABLE issues ADD COLUMN split INTEGER;
    ALTER TABLE issues ADD COLUMN part INTEGER REFERENCES issues ON DELETE CASCADE;
    CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;
-   UPDATE issues SET owner = 0 WHERE owner IS NULL AND id IN (SELECT issue FROM warnings);`,
+   UPDATE issues SET owner = 0 WHERE owner IS NULL AND (id IN (SELECT issue FROM warnings)
+     OR title GLOB '* does worse: [0-9]* times in [0-9]* minutes, and at most [0-9]* in half an hour before: *');`,
 ];
 
 /**
@@ -594,7 +597,7 @@ export interface Ignored {
 function wasIgnored({ until, changed, times, more }: Issue, time: number): string | undefined {
   if (until && time > until)
     return `Happened again after ${duration((until - (changed ?? 0)) / 1000)} of being ignored`;
-  if (!more || more > 1) return undefined;
+  if (!more || more > 1 || time <= (changed ?? 0)) return undefined;
   return times === 1 ? "Happened once more" : `Happened ${times} more times`;
 }
 
@@ -1003,11 +1006,14 @@ export class Store {
     let { hash, title, place } = describe(event);
     let isShared = false;
     let isSplit = false;
+    /** The releases that had the error before it was split. */
+    let had: string[] = [];
     const find = (): Issue | undefined => {
       const sql = "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?";
       const [one] = this.rows(sql, project, env, hash) as unknown as Issue[];
       if (!one?.split || isSplit || isShared) return one;
       isSplit = true;
+      had = JSON.parse(this.issue(one.id)?.releases ?? "[]") as string[];
       ({ hash, title, place } = describe(event, true));
       return find();
     };
@@ -1029,6 +1035,7 @@ export class Store {
         env = "production";
         // That there are too many is news, whichever job it was.
         job = undefined;
+        had = [];
         isShared = true;
       } else if (counts.issues.size >= MAX_ENVS && !counts.issues.has(env) && !counts.isOwn)
         env = "other";
@@ -1036,8 +1043,7 @@ export class Store {
     }
     // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy. Nor
     // does a flood, which can be from several environments.
-    const cause = () => {
-      const isNone = counts.isOwn || isShared;
+    const cause = (isNone = counts.isOwn || isShared) => {
       const found = isNone ? undefined : this.#causeOf(project, event);
       // Until its own deploy is reported, the release says what to wait for.
       // A release that something else replaced long ago can also be on its way back.
@@ -1068,16 +1074,20 @@ export class Store {
         ["New", place && `at ${place}`, where && `from ${where}`].filter(Boolean).join(" "),
         time,
         time,
-        JSON.stringify(release ? [release] : []),
+        // After a fix, one of them doesn't bring it back.
+        JSON.stringify([...new Set([...had, ...(release ? [release] : [])])].slice(-MAX_RELEASES)),
         Date.now(),
         job ?? null,
         job ? Date.now() : null,
-        ...cause(),
+        // After a split, what isn't new is a new one too.
+        ...cause(counts.isOwn || isShared || isSplit),
         counts.isOwn ? 0 : null,
       );
       return Number(added.lastInsertRowid);
     }
     const { id } = found;
+    // One from before an upgrade doesn't say yet whose it is.
+    if (counts.isOwn) this.run("UPDATE issues SET owner = coalesce(owner, 0) WHERE id = ?", id);
     if (found.part) {
       // Its own numbers are for when it is taken out again.
       this.run("UPDATE issues SET count = count + 1, last = max(last, ?) WHERE id = ?", time, id);
@@ -1091,7 +1101,7 @@ export class Store {
     // A release that is known can't bring the issue back, so one with a slow clock isn't noted.
     if (!known && back) releases.push(release);
     this.run(
-      "UPDATE issues SET count = count + 1, more = more - 1, last = max(last, ?), releases = ? WHERE id = ?",
+      "UPDATE issues SET count = count + 1, more = more - (?1 > changed), last = max(last, ?1), releases = ?2 WHERE id = ?3",
       time,
       JSON.stringify(releases.slice(-MAX_RELEASES)),
       found.id,
@@ -1152,22 +1162,33 @@ export class Store {
 
   /** The issues with an error since `from` that has this tag. With "user", also those of this person. */
   async issuesWith(name: string, value: string, from: number, project?: number): Promise<number[]> {
-    // As it was stored: an email address is a code there. DuckDB refuses NUL and half an emoji.
+    // DuckDB refuses NUL and half an emoji.
     const clean = (words: string) => words.replaceAll("\0", "").toWellFormed();
-    const wanted = clean(this.#redact.text(value));
+    // An email address is stored as a code, unless a setting keeps it. What else is stored in place
+    // of a value is the same for many people, so the rest around the code must be as it was.
+    const code = this.#redact.text(value);
+    const rest = code.split(/\[email \w+\]/);
+    const isCode = rest.length > 1 && rest.every((part) => value.includes(part));
+    const wanted = [clean(value), clean(isCode ? code : value)];
     const key = clean(name).replaceAll("~", "~0").replaceAll("/", "~1");
     const paths = [`/tags/${key}`, `/attributes/${key}`, ...(name === "user" ? PERSON : [])];
-    const list = paths.map((_, index) => `$${index + 5}`).join(", ");
+    const list = paths.map((_, index) => `$${index + 7}`).join(", ");
     // Looking for the text first is faster. The rest of the test is outside, or DuckDB would do it
     // before it takes the parts apart.
     const sent = fromData(
-      `issue, CASE WHEN contains(data::VARCHAR, $3) THEN data ->> [${list}] END AS sent`,
+      `issue, CASE WHEN contains(data::VARCHAR, $3) OR contains(data::VARCHAR, $4) THEN data ->> [${list}] END AS sent`,
       `kind = 'error' AND issue IS NOT NULL AND time >= epoch_ms($1::BIGINT)
        AND ($2 IS NULL OR project = $2)`,
     );
     const found = await this.#read(
-      `SELECT issue FROM (${sent}) GROUP BY issue HAVING bool_or(list_contains(sent, $4))`,
-      [from, project ?? null, JSON.stringify(wanted).slice(1, -1), wanted, ...paths],
+      `SELECT issue FROM (${sent}) GROUP BY issue HAVING bool_or(list_has_any(sent, [$5, $6]))`,
+      [
+        from,
+        project ?? null,
+        ...wanted.map((one) => JSON.stringify(one).slice(1, -1)),
+        ...wanted,
+        ...paths,
+      ],
     );
     return found.flatMap(({ issue }) => issue ?? []);
   }
@@ -1176,7 +1197,12 @@ export class Store {
   async people(issue: number, from: number): Promise<number | string> {
     if (this.#searches)
       return "The people weren't counted, because a search is running. Try again soon.";
-    const names = PERSON.map((_, index) => `nullif(sent[${index + 1}], '')`).join(", ");
+    const names = PERSON.map((_, index) => `sent[${index + 1}]`)
+      .map(
+        (one) =>
+          `CASE WHEN ${one} <> '' AND NOT regexp_matches(${one}, '${SHARED.source}', 'i') THEN ${one} END`,
+      )
+      .join(", ");
     const sent = fromData(
       `data ->> ['${PERSON.join("', '")}'] AS sent`,
       `issue IN (${this.family(issue)}) AND time >= epoch_ms($1::BIGINT)`,
@@ -1511,14 +1537,21 @@ export class Store {
       .flatMap((id) => this.issue(id) ?? []);
     const [main] = all;
     if (!main || all.length < 2) throw new StoreError("Choose two or more errors to merge.");
-    const isNear = ({ project, env }: Issue) =>
-      project === main.project && sameEnv(env) === sameEnv(main.env);
+    // Spelled the same too, because alerts and quiet environments go by that.
+    const isNear = ({ project, env }: Issue) => project === main.project && env === main.env;
     if (!all.every(isNear))
       throw new StoreError("Only errors of the same project and environment can be merged.");
     // Others would need rules for whose mark counts.
     if (all.some(({ status }) => status !== "open"))
       throw new StoreError("Only open errors can be merged. Open the others again first.");
     if (all.some(isOwn)) throw new StoreError("What Hoofbeat itself found can't be merged.");
+    // That ends with the job, also when the error goes on.
+    const inJob = "SELECT 1 FROM alerts WHERE id = ? AND kind = 'job' AND closed IS NULL";
+    const told = all.find(({ alert }) => this.rows(inJob, alert).length);
+    if (told)
+      throw new StoreError(
+        `"${told.title}" is part of the alert of a job. Merge it when that is over.`,
+      );
     const chosen = JSON.stringify(all.map(({ id }) => id));
     const those = "(SELECT value FROM json_each(?1))";
     // The latest of each come last, as only so many are kept.
@@ -1527,15 +1560,18 @@ export class Store {
       .sort(([a], [b]) => a - b)
       .map(([, release]) => release);
     // It goes on in an alert that people were told of and that is open, so they aren't told twice.
+    // Without one, they are told if they don't know one of them yet. The message about a job that
+    // broke last can still get lost, and then the whole is told instead.
     // The deploy of that one didn't bring this one, nor the other way around.
     this.run(
       `UPDATE issues SET releases = ?2, (count, first, last) = (
            SELECT sum(count), min(first), max(last) FROM issues WHERE id IN ${those}),
-         (${MARK}, back, sure) = (
-           SELECT ${MARK}, max(created, coalesce(back, 0)), iif(alert IS issues.alert, issues.sure, 0)
+         (${MARK}, back, sure, came_in) = (
+           SELECT ${MARK}, max(created, coalesce(back, 0)), iif(id = issues.id, sure, 0),
+             iif(id = issues.id, came_in, NULL)
            FROM issues AS one WHERE id IN ${those}
-           ORDER BY told DESC,
-             EXISTS (SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, id LIMIT 1)
+           ORDER BY told AND EXISTS (
+             SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, told, cause DESC, id LIMIT 1)
        WHERE id = ?3`,
       chosen,
       JSON.stringify([...new Set(releases)].slice(0, MAX_RELEASES).toReversed()),
@@ -1564,9 +1600,8 @@ export class Store {
     const own = "(SELECT count FROM issues WHERE id = ?2 AND part = ?1)";
     this.run(`UPDATE issues SET count = count - coalesce(${own}, 0) WHERE id = ?1`, issue, part);
     this.run(
-      `UPDATE issues SET part = NULL, (${MARK}, releases, back, sure) = (
-         SELECT ${MARK}, releases, max(back, coalesce(issues.back, 0)),
-           iif(alert IS issues.alert, issues.sure, 0)
+      `UPDATE issues SET part = NULL, sure = 0, came_in = NULL, (${MARK}, releases, back) = (
+         SELECT ${MARK}, releases, max(back, coalesce(issues.back, 0))
          FROM issues AS main WHERE id = ?1)
        WHERE id = ?2 AND part = ?1`,
       issue,
@@ -1576,6 +1611,9 @@ export class Store {
 
   /** From now on, each message of an issue is one of its own. */
   split(issue: number) {
+    // The messages of another would be told as new ones, though somebody has dealt with them.
+    if (this.issue(issue)?.status !== "open")
+      throw new StoreError("Only open errors can be split. Open it again first.");
     this.run("UPDATE issues SET split = 1 WHERE id = ?1 OR part = ?1", issue);
   }
 
@@ -2444,7 +2482,16 @@ export class Store {
   }
 
   async query(sql: string, values: (string | number)[] = []) {
-    return (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    const read = async () => (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    try {
+      return await read();
+    } catch (error) {
+      if (!String(error).includes("Out of Memory")) throw error;
+      // A search can take all of it for a moment. Once more in its line, so that none runs then.
+      const again = this.#turn.then(read);
+      this.#turn = again.catch(() => undefined);
+      return again;
+    }
   }
 
   /** Copies everything to `target`, in place of what is there, while Hoofbeat keeps working. */

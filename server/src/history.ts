@@ -54,12 +54,11 @@ export function historyPages(store: Store, alerts: Alerts, clock: () => number, 
     if (sent.length)
       return table(
         "Messages",
-        ["Channel", ["Message", "release"]],
+        ["Channel"],
         sent.map(
           (one) =>
             html`<tr>
-              <td class="full">${fate(one)}</td>
-              <td class="release">${EVENTS[one.event]}</td>
+              <td class="full">${fate(one)} <small>${EVENTS[one.event]}</small></td>
             </tr>`,
         ),
       );
