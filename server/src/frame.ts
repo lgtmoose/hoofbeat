@@ -57,6 +57,53 @@ export const facts = (all: [name: string, value: Html | string | number | false 
     )}
   </dl>`;
 
+type Fact = Parameters<typeof facts>[0];
+/** What one thing is: its state, a few big numbers and facts. It stays in sight next to the rest. */
+export const panel = (
+  name: string,
+  state: Html,
+  numbers: [value: string | number | false, words: string, title?: string][],
+  all: Fact,
+) => {
+  const known = numbers.filter(([value]) => value);
+  return html`<aside class="about" aria-label="${name}">
+    ${state}
+    ${
+      known.length > 0 &&
+      html`<div class="numbers">
+        ${known.map(([value, words, title]) => html`<div title="${title}"><strong>${value}</strong> ${words}</div>`)}
+      </div>`
+    }
+    ${facts(all)}
+  </aside>`;
+};
+/** The page of one thing. On a phone, the panel is after the first part. */
+export const split = (first: Html | false, about: Html, rest: Html) =>
+  html`<div class="split">
+    ${first && html`<div>${first}</div>`} ${about}
+    <div>${rest}</div>
+  </div>`;
+
+/** One of a few things that can be changed where they are listed, such as a person or a key. */
+export const item = (
+  name: Html | string,
+  note: Html | string,
+  buttons?: Html | false,
+  more?: Html | false,
+) =>
+  html`<li>
+    <div>
+      ${typeof name === "string" ? html`<strong>${name}</strong>` : name}
+      <small class="block">${note}</small>
+    </div>
+    ${buttons} ${more && html`<div class="all">${more}</div>`}
+  </li>`;
+export const items = (all: Html[]) =>
+  all.length > 0 &&
+  html`<ul class="items">
+    ${all}
+  </ul>`;
+
 /** A button that opens more buttons. */
 export const menu = (words: string, inside: Html | Html[]) =>
   html`<details class="menu">
@@ -69,7 +116,7 @@ export const tabs = (
   name: string,
   all: { to: string; words: string; count?: number | undefined; here: boolean }[],
 ) =>
-  html`<nav class="tabs" aria-label="${name}">
+  html`<nav aria-label="${name}">
     ${all.map(
       ({ to, words, count, here }) =>
         html`<a href="${to}" ${here && html`aria-current="page"`}
@@ -78,13 +125,22 @@ export const tabs = (
     )}
   </nav>`;
 
-/** The search field of a list. What else is chosen stays. */
+/** The way to newer and older ones. */
+export const pages = (all: ([to: string, words: string] | false | undefined | 0)[]) =>
+  html`<p class="actions">
+    ${all.map((one) => one && html`<a class="button quiet" href="${one[0]}">${one[1]}</a>`)}
+  </p>`;
+
+/** What else was chosen goes along with a form that asks for some of it. An older page doesn't. */
+export const kept = (params: URLSearchParams, asked: string[]) =>
+  [...params]
+    .filter(([name]) => name !== "before" && !asked.includes(name))
+    .map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`);
+
+/** The search field of a list. */
 export const search = (params: URLSearchParams, hint: string, more?: Html) =>
   html`<form class="search" role="search">
-    ${[...params]
-      .filter(([name]) => name !== "text")
-      .map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`)}
-    ${icon("search")}
+    ${kept(params, ["text"])} ${icon("search")}
     <input
       type="search"
       name="text"

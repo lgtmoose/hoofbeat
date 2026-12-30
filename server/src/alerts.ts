@@ -32,7 +32,7 @@ const trimmed = (name: string) => `trim(${name}, char(9, 10, 13, 32))`;
 const HEARS = `coalesce(channels.project, place.project) = place.project
   AND (envs IS NULL OR lower(${trimmed("place.env")}) IN (SELECT lower(value) FROM json_each(envs)))`;
 
-interface Change {
+export interface Change {
   job: string;
   env: string;
   status: Status;

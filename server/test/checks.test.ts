@@ -846,7 +846,7 @@ test("a person adds, changes, pauses and deletes a check", async (t) => {
     contains: "Sign in",
   });
   assert.match(await see("/checks"), /href="\/jobs\/1">Shop/);
-  assert.match(await see("/jobs/1"), /https:\/\/shop\.example\/.*\s*<a href="\/checks\/1"/);
+  assert.match(await see("/jobs/1"), /href="\/checks\/1"[^]*https:\/\/shop\.example\//);
   assert.match(await see("/checks/1"), /value="Sign in"/);
 
   await post("/jobs/1", { action: "settings", schedule: "", failures: "2" }, cookie);

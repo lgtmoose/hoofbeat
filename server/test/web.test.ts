@@ -465,10 +465,11 @@ test("the pages say what became of each message, and home names a channel that f
   assert.doesNotMatch(await see("/"), /Hoofbeat itself/);
   await alerts.deliver(time.now);
   const list = await see("/alerts");
-  assert.match(list, /Nobody has answered yet/);
-  assert.match(list, /good-one: sent/);
+  assert.match(list, /I'm on it/);
+  const alert = await see("/alerts/1");
+  assert.match(alert, /Nobody has answered yet/);
+  assert.match(alert, /good-one: sent/);
   assert.match(list, /bad-one: refused 1 time<\/span>: it answered &lt;502&gt;\.\s+Trying again/);
-  assert.match(list, /Messages: 1\s+sent, 1 not sent/);
   assert.match(await see("/"), /bad-one<\/strong> refuses alerts[^]*1 message is waiting/);
   assert.match(await see("/alerts/1"), /bad-one: refused/);
   const link = `/alerts/1?key=${alertKey("admin", 1)}`;
@@ -485,7 +486,10 @@ test("the pages say what became of each message, and home names a channel that f
   assert.doesNotMatch(await see("/"), /Hoofbeat itself/);
   await ping("a", "ok");
   const past = await see("/alerts");
-  assert.match(past, /Nothing is open[^]*over after[^]*<strong>Sam<\/strong>\s+is on it/);
+  assert.match(
+    past,
+    /Nothing is open[^]*<strong>Sam<\/strong>\s+is on it[^]*<td class="when">\s*1 hour</,
+  );
 
   await ping("b", "fail", "laptop");
   assert.match(await see("/alerts"), /<strong>laptop<\/strong> is a quiet environment/);
@@ -514,7 +518,8 @@ test("with no jobs, home still names a channel that fails", async (t) => {
   await act("/errors/1", { status: "fixed" });
   assert.match(await see("/"), /<strong>one<\/strong> refuses alerts[^]*Send the first ping/);
   // Sam handled it, by marking the error.
-  assert.doesNotMatch(await see("/alerts"), /Nobody/);
+  assert.doesNotMatch(await see("/alerts"), /I'm on it/);
+  assert.doesNotMatch(await see("/alerts/1"), /Nobody/);
 
   time.now += HOUR;
   await store.write(() =>
@@ -646,7 +651,7 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   const late = await act("/jobs/1", { action: "accept", numbers: '{"rows":5}' });
   assert.match(await late.text(), /The job has run again meanwhile/);
   await act("/jobs/1", { action: "accept", numbers: '{"rows":3}' });
-  assert.match(await see("/jobs/1"), /0 of the last 60/);
+  assert.match(await see("/jobs/1"), /0 of 60<\/strong> runs went wrong/);
   assert.doesNotMatch(await see("/jobs/1"), /It finished, but/);
   // Two people who add one at the same time both get the history.
   await Promise.all([
@@ -846,8 +851,8 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.match(failing, /href="\/\?status=failing"\s+aria-current="page"/);
   assert.match(await see("/?status=nope"), /No job is like this/);
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
-  assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
-  assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
+  assert.match(await see("/jobs/1"), /<strong>10 minutes<\/strong> usually/);
+  assert.match(await see("/jobs/2"), /<strong>0 ms<\/strong> usually/);
   assert.match(await see("/?status=late&project=1"), /href="\/\?project=1">Show all of them/);
   // This page is where somebody looks when the event database fails.
   store.query = () => Promise.reject(new Error("no disk"));
@@ -898,11 +903,7 @@ test("what was saved is said on the next page", async (t) => {
   const text = await refused.text();
   assert.equal(refused.status, 400);
   assert.ok(!text.includes('role="status"'), "it was not saved");
-  assert.match(
-    text,
-    /<\/h1>\s*<\/div>\s*<div class="content">\s*<p role="alert"/,
-    "the refusal is at the top",
-  );
+  assert.match(text, /<div class="content">\s*<p role="alert"/, "the refusal is at the top");
 });
 
 /** An error as one of Sentry's SDKs sends it, with whatever else. */

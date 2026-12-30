@@ -300,7 +300,7 @@ h1 {
   color: var(--line-strong);
   content: "/";
 }
-.bar > form {
+.bar > :last-child:not(h1) {
   flex: none;
   margin-left: auto;
 }
@@ -335,6 +335,9 @@ h1 {
   background: var(--raised);
   margin-top: 10vh;
   padding: 24px;
+}
+.plain .split {
+  display: block;
 }
 .door form.fields {
   grid-template-columns: 1fr;
@@ -425,6 +428,9 @@ main nav {
 }
 main nav:not(:has(a)) {
   display: none;
+}
+main nav + form {
+  margin-top: 14px;
 }
 main nav a {
   border-radius: 5px;
@@ -528,6 +534,46 @@ nav small {
 }
 .list td > p {
   margin-block: 0;
+}
+/* What is said here is nowhere else. */
+.list .time {
+  width: 148px;
+}
+.list:has(.time) td {
+  height: 36px;
+}
+.list td.time {
+  font: 12.5px var(--mono);
+}
+.list .what {
+  width: 104px;
+}
+.list .link {
+  width: 130px;
+}
+.list td.link a {
+  position: relative;
+  z-index: 1;
+  color: var(--muted);
+  font-weight: 400;
+}
+.list td.link a:hover {
+  color: var(--link);
+  text-decoration: underline;
+}
+.list td.link a::after {
+  display: none;
+}
+.list tr[aria-current] {
+  background: var(--hover);
+  box-shadow: -3px 0 var(--link);
+}
+.list td.full {
+  white-space: normal;
+}
+.list b {
+  color: var(--ink);
+  font-weight: 500;
 }
 .list .pick {
   width: 32px;
@@ -656,6 +702,10 @@ p.state {
   align-items: start;
   grid-template-rows: auto 1fr;
 }
+.split > div:first-child > :first-child,
+.about:first-child + div > :first-child {
+  margin-top: 0;
+}
 .about {
   position: sticky;
   top: calc(var(--bar) + 16px);
@@ -670,6 +720,12 @@ p.state {
 .about > p {
   color: var(--muted);
   margin: 2px 0 0 24px;
+}
+.about .state + .props,
+.about p + .props {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 8px;
 }
 .numbers {
   display: flex;
@@ -695,7 +751,11 @@ p.state {
   gap: 12px;
   padding: 4px 0;
 }
+.props dt {
+  color: var(--muted);
+}
 .props dd {
+  margin: 0;
   font-weight: 400;
 }
 .tags > dl {
@@ -715,7 +775,7 @@ p.state {
 .lead + p {
   margin-top: 2px;
 }
-.lead.said {
+.said {
   display: none;
 }
 .lead.said + p {
@@ -805,6 +865,56 @@ p.state {
   margin: 2px 0;
 }
 
+/* A few things that are changed where they are listed. */
+.items {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 8px 0 16px;
+}
+.items > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  align-items: center;
+  padding: 10px 14px;
+}
+.items > li:first-child {
+  border: 0;
+}
+.items label {
+  white-space: nowrap;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.items .all {
+  grid-column: 1 / -1;
+}
+.items .all details {
+  margin: 0;
+}
+.block {
+  display: block;
+}
+
+/* What was released, with its time on the left. */
+.log > li {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 4px 24px;
+  padding: 14px 0;
+}
+.log > li:first-child {
+  border: 0;
+  padding-top: 0;
+}
+.log strong {
+  font: 600 13.5px/21px var(--mono);
+}
+.log > li > div > :first-child {
+  margin-top: 0;
+}
+
 /* Parts that many pages use. */
 .row,
 .actions {
@@ -850,61 +960,6 @@ ul > li {
 }
 .card.answered {
   border-left: 1px solid var(--line);
-}
-li[aria-current] {
-  background: var(--hover);
-  box-shadow: -3px 0 var(--link);
-}
-.job {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 156px 250px;
-  gap: 4px 24px;
-  align-items: center;
-}
-.job svg {
-  height: 22px;
-}
-.job a,
-.event a.short {
-  color: var(--ink);
-  font-weight: 500;
-  text-decoration: none;
-}
-.job a:hover,
-.event a.short:hover {
-  text-decoration: underline;
-}
-.issue {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-.issue > div {
-  flex: 1;
-  min-width: 0;
-}
-.event {
-  display: grid;
-  grid-template-columns: 120px 90px 1fr;
-  gap: 0 12px;
-  padding: 6px 0;
-}
-.event > time {
-  color: var(--muted);
-  font: 12.5px/21px var(--mono);
-}
-dl.facts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px 24px;
-}
-dt {
-  color: var(--muted);
-  font-size: 13px;
-}
-dd {
-  margin: 0;
-  font-weight: 550;
 }
 .part {
   border-top: 1px solid var(--line);
@@ -954,8 +1009,9 @@ form {
   margin: 0;
 }
 .fields {
+  max-width: 760px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
   align-items: end;
 }
@@ -1007,7 +1063,7 @@ input[type="checkbox"] {
   margin: 0;
 }
 button,
-a.button,
+.button,
 .menu > summary {
   height: var(--tall);
   border: 1px solid var(--brand);
@@ -1019,26 +1075,26 @@ a.button,
   padding: 0 12px;
 }
 button:hover,
-a.button:hover {
+.button:hover {
   opacity: 0.88;
 }
-a.button {
+.button {
   display: inline-block;
   line-height: calc(var(--tall) - 2px);
   text-decoration: none;
 }
-button.quiet,
-button.danger,
+.quiet,
+.danger,
 .menu > summary {
   border-color: color-mix(in srgb, var(--line-strong) 55%, var(--line));
   background: var(--surface);
   color: var(--ink);
 }
-button.danger {
+.danger {
   color: var(--bad);
 }
-button.quiet:hover,
-button.danger:hover,
+.quiet:hover,
+.danger:hover,
 .menu > summary:hover,
 .menu[open] > summary {
   background: var(--hover);
@@ -1066,7 +1122,7 @@ button.danger:hover,
   content: "";
   transform: translateY(-2px) rotate(45deg);
 }
-.menu > div {
+.menu > :not(summary) {
   position: absolute;
   z-index: 5;
   right: 0;
@@ -1077,6 +1133,15 @@ button.danger:hover,
   background: var(--surface);
   box-shadow: var(--shade);
   padding: 4px;
+}
+/* A small form in a menu. */
+.sheet {
+  display: grid;
+  gap: 10px;
+  width: 280px;
+}
+.menu > .sheet {
+  padding: 14px;
 }
 .menu > div button,
 .menu > div a {
@@ -1471,7 +1536,7 @@ svg g:hover {
   .mark ~ p {
     margin-left: 0;
   }
-  .lead.said {
+  .said {
     display: block;
   }
   .list td > a:not(.mark ~ a),
@@ -1510,6 +1575,21 @@ svg g:hover {
   .list tr > :first-child {
     padding-left: 0;
   }
+  .list .time {
+    width: 82px;
+    white-space: normal;
+  }
+  .list .what {
+    width: 28px;
+    font-size: 0;
+  }
+  .list td > a + small {
+    white-space: nowrap;
+  }
+  .items > li,
+  .log > li {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .list .code,
   .list .release {
     display: none;
@@ -1538,8 +1618,11 @@ svg g:hover {
     left: 50%;
     bottom: calc(70px + env(safe-area-inset-bottom));
   }
+  .split > * {
+    grid-area: auto;
+  }
   .split {
-    display: block;
+    grid-template: none;
   }
   .about {
     position: static;
@@ -1552,15 +1635,6 @@ svg g:hover {
   }
   .about > .props > div {
     display: block;
-  }
-  .job {
-    grid-template-columns: 1fr;
-  }
-  .event {
-    grid-template-columns: auto 1fr;
-  }
-  .event > div {
-    grid-column: 1 / -1;
   }
 }
 

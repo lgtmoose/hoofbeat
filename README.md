@@ -467,7 +467,7 @@ The side bar has all pages, and counts the jobs that fail or are late, the open 
 
 The lists of jobs, errors, alerts and releases update by themselves every 30 seconds, but not while you type, choose, select text or have something open. All of this needs JavaScript, from Hoofbeat's own address. Without it, the pages work with links and buttons, and all of these lists but the errors reload.
 
-The list of errors shows how often each came on the last 14 days. That is left out while a search runs, or when counting takes over half a second (5 million errors took 30 milliseconds here).
+The list of errors shows how often each came on the last 14 days. That is left out while a search runs, or when counting takes over half a second (5 million errors took 30 milliseconds here). The page of one error shows its last 30 days, or its last 48 hours when it is less than 2 days old.
 
 ## API
 

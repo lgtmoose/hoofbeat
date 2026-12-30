@@ -1,7 +1,8 @@
 // The pages that search what was sent: errors, logs and job runs.
+import { kept, menu, pages, panel, placesOf, search, split, table, tabs } from "./frame.ts";
 import { may, type User } from "./people.ts";
 import { sameEnv, StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
-import { html, page, type Html, type Page } from "./web.ts";
+import { html, isSaid, page, type Html, type Page } from "./web.ts";
 
 const MINUTE = 60_000;
 const PAGE = 50;
@@ -71,17 +72,26 @@ export function eventPages(
     return job && html`<a href="/jobs/${Number(job["id"])}">The job</a>`;
   }
 
-  const row = (event: Found, here = 0) => {
-    const { seq, time, kind, level, service, project, env } = event;
-    const words = (kind === "ping" && STATES[level ?? ""]) || level || kind;
-    return html`<li class="event" ${seq === here && html`aria-current="true"`}>
-      ${at(time)} <span class="${look(level)}">${words}</span>
-      <div>
-        <a class="short" href="/events/${seq}">${name(event)}</a>
-        <small>${tags({ project, env: env ?? "" })} ${service} ${owner(event)}</small>
-      </div>
-    </li>`;
-  };
+  function rows(all: Found[], here = 0) {
+    const placeOf = ({ project, env }: Found) => ({ project, env: env ?? "" });
+    const places = placesOf(store, all.map(placeOf));
+    const row = (event: Found) => {
+      const { seq, time, level, service } = event;
+      return html`<tr ${seq === here && html`aria-current="true"`}>
+        <td class="time">${at(time)}</td>
+        <td class="what"><span class="mark ${look(level)}"></span>${wordOf(event)}</td>
+        <td>
+          <a href="/events/${seq}">${name(event).slice(0, 500)}</a>
+          <small>${[service, places(placeOf(event))].filter(Boolean).join(" · ")}</small>
+        </td>
+        <td class="link more">${owner(event)}</td>
+      </tr>`;
+    };
+    const heads: Parameters<typeof table>[1] = [["Time (UTC)", "time"], ["What", "what"], "Event"];
+    return table("Events", [...heads, ["", "link more"]], all.map(row));
+  }
+  const wordOf = ({ kind, level }: Pick<Found, "kind" | "level">) =>
+    (kind === "ping" && STATES[level ?? ""]) || level || kind;
 
   async function list(user: User, params: URLSearchParams): Promise<Page> {
     const get = (key: string) => params.get(key)?.trim().slice(0, 200) || undefined;
@@ -112,12 +122,12 @@ export function eventPages(
       problem = error.message;
     }
     const shown = found.slice(0, PAGE);
-    const link = (changes: Record<string, string | undefined>, words: string) => {
+    const changed = (changes: Record<string, string | undefined>) => {
       const query = new URLSearchParams(params);
       for (const [key, value] of Object.entries(changes))
         if (value) query.set(key, value);
         else query.delete(key);
-      return html`<a href="/events?${query.toString()}">${words}</a>`;
+      return query;
     };
 
     /** A check that counts what was found. */
@@ -149,63 +159,42 @@ export function eventPages(
         : "To be told when these stop, choose one project and environment.";
     const canWatch =
       may(user, "member") && kind !== "ping" && kind !== "deploy" && (counts[0] || !found[0]);
-    const envs = store.rows("SELECT env FROM jobs UNION SELECT env FROM issues ORDER BY env");
-    const choose = (key: string, words: string, options: [string, string][], chosen: unknown) =>
-      html`<label
-        >${words}
-        <select name="${key}">
-          ${options.map(
-            ([value, text]) =>
-              html`<option value="${value}" ${value === chosen && html`selected`}>${text}</option>`,
-          )}
-        </select></label
-      >`;
-    const type = (key: string, words: string, options: string[] = []) =>
-      html`<label
-          >${words}
-          <input
-            name="${key}"
-            value="${get(key)}"
-            maxlength="200"
-            ${options.length > 0 && html`list="${key}s"`}
-        /></label>
-        <datalist id="${key}s">${options.map((one) => html`<option>${one}</option>`)}</datalist>`;
-    const more = ["project", "env", "service", "level", "to"].some(get);
-    const body = html`<form class="fields" role="search">
-        ${type("text", "Text")}
-        ${choose("kind", "What", [["", "Everything"], ...Object.entries(KINDS)], kind ?? "")}
-        ${choose(
-          "last",
-          "How far back",
-          Object.entries(SPANS).map(([value, [words]]) => [value, words]),
-          last,
+    const tab = (value: string, words: string) => ({
+      to: `/events?${changed({ kind: value, before: undefined }).toString()}`,
+      words,
+      here: (kind ?? "") === value,
+    });
+    const type = (key: string, words: string) =>
+      html`<label>${words} <input name="${key}" value="${get(key)}" maxlength="200" /></label>`;
+    const more = ["service", "level", "to"];
+    const count = more.filter(get).length;
+    const body = html`<div class="tools">
+        ${search(params, "Search events")}
+        ${tabs("What", [tab("", "All"), ...Object.entries(KINDS).map(([value, words]) => tab(value, words))])}
+        ${menu(
+          `Last ${span}`,
+          Object.entries(SPANS).map(
+            ([value, [words]]) =>
+              html`<a
+                href="/events?${changed({ last: value, before: undefined }).toString()}"
+                ${value === last && html`aria-current="true"`}
+                >Last ${words}</a
+              >`,
+          ),
         )}
-        <button>Search</button>
-        <details class="all" ${more && html`open`}>
-          <summary>More filters</summary>
-          <div class="fields">
-            ${
-              projects.length > 1 &&
-              choose(
-                "project",
-                "Project",
-                [["", "All"], ...projects.map((one): [string, string] => [`${one.id}`, one.name])],
-                String(wanted.project ?? ""),
-              )
-            }
-            ${type(
-              "env",
-              "Environment",
-              envs.map((one) => String(one["env"])),
-            )}
-            ${type("service", "Service")} ${type("level", "Level, such as warn or fail")}
+        <details class="menu">
+          <summary>More filters${count > 0 && ` (${count})`}</summary>
+          <form class="sheet">
+            ${kept(params, more)} ${type("service", "Service")}
+            ${type("level", "Level, such as warn or fail")}
             <label
               >Until (UTC, empty is now)
               <input type="datetime-local" name="to" value="${get("to")}"
             /></label>
-          </div>
+            <button>Search</button>
+          </form>
         </details>
-      </form>
+      </div>
       ${problem && html`<p role="alert" class="bad">${problem}</p>`}
       ${
         store.flushError &&
@@ -221,20 +210,15 @@ export function eventPages(
           ${watched.size > 0 && canWatch && watch}
         </p>`
       }
-      <ul>
-        ${shown.map((event) => row(event))}
-      </ul>
-      <nav aria-label="Pages">
-        ${before && link({ before: undefined }, "Newest")}
-        ${found.length > PAGE && link({ before: String(shown.at(-1)?.seq) }, "Older")}
-      </nav>`;
+      ${shown.length > 0 && rows(shown)}
+      ${pages([before && [`/events?${changed({ before: undefined }).toString()}`, "Newest"], found.length > PAGE && [`/events?${changed({ before: String(shown.at(-1)?.seq) }).toString()}`, "Older"]])}`;
     return page({ heading: "Events", body, user, at: "/events", status: problem ? 503 : 200 });
   }
 
   async function one(user: User, seq: number): Promise<Page | undefined> {
     const event = await store.event(seq);
     if (!event) return undefined;
-    const { time, kind, level, env, project, service, release, message, data } = event;
+    const { time, level, env, project, service, release, message, data } = event;
     let near: Found[] | undefined;
     try {
       near = await store.around(event, NEAR);
@@ -247,31 +231,32 @@ export function eventPages(
       last: "10m",
       to: isoMinute(time + NEAR),
     });
-    const body = html`<p>
-        <span class="${look(level)}"
-          >${(kind === "ping" && STATES[level ?? ""]) || level || kind}</span
-        >
-        ${tags({ project, env: env ?? "" })} ${service} ${release}
-      </p>
-      <p class="muted">${at(time)} UTC. ${owner(event)}</p>
-      ${message && html`<pre>${message}</pre>`}
-      <h2 id="around">Around this</h2>
+    const heading = name(event).slice(0, 200);
+    const about = panel(
+      "About this event",
+      html`<span class="state ${look(level)}">${wordOf(event)}</span>`,
+      [],
+      [
+        ["Time (UTC)", at(time)],
+        ["Environment", tags({ project, env: env ?? "" })],
+        ["Service", service ?? ""],
+        ["Release", release ?? ""],
+        ["Part of", owner(event) ?? ""],
+      ],
+    );
+    const first =
+      !!message && html`<pre class="${isSaid(message, heading) && "said"}">${message}</pre>`;
+    const rest = html`<h2 id="around">Around this</h2>
       <p class="muted">
         What
         ${service ? html`<strong>${service}</strong>, the jobs and the deploys` : "this environment"}
         sent in the 5 minutes before and after, newest first. At most the 40 closest.
         <a href="/events?${everything.toString()}">Everything in ${env}</a>
       </p>
-      ${
-        near
-          ? html`<ul>
-              ${near.map((other) => row(other, seq))}
-            </ul>`
-          : html`<p role="alert" class="bad">This took too long. Try again.</p>`
-      }
+      ${near ? rows(near, seq) : html`<p role="alert" class="bad">This took too long. Try again.</p>`}
       <h2>Everything that was sent</h2>
       ${sentWith(data)}`;
-    return page({ heading: name(event).slice(0, 200), body, user });
+    return page({ heading, body: split(first, about, rest), user, at: "/events" });
   }
   return { list, one };
 }

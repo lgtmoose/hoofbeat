@@ -7,13 +7,26 @@ import type { IncomingMessage } from "node:http";
 import { label, title, type Alert, type Alerts, why } from "./alerts.ts";
 import { CHARTED, numberCharts, responseTime } from "./charts.ts";
 import type { ChannelSetup } from "./channel-setup.ts";
-import { aboutCheck, checksPage } from "./checks-page.ts";
+import { asks, restricted, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
 import { ownCode, stepsOf, tagIn, whatWas } from "./example.ts";
-import { carry, facts, filterOf, menu, placesOf, search, sideBar, table, tabs } from "./frame.ts";
+import {
+  carry,
+  filterOf,
+  item,
+  items,
+  menu,
+  panel,
+  placesOf,
+  search,
+  sideBar,
+  split,
+  table,
+  tabs,
+} from "./frame.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { describe } from "./grouping.ts";
-import { historyPages } from "./history.ts";
+import { historyPages, lookOf } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
 import { agentToken } from "./mcp.ts";
@@ -185,7 +198,7 @@ function draw(layout: Layout, side: Html | false, url: URL, said?: string): stri
     : html`<main id="main" class="${isDoor ? "door" : "plain"}">
         <a class="home" href="/" aria-label="Hoofbeat">hoofbeat</a>
         <h1>${heading}</h1>
-        ${told} ${body}
+        ${told} ${actions} ${body}
       </main>`;
   return html`<!doctype html>
     <html lang="en">
@@ -352,8 +365,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     </p>`;
 
   const events = eventPages(store, clock, tags);
-  const history = historyPages(alerts, clock, { ago, tags, answered });
-  const team = peoplePages(store, options.ways, base.origin, clock, ago, keys);
+  const history = historyPages(store, alerts, clock, { ago, soon, answered, answer });
+  const team = peoplePages(store, options.ways, base.origin, clock, { ago, soon }, keys);
 
   /** What is wrong with Hoofbeat itself. An alert that can't be sent must be seen here. */
   async function ownProblems(isAdmin: boolean) {
@@ -462,29 +475,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       return { to: `/?${query.toString()}`, words, count: number, here: (status ?? "") === one };
     };
     const tally = (["failing", "late", "ok", "paused", "new"] as Status[]).filter(count);
-    const where = placesOf(store, open);
-    const alarm = (alert: (typeof open)[number]) => {
-      const lines = alert.jobs.filter((job) => isBroken(job.status));
-      const [only] = lines;
-      const isDone = alert.acked !== null;
-      return html`<tr>
-        <td>
-          <span class="mark ${isDone ? "idle" : "bad"}"></span>
-          <a href="/alerts/${alert.id}">${title(alert.jobs)}</a> <small>${where(alert)}</small>
-          <small class="sub"
-            >${lines.length > 1 ? lines.map(({ job }) => job).join(", ") : only && why(only)}</small
-          >
-          ${answered(alert)}
-        </td>
-        <td class="when">${soon(alert.opened)}</td>
-        <td class="act">${!isDone && may(user, "member") && answer(alert, user, null)}</td>
-      </tr>`;
-    };
     const body = html`${own}
     ${
       open.length > 0 &&
       html`<h2>Needs attention</h2>
-        ${table("Open alerts", ["Alert", ["Since", "when"], ["", "act"]], open.map(alarm))}`
+        ${history.table("Open alerts", open, user)}`
     }
     ${jobs.length > 0 && html`<p class="state ${broken.length ? "bad" : "good"}">${state}</p>`}
     ${!jobs.length && html`<p>No jobs yet. Errors are on <a href="/errors">their own page</a>.</p>`}
@@ -591,49 +586,79 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const isBad = isBroken(state.status);
     const failed = runs.filter(({ level, broke }) => level === "fail" || broke).length;
     const usual = usually(runs.filter(({ level }) => level === "ok"));
-    const fact = (name: string, value: Html | string) =>
-      html`<div>
-        <dt>${name}</dt>
-        <dd>${value}</dd>
-      </div>`;
     const plan = maintenanceOf(config, clock());
     const running = state.status === "paused" ? [] : state.runs;
-    const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
-      <section class="card ${!isBad && "answered"}">
-        <div class="row">
-          <span
-            ><strong class="${LOOK[state.status]}">${state.status}</strong> since
-            ${ago(state.since, config.timezone)}</span
-          >
-          <span>${tags(job)}</span>
-        </div>
-        <p>${state.reason}</p>
-        ${
-          canChange &&
-          odd.length > 0 &&
-          html`<form method="post">
-            <p>
-              Is ${odd.map(([name, value]) => `${name} ${value}`).join(", ")} fine? Then it counts
-              as usual from now on.
-            </p>
-            <input type="hidden" name="numbers" value="${JSON.stringify(state.odd)}" />
-            ${button("accept", "This is fine")}
-          </form>`
-        }
-        ${open && html`<p><a href="/alerts/${Number(open["id"])}">See the alert, and who is on it</a></p>`}
-      </section>
-      ${aboutCheck(job, canChange)}
-      <dl class="facts">
-        ${fact("Schedule", config.schedule ?? "none")}
-        ${fact("Last heard from", state.lastPing ? ago(state.lastPing, config.timezone) : "never")}
-        ${state.until && fact("Resumes", ago(state.until, config.timezone))}
-        ${state.due && fact("Next run", ago(state.due, config.timezone))}
-        ${usual && fact("Usually takes", usual)}
-        ${runs.length > 0 && fact("Bad runs", `${failed} of the last ${runs.length}`)}
-      </dl>
+    const actions =
+      canChange &&
+      html`<div class="actions">
+        ${job.site && html`<a class="button quiet" href="/checks/${job.id}">Change</a>`}
+        <form method="post">
+          ${
+            state.status === "paused"
+              ? button("resume", "Resume", "")
+              : html`<input type="hidden" name="action" value="pause" /> ${menu("Pause", [
+                    html`<button name="hours" value="">Until I resume it</button>`,
+                    ...PAUSES.map(
+                      (hours) =>
+                        html`<button name="hours" value="${hours}">
+                          For ${duration(hours * 3600)}
+                        </button>`,
+                    ),
+                  ])}`
+          }
+        </form>
+      </div>`;
+    const about = panel(
+      "About this job",
+      html`<span class="state ${LOOK[state.status]}">${state.status}</span>
+        <p>since ${ago(state.since, config.timezone)}</p>`,
+      [
+        [usual, "usually"],
+        [runs.length > 0 && `${failed} of ${runs.length}`, "runs went wrong"],
+      ],
+      [
+        ...asks(job),
+        ["Schedule", html`<code>${config.schedule ?? "–"}</code>`],
+        ["Last heard from", state.lastPing ? ago(state.lastPing, config.timezone) : "never"],
+        ["Next run", state.due ? ago(state.due, config.timezone) : ""],
+        ["Resumes", state.until ? ago(state.until, config.timezone) : ""],
+        ["Environment", tags(job)],
+        ["Alert", open && html`<a href="/alerts/${Number(open["id"])}">See who is on it</a>`],
+        ["Status page", job.public ? `Shown as ${job.public}` : ""],
+      ],
+    );
+    const line = (run: Run) => {
+      const isGood = run.level === "ok" && !run.broke;
+      const said = run.broke ? `It finished, but ${run.broke}.` : run.message?.split("\n")[0];
+      return html`<tr>
+        <td>
+          <span class="mark ${isGood ? "good" : "bad"}" title="${run.level}"></span>
+          <a href="/events/${run.seq}#around">${said?.slice(0, 300) || run.level}</a>
+          ${run.numbers.size > 0 && html`<small class="sub">${[...run.numbers].map((one) => one.join(": ")).join(", ")}</small>`}
+        </td>
+        <td class="when">${took(run.seconds) || "–"}</td>
+        <td class="when">${soon(run.time, config.timezone)}</td>
+      </tr>`;
+    };
+    const listed = (some: Run[]) =>
+      table("Runs", ["Run", ["Took", "when"], ["When", "when"]], some.map(line));
+    const first = html`<p class="${isBad && "lead"}">${state.reason}</p>
+      ${restricted(job)}
+      ${
+        canChange &&
+        odd.length > 0 &&
+        html`<form method="post" class="note">
+          <p>
+            Is ${odd.map(([name, value]) => `${name} ${value}`).join(", ")} fine? Then it counts as
+            usual from now on.
+          </p>
+          <input type="hidden" name="numbers" value="${JSON.stringify(state.odd)}" />
+          ${button("accept", "This is fine")}
+        </form>`
+      }
       ${
         learned &&
-        html`<form method="post" class="card answered">
+        html`<form method="post" class="note">
           <p>
             Its last ${learned.runs} runs, since ${ago(learned.since, config.timezone)}, fit the
             schedule <code>${learned.schedule}</code> (${config.timezone}). With a schedule,
@@ -648,43 +673,32 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </form>`
       }
       ${plan && html`<p>${planned(config, plan)}</p>`}
-      ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}
-      ${job.site && job.site.kind !== "events" ? responseTime(charted) : numberCharts(job, runs, canChange && !job.site && !isKept("rules"))}
-      <h2>Last ${runs.length} runs</h2>
-      ${runs.length > 0 && html`${bars(runs)} <small>Taller bars took longer. Newest on the right.</small>`}
-      ${
+      ${running.map((run) => html`<p>Running since ${ago(run.at, config.timezone)}.</p>`)}`;
+    const rest = html`${
         newest?.message &&
         isBad &&
+        !state.reason.includes(newest.message.trim()) &&
         html`<h2>Output of the last run</h2>
           <pre>${newest.message}</pre>`
       }
+      <h2>Last ${runs.length} runs <small>Taller bars took longer.</small></h2>
+      ${runs.length > 0 && bars(runs)}
+      ${job.site && job.site.kind !== "events" ? responseTime(charted) : numberCharts(job, runs, canChange && !job.site && !isKept("rules"))}
       ${
-        newest &&
+        runs.length > 0 &&
+        html`<h2>Runs</h2>
+          ${listed(runs.slice(0, 10))}`
+      }
+      ${
+        runs.length > 10 &&
         html`<details>
-          <summary>Show the runs as a list, with output</summary>
-          <ul>
-            ${runs.map(
-              (run) =>
-                html`<li>
-                  <div class="row">
-                    <span class="${run.level === "ok" && !run.broke ? "good" : "bad"}"
-                      >${run.level} ${ago(run.time, config.timezone)}</span
-                    >
-                    <small>
-                      ${run.seconds !== null && `Took ${took(run.seconds)}.`}
-                      <a href="/events/${run.seq}#around">Around this</a>
-                    </small>
-                  </div>
-                  ${run.broke && html`<p>It finished, but ${run.broke}.</p>`}
-                  ${run.numbers.size > 0 && html`<small>${[...run.numbers].map((one) => one.join(": ")).join(", ")}</small>`}
-                  ${run.message && html`<pre>${run.message}</pre>`}
-                </li>`,
-            )}
-          </ul>
+          <summary>Show ${runs.length - 10} more</summary>
+          ${listed(runs.slice(10))}
         </details>`
       }
+      <h2>Settings</h2>
       <details class="part" ${problem && html`open`}>
-        <summary>Settings</summary>
+        <summary>Schedule, limits and rules</summary>
         ${
           job.source &&
           html`<p class="muted">
@@ -727,30 +741,17 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           ${button("publish", "Save", "")}
         </form>
       </details>
-      <form method="post" class="actions">
-        ${
-          canChange &&
-          (state.status === "paused"
-            ? button("resume", "Resume")
-            : html`<label
-                  >Pause for
-                  <select name="hours">
-                    <option value="">Until I resume it</option>
-                    ${PAUSES.map((hours) => html`<option value="${hours}">${duration(hours * 3600)}</option>`)}
-                  </select></label
-                >
-                ${button("pause", "Pause")}`)
-        }
-        ${
-          may(user, "admin") &&
-          html`<details>
-            <summary>Delete this job</summary>
-            ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
-            ${button("delete", "Delete", "danger")}
-          </details>`
-        }
-      </form>`;
-    return page({ heading: job.name, body, user, at, status: problem ? 400 : 200 });
+      ${
+        may(user, "admin") &&
+        html`<details class="part">
+          <summary>Delete this job</summary>
+          ${!job.site && html`<p>It comes back if it sends another ping.</p>`}
+          <form method="post">${button("delete", "Delete", "danger")}</form>
+        </details>`
+      }`;
+    const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
+    ${split(first, about, rest)}`;
+    return page({ heading: job.name, body, actions, user, at, status: problem ? 400 : 200 });
   }
 
   async function changeJob(job: Job, form: URLSearchParams, user: User): Promise<Page> {
@@ -788,61 +789,60 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const jobs = alerts.changes(alert.id, true);
     const all = alerts.changes(alert.id);
     const errors = alert.kind === "job" ? alerts.errors(alert.id) : [];
-    const body = html`<p class="muted">
-        ${tags(alert)} Opened
-        ${ago(alert.opened)}${alert.closed && html`, over ${ago(alert.closed)}`}.
-      </p>
-      ${answered(alert)}
-      ${!alert.closed && (key || may(user, "member")) && answer(alert, user, key)}
-      ${
-        may(user, "member") &&
-        affectedBy(store, alert.id).length > 0 &&
-        html`<p>
-          <a href="/incidents?alert=${alert.id}">Write an incident for the status page</a>
-        </p>`
-      }
-      <h2>What happened</h2>
-      <ul>
-        ${
-          // Errors come with the open ones first, and changes with the oldest.
-          (alert.kind === "error" ? all : all.toReversed()).map(
-            (change) =>
-              html`<li>
-                <span class="${LOOK[change.status]}"
-                  >${
-                    user && change.issue
-                      ? html`<a href="/errors/${change.issue}">${label(change)}</a>`
-                      : label(change)
-                  }</span
-                >
-                <small>${ago(change.time)}</small><br />${why(change)}
-              </li>`,
-          )
-        }
-      </ul>
-      ${
-        errors.length > 0 &&
-        html`<h2>Errors</h2>
-          <ul>
-            ${errors.map(
-              (error) =>
-                html`<li>
-                  <span class="${LOOK[error.status]}"
-                    >${user ? html`<a href="/errors/${error.issue}">${error.job}</a>` : error.job}</span
-                  >
-                </li>`,
-            )}
-          </ul>`
-      }
-      ${
-        // Whoever has only the link sees nothing about the channels.
-        user &&
-        html`<h2>Messages</h2>
-          ${history.messages(alert)}`
-      }`;
+    const canAnswer = !alert.closed && !!(key || may(user, "member"));
+    const line = (change: (typeof all)[number]) =>
+      html`<tr>
+        <td class="full">
+          <span class="mark ${LOOK[change.status]}" title="${change.status}"></span>
+          ${user && change.issue ? html`<a href="/errors/${change.issue}">${label(change)}</a>` : html`<b>${label(change)}</b>`}
+          <small class="sub">${why(change)}</small>
+        </td>
+        <td class="when">${soon(change.time)}</td>
+      </tr>`;
+    const when = ["When", "when"] as [string, string];
+    // Errors come with the open ones first, and changes with the oldest.
+    const happened = html`<h2>What happened</h2>
+      ${table("What happened", ["What", when], (alert.kind === "error" ? all : all.toReversed()).map(line))}`;
+    const isOpen = alert.closed === null;
+    const about = panel(
+      "About this alert",
+      html`<span class="state ${lookOf(alert)}">${isOpen ? "Open" : "Over"}</span>
+        ${answered(alert) || (isOpen && html`<p>Nobody has answered yet.</p>`)}`,
+      [],
+      [
+        ["Opened", ago(alert.opened)],
+        ["Over", alert.closed !== null && ago(alert.closed)],
+        ["Environment", tags(alert)],
+        [
+          "Status page",
+          may(user, "member") &&
+            affectedBy(store, alert.id).length > 0 &&
+            html`<a href="/incidents?alert=${alert.id}">Write an incident</a>`,
+        ],
+      ],
+    );
+    const rest = html`${happened}
+    ${
+      errors.length > 0 &&
+      html`<h2>Errors</h2>
+        ${table(
+          "Errors",
+          ["Error", when],
+          errors.map((error) => line({ ...error, reason: "" })),
+        )}`
+    }
+    ${
+      // Whoever has only the link sees nothing about the channels.
+      user &&
+      html`<h2>Messages</h2>
+        ${history.messages(alert)}`
+    }`;
+    const body = split(false, about, rest);
+    const actions = canAnswer && answer(alert, user, key);
     return page({
       heading: title(jobs),
       body,
+      actions,
       user,
       at: "/alerts",
     });
@@ -1007,25 +1007,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return html`${
       parts.length > 0 &&
       html`<h2>Merged into this</h2>
-        <form method="post">
-          <ul>
-            ${parts.map(
-              (part) =>
-                html`<li class="issue">
-                  <div>
-                    <strong class="short">${part.title}</strong>
-                    <small>${tags(part)} ${part.place} ${times(part.count)}</small>
-                  </div>
-                  ${
-                    canChange &&
-                    html`<button name="part" value="${part.id}" class="quiet">
-                      Take out again
-                    </button>`
-                  }
-                </li>`,
-            )}
-          </ul>
-        </form>`
+        ${items(
+          parts.map((part) =>
+            item(
+              part.title,
+              html`${tags(part)} ${part.place} ${times(part.count)}`,
+              canChange &&
+                html`<form method="post">
+                  <button name="part" value="${part.id}" class="quiet">Take out again</button>
+                </form>`,
+            ),
+          ),
+        )}`
     }
     ${issue.split && html`<p class="muted">This was split. What happens now is grouped by its message too.</p>`}
     ${
@@ -1089,17 +1082,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       <p>
         ${issue.status === "open" ? `${issue.reason}.` : html`by ${issue.changed_by} ${issue.changed && ago(issue.changed)}${lasts.length > 0 && `, ${lasts.join(" or ")}`}`}
       </p>`;
-    const about = html`<aside class="about" aria-label="About this error">
-      ${says}
-      <div class="numbers">
-        <div>
-          <strong>${issue.count.toLocaleString("en")}</strong>
-          ${issue.count === 1 ? "event" : "events"}
-        </div>
-        ${typeof people === "number" && people > 0 && html`<div title="In the last 30 days"><strong>${people.toLocaleString("en")}</strong> ${people === 1 ? "person" : "people"}</div>`}
-      </div>
-      ${typeof people === "string" && html`<p class="muted">${people}</p>`}
-      ${facts([
+    const about = panel(
+      "About this error",
+      html`${says}${typeof people === "string" && html`<p>${people}</p>`}`,
+      [
+        [issue.count.toLocaleString("en"), issue.count === 1 ? "event" : "events"],
+        [
+          typeof people === "number" && people > 0 && people.toLocaleString("en"),
+          people === 1 ? "person" : "people",
+          "In the last 30 days",
+        ],
+      ],
+      [
         ["Last seen", ago(issue.last)],
         ["First seen", ago(issue.first)],
         ["Environment", tags(issue)],
@@ -1117,85 +1111,76 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           "Tracker",
           tracker && html`<a href="${newIssue(tracker, issue, hit)}">Create an issue</a>`,
         ],
-      ])}
-    </aside>`;
-    const body = html`<div class="split">
-      <div>
-        ${
-          newest &&
-          html`<p class="lead ${isSaid(newest.message, issue.title) && "said"}">
-              ${newest.message}
-            </p>
-            <p class="muted">
-              ${[issue.place, newest.service, newest.release && short(newest.release)].filter(Boolean).join(" · ")}
-              · ${ago(newest.time)} · <a href="/events/${newest.seq}#around">Around this</a>
-            </p>`
-        }
-      </div>
-      ${about}
-      <div>
-        ${groups(issue, samples, user)}
-        <h2>${span} <small>${times(count)}</small></h2>
-        ${strip(`Errors in the ${span.toLowerCase()}`, marked)}
-        <p class="row ends">
-          <small>${isNew ? "2 days ago" : dayOf(since)}</small
-          ><small>${isNew ? "now" : "today"}</small>
-        </p>
-        ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
-        ${
-          newest?.stack &&
-          html`<h2>Stack trace</h2>
-            ${
-              code
-                ? html`${code.shown}
-                    <details>
-                      <summary>The whole stack trace, with ${code.others} of libraries</summary>
-                      <pre>${newest.stack}</pre>
-                    </details>`
-                : html`<pre>${newest.stack}</pre>`
-            }`
-        }
-        ${
-          newest?.missing &&
-          html`<p class="muted">
-            This is minified, and
-            ${
-              newest.release
-                ? `no source map of ${newest.missing} was sent for release ${newest.release}`
-                : "the error doesn't say its release"
-            }.
-            <code>hoofbeat sourcemaps</code> sends the maps of a release.
-          </p>`
-        }
-        ${
-          newest &&
-          html`${stepsOf(newest.data)} ${whatWas(newest.data)}
-            <details>
-              <summary>Everything that was sent</summary>
-              ${sentWith(newest.data)}
-            </details>`
-        }
-        ${
-          samples.length > 1 &&
-          html`<h2>The ones before</h2>
-            ${table(
-              "The ones before",
-              ["Message", ["Release", "release"], ["When", "when"]],
-              samples.slice(1).map(
-                (row) =>
-                  html`<tr>
-                    <td>
-                      <a href="/events/${row.seq}#around">${row.message}</a>
-                      <small>${row.service}</small>
-                    </td>
-                    <td class="release">${row.release && short(row.release)}</td>
-                    <td class="when">${soon(row.time)}</td>
-                  </tr>`,
-              ),
-            )}`
-        }
-      </div>
-    </div>`;
+      ],
+    );
+    const first =
+      newest &&
+      html`<p class="lead ${isSaid(newest.message, issue.title) && "said"}">${newest.message}</p>
+        <p class="muted">
+          ${[issue.place, newest.service, newest.release && short(newest.release)].filter(Boolean).join(" · ")}
+          · ${ago(newest.time)} · <a href="/events/${newest.seq}#around">Around this</a>
+        </p>`;
+    const rest = html`${groups(issue, samples, user)}
+      <h2>${span} <small>${times(count)}</small></h2>
+      ${strip(`Errors in the ${span.toLowerCase()}`, marked)}
+      <p class="row ends">
+        <small>${isNew ? "2 days ago" : dayOf(since)}</small
+        ><small>${isNew ? "now" : "today"}</small>
+      </p>
+      ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
+      ${
+        newest?.stack &&
+        html`<h2>Stack trace</h2>
+          ${
+            code
+              ? html`${code.shown}
+                  <details>
+                    <summary>The whole stack trace, with ${code.others} of libraries</summary>
+                    <pre>${newest.stack}</pre>
+                  </details>`
+              : html`<pre>${newest.stack}</pre>`
+          }`
+      }
+      ${
+        newest?.missing &&
+        html`<p class="muted">
+          This is minified, and
+          ${
+            newest.release
+              ? `no source map of ${newest.missing} was sent for release ${newest.release}`
+              : "the error doesn't say its release"
+          }.
+          <code>hoofbeat sourcemaps</code> sends the maps of a release.
+        </p>`
+      }
+      ${
+        newest &&
+        html`${stepsOf(newest.data)} ${whatWas(newest.data)}
+          <details>
+            <summary>Everything that was sent</summary>
+            ${sentWith(newest.data)}
+          </details>`
+      }
+      ${
+        samples.length > 1 &&
+        html`<h2>The ones before</h2>
+          ${table(
+            "The ones before",
+            ["Message", ["Release", "release"], ["When", "when"]],
+            samples.slice(1).map(
+              (row) =>
+                html`<tr>
+                  <td>
+                    <a href="/events/${row.seq}#around">${row.message}</a>
+                    <small>${row.service}</small>
+                  </td>
+                  <td class="release">${row.release && short(row.release)}</td>
+                  <td class="when">${soon(row.time)}</td>
+                </tr>`,
+            ),
+          )}`
+      }`;
+    const body = split(first ?? false, about, rest);
     const actions =
       may(user, "member") &&
       html`<form method="post" class="actions">${marks(issue.status, !isOwn(issue))}</form>`;
@@ -1242,34 +1227,30 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       const errors = store.brought(deploy.id);
       const open = errors.filter((issue) => issue.status === "open").length;
       return html`<li>
-        <div class="row">
-          <strong class="short">${short(release)}</strong>
-          <small>${tags(deploy)} ${service} ${ago(time)}</small>
+        <div>
+          <strong>${short(release)}</strong>
+          <small class="block">${ago(time)}${by && ` by ${by}`}</small>
+          <small class="block">${tags(deploy)} ${service}</small>
         </div>
-        ${
-          (by || url) &&
-          html`<small
-            >${by && `By ${by}.`} ${url && html`<a href="${url}">See the deploy</a>`}</small
-          >`
-        }
-        ${commits(deploy)} ${deploy.sessions > 0 && sessions(deploy)}
-        ${
-          errors.length > 0 &&
-          html`<p class="${open > 0 ? "bad" : "muted"}">
-              ${atMost(errors.length)} new or returned ${errors.length === 1 ? "error" : "errors"},
-              ${atMost(open)} still open
-            </p>
-            <ul>
+        <div>
+          ${url && html`<a href="${url}">See the deploy</a>`} ${commits(deploy)}
+          ${deploy.sessions > 0 && sessions(deploy)}
+          ${
+            errors.length > 0 &&
+            html`<p class="${open > 0 ? "bad" : "good"}">
+                ${atMost(errors.length)} new or returned
+                ${errors.length === 1 ? "error" : "errors"}, ${atMost(open)} still open
+              </p>
               ${errors
                 .slice(0, MAX_LINES)
                 .map(
                   ({ id, title: name, status }) =>
-                    html`<li>
-                      <a class="short" href="/errors/${id}">${name}</a> <small>${status}</small>
-                    </li>`,
-                )}
-            </ul>`
-        }
+                    html`<p class="short">
+                      <a href="/errors/${id}">${name}</a> <small>${status}</small>
+                    </p>`,
+                )}`
+          }
+        </div>
       </li>`;
     };
     const all = store.projects();
@@ -1278,12 +1259,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const own = may(user, "member") && project?.keys.at(-1)?.key;
     const key = own ? store.deployKey(own) : "<deploy key>";
     const { protocol, host } = base;
-    const body = html`${!found.length && html`<p>No deploys yet.</p>`}
-      <ul>
+    const body = html`<ul class="log">
         ${found.slice(0, MAX_DEPLOYS).map(line)}
       </ul>
-      ${found.length > MAX_DEPLOYS && html`<p>These are the newest ${MAX_DEPLOYS}.</p>`}
-      <details ${!found.length && "open"}>
+      ${found.length > MAX_DEPLOYS && html`<p class="muted">These are the newest ${MAX_DEPLOYS}.</p>`}
+      ${
+        !found.length &&
+        html`<section class="empty">
+          <h2>No deploys yet</h2>
+          <p>Here you will see what each deploy changed, and which errors came with it.</p>
+        </section>`
+      }
+      <details class="part" ${!found.length && "open"}>
         <summary>How to report deploys${project && ` of ${project.name}`}</summary>
         <p>
           At the end of each deploy, run <code>hoofbeat deploy</code> with this address, which is a
@@ -1304,7 +1291,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       isAdmin && html`<button name="action" value="${action}" class="${look}">${words}</button>`;
     const relayTo = (id: number, dsn: string | null) => {
       const { passed, failed, dropped, reason, at } = relay.counts(id, dsn) ?? {};
-      return html`<details ${dsn && "open"}>
+      return html`<details class="part" ${dsn && "open"}>
         <summary>Copies to Sentry${!dsn && ": off"}</summary>
         <form method="post" class="fields">
           <input type="hidden" name="id" value="${id}" />
@@ -1333,7 +1320,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       </details>`;
     };
     // Whoever saw the shared tokens could still use them after being removed.
-    const forAdmins = html`<h2>New project</h2>
+    const forAdmins = html`<h2 id="new">New project</h2>
       <form method="post" class="fields">
         <label>Name <input name="name" required maxlength="60" /></label>
         ${button("add", "Add", "")}
@@ -1353,13 +1340,13 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <pre>${agentToken(token, "read")}</pre>
       </details>`;
     const body = html`${problem && html`<p role="alert" class="bad">${problem}</p>`}
-      <p>
+      <p class="muted">
         A key only sends data, so it may be public. To replace one, add a second key, change your
         apps, and delete the old one when it is no longer used.
       </p>
       ${projects.map(
         ({ id, name, keys, sentryDsn }) =>
-          html`<section class="card answered">
+          html`<section>
             <div class="row">
               <h2>${name}</h2>
               <small>
@@ -1371,32 +1358,29 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
                 >
               </small>
             </div>
-            <ul>
-              ${keys.map(
-                ({ key, created, used }) =>
-                  html`<li>
-                    <pre>HOOFBEAT_DSN=${setup.dsnOf(store, base, id, key)}</pre>
-                    <details>
-                      <summary>Send the first ping of a job from any shell</summary>
-                      <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
-                    </details>
-                    <form method="post" class="row">
+            ${items(
+              keys.map(({ key, created, used }) =>
+                item(
+                  html`<code>HOOFBEAT_DSN=${setup.dsnOf(store, base, id, key)}</code>`,
+                  html`Added ${ago(created)}, ${used ? html`last used ${ago(used)}` : "never used"}`,
+                  isAdmin &&
+                    html`<form method="post">
                       <input type="hidden" name="id" value="${id}" />
                       <input type="hidden" name="key" value="${key}" />
-                      <small
-                        >Added ${ago(created)},
-                        ${used ? html`last used ${ago(used)}` : "never used"}</small
-                      >
                       ${button("delete-key", "Delete key", "danger")}
-                    </form>
-                  </li>`,
-              )}
-            </ul>
+                    </form>`,
+                  html`<details>
+                    <summary>Send the first ping of a job from any shell</summary>
+                    <pre>curl "${base.origin}/p/${key}/my-first-job?schedule=every+1+day"</pre>
+                  </details>`,
+                ),
+              ),
+            )}
             ${!keys.length && html`<p>This project has no key, so nothing can send to it.</p>`}
             ${(isAdmin || sentryDsn) && relayTo(id, sentryDsn)}
             ${
               isAdmin &&
-              html`<details>
+              html`<details class="part">
                 <summary>Rename it, add a key, or delete it or an environment</summary>
                 <form method="post" class="actions">
                   <input type="hidden" name="id" value="${id}" />
@@ -1429,7 +1413,9 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           </section>`,
       )}
       ${isAdmin && forAdmins}`;
-    return page({ heading: "Projects", body, user, at: "/projects", status: problem ? 400 : 200 });
+    const actions = isAdmin && html`<a class="button" href="#new">New project</a>`;
+    const status = problem ? 400 : 200;
+    return page({ heading: "Projects", body, actions, user, at: "/projects", status });
   }
 
   async function changeProject(form: URLSearchParams, user: User): Promise<Page> {

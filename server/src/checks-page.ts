@@ -1,7 +1,7 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
 import { addressOf, EXPECTED, KINDS, METHODS, RECORDS, RULES, SAVED } from "./check-fields.ts";
 import type { Site } from "./checks.ts";
-import { filterOf } from "./frame.ts";
+import { filterOf, placesOf, table } from "./frame.ts";
 import { BadInput } from "./ingest.ts";
 import { may, type User } from "./people.ts";
 import { clock, duration } from "./rules.ts";
@@ -26,22 +26,14 @@ const WORDS = {
   most: "The most events",
 };
 
-/** What a check does, on its job page. */
-export const aboutCheck = ({ id, project, env, site }: Job, canChange: boolean) =>
-  site &&
-  html`<p>
-      ${KINDS[site.kind ?? "http"]}: ${site.method}
-      ${
-        site.kind === "events"
-          ? html`<a
-              href="/events?${new URLSearchParams({ ...searchOf(site.url), project: String(project), env }).toString()}"
-              >${wordsOf(site)}</a
-            >`
-          : html`<strong>${site.url}</strong>`
-      }.
-      ${canChange && html`<a href="/checks/${id}">Change this check</a>`}
-    </p>
-    ${restricted(site)}`;
+/** What a check does, for the panel of its job page. */
+export const asks = ({ project, env, site }: Job): [string, Html | string][] => {
+  if (!site) return [];
+  const kind = KINDS[site.kind ?? "http"];
+  if (site.kind !== "events") return [[kind, [site.method, site.url].filter(Boolean).join(" ")]];
+  const query = new URLSearchParams({ ...searchOf(site.url), project: String(project), env });
+  return [[kind, html`<a href="/events?${query.toString()}">${wordsOf(site)}</a>`]];
+};
 
 /** What a check asks for, in a list. */
 const wordsOf = ({ kind, url, minutes = 60 }: Site) =>
@@ -49,9 +41,9 @@ const wordsOf = ({ kind, url, minutes = 60 }: Site) =>
     ? `${Object.values(searchOf(url)).join(", ") || "all"} in ${duration(minutes * 60)}`
     : url;
 
-const restricted = ({ publicOnly }: Site) =>
-  publicOnly &&
-  html`<p>
+export const restricted = ({ site }: Job) =>
+  site?.publicOnly &&
+  html`<p class="note">
     An agent chose this address, so this check never asks a private address. To lift that, enter
     another address.
   </p>`;
@@ -183,7 +175,7 @@ function show(
   const wrong = problem ? html`<p role="alert" class="bad">${problem}</p>` : found;
   const shared = { user, at: "/checks", status: problem ? 400 : 200 };
   if (job) {
-    const body = html`${wrong} ${job.site && restricted(job.site)} ${fields(store, job, sent)}
+    const body = html`${wrong} ${restricted(job)} ${fields(store, job, sent)}
       <p><a href="/jobs/${job.id}">See how it is doing, pause it or delete it</a></p>`;
     return page({ heading: `Change ${job.name}`, body, ...shared });
   }
@@ -196,35 +188,42 @@ function show(
         (!env || sameEnv(one.env) === sameEnv(env)),
     );
   const canChange = may(user, "member");
+  const places = placesOf(store, checks);
+  const line = (job: Job) => {
+    const { id, name, state, config, site } = job;
+    const isOdd = LOOK[state.status] !== "good";
+    return html`<tr>
+      <td>
+        <span class="mark ${LOOK[state.status]}" title="${state.status}"></span>
+        <a href="/jobs/${id}">${name}</a> <small>${places(job)}</small>
+        <small class="sub">${site && wordsOf(site)}</small>
+        ${isOdd && html`<small class="sub">${state.reason}</small>`}
+      </td>
+      <td class="code">${config.schedule}</td>
+      <td class="chart">${lately(state.last)}</td>
+      <td class="when more">${usually((state.last ?? []).filter(({ ok }) => ok)) || "–"}</td>
+    </tr>`;
+  };
   const body = html`${wrong}
-    <p class="muted">
-      Hoofbeat asks for a web page or an API again and again, and alerts you when the answer is
-      wrong, slow or missing.
-    </p>
-    <ul>
-      ${checks.map(({ id, project, name, env, state, config, site }) => {
-        const owner = store.projectName(project);
-        const runs = state.last ?? [];
-        const usual = usually(runs.filter(({ ok }) => ok));
-        return html`<li class="job">
-          <div>
-            <a class="${LOOK[state.status]} short" href="/jobs/${id}">${name}</a>
-            <small>
-              ${owner && html`<span class="tag">${owner}</span>`} <span class="tag">${env}</span>
-              ${site && wordsOf(site)}
-            </small>
-          </div>
-          ${lately(state.last)}
-          <small>
-            ${state.status}${usual && `, usually ${usual}`}<br />
-            ${config.schedule} ${canChange && html`<a href="/checks/${id}">change</a>`}
-          </small>
-        </li>`;
-      })}
-    </ul>
-    ${!checks.length && html`<p>Nothing is checked yet.</p>`}
-    ${canChange && html`<h2>New check</h2>`} ${canChange && fields(store, undefined, sent)}`;
-  return page({ heading: "Website checks", body, ...shared });
+  ${
+    checks.length > 0
+      ? table(
+          "Website checks",
+          ["Check", ["How often", "code"], ["Last runs", "chart"], ["Usual time", "when more"]],
+          checks.map(line),
+        )
+      : html`<section class="empty">
+          <h2>Nothing is checked yet</h2>
+          <p>
+            Hoofbeat asks for a web page or an API again and again, and alerts you when the answer
+            is wrong, slow or missing.
+          </p>
+        </section>`
+  }
+  ${canChange && html`<h2 id="new">New check</h2>`} ${canChange && fields(store, undefined, sent)}`;
+  const actions =
+    canChange && checks.length > 0 && html`<a class="button" href="#new">New check</a>`;
+  return page({ heading: "Website checks", body, actions, ...shared });
 }
 
 /** One preview reads weeks of events, so several at once would hold up the counts and searches. */
