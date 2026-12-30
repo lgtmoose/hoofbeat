@@ -506,15 +506,30 @@ test("nothing that is sent costs what comes with it, whatever is in it", async (
   const [stored] = await store.query("SELECT count(*)::INT AS n FROM events WHERE type = 'Beside'");
   assert.equal(stored?.["n"], errors);
   t.diagnostic(`${cases} cases, ${errors} of them with an error`);
-  // One that can't be read is named.
-  for (const [type, payload] of [
-    ["event", "{"],
-    ["session", "{"],
-    ["check_in", '{"monitor_slug":"a","status":"what"}'],
-  ] as const)
-    assert.deepEqual(JSON.parse(await envelope(JSON.stringify({ type }), payload)), {
-      ignored: [type],
-    });
+  // One that can't be read is named, and says why. By itself, it is refused.
+  const answerOf = async (path: string, body: string) => {
+    const response = await fetch(origin + path, { method: "POST", headers, body });
+    return [response.status, await response.json()];
+  };
+  const to = `/api/1/envelope/?sentry_key=${key}`;
+  for (const [type, payload, why] of [
+    ["event", "{", "The body is not valid JSON."],
+    ["session", "{", "The body is not valid JSON."],
+    [
+      "check_in",
+      '{"monitor_slug":"a","status":"what sam@example.com"}',
+      'Unknown state "what [email]". Use run, ok, fail or log.',
+    ],
+  ] as const) {
+    const head = JSON.stringify({ type });
+    const { warnings, ignored } = JSON.parse(await envelope(head, payload)) as Record<string, any>;
+    assert.deepEqual(ignored, [type]);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].replace(/\[email \w+\]/, "[email]"), why);
+    const [status, { error }] = (await answerOf(to, `{}\n${head}\n${payload}`)) as [number, any];
+    assert.equal(status, 400);
+    assert.equal(error, why.replace("[email]", "sam@example.com"));
+  }
 
   // Also when the fault is in the store itself.
   const add = store.traces.add.bind(store.traces);
@@ -526,13 +541,45 @@ test("nothing that is sent costs what comes with it, whatever is in it", async (
     store.traces.endpoints(0, {}, 1000).reduce((sum, { requests }) => sum + requests, 0);
   const before = counted();
   assert.ok(before > 0);
-  assert.deepEqual(JSON.parse(await envelope('{"type":"span"}', JSON.stringify(SPANS))), {
+  const spans = JSON.stringify(SPANS);
+  assert.deepEqual(JSON.parse(await envelope('{"type":"span"}', spans)), {
+    warnings: ["Hoofbeat could not store a part of this."],
     ignored: ["span"],
   });
-  assert.deepEqual(JSON.parse(await post("/v1/traces", JSON.stringify(TRACES))), {
-    partialSuccess: { rejectedSpans: "1", errorMessage: "The spans could not be stored." },
-  });
+  const fault = [500, { error: "Hoofbeat could not handle this request." }];
+  assert.deepEqual(await answerOf(to, `{}\n{"type":"span"}\n${spans}`), fault);
+  assert.deepEqual(await answerOf("/v1/traces", JSON.stringify(TRACES)), fault);
   assert.equal(counts(), errors);
   assert.equal(counted(), before);
-  assert.equal(printed.length, 2);
+  assert.equal(printed.length, 3);
+
+  // A project can have 50 environments, and new jobs in those.
+  const inEnv = (job: string, env: string) =>
+    store.write(() => store.ping(2, { job, env, state: "ok" }, Date.now()));
+  await store.write(() => store.addProject("other"));
+  for (let n = 0; n < 50; n++) await inEnv("a", `e${n}`);
+  await assert.rejects(inEnv("a", "e50"), /already has 50 environments/);
+  await inEnv("b", "e3");
+
+  // Beyond the most jobs, a hundred new names don't read all that are there.
+  const { length } = store.jobs().filter(({ project }) => project === 1);
+  await store.write(() => {
+    for (let n = length; n < 1000; n++)
+      store.ping(1, { job: `n${n}`, env: "production", state: "ok" }, Date.now());
+  });
+  const rows = store.rows.bind(store);
+  let read = 0;
+  t.mock.method(store, "rows", (...given: Parameters<typeof rows>) => {
+    const found = rows(...given);
+    read += found.length;
+    return found;
+  });
+  const many = Array.from(
+    { length: 100 },
+    (_, n) => `{"type":"check_in"}\n{"monitor_slug":"new ${n}","status":"ok"}`,
+  );
+  const [status, { error }] = (await answerOf(to, ["{}", ...many].join("\n"))) as [number, any];
+  assert.equal(status, 400);
+  assert.match(error, /already has 1000 jobs/);
+  assert.ok(read < 1000, `${read} rows`);
 });

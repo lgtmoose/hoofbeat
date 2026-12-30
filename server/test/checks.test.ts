@@ -797,7 +797,11 @@ test("nobody can send a result for a check, or take its name", async (t) => {
       "\n",
     ),
   });
-  assert.deepEqual([envelope.status, await envelope.json()], [200, { ignored: ["check_in"] }]);
+  const why = "A website check has this name. Give the job another one.";
+  assert.deepEqual(
+    [envelope.status, await envelope.json()],
+    [200, { warnings: [why], ignored: ["check_in"] }],
+  );
   assert.deepEqual(
     store.issues("open").map(({ title }) => title),
     ["a"],

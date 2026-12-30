@@ -527,7 +527,9 @@ export interface Batch {
   events: Event[];
   visits?: Visits[];
   traces?: TracePart[];
-  /** Item types that Hoofbeat does not store yet. */
+  /** Why some of it couldn't be read. */
+  problems?: Error[];
+  /** Item types that Hoofbeat does not store yet, or couldn't read. */
   ignored: string[];
   /** All item types of an envelope. */
   types?: string[];
@@ -575,13 +577,14 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   const { span = [], transaction = [] } = items;
   if (pings.length > MAX_PINGS) throw tooMany();
   checkSize(Buffer.concat([...pings, ...events]));
+  const problems: Error[] = [];
   /** One item that can't be read is named, and costs no other. */
   const each = <T>(type: string, read: (input: Fields) => T): T[] =>
     (items[type] ?? []).flatMap((payload) => {
       try {
         return [read(parseJson(payload))];
       } catch (error) {
-        if (!(error instanceof BadInput)) console.error(`Can't read this ${type}:`, error);
+        problems.push(error as Error);
         ignored.add(type);
         return [];
       }
@@ -615,6 +618,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     events: each("event", (input) => sentryEvent(input, now)),
     visits,
     traces,
+    problems,
     ignored: [...ignored],
     types: [...types],
   };

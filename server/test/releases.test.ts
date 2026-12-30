@@ -1296,7 +1296,8 @@ test("a release shows its share of sessions without a crash, next to the one bef
   const mixed = [{ type: "event" }, { message: "still told", level: "error" }, { type: "session" }];
   const envelope = `${["{}", ...mixed.map((one) => JSON.stringify(one))].join("\n")}\nnonsense`;
   const answer = await post(`/api/1/envelope/?sentry_key=${key}`, envelope);
-  assert.deepEqual(answer, [200, { ignored: ["session"] }]);
+  const warnings = ["The body is not valid JSON."];
+  assert.deepEqual(answer, [200, { warnings, ignored: ["session"] }]);
   assert.equal(store.issues("open").length, 1);
   const known = "SELECT count(*) AS n FROM crashes GROUP BY project ORDER BY project";
   assert.deepEqual(
