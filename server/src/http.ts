@@ -120,16 +120,23 @@ export function serve(
   ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
-    await store.write(() => {
+    const { traces } = batch;
+    const hasAll = await store.write(() => {
       for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
       store.addEvents(owner, batch.events, { agent });
       if (batch.visits?.length) store.visit(owner, batch.visits, now);
+      // Last and apart, as nothing else may be lost with them.
+      return !traces?.length || store.attempt(() => store.traces.add(owner, traces, now));
     });
+    const lost = hasAll
+      ? []
+      : (batch.types?.filter((one) => /^(span|transaction)$/.test(one)) ?? ["traces"]);
+    const ignored = [...new Set([...batch.ignored, ...lost])];
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
     return {
       ...(batch.id && { id: batch.id }),
       ...(warnings.length && { warnings }),
-      ...(batch.ignored.length && { ignored: batch.ignored }),
+      ...(ignored.length && { ignored }),
     };
   }
 
@@ -250,16 +257,31 @@ export function serve(
     });
   }
 
-  async function logs(request: IncomingMessage) {
+  /** OpenTelemetry's data. `parse` also says how many spans it can't read. */
+  async function otlp(
+    request: IncomingMessage,
+    parse: (sent: Record<string, unknown>) => Partial<ingest.Batch> & { refused?: number },
+  ) {
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
-      throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
+      throw new BadInput(
+        "Only OTLP over HTTP with JSON is supported so far. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json.",
+        415,
+      );
     return withBody(request, (body) =>
       once(request, owner, body, async () => {
-        const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
-        const batch = { pings: [], events, ignored: [] };
-        await record(owner, batch, undefined, false, request.headers["user-agent"]);
-        return { partialSuccess: {} };
+        const { refused, ...batch } = parse(ingest.parseJson(body));
+        const all = { pings: [], events: [], ignored: [], ...batch };
+        const agent = request.headers["user-agent"];
+        const { ignored } = await record(owner, all, undefined, false, agent);
+        if (ignored) {
+          const sent = all.traces?.reduce((sum, { spans }) => sum + spans.length, refused ?? 0);
+          const errorMessage = "The spans could not be stored.";
+          return { partialSuccess: { rejectedSpans: String(sent), errorMessage } };
+        }
+        const errorMessage = `${refused} spans have no valid IDs or times.`;
+        // JSON has OTLP's 64-bit numbers as text.
+        return { partialSuccess: refused ? { rejectedSpans: String(refused), errorMessage } : {} };
       }),
     );
   }
@@ -367,7 +389,10 @@ export function serve(
       response.setHeader("access-control-allow-headers", "*, authorization");
       return {};
     }
-    if (method === "POST" && pathname === "/v1/logs") return logs(request);
+    if (method === "POST" && pathname === "/v1/logs")
+      return otlp(request, (sent) => ({ events: ingest.parseOtlpLogs(sent, clock()) }));
+    if (method === "POST" && pathname === "/v1/traces")
+      return otlp(request, (sent) => ingest.parseOtlpTraces(sent, clock()));
     if (method === "POST" && pathname === "/v1/sessions") return visit(request);
     if (method === "POST" && /^\/api\/\d+\/envelope\/?$/.test(pathname))
       return envelope(request, url);

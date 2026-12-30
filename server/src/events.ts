@@ -39,7 +39,7 @@ const SPANS: Record<string, [string, number]> = {
   "30d": ["30 days", 30 * 1440],
   "90d": ["90 days", 90 * 1440],
 };
-const KINDS: Record<Event["kind"], string> = {
+const KINDS: Record<Exclude<Event["kind"], "trace">, string> = {
   error: "Errors",
   log: "Logs",
   ping: "Job runs",

@@ -18,6 +18,7 @@ import {
   type PingState,
 } from "./rules.ts";
 import type { DeployInput, Event, Ping, Visits } from "./store.ts";
+import type { Place, Span, TracePart } from "./traces.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
@@ -56,8 +57,12 @@ export const text = (value: unknown, max = MAX_NAME): string | undefined => {
   // NUL and broken surrogate pairs are valid in JSON but not in every database.
   return String(value).replaceAll("\0", "").slice(0, max).toWellFormed() || undefined;
 };
+const isPlain = (value: unknown) => ["string", "number", "boolean"].includes(typeof value);
+/** Any value as text, and nothing for what isn't plain: String({ toString: 1 }) throws. */
+const plain = (value: unknown): string => (isPlain(value) ? String(value) : "");
+const numberOf = (value: unknown): number => (isPlain(value) ? Number(value) : NaN);
 const number = (value: unknown): number | undefined =>
-  value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : undefined;
+  value !== "" && Number.isFinite(numberOf(value)) ? numberOf(value) : undefined;
 
 /** A client's timestamp when it is plausible, else the time of arrival. */
 const plausible = (time: number, now: number) =>
@@ -521,6 +526,7 @@ export interface Batch {
   pings: ParsedPing[];
   events: Event[];
   visits?: Visits[];
+  traces?: TracePart[];
   /** Item types that Hoofbeat does not store yet. */
   ignored: string[];
   /** All item types of an envelope. */
@@ -537,7 +543,14 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     return part;
   };
   const id = text(parseJson(line())["event_id"]);
-  const items: Record<string, Buffer[]> = { check_in: [], event: [], session: [], sessions: [] };
+  const items: Record<string, Buffer[]> = {
+    check_in: [],
+    event: [],
+    session: [],
+    sessions: [],
+    span: [],
+    transaction: [],
+  };
   const ignored = new Set<string>();
   const types = new Set<string>();
   for (let count = 0; offset < body.length; count++) {
@@ -553,12 +566,13 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
       payload = body.subarray(offset, offset + length);
       offset += length + 1;
     }
-    const type = String(header["type"]).slice(0, 50);
+    const type = plain(header["type"]).slice(0, 50) || "unknown";
     types.add(type);
     if (Object.hasOwn(items, type)) items[type]?.push(payload);
     else ignored.add(type);
   }
   const { check_in: pings = [], event: events = [], session = [], sessions = [] } = items;
+  const { span = [], transaction = [] } = items;
   if (pings.length > MAX_PINGS) throw tooMany();
   checkSize(Buffer.concat([...pings, ...events]));
   let visits: Visits[] = [];
@@ -569,11 +583,28 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   } catch {
     ignored.add("session"); // An error in the same envelope matters more.
   }
+  let traces: TracePart[] = [];
+  try {
+    checkSize(Buffer.concat([...span, ...transaction]));
+    const lists = span.map(parseJson).map(({ items }) => items);
+    // Older browser SDKs send single spans, which are no requests.
+    if (!lists.every(Array.isArray)) ignored.add("span");
+    const sent = [
+      ...transaction.map(parseJson).flatMap(ofTransaction),
+      ...lists.flatMap((items) => list(items).map(fields).map(ofSpan)),
+    ];
+    const { traces: read, refused } = partsOf(sent, now);
+    traces = read;
+    if (refused) throw new BadInput("Some spans have no valid IDs or times.");
+  } catch {
+    for (const type of ["span", "transaction"]) if (items[type]?.length) ignored.add(type);
+  }
   return {
     ...(id && { id }),
     pings: pings.map(parseJson).map((input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
     events: events.map((payload) => sentryEvent(parseJson(payload), now)),
     visits,
+    traces,
     ignored: [...ignored],
     types: [...types],
   };
@@ -615,12 +646,23 @@ function otlpValue(input: unknown): unknown {
   return Object.values(value)[0] ?? null;
 }
 
-const attributes = (input: unknown): Fields =>
+const attributes = (input: unknown, read = otlpValue): Fields =>
   Object.fromEntries(
     list(input)
       .map(fields)
-      .map((attribute) => [String(attribute["key"]), otlpValue(attribute["value"])]),
+      .map((attribute) => [plain(attribute["key"]), read(attribute["value"])]),
   );
+/** The value of an attribute of a trace, of which only plain ones are used. */
+const plainValue = (value: unknown) => Object.values(fields(value))[0];
+
+/** What sent it, as OpenTelemetry names that. */
+const placeOf = (resource: Fields): Required<Place> => ({
+  env:
+    text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
+    "production",
+  service: text(resource["service.name"]),
+  release: text(resource["service.version"]),
+});
 
 /** OpenTelemetry logs (OTLP/HTTP JSON). A record with an exception is an error. */
 export function parseOtlpLogs(input: Fields, now: number): Event[] {
@@ -647,11 +689,7 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
         return {
           time: plausible(time, now),
           kind: type || problem ? "error" : "log",
-          env:
-            text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
-            "production",
-          service: text(resource["service.name"]),
-          release: text(resource["service.version"]),
+          ...placeOf(resource),
           level: text(record["severityText"])?.toLowerCase(),
           type,
           message: problem ?? text(body, MAX_MESSAGE),
@@ -667,4 +705,379 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
         };
       });
     });
+}
+
+/**
+ * A span in any format. Its times are in milliseconds. All is read before it gets to the store, so
+ * nothing that is sent can fail there.
+ */
+interface Sent {
+  place: Place;
+  trace: string;
+  id: string;
+  parent: string;
+  name: string;
+  start: number;
+  end: number;
+  /** Those that are kept. One that isn't plain is undefined. */
+  attributes: Record<string, string | number | boolean | undefined>;
+  /** How many it had. */
+  total: number;
+  /** Answers a request, and the pattern of its address if that is known apart from `http.route`. */
+  isServer: boolean;
+  /** Neither that nor a call to something else. */
+  isInner: boolean;
+  route?: string | undefined;
+  hasFailed: boolean;
+}
+
+/** The attributes that are kept, all by OpenTelemetry's names. Any other can hold anything. */
+const KEPT = new Set(
+  `http.request.method http.method http.response.status_code http.status_code http.route
+   url.full url.path url.scheme http.url http.target http.scheme http.host
+   server.address server.port net.peer.name net.peer.port net.host.name net.host.port
+   db.system db.system.name db.name db.namespace db.operation db.operation.name
+   db.operation.batch.size db.sql.table db.collection.name db.mongodb.collection
+   db.stored_procedure.name db.query.summary db.response.status_code db.response.returned_rows
+   db.statement db.query.text
+   rpc.system rpc.system.name rpc.service rpc.method rpc.grpc.status_code rpc.response.status_code
+   messaging.system messaging.operation messaging.operation.name messaging.operation.type
+   messaging.destination.name
+   exception.type exception.message error.type
+   code.function code.function.name code.namespace code.filepath code.file.path code.lineno
+   code.line.number thread.id thread.name sentry.op sentry.origin`.split(/\s+/),
+);
+/** Those that are an address, which is kept up to its query. */
+const ADDRESS = /^(?:url\.(?:full|path)|http\.(?:url|target))$/;
+const SQL = /^db\.(?:statement|query\.text)$/;
+
+/** `read` takes the value out of what is around it. */
+function keptOf(
+  given: (readonly [name: unknown, value: unknown])[],
+  read = (value: unknown) => value,
+): Pick<Sent, "attributes" | "total"> {
+  const attributes: Sent["attributes"] = {};
+  let total = 0;
+  for (const [name, one] of given) {
+    const isKept = typeof name === "string" && KEPT.has(name);
+    const value = isKept ? read(one) : one;
+    if (value === undefined || value === null) continue;
+    total++;
+    if (isKept)
+      attributes[name] = isPlain(value) ? (value as string | number | boolean) : undefined;
+  }
+  return { attributes, total };
+}
+
+/** Whoever sends a request can make others up, and each would be an endpoint. */
+const METHODS = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE|QUERY)$/;
+
+/** What is cut from the pattern of an address. "/:lang?/about" and "PostsController#index" are ones. */
+const QUERY = /[?#][\w.[\]%-]+=.*/s;
+
+const WORD = String.raw`[a-z_]\w*`;
+/**
+ * What is kept of SQL besides words and signs, for each database that is known to speak it: a name
+ * in the quotes that can only hold a name there, and $1 where that can't be an amount of money.
+ */
+const DIALECTS = (
+  [
+    [
+      /^(?:postgres(?:ql)?|cockroachdb|(?:aws\.)?redshift)$/i,
+      String.raw`"${WORD}"|\$\d+(?![\w$])|[[\]]`,
+    ],
+    [/^oracle(?:\.db)?$/i, `"${WORD}"`],
+    [/^(?:mysql|mariadb)$/i, `\`${WORD}\``],
+    [/^(?:mssql|microsoft\.sql_server|sqlite)$/i, String.raw`\[${WORD}\]`],
+  ] as const
+).map(([system, quoted]) => ({
+  system,
+  // The first group is kept. A word right before a quote, as in E'...', can change how it is read.
+  token: new RegExp(
+    String.raw`(\s+|${WORD}(?![\w'"\`])|-(?!-)|\/(?!\*)|;\s*$|[?:@%.,()=<>!+*&|^~]|${quoted})|'[^'\\]*'(?!')|\d[\w.]*`,
+    "giy",
+  ),
+}));
+
+/** Others can have a secret without quotes: ALTER USER app IDENTIFIED BY ... Spans of pg have a prefix. */
+const STATEMENT = /^\s*(?:[a-z_.]+:)?(?:select|insert|update|delete|merge|replace|with)\b/i;
+
+/**
+ * SQL with ? for each text and number. It ends with … at the first thing that isn't surely one of
+ * these, such as a backslash, a comment or a second statement. Of what neither reads nor writes
+ * rows, only the first word is kept. Nothing, if the database isn't known to speak SQL.
+ */
+export function withoutValues(sql: string, system: string): string | undefined {
+  const token = DIALECTS.find((one) => one.system.test(system))?.token;
+  if (!token) return undefined;
+  if (!STATEMENT.test(sql)) return sql.trim().replace(/^([a-z]*)[^a-z][^]*$/i, "$1…");
+  let [kept, end] = ["", 0];
+  for (const [all, same] of sql.matchAll(token)) {
+    kept += same ?? "?";
+    end += all.length;
+  }
+  return end < sql.length ? `${kept}…` : kept;
+}
+
+/** Sentry's operations whose name is one in the code, or a route. */
+const IN_CODE = /^(?:function|middleware|request_handler|router|template|view)\b/;
+
+/**
+ * What is stored of a span. `clean` removes secrets. It comes before anything is cut, as half a
+ * secret can't be recognised.
+ */
+function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
+  const given = span.attributes;
+  const all = Object.keys(given);
+  const first = (...names: string[]) =>
+    names.map((name) => text(given[name], Infinity)).find(Boolean);
+  const system = first("db.system.name", "db.system") ?? "";
+  const kept: Fields = {};
+  for (const [name, sent] of Object.entries(given)) {
+    const value = SQL.test(name) ? withoutValues(plain(sent), system) : sent;
+    if (value !== undefined) kept[name] = value;
+  }
+  const cut = (value: string, most: number) => value.slice(0, most).toWellFormed();
+  const address = (value: string) => value.replace(/[?#][^]*/, "");
+  const attributes = Object.entries(clean(kept)).map(([name, value]) => {
+    if (typeof value !== "string") return [name, value];
+    const route = name === "http.route" ? value.replace(QUERY, "") : value;
+    return [name, cut(ADDRESS.test(name) ? address(value) : route, 1000)];
+  });
+  return {
+    // Together, as an ID that is only digits could be taken for a card number.
+    ids: `${span.id}-${SPAN_ID.test(span.parent) ? span.parent : ""}`,
+    name: cut(nameOf(), MAX_NAME),
+    at: Math.round((span.start - from) * 1000) / 1000,
+    ms: Math.round((span.end - span.start) * 1000) / 1000,
+    ...(span.hasFailed && { failed: true }),
+    attributes: Object.fromEntries(attributes) as Fields,
+    ...(span.total > attributes.length && { leftOut: span.total - attributes.length }),
+  };
+
+  /** Some hold what the span was about, such as a query, an address or the key in a cache. */
+  function nameOf(): string {
+    const name = clean(span.name);
+    const op = first("sentry.op") ?? "";
+    if (system || /^db\b/.test(op) || all.some((one) => SQL.test(one))) {
+      if (/^[a-z_.-]+$/i.test(name)) return name;
+      const place = first("db.collection.name", "db.sql.table", "db.mongodb.collection");
+      const known = [first("db.operation.name", "db.operation"), place].filter(Boolean).join(" ");
+      return clean(withoutValues(span.name, system) ?? (known || "database"));
+    }
+    if (/^http\b/.test(op) || first("http.request.method", "http.method")) return address(name);
+    return op && !IN_CODE.test(op) ? clean(op) : name;
+  }
+}
+
+const idOf = (id: unknown) => plain(id).toLowerCase();
+/** Not cut yet: see details(). */
+const nameIn = (name: unknown) => text(name, Infinity) ?? "";
+const SPAN_ID = /^(?!0+$)[0-9a-f]{16}$/i;
+const TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/i;
+
+/** A span that answers an HTTP request. */
+interface Server {
+  id: string;
+  parent: string;
+  /** The one that it is inside of, if both are one request. */
+  outer?: Server | undefined;
+  method: string;
+  route: string | undefined;
+  time: number;
+  ms: number;
+  hasFailed: boolean;
+}
+
+/** Spans by their trace and by what sent them, and how many can't be read. */
+function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: number } {
+  if (sent.length > MAX_EVENTS) throw tooMany();
+  const parts = new Map<string, TracePart & { from: number; sent: Sent[]; servers: Server[] }>();
+  let refused = 0;
+  for (const span of sent) {
+    const { start, end, place } = span;
+    if (
+      !TRACE_ID.test(span.trace) ||
+      !SPAN_ID.test(span.id) ||
+      // Up to the last date that exists.
+      !(start > 0 && end >= start && end < 8.64e15)
+    ) {
+      refused++;
+      continue;
+    }
+    const { trace } = span;
+    const key = JSON.stringify([trace, place.env, place.service, place.release]);
+    const part = parts.get(key) ?? {
+      ...place,
+      trace,
+      time: plausible(start, now),
+      from: start,
+      requests: [],
+      sent: [],
+      servers: [],
+      spans: [],
+    };
+    parts.set(key, part);
+    part.sent.push(span);
+    part.spans.push((clean) => details(span, part.from, clean));
+    if (!span.isServer) continue;
+    const given = span.attributes;
+    const verb = text(given["http.request.method"] ?? given["http.method"], 20)?.toUpperCase();
+    // Without one, it isn't HTTP.
+    if (!verb) continue;
+    const method = METHODS.test(verb) ? verb : "OTHER";
+    const status = numberOf(given["http.response.status_code"] ?? given["http.status_code"]);
+    part.servers.push({
+      id: span.id,
+      parent: span.parent,
+      method,
+      route: (text(given["http.route"]) ?? span.route)?.replace(QUERY, ""),
+      time: plausible(start, now),
+      ms: end - start,
+      // Some call each 404 an error.
+      hasFailed: status > 0 ? status >= 500 : span.hasFailed,
+    });
+  }
+  for (const { sent, servers, requests } of parts.values()) {
+    // A framework, such as Next.js, can have a span of its own inside that of Node's server. They
+    // are one request, and often only the inner one knows the route.
+    if (servers.length > 1) {
+      const byId = new Map(servers.map((one) => [one.id, one]));
+      const inner = new Map(sent.filter((one) => one.isInner).map((one) => [one.id, one.parent]));
+      for (const one of servers) {
+        let id: string | undefined = one.parent;
+        // Those of middleware can be in between. They could also go round in a circle.
+        for (let depth = 0; depth < 100 && id && !byId.has(id); depth++) id = inner.get(id);
+        const found = byId.get(id ?? "");
+        if (found !== one) one.outer = found;
+      }
+      for (const one of servers) {
+        let last = one;
+        for (let depth = 0; depth < 10; depth++) last = last.outer ?? last;
+        last.route ||= one.route;
+      }
+    }
+    for (const one of servers) {
+      if (one.outer) continue;
+      const { method, route, time, ms, hasFailed } = one;
+      // Never its address, which can have an ID in it.
+      requests.push({ endpoint: `${method} ${route || "without a route"}`, time, ms, hasFailed });
+    }
+  }
+  return { traces: [...parts.values()], refused };
+}
+
+/** OpenTelemetry traces (OTLP/HTTP JSON). */
+export function parseOtlpTraces(input: Fields, now: number) {
+  const sent = list(input["resourceSpans"])
+    .map(fields)
+    .flatMap((group) => {
+      const place = placeOf(attributes(fields(group["resource"])["attributes"], plainValue));
+      return list(group["scopeSpans"])
+        .flatMap((scope) => list(fields(scope)["spans"]).map(fields))
+        .map((span): Sent => {
+          const thrown = list(span["events"])
+            .map(fields)
+            .findLast(({ name }) => name === "exception");
+          return {
+            place,
+            trace: idOf(span["traceId"]),
+            id: idOf(span["spanId"]),
+            parent: idOf(span["parentSpanId"]),
+            name: nameIn(span["name"]),
+            start: numberOf(span["startTimeUnixNano"]) / 1e6,
+            end: numberOf(span["endTimeUnixNano"]) / 1e6,
+            ...keptOf(
+              [...list(thrown?.["attributes"]), ...list(span["attributes"])]
+                .map(fields)
+                .map(({ key, value }) => [key, value]),
+              plainValue,
+            ),
+            isServer: span["kind"] === 2,
+            isInner: !(numberOf(span["kind"]) > 1),
+            hasFailed: fields(span["status"])["code"] === 2,
+          };
+        });
+    });
+  return partsOf(sent, now);
+}
+
+/** Sentry's names for what is the fault of a caller. Any other, also a text of the app's, is a failure. */
+const NO_FAULT =
+  /^(?:ok|unset|cancelled|invalid_argument|not_found|already_exists|permission_denied|resource_exhausted|failed_precondition|aborted|out_of_range|unauthenticated)$/;
+/** An operation that is a call to something else, or the answer to one. */
+const CALL = /client|server|queue/;
+/** Where the name of a request comes from, when it is a pattern. */
+const PATTERNS = ["route", "view", "component"];
+const patternIn = (name: unknown, source: unknown) =>
+  PATTERNS.includes(plain(source)) ? text(name)?.replace(/^[A-Z]{1,20} /, "") : undefined;
+const sentryTime = (sent: unknown) =>
+  typeof sent === "number" ? sent * 1000 : Date.parse(plain(sent));
+
+/** Sentry's older SDKs send a request with all of its spans once it is over. */
+function ofTransaction(input: Fields): Sent[] {
+  const contexts = fields(input["contexts"]);
+  const root = fields(contexts["trace"]);
+  const place = {
+    env: text(input["environment"]) ?? "production",
+    release: text(input["release"]),
+    service: undefined,
+  };
+  const asSent = (span: Fields, more: Fields = {}): Sent => ({
+    place,
+    trace: idOf(span["trace_id"] ?? root["trace_id"]),
+    id: idOf(span["span_id"]),
+    parent: idOf(span["parent_span_id"]),
+    name: nameIn(span["description"] ?? span["op"]),
+    start: sentryTime(span["start_timestamp"]),
+    end: sentryTime(span["timestamp"]),
+    ...keptOf(Object.entries({ ...more, ...fields(span["data"]), "sentry.op": span["op"] })),
+    isServer: false,
+    isInner: !CALL.test(plain(span["op"])),
+    hasFailed: !NO_FAULT.test(text(span["status"]) ?? "ok"),
+  });
+  const name = input["transaction"];
+  const { start_timestamp, timestamp, transaction_info: info } = input;
+  const main = asSent(
+    { ...root, start_timestamp, timestamp, description: name },
+    {
+      "http.request.method": fields(input["request"])["method"],
+      "http.response.status_code": fields(contexts["response"])["status_code"],
+    },
+  );
+  const isServer = root["op"] === "http.server";
+  const route = patternIn(name, fields(info)["source"]);
+  return [
+    { ...main, isServer, route },
+    ...list(input["spans"]).map((span) => asSent(fields(span))),
+  ];
+}
+
+/** The newer ones send each span once it is over. */
+function ofSpan(span: Fields): Sent {
+  const sent = fields(span["attributes"]);
+  const get = (name: string) => fields(sent[name])["value"];
+  return {
+    place: {
+      env: text(get("sentry.environment")) ?? "production",
+      release: text(get("sentry.release")),
+      service: undefined,
+    },
+    trace: idOf(span["trace_id"]),
+    id: idOf(span["span_id"]),
+    parent: idOf(span["parent_span_id"]),
+    name: nameIn(span["name"]),
+    start: sentryTime(span["start_timestamp"]),
+    end: sentryTime(span["end_timestamp"]),
+    ...keptOf(Object.entries(sent), (one) => fields(one)["value"]),
+    isServer: get("sentry.op") === "http.server",
+    isInner: !CALL.test(plain(get("sentry.op"))),
+    // It is about the name of the segment, which other spans have as well.
+    route:
+      span["is_segment"] === true
+        ? patternIn(span["name"], get("sentry.segment.name.source"))
+        : undefined,
+    hasFailed:
+      span["status"] === "error" && !NO_FAULT.test(text(get("sentry.status.message")) ?? ""),
+  };
 }

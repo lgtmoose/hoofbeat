@@ -238,13 +238,14 @@ Not covered: pages that are loaded while Hoofbeat is down, crashes within the mo
 
 ## What it accepts
 
-| Sender                     | What to change                                                                                                      |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Plain HTTP                 | `/p/<key>/<job>?state=run`, `ok`, `fail` or `log`                                                                   |
-| Cronitor pings             | The host and key                                                                                                    |
-| Healthchecks pings by name | The host and key. Pings by UUID don't work yet                                                                      |
-| OpenTelemetry logs         | `OTEL_EXPORTER_OTLP_ENDPOINT`, with JSON encoding and the key as a bearer token                                     |
-| Sentry SDKs                | The DSN. Errors, cron check-ins and the number of sessions are kept; other data is ignored, and the answer names it |
+| Sender                     | What to change                                                                                                                         |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Plain HTTP                 | `/p/<key>/<job>?state=run`, `ok`, `fail` or `log`                                                                                      |
+| Cronitor pings             | The host and key                                                                                                                       |
+| Healthchecks pings by name | The host and key. Pings by UUID don't work yet                                                                                         |
+| OpenTelemetry logs         | `OTEL_EXPORTER_OTLP_ENDPOINT`, with JSON encoding and the key as a bearer token                                                        |
+| OpenTelemetry traces       | The same. See [Traces](#traces)                                                                                                        |
+| Sentry SDKs                | The DSN. Errors, cron check-ins, the number of sessions and [traces](#traces) are kept; other data is ignored, and the answer names it |
 
 Tested with unmodified clients: Sentry's Node and Python SDKs, and OpenTelemetry's Node SDK. Others should work but haven't been tried. Hoofbeat is not affiliated with these projects.
 
@@ -256,7 +257,7 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 
 Your apps can go on sending to Sentry through Hoofbeat, so only one DSN changes. Give the Sentry SDK in your app the DSN of a Hoofbeat project. Then, on the Projects page, open "Copies to Sentry" of that project and enter the DSN that the app had before. Or use the API: `PUT /api/v1/projects/<id>` with `{"sentryDsn": "https://..."}`, and `null` to stop. Only an admin can change it, and the Activity page shows who did.
 
-- **Whole envelopes go on to Sentry.** That is what Sentry's SDKs send, also with traces, replays, attachments and the rest that Hoofbeat itself ignores. Only the DSN and the key are changed, also the key inside a trace. The address, browser and site of the sender go with it. If there is a proxy in front of Hoofbeat, it has to send `X-Forwarded-For`, as those in `deploy/` do.
+- **Whole envelopes go on to Sentry.** That is what Sentry's SDKs send, also with replays, attachments and the rest that Hoofbeat itself ignores. Only the DSN and the key are changed, also the key inside a trace. The address, browser and site of the sender go with it. If there is a proxy in front of Hoofbeat, it has to send `X-Forwarded-For`, as those in `deploy/` do.
 - **The copy still has personal data in it.** It is what your app sent, before Hoofbeat [removes anything](#secrets-and-personal-data), because Sentry got the same before.
 - **Hoofbeat never waits for Sentry.** A copy leaves after the app has its answer, and has 10 seconds. At most 100 copies of a project are on their way at once, and 20 MB, with 60 MB for all projects together. Above that, copies are dropped, so one Sentry that hangs doesn't hold up other projects. A copy of more than 32 KB is packed before it leaves. It needs room for its unpacked size until then, so a large one can be dropped while others are on their way, and after that only its packed size counts. Each copy does take some work: on one core, 200 events of 4 kB a second, or 50 of 40 kB, are answered as fast as without copies. At 500 of 4 kB, 99% were answered within 0.4 to 1 second instead of 0.1.
 - **When Hoofbeat can't store or read an envelope,** such as with a full disk, Sentry still gets its copy. But it goes nowhere if its key is wrong, if it is more than 20 MB unpacked, if it can't be unpacked, or if Hoofbeat is too busy to read it. All but the first count as dropped, unless the key is only inside the envelope, as with a tunnel.
@@ -482,6 +483,49 @@ The Events page searches everything that was sent: errors, logs, job runs and de
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. On 4 cores, looking for a text in 21 million events took 1.3 seconds, and 90 million were too many.
 - **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
+## Traces
+
+Hoofbeat counts every request that your apps report, and keeps the details of only a few: how many requests each endpoint had in each hour, how many failed, and how long they took. So the numbers are true, and the disk stays small. There are no pages for it yet, only the [API](#api).
+
+In Node, with OpenTelemetry and nothing to change in the code:
+
+```bash
+npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node
+
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4417
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20<project key>"
+export OTEL_SERVICE_NAME=shop
+export OTEL_RESOURCE_ATTRIBUTES=service.version=1.2.3,deployment.environment.name=production
+export OTEL_METRICS_EXPORTER=none
+node --require @opentelemetry/auto-instrumentations-node/register app.js
+```
+
+An app with `import` needs `--experimental-loader=@opentelemetry/instrumentation/hook.mjs --import @opentelemetry/auto-instrumentations-node/register` instead, or its requests have no route. A Sentry SDK needs only the DSN and `tracesSampleRate: 1`. With less, it leaves requests out before Hoofbeat can count them. All of this was tried with Express 5.
+
+```bash
+curl -H "$auth" "$api/endpoints?env=production&hours=168"
+curl -H "$auth" "$api/traces/<trace ID>"
+```
+
+- **An endpoint is a method and a route,** such as `GET /orders/:id`, in one service and environment. A request whose route isn't known counts as `GET without a route`, and never by its address, or each order would be an endpoint. The route is kept as the app sends it, only without a query string, so nothing secret should be in one. When a framework such as Next.js has a span of its own for a request inside that of Node's server, also with others of the app in between, both are one request, if they come in the same message. A project can use 1,000 endpoints in a day. New ones beyond that are counted together as "other endpoints", which belong to no environment and are in the answer for each, and an error on the Errors page says so. Of one endpoint, 10 releases are told apart in an hour, but only 48 in 24 hours, where one that runs in 3 hours counts as 3. That is enough for 2 at any time. Past that, all of them count as "other" until there is room again. Of the name of a release, 100 characters count.
+- **A message can have 10,000 spans, and 5 MB of JSON.** A larger one is refused with a 413, and OpenTelemetry doesn't send it again, so its requests aren't counted. Its SDKs send 512 spans at a time. A Collector has no upper limit unless you set one: give its `batch` processor `send_batch_size: 512` and `send_batch_max_size: 512`, and its `otlp_http` exporter `encoding: json`. We haven't tried one.
+- **You can look back 7 days,** with `hours`, though the counts are kept longer. More would hold up everything else while it reads.
+- **A project key is no secret in a browser.** Whoever has it can use up the 1,000 endpoints of a day, so that your new ones count as "other endpoints", or choose IDs of traces that are always kept, so that yours are deleted sooner. It never costs you errors.
+- **A request failed** when it was answered with 500 or more. Without a status, it is what its span says. A request that is reported more than an hour late counts in the hour before it arrived.
+- **Durations are counted in steps,** each 1.41 times the one before. So `p50` and `p95` are at most 19% off, between 1 ms and 46 seconds. Shorter and longer ones aren't told apart.
+- **The details of these requests are kept:** the first 3 of an endpoint in each hour, the first 100 that failed, those that are slower than 99% of its others in this hour and the one before, and 1 in 100 of all traces, chosen by the trace's ID, so that all services keep the same ones. There is nothing to set up.
+- **What is chosen is what came in one message.** OpenTelemetry sends spans every few seconds, so a trace arrives in parts. When a request turns out slow or failed, the spans of its trace in the same message are kept. Those that came before it are gone, and so are those of other services, unless their own part was slow or failed too. Only the traces that are chosen by their ID are always whole.
+- **The answer has up to 200 parts of a trace,** each up to 100 KB. With more, it says `"cut": true`.
+- **A span keeps** its name, its times and a fixed list of attributes by OpenTelemetry's names: what says which request, query, call, queue or line of code it was, and the type and message of an exception. All others are left out, also those that your app adds, and `leftOut` says how many. Addresses are cut at the first `?` or `#`, and [secrets are removed](#secrets-and-personal-data) as from errors.
+- **The text of a query is kept** only for PostgreSQL, CockroachDB, Redshift, MySQL, MariaDB, Oracle, SQL Server and SQLite, with `?` for each text and number, and only when it begins with SELECT, INSERT, UPDATE, DELETE, MERGE, REPLACE or WITH. Of any other, such as ALTER USER, only the first word is kept. It ends with `…` at the first thing that could be read in two ways, such as a comment, a backslash or a doubled quote, and at a second query. For other databases, only the operation and the table are kept.
+- **The name of a span** follows the same rules when it is a query or an address. Those that Sentry's SDKs give to other things, such as the key in a cache, become the kind of operation. The names of all other spans are kept as your code or a library gives them, only without secrets, and so are the path of an address and the message of an exception. So don't put what is private in those.
+- **Traces are the first to go.** When events take [too much](#old-data), the traces of all projects are deleted before any error or log, until they are 1% of the text. The counts are kept as many days as events, but outside that limit: 500 endpoints take about 90 MB in 90 days. The most that anyone can make a project take is about 1 GB in 90 days, or 2 GB with releases that aren't in Latin letters.
+
+Measured on one core of a 2.1 GHz Intel Xeon, with messages of 512 spans, 8 for each request, and 4 at once: about 38,000 spans a second were taken, and every request was counted. A million spans took 4.4 MB of disk, as 3% of the traces were kept. With 100 errors a second at the same time, all errors were stored: half were answered within 2 ms at 5,000 spans a second, as without spans, and 99% within 60 to 120 ms instead of 9. With as many spans as it can take, it was 12 and 129 ms, and the slowest took 0.9 seconds. The endpoints of 7 days took 0.2 seconds with 1,000 endpoints in 2 releases, which is 336,000 rows. Nothing else is answered during that time.
+
+Not covered: pages and alerts for traces, metrics, protobuf and gRPC, which are refused, and web vitals. Calls over gRPC, jobs, queues and page loads aren't counted, and their details are kept only for 1 trace in 100. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
+
 ## The pages
 
 The side bar has all pages, and counts the jobs that fail or are late, the open errors and the open alerts. The project and the environment that you choose there stay in the address and go along with every link and form inside Hoofbeat. A new check or channel starts with them.
@@ -607,7 +651,7 @@ Send `env` with a ping, or set `HOOFBEAT_ENV` for the SDK, which otherwise uses 
 
 The dashboard also lists jobs and checks that are in another environment but not in `production`, in case one was forgotten there. It is a hint, not an alert. Capitals make no difference. It looks in projects that have something in `production`, and leaves out the environments that send no alerts.
 
-An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. If deleting is interrupted, do it again. Its open PagerDuty incidents stay open, so resolve those by hand. An environment that only ever sent logs isn't listed. Those logs go when they are [old](#old-data), and so do the events behind errors that count as [`other`](#alerts) and what the event database refused to store as it was.
+An admin can delete an environment of a project on the Projects page, or with `DELETE /api/v1/projects/<id>/environments` and `{"name": "staging"}`: its jobs, checks, alerts, errors, deploys and events. It comes back when something is sent to it again. There is no renaming: change the name in your apps, and then delete the old environment, whose history doesn't move. If deleting is interrupted, do it again. Its open PagerDuty incidents stay open, so resolve those by hand. An environment that only ever sent logs, or [spans](#traces) that aren't counted, isn't listed. Those go when they are [old](#old-data), and so do the events behind errors that count as [`other`](#alerts) and what the event database refused to store as it was.
 
 ## Status page
 
@@ -634,9 +678,9 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 ## Old data
 
-Runs, errors, logs, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
+Runs, errors, logs, traces, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
 
-Logs, runs and errors may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
+Logs, runs, errors and traces may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: first [traces](#traces), then the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
 
 - **A first start with more events than that** deletes the oldest ones right after it. Set `HOOFBEAT_MAX_GB` before an upgrade from 0.3 or older if you want to keep them.
 - **It doesn't make room for other programs.** When they fill the disk, `/health` says that it is nearly full.
@@ -729,8 +773,8 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 | `PORT`                   | `4417`                  | Port to listen on                                                                             |
 | `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                                           |
 | `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                                           |
-| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                             |
-| `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                                       |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs, traces and closed alerts                                     |
+| `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs, errors and traces may take                                               |
 | `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                                   |
 | `HOOFBEAT_TRACKER`       |                         | Page of [an issue tracker](#errors) that makes a new issue                                    |
 | `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                              |

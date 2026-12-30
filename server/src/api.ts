@@ -31,11 +31,13 @@ const STATUSES = ["open", "fixed", "ignored"];
 const PARTS: Record<string, { pattern: string; type: string }> = {
   id: { pattern: "\\d{1,15}", type: "integer" },
   key: { pattern: "\\w+", type: "string" },
+  trace: { pattern: "[0-9a-f]{32}", type: "string" },
 };
 
 interface Call {
   id: number;
   key: string;
+  trace: string;
   input: Fields;
   /** Who does this, and when. The name of an account counts more than the one that was sent. */
   who: (by?: unknown) => Who;
@@ -332,6 +334,43 @@ export function api(
         };
       },
     },
+    "GET /endpoints": {
+      summary:
+        "Lists the endpoints with the most requests, with how many failed and the milliseconds that 50% and 95% of them took at most. Beyond the most endpoints of a project, the others are one, of no environment",
+      fields: {
+        env: setup.PLACE.name,
+        project: setup.PLACE.project,
+        release: { type: "string", maxLength: 200 },
+        hours: {
+          type: "integer",
+          minimum: 1,
+          maximum: 24 * 7,
+          default: 24,
+          description: "How many to look back. The first one counts whole",
+        },
+        limit: LIMIT,
+      },
+      run: ({ input: { env, project, release, hours = 24, limit = 100 } }) => ({
+        endpoints: store.traces.endpoints(
+          clock() - Number(hours) * 3_600_000,
+          {
+            env: env as string | undefined,
+            project: project === undefined ? undefined : setup.projectOf(store, project).id,
+            release: release as string | undefined,
+          },
+          Number(limit),
+        ),
+      }),
+    },
+    "GET /traces/{trace}": {
+      summary:
+        "Reads the spans of a trace that were kept, by time. With `cut`, there are more than it can answer",
+      run: async ({ trace }) => {
+        const found = await store.trace(trace);
+        if (!found.spans.length) throw new BadInput("No span of this trace was kept.", 404);
+        return found;
+      },
+    },
     "POST /backup": {
       summary: "Copies all data to a folder next to it",
       run: async () => {
@@ -450,11 +489,12 @@ export function api(
       method === "GET"
         ? { ...Object.fromEntries(searchParams), ...setup.fromText(fields, searchParams) }
         : parse(request.headers["content-type"], await read());
-    const { id, key = "" } = pattern.exec(pathname.slice(BASE.length))?.groups ?? {};
+    const { id, key = "", trace = "" } = pattern.exec(pathname.slice(BASE.length))?.groups ?? {};
     const created = () => (status = 201);
     const result = await run({
       id: Number(id),
       key,
+      trace,
       input: setup.check(fields, needed, input),
       who: (by = NOBODY) => {
         const name = caller.name && by === SYNC ? `${caller.name}, with ${SYNC}` : caller.name;
