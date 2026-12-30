@@ -132,6 +132,7 @@ await test("an uncaught error arrives with the steps before it, and nothing type
   assert.equal(error["exception.type"], "TypeError");
   assert.match(error["exception.stacktrace"], /at checkout/);
   assert.equal(error["user.id"], "42");
+  assert.equal(error["url.path"], "/cart/7");
   assert.deepEqual(steps(error), [
     "page /shop",
     "click button#pay",

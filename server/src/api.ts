@@ -69,6 +69,7 @@ export function api(
   const view = ({ keys, ...project }: Project) => ({
     ...project,
     relayed: relay.counts(project.id, project.sentryDsn),
+    filters: store.filters(project.id).map(({ off, ...one }) => ({ ...one, on: !off })),
     environments: store.environments(project.id),
     keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(store, url, project.id, one.key) })),
   });
@@ -142,9 +143,16 @@ export function api(
     },
     "PUT /projects/{id}": {
       summary:
-        "Renames a project, or changes where copies for Sentry go. What you leave out stays as it is",
+        "Renames a project, or changes where copies for Sentry go and which errors are dropped. What you leave out stays as it is",
       fields: setup.PROJECT,
       run: async ({ id, input }) => view(await setup.saveProject(store, relay, input, id)),
+    },
+    "POST /projects/{id}/filters/test": {
+      summary:
+        "Says which stored issues such rules would have dropped, by the last 500 errors at most. Changes nothing",
+      fields: { drop: setup.DROP },
+      needed: ["drop"],
+      run: ({ id, input }) => setup.wouldDrop(store, id, input["drop"]),
     },
     "DELETE /projects/{id}": {
       summary: "Deletes a project and everything that it ever sent",

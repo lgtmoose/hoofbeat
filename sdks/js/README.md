@@ -148,7 +148,7 @@ init({ dsn: "https://<key>@hoofbeat.example.com/1", release: "1.2.3" });
 This reports errors and promise rejections that nothing catches, with the steps before them:
 
 - **Clicks,** by the name of the element (`button#pay`), never its text or what was typed. The name is its `id`, `name` or `data-testid`, so keep personal data out of those.
-- **Pages,** by path without the query.
+- **Pages,** by path without the query. Each error also says which page it was on.
 - **Failed `fetch` requests,** by method, path without the query, and status. `XMLHttpRequest`, which axios uses, isn't covered.
 
 `capture()`, `setUser()`, `setTag()` and `addStep()` are there too. In React, wrap a part of the page to report what goes wrong in it:
