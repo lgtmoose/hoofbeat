@@ -753,16 +753,15 @@ export class Store {
     });
   }
 
-  /** Does a part of a write, which goes on without it when it fails. */
-  attempt(work: () => void): boolean {
+  /** Does a part of a write, which goes on without it when it fails. Returns why it did. */
+  attempt(work: () => void): Error | undefined {
     this.#db.exec("SAVEPOINT part");
     try {
       work();
-      return true;
+      return undefined;
     } catch (error) {
       this.#db.exec("ROLLBACK TO part");
-      console.error("Can't store a part of what was sent:", error);
-      return false;
+      return error as Error;
     } finally {
       this.#db.exec("RELEASE part");
     }
@@ -2766,11 +2765,16 @@ export class Store {
   }
 
   #createJob(project: number, ping: Ping, config: JobConfig, state: JobState, now: number): Job {
-    const others = this.#jobs("WHERE project = ?", [project]);
-    if (others.length >= MAX_JOBS)
+    // Only counted, as somebody can send a hundred new names at once.
+    const [used] = this.rows(
+      `SELECT count(*) AS jobs, count(DISTINCT env) AS envs, max(env = ?2) AS known
+       FROM jobs WHERE project = ?1`,
+      project,
+      ping.env,
+    );
+    if (Number(used?.["jobs"]) >= MAX_JOBS)
       throw new StoreError(`This project already has ${MAX_JOBS} jobs. Is an ID in the job name?`);
-    const envs = new Set(others.map(({ env }) => env));
-    if (envs.size >= MAX_ENVS && !envs.has(ping.env))
+    if (Number(used?.["envs"]) >= MAX_ENVS && !used?.["known"])
       throw new StoreError(`This project already has ${MAX_ENVS} environments.`);
     const { lastInsertRowid } = this.run(
       "INSERT INTO jobs (project, name, env, config, state, created) VALUES (?, ?, ?, ?, ?, ?)",

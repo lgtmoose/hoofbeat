@@ -40,6 +40,9 @@ const MAPS_PATH = /^\/sourcemaps\/(?<key>\w+)\/(?<release>[^/]+)\/?$/;
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/i.exec(request.headers.authorization ?? "")?.[1];
 
+/** What says why, unlike a fault of ours. */
+const isRefusal = (error: unknown): error is Error =>
+  error instanceof BadInput || error instanceof StoreError;
 const isPage = (body: unknown): body is Page =>
   typeof body === "object" && body !== null && "headers" in body;
 
@@ -120,19 +123,41 @@ export function serve(
   ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
-    const { traces } = batch;
-    const hasAll = await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
-      store.addEvents(owner, batch.events, { agent });
-      if (batch.visits?.length) store.visit(owner, batch.visits, now);
-      // Last and apart, as nothing else may be lost with them.
-      return !traces?.length || store.attempt(() => store.traces.add(owner, traces, now));
+    const { pings, events, visits = [], traces = [], types = [], problems = [] } = batch;
+    const { errors, ignored } = await store.write(() => {
+      const errors = [...problems];
+      const ignored = new Set(batch.ignored);
+      let stored = events.length + visits.length;
+      const attempt = (names: string[], work: () => void) => {
+        const error = store.attempt(work);
+        if (error) errors.push(error);
+        else stored++;
+        if (error) for (const name of names) ignored.add(name);
+      };
+      for (const { ping } of pings)
+        attempt(["check_in"], () => store.ping(owner, { ...ping, made }, now, at));
+      store.addEvents(owner, events, { agent });
+      if (visits.length) store.visit(owner, visits, now);
+      const names = types.filter((one) => /^(span|transaction)$/.test(one));
+      if (traces.length) attempt(names, () => store.traces.add(owner, traces, now));
+      const faults = errors.filter((error) => !isRefusal(error));
+      // What is lost costs nothing else. When there is nothing else, the sender must notice, and
+      // isn't blamed for a fault of ours. What is thrown gets into the log by itself.
+      const thrown = stored ? undefined : (faults[0] ?? errors[0]);
+      for (const fault of faults)
+        if (fault !== thrown) console.error("Can't store a part of what was sent:", fault);
+      if (thrown) throw thrown;
+      return { errors, ignored: [...ignored] };
     });
-    const lost = hasAll
-      ? []
-      : (batch.types?.filter((one) => /^(span|transaction)$/.test(one)) ?? ["traces"]);
-    const ignored = [...new Set([...batch.ignored, ...lost])];
-    const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
+    const reasons = errors.map((error) =>
+      isRefusal(error)
+        ? store.redactData(error.message).slice(0, 300)
+        : "Hoofbeat could not store a part of this.",
+    );
+    const warnings = [
+      ...pings.flatMap(({ warning }) => warning ?? []),
+      ...[...new Set(reasons)].slice(0, 10),
+    ];
     return {
       ...(batch.id && { id: batch.id }),
       ...(warnings.length && { warnings }),
@@ -273,12 +298,7 @@ export function serve(
         const { refused, ...batch } = parse(ingest.parseJson(body));
         const all = { pings: [], events: [], ignored: [], ...batch };
         const agent = request.headers["user-agent"];
-        const { ignored } = await record(owner, all, undefined, false, agent);
-        if (ignored) {
-          const sent = all.traces?.reduce((sum, { spans }) => sum + spans.length, refused ?? 0);
-          const errorMessage = "The spans could not be stored.";
-          return { partialSuccess: { rejectedSpans: String(sent), errorMessage } };
-        }
+        await record(owner, all, undefined, false, agent);
         const errorMessage = `${refused} spans have no valid IDs or times.`;
         // JSON has OTLP's 64-bit numbers as text.
         return { partialSuccess: refused ? { rejectedSpans: String(refused), errorMessage } : {} };
@@ -426,7 +446,7 @@ export function serve(
       response.end(JSON.stringify(body));
     };
     const refuse = (error: unknown) => {
-      const known = error instanceof BadInput || error instanceof StoreError;
+      const known = isRefusal(error);
       if (!known) console.error(error);
       response.statusCode = error instanceof BadInput ? error.status : 500;
       // Not 429: Sentry's SDKs would then drop everything else, errors too, for a minute.

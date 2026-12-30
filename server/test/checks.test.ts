@@ -788,6 +788,25 @@ test("nobody can send a result for a check, or take its name", async (t) => {
   const response = await fetch(`${origin}/p/${key}/shop?state=ok&schedule=every+1+week&isCheck=1`);
   assert.equal(response.status, 400);
   assert.match(await response.text(), /A website check has this name/);
+  // In an envelope, it costs neither the error nor the other job.
+  const checkIn = (name: string) =>
+    `{"type":"check_in"}\n${JSON.stringify({ monitor_slug: name, status: "ok" })}`;
+  const envelope = await fetch(`${origin}/api/1/envelope/?sentry_key=${key}`, {
+    method: "POST",
+    body: ["{}", checkIn("shop"), checkIn("export"), '{"type":"event"}\n{"message":"a"}'].join(
+      "\n",
+    ),
+  });
+  const why = "A website check has this name. Give the job another one.";
+  assert.deepEqual(
+    [envelope.status, await envelope.json()],
+    [200, { warnings: [why], ignored: ["check_in"] }],
+  );
+  assert.deepEqual(
+    store.issues("open").map(({ title }) => title),
+    ["a"],
+  );
+  assert.equal(store.jobs().find(({ name }) => name === "export")?.state.status, "ok");
   assert.equal(store.job(id)?.state.status, "new");
   assert.equal(store.job(id)?.config.schedule, "every 30 seconds");
   await assert.rejects(add("shop", site("http://other.example/")), /already has a job/);
