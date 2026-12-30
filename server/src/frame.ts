@@ -163,17 +163,20 @@ export const search = (params: URLSearchParams, hint: string, more?: Html) =>
 
 /** The most environments that only endpoints have. Anyone with a public key can make some up. */
 const MAX_ENVS = 20;
-/** Every environment once, as it was first written. */
+/** Every environment once, as checks spell it, or else errors. Deploys and endpoints have it in
+ * lower case. */
 function envsOf(store: Store) {
   // Those of endpoints are the latest of the last 7 days, as the pages don't go further back.
   const found = store.rows(
-    `SELECT env FROM jobs UNION SELECT env FROM issues UNION SELECT env FROM deploys UNION
-     SELECT env FROM (SELECT env FROM endpoints
+    `SELECT env, 4 AS place FROM jobs UNION SELECT env, 3 FROM issues UNION
+     SELECT env, 2 FROM deploys UNION
+     SELECT env, 1 FROM (SELECT env FROM endpoints
        WHERE project IN (SELECT id FROM projects) AND last >= ? AND env <> ''
-       GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS}) ORDER BY env`,
+       GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS}) ORDER BY place, env`,
     Math.floor(Date.now() / 3_600_000) - 168,
   );
-  return [...new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)])).values()];
+  const all = new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)]));
+  return [...all.values()].sort();
 }
 /** Says where each thing in a list is. A part is left out only when it is chosen, or when there is
  * just one. `areKnown` is false for events, as an environment may only send logs. */

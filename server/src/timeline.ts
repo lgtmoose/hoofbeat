@@ -25,7 +25,7 @@ export interface Row {
   count: number;
   /** How many of those are too short to be shown. */
   shorter: number;
-  /** The milliseconds in which nothing inside of it ran. */
+  /** The milliseconds in which surely nothing inside of it ran, at any depth. */
   own: number;
   isOpen: boolean;
 }
@@ -50,7 +50,7 @@ export interface Timeline {
   from: number;
   to: number;
   rows: Row[];
-  /** The one with the most time of its own. */
+  /** Of the shown ones, the one with the most time of its own. */
   busiest: Row | undefined;
   /** Those that took the longest together first. */
   repeated: Repeated[];
@@ -59,7 +59,9 @@ export interface Timeline {
   shorter: number;
   /** How many say that they are inside of one that isn't here. */
   lost: number;
-  /** The requests that aren't inside of another span here. Without any, the spans that began it. */
+  /** The spans that aren't inside of another one, and don't say so. */
+  begins: TraceSpan[];
+  /** The requests that aren't inside of another request here. Without any, the spans that began it. */
   outermost: TraceSpan[];
   /** One of those that failed. */
   bad: Example | undefined;
@@ -161,19 +163,24 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
       walk(row);
     }
 
+  // From the innermost. Each hands on when all in it began and ended, as what it started can go on
+  // after it. A gap in that counts as busy, so `own` is never too much.
+  const ranges = new Map<Row, { start: number; end: number }>();
   for (const row of [...places.keys()].toReversed()) {
+    const range = { start: row.span.time, end: row.span.time + row.span.ms };
+    const { end } = range;
+    let until = range.start;
+    const inner = (children.get(row) ?? []).flatMap((child) => ranges.get(child) ?? []);
+    for (const one of inner.sort((a, b) => a.start - b.start)) {
+      const next = Math.min(one.end, end);
+      row.own -= Math.max(0, next - Math.max(one.start, until));
+      until = Math.max(until, next);
+      range.start = Math.min(range.start, one.start);
+      range.end = Math.max(range.end, one.end);
+    }
+    ranges.set(row, range);
     const parent = parents.get(row);
     if (parent) parent.count += row.count + 1;
-  }
-  const covered = new Map<Row, number>();
-  for (const row of all) {
-    const parent = parents.get(row);
-    if (!parent) continue;
-    // They are by time, so what runs at once with one before counts once.
-    const start = Math.max(row.span.time, covered.get(parent) ?? parent.span.time);
-    const end = Math.min(row.span.time + row.span.ms, parent.span.time + parent.span.ms);
-    if (end > start) parent.own -= end - start;
-    covered.set(parent, Math.max(start, end));
   }
 
   // The longest are opened first. One with too much inside stays closed, but not the first.
@@ -220,9 +227,16 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     .slice(0, 3)
     .map((one) => ({ ...one, longest: exampleOf(one.longest) }));
   const shorter = all.length - shown.size;
-  const tops = all.filter((row) => !parents.has(row));
-  const requests = tops.filter(({ span }) => span.request);
-  const outermost = new Set(requests.length ? requests : tops.filter(({ span }) => !span.parent));
+  const requests = new Set<Row>();
+  const inRequest = new Set<Row>();
+  for (const row of places.keys()) {
+    const parent = parents.get(row);
+    const isInside = parent && inRequest.has(parent);
+    if (row.span.request && !isInside) requests.add(row);
+    if (row.span.request || isInside) inRequest.add(row);
+  }
+  const begins = all.filter(({ span }) => !span.parent);
+  const outermost = requests.size ? requests : new Set(begins);
   const failures = all.filter((row) => row.span.failed && !outermost.has(row));
   const endOf = ({ span }: Row) => span.time + span.ms;
   const failure = firstOf(failures.toSorted((a, b) => endOf(a) - endOf(b)));
@@ -236,6 +250,7 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     count: all.length,
     shorter,
     lost,
+    begins: begins.map(({ span }) => span),
     outermost: [...outermost].map(({ span }) => span),
     bad: bad && exampleOf(bad),
     failed: failures.length,

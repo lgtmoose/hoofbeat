@@ -441,9 +441,9 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const servicesOf = (what: "service" | "release" | "env") =>
       someOf(spans.flatMap((span) => span[what] ?? []));
     const length = all.to - all.from;
-    const { outermost } = all;
-    // Others could have failed that were cut or never came.
-    const isKnown = !cut && outermost.length > 0;
+    const { begins, outermost } = all;
+    // Others could have failed that were cut or never came, or what began it did for another reason.
+    const isKnown = !cut && outermost.length > 0 && !begins.some(({ failed }) => failed);
     let [look, words] = isKnown ? ["good", "Fine"] : ["idle", "Not known"];
     if (outermost.some(({ failed }) => failed)) [look, words] = ["bad", "Failed"];
     const aside = panel(
@@ -488,8 +488,9 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     }`;
     const rest = html`<h2>Timeline</h2>
       ${missing(all, !!cut)} ${timeline(all)}`;
-    const others = outermost.length - 1;
-    const heading = `${(outermost[0] ?? root?.span)?.name.slice(0, 200) || "A trace"}${others > 0 ? ` and ${others} more` : ""}`;
+    const named = begins.length ? begins : outermost;
+    const others = named.length - 1;
+    const heading = `${(named[0] ?? root?.span)?.name.slice(0, 200) || "A trace"}${others > 0 ? ` and ${others} more` : ""}`;
     return page({ heading, body: split(first, aside, rest), user, at: "/endpoints" });
   }
   return { list, one, trace };
@@ -522,8 +523,9 @@ function findings(all: Timeline, length: number): Html {
     ${
       busiest &&
       html`<li>
-        ${isMost ? "Most of the time is in" : "The longest that one thing took by itself is"}
-        ${linkTo({ span: busiest.span, isShown: true }, queryOf(busiest.span) ?? busiest.span.name)}${isMost && " itself"}:
+        ${isMost && "Most of the time is in"}
+        ${linkTo({ span: busiest.span, isShown: true }, queryOf(busiest.span) ?? busiest.span.name)}
+        ${isMost ? "itself:" : "ran by itself for"} ${busiest.count > 0 && "at least"}
         <strong>${lasted(busiest.own)}</strong> of ${lasted(length)}.
         ${busiest.inside.length > 0 && "No span that is here says what it did then."}
       </li>`
@@ -582,7 +584,7 @@ function timeline({ rows, from, to }: Timeline): Html {
     return html`${facts([
       ["Began after", lasted(time - from)],
       ["Took", lasted(ms)],
-      ["Its own time", inside.length > 0 && lasted(Math.max(0, own))],
+      ["Its own time", inside.length > 0 && own > 0 && `at least ${lasted(own)}`],
       ["Service", service ?? ""],
       ["Release", release ?? ""],
       ...(room > 0 ? sent : []),

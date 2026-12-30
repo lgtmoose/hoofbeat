@@ -260,7 +260,7 @@ const BATCH_SIZE = 20_000_000;
 /** The bytes of one event. DuckDB takes 2,048 of them into its memory at once, or stops working. */
 export const MAX_DATA = 100_000;
 /** The most spans of a trace that are read. More would hold up everything else. */
-const MAX_SPANS = 20_000;
+const MAX_SPANS = 10_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */

@@ -137,6 +137,23 @@ test("environments that only endpoints have can be chosen, but not without end",
   assert.equal(found.length, 20);
 });
 
+test("an environment stays as others spell it, also when endpoints spell it in lower case", async (t) => {
+  const { store, see, send } = await start(t);
+  const error = { time: NOW, kind: "error", env: "Production", type: "E", message: "x", data: {} };
+  await store.write(() => {
+    store.addEvents(1, [error as never]);
+    store.deploy(1, { release: "1", env: "Production", service: "shop", commits: [] }, NOW);
+  });
+  await send([request("/a")]);
+  await send([request("/a")], { "deployment.environment.name": "staging" });
+  const page = await see("/endpoints");
+  assert.match(page, /env=Production"/);
+  assert.doesNotMatch(page, /env=production"/);
+  // That of a check matters more.
+  await store.write(() => store.ping(1, { job: "a", env: "PRODUCTION", state: "ok" }, NOW));
+  assert.match(await see("/endpoints"), /env=PRODUCTION"/);
+});
+
 test("without requests, the page says how to send them", async (t) => {
   const { see, ask, store } = await start(t);
   const page = await see("/endpoints");
@@ -326,7 +343,7 @@ test("a release is compared with the latest that surely came before it", async (
   assert.equal(rows.filter((row) => /(?:slower|faster) than/.test(row)).length, 1);
 });
 
-test("of a huge trace, the first 20,000 spans are read, and the page says so", async (t) => {
+test("of a huge trace, the first 10,000 spans are read, and the page says so", async (t) => {
   const { store, see, send } = await start(t);
   // Its number is a multiple of 100, so all of it is kept.
   const trace = "a".repeat(24) + "00000064";
@@ -336,9 +353,9 @@ test("of a huge trace, the first 20,000 spans are read, and the page says so", a
     const { spans, cut } = await store.trace(trace);
     return [spans.length, cut];
   };
-  await add(10_000);
-  await add(10_000);
-  assert.deepEqual(await read(), [20_000, undefined]);
+  await add(5000);
+  await add(5000);
+  assert.deepEqual(await read(), [10_000, undefined]);
   let asked = 0;
   const nameOf = store.projectName.bind(store);
   store.projectName = (id) => {
@@ -349,7 +366,7 @@ test("of a huge trace, the first 20,000 spans are read, and the page says so", a
   assert.ok(asked < 10, `${asked} queries for the name of one project`);
 
   await add(1);
-  assert.deepEqual(await read(), [20_000, true]);
+  assert.deepEqual(await read(), [10_000, true]);
   assert.match(await see(`/traces/${trace}`), /more spans than Hoofbeat reads at once/);
 });
 
@@ -375,6 +392,29 @@ test("a trace with several requests failed when one of them did", async (t) => {
   const { spans } = await read(fine);
   store.trace = async () => ({ spans: spans.filter(({ request: is }) => !is) });
   assert.match(await see(`/traces/${fine}`), /class="state idle"\s*>Not known</);
+});
+
+test("a request that failed inside of a page load or a job is what counts", async (t) => {
+  const { see, send } = await start(t);
+  const stateOf = async (job: object, status: number) => {
+    const trace = newId(32);
+    const root = {
+      ...request("/", { trace, ms: 90 }),
+      name: "job",
+      kind: 1,
+      attributes: [],
+      ...job,
+    };
+    const inner = { ...request("/a", { trace, status }), parentSpanId: root.spanId };
+    await send([root, inner]);
+    const page = await see(`/traces/${trace}`);
+    assert.match(page, /<h1>job<\/h1>/);
+    return /class="state \w+"\s*>([^<]*)</.exec(page)![1];
+  };
+  assert.equal(await stateOf({}, 200), "Fine");
+  assert.equal(await stateOf({}, 500), "Failed");
+  // The job itself did, for a reason that no request says.
+  assert.equal(await stateOf({ status: { code: 2 } }, 200), "Not known");
 });
 
 test("a trace that can't be read now is a page that says so", async (t) => {
@@ -497,6 +537,35 @@ test("the time of its own is when nothing inside of a span runs", () => {
   ]);
   assert.equal(rows[0]!.own, 40);
   assert.equal(busiest?.span.id, "d");
+
+  // A middleware that ended at once, but what it started went on, at any depth.
+  const web = timelineOf([
+    span("request", null, 0, 200),
+    span("middleware", "request", 0, 1),
+    span("inner", "middleware", 0, 1),
+    span("query", "inner", 1, 190),
+  ]);
+  assert.deepEqual([web.rows[0]!.own, web.busiest?.span.id], [10, "query"]);
+});
+
+test("the time of its own is never too much", () => {
+  let seed = 7;
+  const random = (most: number) => (seed = (seed * 48271) % 2147483647) % most;
+  for (let round = 0; round < 200; round++) {
+    const spans = Array.from({ length: 12 }, (_, n) => {
+      const from = random(100);
+      return span(`${n}`, n ? `${random(n)}` : null, from, from + random(60));
+    }).sort((a, b) => a.time - b.time);
+    const isIn = (one: TraceSpan, id: string): boolean =>
+      one.parent === id || spans.some((two) => two.id === one.parent && isIn(two, id));
+    for (const { span: outer, own } of everyRow(timelineOf(spans).rows)) {
+      const inner = spans.filter((one) => isIn(one, outer.id));
+      const idle = Array.from({ length: outer.ms }, (_, n) => outer.time + n).filter((at) =>
+        inner.every(({ time, ms }) => at < time || at >= time + ms),
+      );
+      assert.ok(own >= 0 && own <= idle.length, `${own} of ${idle.length}`);
+    }
+  }
 });
 
 test("queries that ran again and again are found, when they took a while", () => {

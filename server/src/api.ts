@@ -362,7 +362,7 @@ export function api(
     },
     "GET /traces/{trace}": {
       summary:
-        "Reads the spans of a trace that were kept, by time. With `cut`, some are left out, as it reads up to 20,000",
+        "Reads the spans of a trace that were kept, by time. With `cut`, some are left out, as it reads up to 10,000",
       run: async ({ trace }) => {
         const found = await store.trace(trace);
         if (!found.spans.length) throw new BadInput("No span of this trace was kept.", 404);
