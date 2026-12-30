@@ -729,6 +729,8 @@ interface Sent {
   isInner: boolean;
   route?: string | undefined;
   hasFailed: boolean;
+  /** Counted as a request. */
+  isRequest?: true;
 }
 
 /** The attributes that are kept, all by OpenTelemetry's names. Any other can hold anything. */
@@ -851,6 +853,7 @@ function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
     at: Math.round((span.start - from) * 1000) / 1000,
     ms: Math.round((span.end - span.start) * 1000) / 1000,
     ...(span.hasFailed && { failed: true }),
+    ...(span.isRequest && { request: true }),
     attributes: Object.fromEntries(attributes) as Fields,
     ...(span.total > attributes.length && { leftOut: span.total - attributes.length }),
   };
@@ -882,6 +885,7 @@ interface Server {
   parent: string;
   /** The one that it is inside of, if both are one request. */
   outer?: Server | undefined;
+  span: Sent;
   method: string;
   route: string | undefined;
   time: number;
@@ -930,6 +934,7 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     // Some call each 404 an error, and others don't say that a 500 is one.
     if (status > 0) span.hasFailed = status >= 500;
     part.servers.push({
+      span,
       id: span.id,
       parent: span.parent,
       method,
@@ -960,6 +965,7 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     }
     for (const one of servers) {
       if (one.outer) continue;
+      one.span.isRequest = true;
       const { method, route, time, ms, hasFailed } = one;
       // Never its address, which can have an ID in it.
       requests.push({ endpoint: `${method} ${route || "without a route"}`, time, ms, hasFailed });

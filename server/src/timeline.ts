@@ -12,6 +12,8 @@ export interface TraceSpan {
   time: number;
   ms: number;
   failed?: true;
+  /** Counted as a request of an endpoint. */
+  request?: true;
   attributes: Record<string, unknown>;
   leftOut?: number;
 }
@@ -28,9 +30,10 @@ export interface Row {
   isOpen: boolean;
 }
 
-/** The same query, many times. */
+/** The same query, many times, or the same operation on one collection. */
 interface Repeated {
-  query: string;
+  what: string;
+  isQuery: boolean;
   times: number;
   ms: number;
   /** The longest of them. */
@@ -50,10 +53,12 @@ export interface Timeline {
   shorter: number;
   /** How many say that they are inside of one that isn't here. */
   lost: number;
-  /** How many failed besides the first row, which is the request itself. */
+  /** The requests that aren't inside of another span here. Without any, the spans that began it. */
+  outermost: TraceSpan[];
+  /** How many others failed. */
   failed: number;
-  /** The one of those that failed first, which is often why the others did. */
-  firstFailed: TraceSpan | undefined;
+  /** The one of those that is over first, if it is shown. */
+  failure: TraceSpan | undefined;
 }
 
 /** A browser can't show more. */
@@ -66,11 +71,27 @@ const MAX_OPEN = 30;
 const MIN_TIMES = 5;
 const MIN_SHARE = 0.05;
 
-/** The text of a query, if the span is one. */
-export function queryOf({ name, attributes }: TraceSpan): string | undefined {
-  if (!Object.keys(attributes).some((key) => key.startsWith("db."))) return undefined;
+/** The text of a query, if the span has one. Its name isn't one: "SELECT orders" can be any. */
+export function queryOf({ attributes }: TraceSpan): string | undefined {
   const text = attributes["db.query.text"] ?? attributes["db.statement"];
-  return typeof text === "string" && text ? text : name;
+  return typeof text === "string" && text ? text : undefined;
+}
+
+/** What a span asked a database for, if that is known well enough to say that two did the same. */
+function askedBy(span: TraceSpan): { what: string; isQuery: boolean } | undefined {
+  const query = queryOf(span);
+  if (query) return { what: query, isQuery: true };
+  const first = (...names: string[]) =>
+    names
+      .flatMap((name) => {
+        const value = span.attributes[name];
+        return typeof value === "string" ? value : [];
+      })
+      .find(Boolean);
+  const operation = first("db.operation.name", "db.operation");
+  const collection = first("db.collection.name", "db.mongodb.collection", "db.sql.table");
+  if (!operation || !collection) return undefined;
+  return { what: `${operation} on ${collection}`, isQuery: false };
 }
 
 /** `sent` is by time. */
@@ -166,10 +187,12 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
 
   const queries = new Map<string, Repeated>();
   for (const { span } of byLength) {
-    const query = queryOf(span);
-    if (!query) continue;
-    const key = JSON.stringify([span.service, query]);
-    const found = queries.get(key) ?? { query, times: 0, ms: 0, longest: span };
+    const asked = askedBy(span);
+    if (!asked) continue;
+    const { attributes, service } = span;
+    const base = attributes["db.namespace"] ?? attributes["db.name"];
+    const key = JSON.stringify([service, base, asked]);
+    const found = queries.get(key) ?? { ...asked, times: 0, ms: 0, longest: span };
     queries.set(key, found);
     found.times++;
     found.ms += span.ms;
@@ -179,11 +202,25 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     .sort((a, b) => b.ms - a.ms)
     .slice(0, 3);
   const shorter = all.length - shown.size;
-  const failures = all.filter((row) => row.span.failed && row !== rows[0]);
-  const [firstFailed] = failures
-    .filter((row) => shown.has(row))
-    .map(({ span }) => span)
-    .sort((a, b) => a.time + a.ms - b.time - b.ms);
-  const [count, failed] = [all.length, failures.length];
-  return { from, to, rows, busiest, repeated, count, shorter, lost, failed, firstFailed };
+  const tops = all.filter((row) => !parents.has(row));
+  const requests = tops.filter(({ span }) => span.request);
+  const outermost = requests.length ? requests : tops.filter(({ span }) => !span.parent);
+  const failures = all.filter((row) => row.span.failed && !outermost.includes(row));
+  const failure = failures.reduce<Row | undefined>((first, row) => {
+    const isBefore = !first || row.span.time + row.span.ms < first.span.time + first.span.ms;
+    return isBefore ? row : first;
+  }, undefined);
+  return {
+    from,
+    to,
+    rows,
+    busiest,
+    repeated,
+    count: all.length,
+    shorter,
+    lost,
+    outermost: outermost.map(({ span }) => span),
+    failed: failures.length,
+    failure: failure && shown.has(failure) ? failure.span : undefined,
+  };
 }

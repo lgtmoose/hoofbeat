@@ -14,7 +14,14 @@ import {
 import { may, type User } from "./people.ts";
 import { StoreError, type Store } from "./store.ts";
 import { queryOf, timelineOf, type Row, type Timeline } from "./timeline.ts";
-import { change, numbersOf, type Course, type Endpoint, type Numbers } from "./traces.ts";
+import {
+  cameLater,
+  change,
+  numbersOf,
+  type Course,
+  type Endpoint,
+  type Numbers,
+} from "./traces.ts";
 import { html, page, short, spark, took, type Html, type Page } from "./web.ts";
 
 const HOUR = 3_600_000;
@@ -30,9 +37,14 @@ const KEPT = { slowest: "Slowest", failed: "Failed", latest: "Latest" };
 /** The most endpoints on a page, and the most requests of one whose details were kept. */
 const MAX_LISTED = 100;
 const MAX_KEPT = 20;
+/** As many as store.errorsOf() finds. */
+const MAX_ERRORS = 20;
 const MAX_RELEASES = 20;
 /** The most characters of details in a timeline. */
 const MAX_DETAILS = 1_000_000;
+
+const SLOW = "About 95% of the requests were faster";
+const TYPICAL = "About half of the requests were faster";
 
 /** 0.4 ms, 91 ms, 1.4 s. */
 export const lasted = (ms: number) => {
@@ -107,7 +119,7 @@ export function tracePages(
     const n = before && Math.round(before.requests * elapsed);
     return {
       requests: html`${now.requests.toLocaleString("en")}
-      ${was(now, before, "requests", (n ?? 0).toLocaleString("en"))}`,
+      ${was(now, before, "requests", `about ${(n ?? 0).toLocaleString("en")}`)}`,
       failed: html`${share(now)} ${was(now, before, "failed", before ? share(before) : "")}`,
       p50: html`${about(now.p50)} ${was(now, before, "p50", before ? about(before.p50) : "")}`,
       p95: html`${about(now.p95)} ${was(now, before, "p95", before ? about(before.p95) : "")}`,
@@ -117,8 +129,10 @@ export function tracePages(
     const whole = Math.floor(now / HOUR) - Math.floor(now / HOUR - hours) + 1;
     return (now / HOUR - Math.floor(now / HOUR - hours)) / whole;
   };
-  const sinceOf = (now: number, hours: number) => {
-    const iso = new Date(Math.floor(now / HOUR - hours) * HOUR).toISOString();
+  /** `since` is the hour in which the counts begin. */
+  const sinceOf = (now: number, hours: number, since: number) => {
+    const start = Math.floor(now / HOUR - hours);
+    const iso = new Date((since < Infinity ? Math.max(start, since) : start) * HOUR).toISOString();
     return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
   };
 
@@ -128,7 +142,7 @@ export function tracePages(
     const times = all.flatMap((one) => one?.p95 ?? []);
     const most = Math.max(...times);
     const words = times.length
-      ? `Slow requests took from ${about(Math.min(...times))} to ${about(most)}. Red is where 5% or more failed.`
+      ? `95% were faster than about ${about(Math.min(...times))} to ${about(most)}, depending on the hour. Red is where 5% or more failed.`
       : "No requests";
     const lookOf = ({ failed, requests }: Numbers) => (failed / requests >= 0.05 ? "fail" : "ok");
     return spark(
@@ -196,19 +210,25 @@ export function tracePages(
             "Endpoints",
             [
               "Endpoint",
-              [html`<span title="Its share of the time of all requests">Share</span>`, "num more"],
+              [
+                html`<span title="About how much of the time of all requests here it took"
+                  >Share</span
+                >`,
+                "num more",
+              ],
               ["Requests", "num more was"],
               ["Failed", "num was"],
-              [html`<span title="Half of the requests were faster">Typical</span>`, "num more was"],
-              [html`<span title="95% of the requests were faster">Slow</span>`, "num was"],
+              [html`<span title="${TYPICAL}">Typical</span>`, "num more was"],
+              [html`<span title="${SLOW}">Slow</span>`, "num was"],
               [`Slow, last ${RANGES[charted]}`, "chart more"],
             ],
             listed.map(row),
           )}
           <p class="muted">
             ${found.length > MAX_LISTED && `These are the first ${MAX_LISTED} of ${found.length.toLocaleString("en")}. Search for the others.`}
-            Counted by whole hours, since ${sinceOf(now, hours)}. Small numbers are from the same
-            time one week before.
+            Counted by whole hours, since
+            ${sinceOf(now, hours, Math.min(...all.map(({ since }) => since)))}. Small numbers are
+            from the same time one week before, where the counts go back that far.
           </p>`
       }
       ${
@@ -216,7 +236,7 @@ export function tracePages(
         html`<section class="empty">
           <h2>${text && all.length ? "Nothing found" : "No requests"}</h2>
           <p>
-            ${text && all.length ? `No endpoint has “${text}” in its name or service.` : `Nothing was sent here in the last ${RANGES[range]}. Here you will see which requests are slow or fail, and whether that got worse.`}
+            ${text && all.length ? `No endpoint has “${text}” in its name or service.` : `Nothing was counted here in the last ${RANGES[range]}. Here you will see which requests are slow or fail, and whether that got worse.`}
           </p>
         </section>`
       }
@@ -244,13 +264,16 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const hours = Number(range);
     const found = store.traces.endpoint(id, now - (hours + 168) * HOUR);
     if (!found) return undefined;
-    const { rows, place, firsts } = found;
+    const { rows, place, firsts, deploys, since } = found;
     const [first, last] = [Math.floor(now / HOUR - hours), Math.floor(now / HOUR)];
     const own = rows.filter(({ hour }) => Number(hour) >= first);
     const numbers = numbersOf(own);
-    const earlier = numbersOf(
-      rows.filter(({ hour }) => Number(hour) >= first - 168 && Number(hour) <= last - 168),
-    );
+    const earlier =
+      since < first - 168
+        ? numbersOf(
+            rows.filter(({ hour }) => Number(hour) >= first - 168 && Number(hour) <= last - 168),
+          )
+        : undefined;
     const kept = await store.traces.kept(place, first * HOUR, order, MAX_KEPT);
 
     // One hour is one point or two, so that has the points of a day.
@@ -270,7 +293,8 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
           words: `${name} in each of the last ${charted} hours`,
           runs: points,
           valueOf: (point) => {
-            if (!isTime) return point[what];
+            // Before the counts begin, nobody knows.
+            if (!isTime) return point.time < since * HOUR ? undefined : point[what];
             const ms = point[what];
             return ms === null ? undefined : ms / 1000;
           },
@@ -282,15 +306,18 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const byRelease = [...Map.groupBy(own, ({ release }) => String(release))].map(
       ([release, some]) => ({
         release,
-        since: (firsts.get(release) ?? last) * HOUR,
+        hour: firsts.get(release) ?? last,
+        deploy: deploys.get(release),
         ...numbersOf(some),
       }),
     );
-    const releases = byRelease.sort((a, b) => b.since - a.since);
+    const releases = byRelease.sort((a, b) => cameLater(a, b) || b.hour - a.hour);
     const compare = (index: number) => {
-      const [here, before] = [releases[index]!, releases[index + 1]];
+      const here = releases[index]!;
+      // Which of two came first isn't always known.
+      const before = releases.slice(index + 1).find((one) => cameLater(here, one) < 0);
       if (!before) return false;
-      const than = `than ${short(before.release) || "without a release"}`;
+      const than = `than ${short(before.release)}`;
       return [
         change(here, before, "p95") > 0 && html`<span class="flag worse">slower ${than}</span>`,
         change(here, before, "p95") < 0 && html`<span class="flag">faster ${than}</span>`,
@@ -299,6 +326,10 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
       ];
     };
     const { requests, failed, p50, p95 } = compared(numbers, earlier, elapsedOf(now, hours));
+    const none =
+      order === "failed" && numbers.requests && !numbers.failed
+        ? "No request failed in this time."
+        : `No details${order === "failed" ? " of a failed request" : ""} were kept in this time.`;
     const path = `/endpoints/${id}`;
     const body = html`<div class="tools">
         ${tabs("Time", choices(params, path, "hours", RANGES, range))}
@@ -308,8 +339,8 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
       </div>
       <div class="numbers wide">
         ${[
-          ["Slow", p95, "95% of the requests were faster"],
-          ["Typical", p50, "Half of the requests were faster"],
+          ["Slow", p95, SLOW],
+          ["Typical", p50, TYPICAL],
           ["Failed", failed, "Answered with 500 or more"],
           ["Requests", requests, ""],
         ].map(
@@ -320,11 +351,11 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
       ${
         numbers.requests || rows.length
           ? html`<div class="plots">
-              ${chart("p95", "Slow", "95% of the requests were faster")}
-              ${chart("p50", "Typical", "Half of the requests were faster")}
-              ${chart("failed", "Failed", "Requests that were answered with 500 or more")}
-              ${chart("requests", "Requests", "All of them, in each hour")}
-            </div>`
+                ${chart("p95", "Slow", SLOW)} ${chart("p50", "Typical", TYPICAL)}
+                ${chart("failed", "Failed", "How many failed in each hour. The last one isn't over")}
+                ${chart("requests", "Requests", "How many came in each hour. The last one isn't over")}
+              </div>
+              <p class="muted">Counted by whole hours, since ${sinceOf(now, hours, since)}.</p>`
           : html`<p class="muted">Nothing was counted in this time.</p>`
       }
       ${
@@ -334,7 +365,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
             "Releases",
             [
               "Release",
-              ["First seen", "when more"],
+              ["First counted", "when more"],
               ["Requests", "num more"],
               ["Failed", "num"],
               ["Typical", "num more"],
@@ -347,14 +378,15 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
                     <b title="${one.release}">${short(one.release) || "Not said"}</b>
                     ${compare(index)}
                   </td>
-                  <td class="when more">${soon(one.since)}</td>
+                  <td class="when more">${soon(one.hour * HOUR)}</td>
                   <td class="num more">${one.requests.toLocaleString("en")}</td>
                   <td class="num">${share(one)}</td>
                   <td class="num more">${about(one.p50)}</td>
                   <td class="num">${about(one.p95)}</td>
                 </tr>`,
             ),
-          )}`
+          )}
+          ${releases.length > MAX_RELEASES && html`<p class="muted">These are ${MAX_RELEASES} of ${releases.length}.</p>`}`
       }
       <div class="row" id="kept">
         <h2>Requests with details</h2>
@@ -383,11 +415,12 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
                   </tr>`,
               ),
             )
-          : html`<p class="muted">
-              ${order === "failed" ? "None failed" : "None were kept"} in this time. Details are
-              kept only of slow and failed requests and a few others.
-            </p>`
-      }`;
+          : html`<p>${none}</p>`
+      }
+      <p class="muted">
+        Details are kept only of some slow and failed requests and a few others, so these may not be
+        all.
+      </p>`;
     return page({ heading: place.endpoint, body, user, at: "/endpoints" });
   }
 
@@ -406,20 +439,23 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const errors = await store.errorsOf(id, all.from, all.to);
     const [root] = all.rows;
     const servicesOf = (what: "service" | "release" | "env") =>
-      [...new Set(spans.flatMap((span) => span[what] ?? []))].slice(0, 5).join(", ");
+      someOf(spans.flatMap((span) => span[what] ?? []));
     const length = all.to - all.from;
+    const { outermost } = all;
+    // Others could have failed that were cut or never came.
+    const isKnown = !cut && outermost.length > 0;
+    let [look, words] = isKnown ? ["good", "Fine"] : ["idle", "Not known"];
+    if (outermost.some(({ failed }) => failed)) [look, words] = ["bad", "Failed"];
     const aside = panel(
       "About this trace",
-      html`<span class="state ${root?.span.failed ? "bad" : "good"}"
-        >${root?.span.failed ? "Failed" : "Fine"}</span
-      >`,
+      html`<span class="state ${look}">${words}</span>`,
       [
-        [lasted(length), "in all"],
-        [all.count.toLocaleString("en"), all.count === 1 ? "span" : "spans"],
+        [lasted(length), "from first to last"],
+        [all.count.toLocaleString("en"), all.count === 1 ? "span here" : "spans here"],
       ],
       [
         ["Began", ago(all.from)],
-        ["Project", store.projectName(root?.span.project ?? 0)],
+        ["Project", someOf(spans.flatMap(({ project }) => store.projectName(project) ?? []))],
         ["Environment", servicesOf("env")],
         ["Services", servicesOf("service")],
         ["Release", servicesOf("release")],
@@ -440,22 +476,39 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
                 <td class="when">${soon(issue.last)}</td>
               </tr>`,
           ),
-        )}`
+        )}
+        ${errors.length >= MAX_ERRORS && html`<p class="muted">There can be more.</p>`}`
     }`;
     const rest = html`<h2>Timeline</h2>
       ${missing(all, !!cut)} ${timeline(all)}`;
-    const heading = root?.span.name.slice(0, 200) || "A trace";
+    const others = outermost.length - 1;
+    const heading = `${(outermost[0] ?? root?.span)?.name.slice(0, 200) || "A trace"}${others > 0 ? ` and ${others} more` : ""}`;
     return page({ heading, body: split(first, aside, rest), user, at: "/endpoints" });
   }
   return { list, one, trace };
 }
 
+/** Some names, each once. */
+const someOf = (all: string[]) => {
+  const found = [...new Set(all)];
+  const more = found.length > 5 && `and ${found.length - 5} more`;
+  return [...found.slice(0, 5), more].filter(Boolean).join(", ");
+};
 const linkTo = ({ id }: { id: string }, words: string) =>
   html`<a href="#s${id}"><code>${words.slice(0, 200)}</code></a>`;
 
+/** A text that was cut, or that is as long as one can be, can go on in two ways. */
+const sameness = (what: string, isQuery: boolean) => {
+  if (!isQuery) return "The same operation ran";
+  return what.endsWith("…") || what.length >= 1000
+    ? "Queries that begin the same ran"
+    : "The same query ran";
+};
 /** What stands out, in words. */
-function findings({ busiest, repeated, failed, firstFailed }: Timeline, length: number): Html {
+function findings(all: Timeline, length: number): Html {
+  const { busiest, repeated, outermost, failed, failure } = all;
   const isMost = busiest && busiest.own > length / 2;
+  const bad = outermost.filter((span) => span.failed);
   return html`<ul class="findings">
     ${
       busiest &&
@@ -463,22 +516,34 @@ function findings({ busiest, repeated, failed, firstFailed }: Timeline, length: 
         ${isMost ? "Most of the time is in" : "The longest that one thing took by itself is"}
         ${linkTo(busiest.span, queryOf(busiest.span) ?? busiest.span.name)}${isMost && " itself"}:
         <strong>${lasted(busiest.own)}</strong> of ${lasted(length)}.
-        ${busiest.inside.length > 0 && "Nothing inside of it says what it did then."}
+        ${busiest.inside.length > 0 && "No span that is here says what it did then."}
       </li>`
     }
     ${repeated.map(
-      ({ query, times, ms, longest }) =>
+      ({ what, isQuery, times, ms, longest }) =>
         html`<li>
-          ${query.endsWith("…") ? "Queries that begin the same ran" : "The same query ran"}
+          ${sameness(what, isQuery)}
           <strong>${times.toLocaleString("en")} times</strong>, ${lasted(ms)} in total:
-          ${linkTo(longest, query)}
+          ${linkTo(longest, what)}
         </li>`,
     )}
+    ${
+      outermost.length > 1 &&
+      bad.length > 0 &&
+      html`<li>
+        <strong
+          >${bad.length.toLocaleString("en")} of its
+          ${outermost.length.toLocaleString("en")}</strong
+        >
+        ${outermost[0]?.request ? "requests" : "outermost spans"} failed, such as
+        ${linkTo(bad[0]!, bad[0]!.name)}.
+      </li>`
+    }
     ${
       failed > 0 &&
       html`<li>
         <strong>${many(failed, "other span")}</strong>
-        failed${firstFailed && html`, first ${linkTo(firstFailed, queryOf(firstFailed) ?? firstFailed.name)}`}.
+        failed${failure && html`, such as ${linkTo(failure, queryOf(failure) ?? failure.name)}`}.
       </li>`
     }
   </ul>`;
@@ -487,7 +552,8 @@ function findings({ busiest, repeated, failed, firstFailed }: Timeline, length: 
 /** What isn't in a timeline. */
 function missing({ lost, shorter }: Timeline, isCut: boolean): Html | false {
   const all = [
-    isCut && "This trace has more spans than Hoofbeat reads at once.",
+    isCut &&
+      "This trace has more spans than Hoofbeat reads at once. What is said here is only about those that it read.",
     lost > 0 &&
       `${many(lost, "span is", "spans are")} inside of something that didn't arrive or wasn't kept, so what is around ${lost === 1 ? "it" : "them"} is missing.`,
     shorter > 0 && `The ${many(shorter, "shortest span isn't", "shortest spans aren't")} shown.`,
@@ -508,7 +574,7 @@ function timeline({ rows, from, to }: Timeline): Html {
     return html`${facts([
       ["Began after", lasted(time - from)],
       ["Took", lasted(ms)],
-      ["By itself", inside.length > 0 && lasted(Math.max(0, own))],
+      ["Its own time", inside.length > 0 && lasted(Math.max(0, own))],
       ["Service", service ?? ""],
       ["Release", release ?? ""],
       ...(room > 0 ? sent : []),

@@ -356,7 +356,7 @@ export function api(
           project: project === undefined ? undefined : setup.projectOf(store, project).id,
           release: release as string | undefined,
         });
-        const view = ({ id: _, total: __, ...one }: (typeof found)[0]) => one;
+        const view = ({ id: _, total: __, since: ___, ...one }: (typeof found)[0]) => one;
         return { endpoints: found.slice(0, Number(limit)).map(view) };
       },
     },

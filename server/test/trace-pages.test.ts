@@ -9,7 +9,7 @@ import { serve } from "../src/http.ts";
 import { parseOtlpTraces } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
-import { change, type Numbers } from "../src/traces.ts";
+import { cameLater, change, type Came, type Numbers } from "../src/traces.ts";
 
 const HOUR = 3_600_000;
 const WEEK = 168 * HOUR;
@@ -95,6 +95,7 @@ const rowsOf = (page: string, name: string) => {
 
 test("the endpoints say what is slow and what got worse", async (t) => {
   const { see, send } = await start(t);
+  await send([request("/old")], {}, NOW - WEEK - 26 * HOUR);
   const before = { time: NOW - WEEK - 60_000 };
   await send([...many(60, "/a", { ms: 20, ...before }), ...many(60, "/b", before)], {}, NOW - WEEK);
   await send([...many(60, "/a", { ms: 200 }), ...many(80, "/b"), ...many(9, "/c", { ms: 30_000 })]);
@@ -116,7 +117,7 @@ test("the endpoints say what is slow and what got worse", async (t) => {
   assert.match(page, /title="Worse than one week before"/);
   assert.doesNotMatch(page, /<i>d/);
   // The filter of the project and the environment.
-  assert.match(await see("/endpoints?env=staging"), /Nothing was sent here/);
+  assert.match(await see("/endpoints?env=staging"), /Nothing was counted here/);
   assert.match(await see("/endpoints?text=%3Cb%3Enope"), /No endpoint has “&lt;b&gt;nope”/);
 });
 
@@ -224,12 +225,108 @@ test("a trace failed when its request did, and says what else failed", async (t)
     ];
     await send([root, outer, first]);
     const page = await see(`/traces/${root.traceId}`);
-    assert.match(page, /<strong>2 other spans<\/strong>\s+failed, first\s+<a [^>]*><code>connect</);
+    assert.match(
+      page,
+      /<strong>2 other spans<\/strong>\s+failed, such as\s+<a [^>]*><code>connect</,
+    );
     return /class="state (\w+)"\s*>(\w+)</.exec(page)?.slice(1).join(" ");
   };
   assert.equal(await state(200, 0), "good Fine");
   assert.equal(await state(404, 2), "good Fine");
   assert.equal(await state(500, 0), "bad Failed");
+});
+
+test("nothing is compared with a week that wasn't counted from its start", async (t) => {
+  const { store, see, send } = await start(t);
+  const at = async (hours: number, count = 60) =>
+    send(many(count, "/a", { time: NOW - hours * HOUR }), {}, NOW - hours * HOUR);
+  const says = async () => {
+    const [list, one] = [await see("/endpoints"), await see("/endpoints/1")];
+    assert.equal(/>\s*was /.test(list), /was about/.test(one));
+    return /was about/.test(list);
+  };
+  await at(0);
+  await at(168 + 20);
+  assert.equal(await says(), false);
+  // Other endpoints of the same service show that it was counted, but not those of another one.
+  await send([request("/b")], { "service.name": "other" }, NOW - 200 * HOUR);
+  assert.equal(await says(), false);
+  await send([request("/b")], {}, NOW - 200 * HOUR);
+  assert.equal(await says(), true);
+  await store.traces.prune(NOW - 190 * HOUR);
+  assert.equal(await says(), false);
+});
+
+test("the counts say since when they are, if that is later than the time that is shown", async (t) => {
+  const { see, send } = await start(t);
+  await send([request("/a")], {}, NOW - 3 * HOUR);
+  const since = `${new Date(NOW - 3 * HOUR).toISOString().slice(0, 13).replace("T", " ")}:00 UTC`;
+  for (const path of ["/endpoints?hours=168", "/endpoints/1?hours=168"])
+    assert.ok((await see(path)).replace(/\s+/g, " ").includes(`since ${since}.`), path);
+});
+
+test("that no request failed is only said when none did", async (t) => {
+  const { store, see, send } = await start(t);
+  await send([request("/a")]);
+  assert.match(await see("/endpoints/1?kept=failed"), /No request failed in this time/);
+  await send([request("/a", { status: 500 })]);
+  await store.flush();
+  await store.query("DELETE FROM events");
+  const page = await see("/endpoints/1?kept=failed");
+  assert.match(page, /No details of a failed request were kept in this time/);
+  assert.doesNotMatch(page, /No request failed/);
+});
+
+test("which release came first is only said when it is known", async (t) => {
+  const came = (release: string, hour: number, deploy?: number): Came => ({
+    release,
+    hour,
+    deploy,
+  });
+  assert.ok(cameLater(came("b", 9), came("a", 5)) < 0);
+  assert.equal(cameLater(came("b", 9), came("a", 9)), 0);
+  assert.ok(cameLater(came("a", 9, 9.5 * HOUR), came("b", 9, 9.2 * HOUR)) < 0);
+  // One deploy says nothing about another release in the same hour.
+  assert.equal(cameLater(came("a", 9, 9.5 * HOUR), came("b", 9)), 0);
+  // A later deploy of one that was counted before isn't its first.
+  assert.ok(cameLater(came("a", 5, 20 * HOUR), came("b", 9, 9.2 * HOUR)) > 0);
+  for (const name of ["", "other"]) assert.equal(cameLater(came("a", 9), came(name, 5)), 0);
+
+  const { store, see, send } = await start(t);
+  await send(many(60, "/a", { ms: 20 }), { "service.version": "b" });
+  await send(many(60, "/a", { ms: 300 }), { "service.version": "a" });
+  assert.doesNotMatch(await see("/endpoints/1"), /(?:slower|faster) than/);
+  const deploy = (release: string, time: number) =>
+    store.write(() =>
+      store.deploy(1, { release, env: "Production", service: "shop", commits: [] }, time),
+    );
+  await deploy("b", NOW - 20 * 60_000);
+  await deploy("a", NOW - 10 * 60_000);
+  assert.match(rowsOf(await see("/endpoints/1"), "Releases")[0]!, /^a slower than b/);
+});
+
+test("a trace with several requests failed when one of them did", async (t) => {
+  const { store, see, send } = await start(t);
+  const trace = newId(32);
+  const time = NOW - 50_000;
+  await send([request("/a", { trace }), request("/b", { trace, status: 500, time })]);
+  const page = await see(`/traces/${trace}`);
+  assert.match(page, /class="state bad"\s*>Failed</);
+  assert.match(page, /<strong\s*>1 of its\s+2<\/strong\s*>\s+requests failed/);
+  assert.match(page, /<h1>GET and 1 more<\/h1>/);
+  assert.doesNotMatch(page, /other span/);
+
+  // One that is cut could have others that failed, and what is left of one says nothing about it.
+  const fine = newId(32);
+  const left = { ...request("/a", { trace: fine }), kind: 3, parentSpanId: "f".repeat(16) };
+  await send([left, request("/slow", { trace: fine, ms: 9 })]);
+  assert.match(await see(`/traces/${fine}`), /class="state good"\s*>Fine</);
+  const read = store.trace.bind(store);
+  store.trace = async (id) => ({ ...(await read(id)), cut: true });
+  assert.match(await see(`/traces/${fine}`), /class="state idle"\s*>Not known</);
+  const { spans } = await read(fine);
+  store.trace = async () => ({ spans: spans.filter(({ request: is }) => !is) });
+  assert.match(await see(`/traces/${fine}`), /class="state idle"\s*>Not known</);
 });
 
 test("a trace that can't be read now is a page that says so", async (t) => {
@@ -365,8 +462,46 @@ test("queries that ran again and again are found, when they took a while", () =>
     ...repeat(10, 1, "SELECT 3"),
   ]);
   assert.deepEqual(
-    repeated.map(({ query, times, ms }) => [query, times, ms]),
+    repeated.map(({ what, times, ms }) => [what, times, ms]),
     [["SELECT 1", 48, 480]],
+  );
+});
+
+test("only what surely is the same query or operation is told as that", () => {
+  const all = (attributes: (n: number) => Record<string, string>, name = "mongodb.find") => {
+    const spans = Array.from({ length: 6 }, (_, n) => ({
+      ...span(`${n}`, "a", n * 10, n * 10 + 10),
+      name,
+      attributes: attributes(n),
+    }));
+    const { repeated } = timelineOf([span("a", null, 0, 100), ...spans]);
+    return repeated.map(({ what, isQuery, times }) => [what, isQuery, times]);
+  };
+  const find = { "db.system": "mongodb", "db.operation": "find" };
+  assert.deepEqual(
+    all((n) => ({ ...find, "db.mongodb.collection": `c${n}` })),
+    [],
+  );
+  assert.deepEqual(
+    all(() => find),
+    [],
+  );
+  assert.deepEqual(
+    all(() => ({ "db.system": "postgresql" }), "pg-pool.connect"),
+    [],
+  );
+  const users = { ...find, "db.mongodb.collection": "users" };
+  assert.deepEqual(
+    all(() => users),
+    [["find on users", false, 6]],
+  );
+  assert.deepEqual(
+    all((n) => ({ ...users, "db.namespace": `tenant${n}` })),
+    [],
+  );
+  assert.deepEqual(
+    all(() => ({ "db.statement": "SELECT 1" })),
+    [["SELECT 1", true, 6]],
   );
 });
 

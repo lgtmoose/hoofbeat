@@ -18,6 +18,8 @@ export interface Span {
   at: number;
   ms: number;
   failed?: true;
+  /** Counted as a request of an endpoint. */
+  request?: true;
   attributes: Record<string, unknown>;
   /** How many more it had. */
   leftOut?: number;
@@ -55,6 +57,8 @@ const MAX_RELEASE = 100;
 const MAX_ROWS = 48;
 /** All others beyond the most endpoints, from any environment, so it has none. */
 const OTHERS = "other endpoints";
+/** Likewise, all other releases of an endpoint. */
+export const OTHER_RELEASES = "other";
 /** Of an endpoint, this many are kept each hour whatever they are, and this many that failed. */
 const FIRST = 3;
 const FAILED = 100;
@@ -93,6 +97,28 @@ export function numbersOf(rows: Row[]): Numbers {
     p95: within(counts, 0.95),
     total: Math.round(counts.reduce((all, n, step) => all + n * msAt(step), 0)),
   };
+}
+
+/** When a release came: the hour it was first counted in, and its first deploy, if that is known. */
+export interface Came {
+  release: string;
+  hour: number;
+  deploy?: number | undefined;
+}
+const cameAt = ({ hour, deploy }: Came) =>
+  // One that was counted before was deployed before, and that isn't known any more.
+  deploy !== undefined && deploy < (hour + 1) * HOUR ? deploy : undefined;
+/**
+ * For `sort`, the latest first. 0 when nobody can know: two that were first counted in the same hour,
+ * or those without a name of their own.
+ */
+export function cameLater(a: Came, b: Came): number {
+  if ([a, b].some(({ release }) => !release || release === OTHER_RELEASES)) return 0;
+  const [one, two] = [cameAt(a), cameAt(b)];
+  if (one !== undefined && two !== undefined) return two - one;
+  const hourOf = (came: Came, at?: number) =>
+    at === undefined ? came.hour : Math.floor(at / HOUR);
+  return hourOf(b, two) - hourOf(a, one);
 }
 
 /** The fewest requests whose numbers say something. */
@@ -165,7 +191,9 @@ export interface Endpoint extends Numbers {
   env: string | null;
   service: string | null;
   endpoint: string;
-  /** One week before. */
+  /** The first hour with counts of its service in this environment, as far as is known. */
+  since: number;
+  /** One week before, if there are counts of all of that time. */
   before?: Numbers;
 }
 
@@ -222,7 +250,7 @@ export class Traces {
           (hasFailed && found.failed < FAILED) ||
           step > stepAt(found.usual, 0.99);
         const given = release?.slice(0, MAX_RELEASE).toWellFormed() ?? "";
-        const name = found.known.has(given) || found.room > 0 ? given : "other";
+        const name = found.known.has(given) || found.room > 0 ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, steps: STEPS.map(() => 0) };
         found.added.set(name, added);
@@ -355,6 +383,13 @@ export class Traces {
       const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ? ${only}`;
       return numbersOf(this.#store.rows(sql, id, start, end, ...values));
     };
+    const starts = new Map<string, number>();
+    const sinceOf = ({ project, env, service }: Row) => {
+      const key = JSON.stringify([project, env, service]);
+      const since = starts.get(key) ?? this.#since(project, env, service);
+      starts.set(key, since);
+      return since;
+    };
     return this.#inTurn(async () => {
       const found = this.#store.rows(
         `SELECT * FROM endpoints WHERE project IN (SELECT id FROM projects) AND last >= ?1
@@ -365,10 +400,15 @@ export class Traces {
       );
       const all = await inSteps(found, (row): Endpoint => {
         const id = Number(row["id"]);
+        const since = sinceOf(row);
         return {
+          since,
           ...placeOf(row),
           ...sum(id, first, Number.MAX_SAFE_INTEGER),
-          ...(now && { before: sum(id, first - WEEK, Math.floor(now / HOUR) - WEEK) }),
+          ...(now &&
+            since < first - WEEK && {
+              before: sum(id, first - WEEK, Math.floor(now / HOUR) - WEEK),
+            }),
         };
       });
       return all.filter(({ requests }) => requests).sort((a, b) => b.requests - a.requests);
@@ -387,8 +427,8 @@ export class Traces {
   }
 
   /**
-   * One endpoint, its numbers in each hour since a time for each release, and the hour in which each
-   * release was first seen, as far back as counts are kept.
+   * One endpoint, its numbers in each hour since a time for each release, and when each release came:
+   * the first hour that it was counted in, as far back as counts are kept, and its deploy.
    */
   endpoint(id: number, from: number) {
     const [row] = this.#store.rows("SELECT * FROM endpoints WHERE id = ?", id);
@@ -398,11 +438,34 @@ export class Traces {
       "SELECT release, min(hour) AS hour FROM requests WHERE endpoint = ? GROUP BY release",
       id,
     );
+    const deploys = this.#store.rows(
+      `SELECT release, min(time) AS time FROM deploys
+       WHERE project = ? AND same_env(env) = ? AND service IN ('', ?) GROUP BY release`,
+      row["project"] as number,
+      row["env"] as string,
+      row["service"] as string,
+    );
     return {
       place: placeOf(row),
+      since: this.#since(row["project"], row["env"], row["service"]),
+      deploys: new Map(deploys.map((one) => [String(one["release"]), Number(one["time"])])),
       rows: this.#store.rows(sql, id, Math.floor(from / HOUR)),
       firsts: new Map(firsts.map((one) => [String(one["release"]), Number(one["hour"])])),
     };
+  }
+
+  /**
+   * The first hour with counts of a service in an environment. Only its oldest endpoints are asked,
+   * so it can be too late, but never too early.
+   */
+  #since(project: unknown, env: unknown, service: unknown): number {
+    const [found] = this.#store.rows(
+      `SELECT min((SELECT min(hour) FROM requests WHERE endpoint = oldest.id)) AS hour
+       FROM (SELECT id FROM endpoints WHERE project = ? AND env = ? AND service = ?
+         ORDER BY id LIMIT 100) AS oldest`,
+      ...([project, env, service] as string[]),
+    );
+    return Number(found?.["hour"] ?? Infinity);
   }
 
   /** The requests of an endpoint whose details were kept. */
