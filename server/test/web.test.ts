@@ -1206,10 +1206,25 @@ test("what was removed is no person and no link, and the people are counted last
   // Many people share what these are stored as.
   await store.write(() => store.addEvents(1, fromSentry("Three", { user: { id: "10.0.0.7" } })));
   await store.flush();
-  for (const other of ["5555 5555 5555 4444", "10.0.0.8"])
+  for (const other of ["5555 5555 5555 4444", "10.0.0.8", "jane@example.com 10.0.0.8"])
     assert.deepEqual(await store.issuesWith("user", other, 0), [], other);
   assert.deepEqual(await store.issuesWith("user", "Jane@example.com", 0), [2]);
 
+  const addresses = ["10.0.0.7", "2001:db8:1:2::7", "fd00::7"];
+  const [first] = await store.write(() =>
+    store.addEvents(1, [
+      ...addresses.flatMap((id) => fromSentry("Four", { user: { id } })),
+      ...fromSentry("Five", { user: { id: "o'brien@example.com" } }),
+      ...fromSentry("Six", { user: { id: "jane@example.com 10.0.0.7" } }),
+    ]),
+  );
+  await store.flush();
+  assert.equal(await store.people(Number(first), 0), 0, "nobody knows how many share an address");
+  const four = await see(`/errors/${first}`);
+  assert.match(four, /<dd>fd00::<\/dd>/);
+  assert.ok(!four.includes("/errors?text="));
+  assert.deepEqual(await store.issuesWith("user", "o'Brien@example.com", 0), [Number(first) + 1]);
+  assert.deepEqual(await store.issuesWith("user", "jane@example.com 10.0.0.9", 0), []);
   const samples = store.samples.bind(store);
   const people = store.people.bind(store);
   let isReading = false;

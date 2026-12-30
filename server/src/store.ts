@@ -13,7 +13,7 @@ import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
-import { redactor, type RedactOptions } from "./redact.ts";
+import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import {
   DEFAULTS,
@@ -1097,9 +1097,11 @@ export class Store {
     // DuckDB refuses NUL and half an emoji.
     const clean = (words: string) => words.replaceAll("\0", "").toWellFormed();
     // An email address is stored as a code, unless a setting keeps it. What else is stored in place
-    // of a value, such as a shortened IP address, is the same for many people.
+    // of a value is the same for many people, so the rest around the code must be as it was.
     const code = this.#redact.text(value);
-    const wanted = [clean(value), /^\[email \w+\]$/.test(code) ? code : clean(value)];
+    const rest = code.split(/\[email \w+\]/);
+    const isCode = rest.length > 1 && rest.every((part) => value.includes(part));
+    const wanted = [clean(value), clean(isCode ? code : value)];
     const key = clean(name).replaceAll("~", "~0").replaceAll("/", "~1");
     const paths = [`/tags/${key}`, `/attributes/${key}`, ...(name === "user" ? PERSON : [])];
     const list = paths.map((_, index) => `$${index + 7}`).join(", ");
@@ -1127,9 +1129,11 @@ export class Store {
   async people(issue: number, from: number): Promise<number | string> {
     if (this.#searches)
       return "The people weren't counted, because a search is running. Try again soon.";
-    // What stands for a secret that was removed is the same for everybody.
     const names = PERSON.map((_, index) => `sent[${index + 1}]`)
-      .map((one) => `CASE WHEN ${one} <> '' AND NOT contains(${one}, ' removed]') THEN ${one} END`)
+      .map(
+        (one) =>
+          `CASE WHEN ${one} <> '' AND NOT regexp_matches(${one}, '${SHARED.source}', 'i') THEN ${one} END`,
+      )
       .join(", ");
     const sent = fromData(
       `data ->> ['${PERSON.join("', '")}'] AS sent`,
@@ -2246,7 +2250,16 @@ export class Store {
   }
 
   async query(sql: string, values: (string | number)[] = []) {
-    return (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    const read = async () => (await this.#duck.runAndReadAll(sql, values)).getRowObjectsJson();
+    try {
+      return await read();
+    } catch (error) {
+      if (!String(error).includes("Out of Memory")) throw error;
+      // A search can take all of it for a moment. Once more in its line, so that none runs then.
+      const again = this.#turn.then(read);
+      this.#turn = again.catch(() => undefined);
+      return again;
+    }
   }
 
   /** Copies everything to `target`, in place of what is there, while Hoofbeat keeps working. */

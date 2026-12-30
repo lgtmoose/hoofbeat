@@ -3,6 +3,7 @@
 import { at } from "./events.ts";
 import { framesOf, withoutLibraries } from "./grouping.ts";
 import { fields, list } from "./ingest.ts";
+import { SHARED } from "./redact.ts";
 import type { Event } from "./store.ts";
 import { html } from "./web.ts";
 
@@ -31,9 +32,6 @@ const print = (value: unknown) => {
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 };
-
-/** What redact.ts puts in place of a secret is the same for everybody. A person's email code isn't. */
-const isRemoved = (value: unknown) => print(value).includes(" removed]");
 
 /** The tag in route:/checkout. None in "TypeError: x", Cart::total, 127.0.0.1:5432 and https://x. */
 export function tagIn(text: string) {
@@ -107,7 +105,8 @@ export function whatWas(data: unknown, status: string) {
   const [user, request] = [fields(sent["user"]), fields(sent["request"])];
   const response = fields(fields(sent["contexts"])["response"]);
   const names = [own["user.id"], user["id"], user["email"], user["username"]];
-  const person = names.find((name) => print(name) && !isRemoved(name)) ?? names.find(print);
+  const person =
+    names.find((name) => print(name) && !SHARED.test(print(name))) ?? names.find(print);
   const asked = [
     own["http.request.method"] ?? request["method"],
     own["http.route"] ?? request["url"],
@@ -122,7 +121,7 @@ export function whatWas(data: unknown, status: string) {
     const shown = print(value);
     const text = `${name}:${shown}`;
     const isWhole =
-      !isRemoved(value) && typeof value !== "object" && shown.length <= 200 && name.length <= 200;
+      !SHARED.test(shown) && typeof value !== "object" && shown.length <= 200 && name.length <= 200;
     return isWhole && text === text.trim() && tagIn(text)?.name === name
       ? html`<a href="/errors?${new URLSearchParams({ text, status }).toString()}">${shown}</a>`
       : shown;

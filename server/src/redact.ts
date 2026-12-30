@@ -183,6 +183,12 @@ const COMMON = /(?:auth|session|bearer|otp|pin|pass|sid|pwd)$/;
 export const MARKER =
   /(?:\[|%5B)(?:[\w -]|%20){1,60}(?: |%20|\+)removed(?:\]|%5D)|(?:\[|%5B)email(?: |%20|\+)[\da-f]{10}(?:\]|%5D)/i;
 
+/**
+ * A value that is the same for many people once it is stored: something was removed, or it is a
+ * shortened IP address. An email address has a code of its own. DuckDB reads this pattern too.
+ */
+export const SHARED = / removed\]|^(?:\d{1,3}\.){3}0$|^[\da-f]{1,4}(?::[\da-f]{1,4}){0,2}::$/i;
+
 /** `salt` makes the codes that stand for email addresses differ between installations. */
 export function redactor(salt: string, { remove = [], keep = [], keepIps }: RedactOptions = {}) {
   const [removed, kept] = [plainSet(remove), plainSet(keep)];
