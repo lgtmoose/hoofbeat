@@ -350,17 +350,15 @@ export function api(
         },
         limit: LIMIT,
       },
-      run: ({ input: { env, project, release, hours = 24, limit = 100 } }) => ({
-        endpoints: store.traces.endpoints(
-          clock() - Number(hours) * 3_600_000,
-          {
-            env: env as string | undefined,
-            project: project === undefined ? undefined : setup.projectOf(store, project).id,
-            release: release as string | undefined,
-          },
-          Number(limit),
-        ),
-      }),
+      run: async ({ input: { env, project, release, hours = 24, limit = 100 } }) => {
+        const found = await store.traces.endpoints(clock() - Number(hours) * 3_600_000, {
+          env: env as string | undefined,
+          project: project === undefined ? undefined : setup.projectOf(store, project).id,
+          release: release as string | undefined,
+        });
+        const view = ({ id: _, total: __, ...one }: (typeof found)[0]) => one;
+        return { endpoints: found.slice(0, Number(limit)).map(view) };
+      },
     },
     "GET /traces/{trace}": {
       summary:

@@ -7,6 +7,7 @@ import { html, type Html } from "./web.ts";
 const ICONS = {
   jobs: "M1.5 8.5h3l2-5 3 9 2-4h3",
   errors: "M8 1.8 14.6 13.4H1.4zM8 6.3v3.2M8 11.4v.2",
+  endpoints: "M1.8 3.5h7M4.8 8h6.5M8.2 12.5h6",
   checks:
     "M8 1.7a6.3 6.3 0 1 0 0 12.6A6.3 6.3 0 0 0 8 1.7M1.8 8h12.4M8 1.7c-4 4-4 8.6 0 12.6 4-4 4-8.6 0-12.6",
   alerts:
@@ -111,11 +112,14 @@ export const menu = (words: string, inside: Html | Html[]) =>
     <div>${inside}</div>
   </details>`;
 
+export interface Choice {
+  to: string;
+  words: string;
+  count?: number | undefined;
+  here: boolean;
+}
 /** The choices of a list, of which one is on. */
-export const tabs = (
-  name: string,
-  all: { to: string; words: string; count?: number | undefined; here: boolean }[],
-) =>
+export const tabs = (name: string, all: Choice[]) =>
   html`<nav aria-label="${name}">
     ${all.map(
       ({ to, words, count, here }) =>
@@ -157,10 +161,17 @@ export const search = (params: URLSearchParams, hint: string, more?: Html) =>
     }
   </form>`;
 
+/** The most environments that only endpoints have. Anyone with a public key can make some up. */
+const MAX_ENVS = 20;
 /** Every environment once, as it was first written. */
 function envsOf(store: Store) {
+  // Those of endpoints are the latest of the last 7 days, as the pages don't go further back.
   const found = store.rows(
-    "SELECT env FROM jobs UNION SELECT env FROM issues UNION SELECT env FROM deploys ORDER BY env",
+    `SELECT env FROM jobs UNION SELECT env FROM issues UNION SELECT env FROM deploys UNION
+     SELECT env FROM (SELECT env FROM endpoints
+       WHERE project IN (SELECT id FROM projects) AND last >= ? AND env <> ''
+       GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS}) ORDER BY env`,
+    Math.floor(Date.now() / 3_600_000) - 168,
   );
   return [...new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)])).values()];
 }
@@ -257,7 +268,7 @@ const choiceIn = (params: URLSearchParams) =>
   );
 
 const OWN =
-  /^(\/(?:(?:jobs|errors|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?)?)(?:\?([^#]*))?(#\w+)?$/;
+  /^(\/(?:(?:jobs|errors|endpoints|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?|traces\/\w+)?)(?:\?([^#]*))?(#\w+)?$/;
 /** An address inside Hoofbeat with the project and environment that are chosen in `params`, unless
  * it names one itself. */
 export function keep(to: string, params: URLSearchParams): string {
@@ -286,6 +297,7 @@ export function sideBar(store: Store, user: User, at: string, url: URL): Html {
         count > 0 && html`<b title="${count} ${what}">${count > 999 ? "999+" : count}</b>`
       }</a
     >`;
+  const endpoints = link("/endpoints", "endpoints", "Endpoints");
   const later = html`${link("/releases", "releases", "Releases")}
   ${link("/events", "events", "Events")}`;
   return html`<header class="side">
@@ -298,14 +310,14 @@ export function sideBar(store: Store, user: User, at: string, url: URL): Html {
     </div>
     <nav id="pages" aria-label="Main">
       ${link("/", "jobs", "Jobs", counts.jobs, "failing or late")}
-      ${link("/errors", "errors", "Errors", counts.errors, "open")}
+      ${link("/errors", "errors", "Errors", counts.errors, "open")} ${endpoints}
       ${link("/checks", "checks", "Checks")}
       ${link("/alerts", "alerts", "Alerts", counts.alerts, "open")} ${later}
       <button type="button" popovertarget="more">${icon("more")}<span>More</span></button>
     </nav>
     <div id="more" popover>
       <nav aria-label="More">
-        <div class="again">${later}</div>
+        <div class="again">${endpoints} ${later}</div>
         <h2>Settings</h2>
         ${link("/projects", "projects", "Projects")}
         ${

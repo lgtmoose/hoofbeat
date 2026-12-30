@@ -16,6 +16,7 @@ import { firstMoment, hear, trim, type Moment } from "./late.ts";
 import { BUILT_IN, dropping, type Filter as Dropped } from "./noise.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
+import type { TraceSpan } from "./timeline.ts";
 import { Traces, type Span } from "./traces.ts";
 import {
   DEFAULTS,
@@ -1393,8 +1394,8 @@ export class Store {
   /** The latest errors of an issue, newest first. */
   async samples(issue: number, limit: number) {
     const rows = await this.query(
-      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, type, message, release, service, data,
-         project FROM events WHERE issue IN (${this.family(issue)}) ORDER BY seq DESC LIMIT $1`,
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, type, message, release, service, trace,
+         data, project FROM events WHERE issue IN (${this.family(issue)}) ORDER BY seq DESC LIMIT $1`,
       [limit],
     );
     return rows.map((row, index) => {
@@ -1567,8 +1568,34 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
+  /** The first of the traces of these events that has details that were kept. */
+  async keptTrace(events: Pick<Event, "trace" | "time">[]): Promise<string | undefined> {
+    const ids = [...new Set(events.flatMap(({ trace }) => trace?.toLowerCase() ?? []))];
+    if (!ids.length) return undefined;
+    const times = events.map(({ time }) => time);
+    const found = await this.query(
+      `SELECT DISTINCT trace FROM events WHERE kind = 'trace'
+         AND time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)
+         AND trace IN (${ids.map((_, index) => `$${index + 3}`).join(", ")})`,
+      [Math.min(...times) - 3_600_000, Math.max(...times) + 3_600_000, ...ids],
+    );
+    const kept = new Set(found.map(({ trace }) => trace));
+    return ids.find((id) => kept.has(id));
+  }
+
+  /** The errors that came with a trace, around these times. */
+  async errorsOf(trace: string, from: number, to: number): Promise<Issue[]> {
+    const found = await this.query(
+      `SELECT DISTINCT issue FROM events WHERE kind = 'error' AND lower(trace) = $1
+         AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT) ORDER BY issue LIMIT 20`,
+      [trace, from - 3_600_000, to + 3_600_000],
+    );
+    const all = found.flatMap(({ issue }) => this.issue(Number(issue)) ?? []);
+    return [...new Map(all.map((issue) => [issue.id, issue])).values()];
+  }
+
   /** The spans of a trace that were kept, by time. `cut` says that some of them are left out. */
-  async trace(id: string) {
+  async trace(id: string): Promise<{ spans: TraceSpan[]; cut?: true }> {
     const parts = await this.#read(
       `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
        WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT 201`,
@@ -1591,7 +1618,7 @@ export class Store {
         });
       })
       .sort((a, b) => a.time - b.time);
-    return { spans, ...(isCut && { cut: true }) };
+    return { spans: spans as unknown as TraceSpan[], ...(isCut && { cut: true }) };
   }
 
   /** For what nobody waits for. No page and no event waits for it either. */

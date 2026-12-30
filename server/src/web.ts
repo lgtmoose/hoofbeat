@@ -52,6 +52,7 @@ import { learnSchedule, LEARNED } from "./learn.ts";
 import type { Relay } from "./relay.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
+import { tracePages } from "./trace-pages.ts";
 import {
   STATUS_DAYS,
   type Deploy,
@@ -172,6 +173,7 @@ const DONE = new Map([
 const SECTIONS: Record<string, string> = {
   "/": "Jobs",
   "/errors": "Errors",
+  "/endpoints": "Endpoints",
   "/checks": "Checks",
   "/alerts": "Alerts",
   "/events": "Events",
@@ -262,7 +264,7 @@ const chosenIn = (form: URLSearchParams) => {
 const statusIn = (params: URLSearchParams) =>
   STATUSES.find((name) => name === params.get("status")) ?? "open";
 /** Of a commit's ID, the start is enough. */
-const short = (id: string) => (/^[0-9a-f]{40,}$/.test(id) ? id.slice(0, 7) : id);
+export const short = (id: string) => (/^[0-9a-f]{40,}$/.test(id) ? id.slice(0, 7) : id);
 const dayOf = (time: number) =>
   new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" }).format(
     time,
@@ -390,6 +392,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     </p>`;
 
   const events = eventPages(store, clock, tags);
+  const traces = tracePages(store, clock, base.origin, { ago, soon });
   const history = historyPages(store, alerts, clock, { ago, soon, answered, answer });
   const team = peoplePages(store, options.ways, base.origin, clock, { ago, soon }, keys);
 
@@ -1096,6 +1099,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     ]);
     // Not at the same time: together they could take more memory than there is.
     const people = await store.people(issue.id, month);
+    const kept = await store.keptTrace(samples);
     const perBar = new Map(counts.map((row) => [Number(row["bar"]), Number(row["n"])]));
     const most = Math.max(1, ...perBar.values());
     const marked = Array.from({ length: bars }, (_, index) => {
@@ -1152,6 +1156,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               >${deploy["by"] !== null && ` by ${String(deploy["by"])}`},
               ${ago(Number(deploy["time"]))}`,
         ],
+        ["Trace", !!kept && html`<a href="/traces/${kept}">What happened when</a>`],
         ["Alert", !!issue.alert && html`<a href="/alerts/${issue.alert}">See its alert</a>`],
         [
           "Tracker",
@@ -1726,7 +1731,9 @@ ${rules}</textarea>
     if (pathname === "/status.xml")
       return asset("application/atom+xml; charset=utf-8", feed(store, base, clock()));
     const [, kind, id] =
-      /^\/(jobs|alerts|errors|events|checks|incidents)\/(\d{1,15})$/.exec(pathname) ?? [];
+      /^\/(jobs|alerts|errors|endpoints|events|checks|incidents)\/(\d{1,15})$/.exec(pathname) ??
+      /^\/(traces)\/([0-9a-f]{32})$/.exec(pathname) ??
+      [];
     if (
       !kind &&
       ![
@@ -1744,6 +1751,7 @@ ${rules}</textarea>
         "/channels",
         "/account",
         "/errors",
+        "/endpoints",
         "/checks",
         "/alerts",
         "/events",
@@ -1835,6 +1843,11 @@ ${rules}</textarea>
     }
     if (pathname === "/alerts") return history.list(user, searchParams);
     if (pathname === "/releases") return releasesPage(user, searchParams);
+    if (pathname === "/endpoints") return traces.list(user, searchParams);
+    const slow =
+      (kind === "endpoints" && (await traces.one(user, Number(id), searchParams))) ||
+      (kind === "traces" && (await traces.trace(user, id ?? "")));
+    if (slow) return slow;
     if (pathname === "/events") return events.list(user, searchParams);
     const event = kind === "events" && (await events.one(user, Number(id)));
     if (event) return event;
@@ -1921,7 +1934,10 @@ function strip(name: string, marks: Mark[]): Html {
 }
 
 /** A small chart for a list. There can be a thousand lists on a page, so each kind of bar is one shape. */
-function spark(words: string, marks: { look: "none" | "ok" | "fail"; height: number }[]): Html {
+export function spark(
+  words: string,
+  marks: { look: "none" | "ok" | "fail"; height: number }[],
+): Html {
   const shapes = { none: "", ok: "", fail: "" };
   const width = 960 / marks.length;
   marks.forEach(({ look, height }, index) => {

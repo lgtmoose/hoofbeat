@@ -512,7 +512,7 @@ test("nobody can fill the disk with counts", async (t) => {
   assert.equal(rows(), 2);
   assert.equal(store.rows("SELECT max(length(release)) AS n FROM requests")[0]?.["n"], 100);
   for (let n = 1; n <= 24; n++) await add(NOW + n * HOUR, NOW + n * HOUR, ["GET /b"], 2);
-  assert.equal(store.traces.endpoints(NOW - HOUR, {}, 1)[0]?.requests, 168);
+  assert.equal((await store.traces.endpoints(NOW - HOUR, {}))[0]?.requests, 168);
   const others = () =>
     store.rows("SELECT count(*) AS n FROM requests WHERE release = 'other'")[0]?.["n"];
   assert.equal(others(), 0);
@@ -533,7 +533,7 @@ test("nobody can fill the disk with counts", async (t) => {
   };
   await add(later, later, old, 1);
   assert.equal(counts, 1, "they are counted once for a message");
-  const [found] = store.traces.endpoints(later, {}, 1);
+  const [found] = await store.traces.endpoints(later, {});
   assert.deepEqual([found?.endpoint, found?.requests], ["other endpoints", 1000]);
 });
 

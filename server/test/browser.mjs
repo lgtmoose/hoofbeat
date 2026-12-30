@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
+import { parseOtlpTraces } from "../src/ingest.ts";
 import { Store } from "../src/store.ts";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -54,6 +55,7 @@ async function start(t, viewport) {
   };
   return {
     page,
+    store,
     fail,
     refresh,
     row: (words) => page.locator("tbody tr", { hasText: words }),
@@ -150,4 +152,45 @@ test("Enter in the checkbox of a row opens the row, and marks nothing", async (t
   await page.waitForURL(/\/errors\/\d+/);
   await page.goBack();
   assert.equal(await rows(), 2);
+});
+
+test("the arrow keys go through a timeline as through folders", async (t) => {
+  const { page, store } = await start(t);
+  const trace = "ab".repeat(16);
+  const time = Date.now() - 60_000;
+  const span = (id, parent, ms) => ({
+    traceId: trace,
+    spanId: id.repeat(16),
+    parentSpanId: parent.repeat(16),
+    name: `span ${id}`,
+    kind: parent ? 1 : 2,
+    startTimeUnixNano: `${time}000000`,
+    endTimeUnixNano: `${time + ms}000000`,
+    attributes: [{ key: "http.request.method", value: { stringValue: "GET" } }],
+  });
+  const spans = [span("a", "", 900), span("b", "a", 800), span("c", "b", 700), span("d", "a", 20)];
+  const { traces } = parseOtlpTraces({ resourceSpans: [{ scopeSpans: [{ spans }] }] }, Date.now());
+  await store.write(() => store.traces.add(1, traces, Date.now()));
+  await store.flush();
+  await page.goto(new URL(`/traces/${trace}`, page.url()).href);
+
+  const press = async (key) => {
+    await page.keyboard.press(key);
+    return page.evaluate(() => {
+      const { parentElement: row, textContent } = document.activeElement;
+      return `${textContent.match(/span \w/)?.[0].at(-1)} ${row.open ? "open" : "closed"}`;
+    });
+  };
+  assert.equal(await press("j"), "a open");
+  assert.equal(await press("ArrowDown"), "b open");
+  assert.equal(await press("ArrowDown"), "c closed");
+  assert.equal(await press("ArrowRight"), "c open");
+  assert.equal(await press("ArrowLeft"), "c closed");
+  assert.equal(await press("ArrowLeft"), "b open");
+  assert.equal(await press("ArrowLeft"), "b closed");
+  // What is inside of a closed one is left out.
+  assert.equal(await press("ArrowDown"), "d closed");
+  assert.equal(await press("k"), "b closed");
+  assert.equal(await press("Enter"), "b open");
+  assert.equal(await press("ArrowRight"), "c closed");
 });

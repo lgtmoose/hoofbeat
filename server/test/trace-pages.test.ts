@@ -1,0 +1,331 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { serve } from "../src/http.ts";
+import { parseOtlpTraces } from "../src/ingest.ts";
+import { Store } from "../src/store.ts";
+import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
+import { change, type Numbers } from "../src/traces.ts";
+
+const HOUR = 3_600_000;
+const WEEK = 168 * HOUR;
+/** In the middle of an hour, so that no test runs over the end of one. */
+const NOW = Math.floor(Date.now() / HOUR) * HOUR - HOUR / 2;
+
+async function start(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  await store.write(() => store.addProject("test"));
+  const url = new URL("https://hoof.example");
+  const server = serve(store, new Alerts(store, []), "admin", url, () => NOW);
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
+  const ask = (path: string) => fetch(origin + path, { headers: { cookie } });
+  const see = async (path: string) => {
+    await store.flush();
+    return (await ask(path)).text();
+  };
+  /** Sends spans as OpenTelemetry does, which arrive at this time. */
+  const send = async (spans: object[], more: Record<string, string> = {}, time = NOW) => {
+    const attributes = attributesOf({
+      "service.name": "shop",
+      "deployment.environment.name": "production",
+      ...more,
+    });
+    const body = { resourceSpans: [{ resource: { attributes }, scopeSpans: [{ spans }] }] };
+    await store.write(() => store.traces.add(1, parseOtlpTraces(body, time).traces, time));
+  };
+  return { store, see, ask, send };
+}
+
+const attributesOf = (all: Record<string, unknown>) =>
+  Object.entries(all).map(([key, value]) => ({
+    key,
+    value: typeof value === "number" ? { intValue: String(value) } : { stringValue: value },
+  }));
+
+let last = 0;
+const newId = (length: number) => (++last * 100 + 1).toString(16).padStart(length, "a");
+/** A request as OpenTelemetry sends it. */
+const request = (
+  route: string,
+  { ms = 5, status = 200, trace = newId(32), time = NOW - 60_000 } = {},
+) => ({
+  traceId: trace,
+  spanId: newId(16),
+  name: "GET",
+  kind: 2,
+  startTimeUnixNano: `${time}000000`,
+  endTimeUnixNano: `${time + ms}000000`,
+  attributes: attributesOf({
+    "http.request.method": "GET",
+    "http.response.status_code": status,
+    "http.route": route,
+  }),
+});
+const many = (count: number, route: string, more: object = {}) =>
+  Array.from({ length: count }, () => request(route, more));
+/** The rows of the table with this name, as text. */
+const rowsOf = (page: string, name: string) => {
+  const table = page.split(`aria-label="${name}"`)[1]?.split("</table>")[0] ?? "";
+  return [...table.split("<tbody>")[1]!.matchAll(/<tr[^]*?<\/tr>/g)].map(([row]) =>
+    row
+      .replace(/<[^>]*>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
+};
+
+test("the endpoints say what is slow and what got worse", async (t) => {
+  const { see, send } = await start(t);
+  const before = { time: NOW - WEEK - 60_000 };
+  await send([...many(60, "/a", { ms: 20, ...before }), ...many(60, "/b", before)], {}, NOW - WEEK);
+  await send([...many(60, "/a", { ms: 200 }), ...many(80, "/b"), ...many(9, "/c", { ms: 30_000 })]);
+  await send(many(10, "/b", { status: 500 }));
+  await send(many(3, "/<i>d</i>"), { "service.name": "jobs" });
+
+  const names = async (path: string) =>
+    rowsOf(await see(path), "Endpoints").map((row) => row.split(" ")[1]);
+  assert.deepEqual(await names("/endpoints"), ["/c", "/a", "/b", "/&lt;i&gt;d&lt;/i&gt;"]);
+  assert.equal((await names("/endpoints?by=failing"))[0], "/b");
+  assert.equal((await names("/endpoints?by=requests"))[0], "/b");
+  assert.deepEqual(await names("/endpoints?text=JOBS"), ["/&lt;i&gt;d&lt;/i&gt;"]);
+
+  const page = await see("/endpoints");
+  const [slow, worse, failing] = rowsOf(page, "Endpoints") as [string, string, string];
+  assert.doesNotMatch(slow, /was/, "nothing is said about a week without requests");
+  assert.match(worse, / 0% was 0% 2\d\d ms ↑ was \d\d ms 2\d\d ms ↑ was \d\d ms/);
+  assert.match(failing, / 11% ↑ was 0% [\d.]+ ms was [\d.]+ ms/);
+  assert.match(page, /title="Worse than one week before"/);
+  assert.doesNotMatch(page, /<i>d/);
+  // The filter of the project and the environment.
+  assert.match(await see("/endpoints?env=staging"), /Nothing was sent here/);
+  assert.match(await see("/endpoints?text=%3Cb%3Enope"), /No endpoint has “&lt;b&gt;nope”/);
+});
+
+test("a list of endpoints has an end, and says so", async (t) => {
+  const { see, send } = await start(t);
+  await send(Array.from({ length: 103 }, (_, n) => request(`/n${n}`, { ms: n + 1 })));
+  const page = await see("/endpoints");
+  assert.equal(rowsOf(page, "Endpoints").length, 100);
+  assert.match(page, /the first 100 of 103/);
+});
+
+test("environments that only endpoints have can be chosen, but not without end", async (t) => {
+  const { see, send } = await start(t);
+  for (let n = 0; n < 30; n++)
+    await send([request("/a")], { "deployment.environment.name": `e${n}` });
+  const found = (await see("/endpoints")).match(/env=e\d+"/g) ?? [];
+  assert.equal(found.length, 20);
+});
+
+test("without requests, the page says how to send them", async (t) => {
+  const { see, ask, store } = await start(t);
+  const page = await see("/endpoints");
+  assert.match(page, /<details class="part" open>/);
+  assert.match(page, /OTEL_EXPORTER_OTLP_ENDPOINT=https:\/\/hoof\.example /);
+  assert.ok(page.includes(`Bearer%20${store.projects()[0]!.keys[0]!.key}`));
+  for (const path of ["/endpoints/1", `/traces/${"a".repeat(32)}`, "/traces/x"])
+    assert.equal((await ask(path)).status, 404, path);
+});
+
+test("an endpoint says which release made it slower, and has its kept requests", async (t) => {
+  const { see, send } = await start(t);
+  const place = { "service.version": "1.0" };
+  const earlier = NOW - 3 * HOUR;
+  await send(many(60, "/a", { ms: 20, time: earlier - 60_000 }), place, earlier);
+  await send(many(60, "/a", { ms: 300 }), { "service.version": "2.0" });
+  await send([request("/a", { ms: 9000, trace: "b".repeat(32) })], { "service.version": "2.0" });
+  await send([request("/a", { ms: 7, status: 500, trace: "c".repeat(32) })], place);
+  await send([request("/b", { ms: 9999 })]);
+
+  const page = await see("/endpoints/1");
+  const [newer, older] = rowsOf(page, "Releases") as [string, string];
+  assert.match(newer, /^2\.0 slower than 1\.0 /);
+  assert.match(older, /^1\.0 \d/);
+  const name = "Requests with details";
+  assert.match(rowsOf(page, name)[0]!, /^bbbbbbbb 9 s 2\.0/);
+  assert.match(rowsOf(await see("/endpoints/1?kept=latest"), name)[0]!, /^cccccccc failed 7 ms/);
+  assert.equal(rowsOf(await see("/endpoints/1?kept=failed"), name).length, 1);
+  assert.ok(page.includes(`href="/traces/${"b".repeat(32)}"`));
+});
+
+test("a trace and its errors lead to each other", async (t) => {
+  const { store, see, send } = await start(t);
+  const [trace, other] = ["d".repeat(32), "e".repeat(32)];
+  const root = request("/a", { ms: 1000, trace });
+  const query = {
+    ...request("/a", { ms: 90, trace }),
+    parentSpanId: root.spanId,
+    kind: 3,
+    name: "pg.query",
+    attributes: attributesOf({
+      "db.system.name": "postgresql",
+      "db.query.text": "SELECT a FROM b WHERE c < $1",
+      "my.own": "x",
+    }),
+  };
+  await send([root, ...Array.from({ length: 6 }, () => ({ ...query, spanId: newId(16) }))]);
+  const event = { time: NOW, kind: "error", message: "it broke", data: {} } as const;
+  await store.write(() =>
+    store.addEvents(1, [
+      { ...event, type: "Mine", trace: trace.toUpperCase() },
+      { ...event, type: "Other", trace: other },
+    ]),
+  );
+
+  const page = await see(`/traces/${trace}`);
+  assert.deepEqual(
+    rowsOf(page, "Errors").map((row) => row.split(":")[0]),
+    ["Mine"],
+  );
+  assert.match(page, /The same query ran\s+<strong>6 times<\/strong>, 540 ms in total:/);
+  assert.match(page, /SELECT a FROM b WHERE c &lt; /);
+  assert.match(page, /It had 1 more value that/);
+  const link = `href="/traces/${trace}"`;
+  assert.ok((await see("/errors/1")).includes(link));
+  const { seq } = (
+    await store.query("SELECT seq::DOUBLE AS seq FROM events WHERE type = 'Mine'")
+  )[0]!;
+  assert.ok((await see(`/events/${Number(seq)}`)).includes(link));
+  assert.ok(!(await see("/errors/2")).includes("/traces/"), "no link to one that wasn't kept");
+});
+
+test("a number got worse only when it says something", () => {
+  const some = { requests: 100, failed: 0, p50: 10, p95: 100, total: 0 };
+  const than = (now: Partial<Numbers>, what: "failed" | "p95", before: Partial<Numbers> = {}) =>
+    change({ ...some, ...now }, { ...some, ...before }, what);
+  assert.equal(than({ p95: 200 }, "p95"), 1);
+  assert.equal(than({ p95: 50 }, "p95"), -1);
+  // One step of 1.41 can be a tiny change.
+  assert.equal(than({ p95: 142 }, "p95"), 0);
+  assert.equal(than({ p95: 900, requests: 49 }, "p95"), 0);
+  assert.equal(than({ p95: 900 }, "p95", { requests: 49 }), 0);
+  assert.equal(than({ failed: 5 }, "failed"), 1);
+  assert.equal(than({ failed: 4 }, "failed"), 0);
+  assert.equal(than({ failed: 9 }, "failed", { failed: 5 }), 0);
+  assert.equal(than({}, "failed", { failed: 5 }), -1);
+});
+
+/** A span from this millisecond to that one. */
+const span = (
+  id: string,
+  parent: string | null,
+  from: number,
+  to: number,
+  query?: string,
+): TraceSpan => ({
+  id,
+  parent,
+  time: from,
+  ms: to - from,
+  name: id,
+  project: 1,
+  env: null,
+  service: null,
+  release: null,
+  attributes: query ? { "db.query.text": query } : {},
+});
+type Tree = [id: string, inside: Tree[]];
+const treeOf = (rows: Row[]): Tree[] => rows.map((row) => [row.span.id, treeOf(row.inside)]);
+const everyRow = (rows: Row[]): Row[] => rows.flatMap((row) => [row, ...everyRow(row.inside)]);
+
+test("a timeline nests what is inside of what, whatever is sent", () => {
+  const all = timelineOf([
+    span("a", null, 0, 100),
+    span("b", "a", 10, 60),
+    span("b", "a", 10, 60), // Sent twice.
+    span("c", "b", 20, 30),
+    span("d", "gone", 70, 120),
+  ]);
+  assert.deepEqual(treeOf(all.rows), [
+    ["a", [["b", [["c", []]]]]],
+    ["d", []],
+  ]);
+  assert.deepEqual([all.count, all.lost, all.from, all.to], [4, 1, 0, 120]);
+  assert.deepEqual([all.rows[0]!.count, all.rows[0]!.own], [2, 50]);
+
+  const circle = timelineOf([span("a", "c", 0, 9), span("b", "a", 1, 8), span("c", "b", 2, 7)]);
+  assert.deepEqual(treeOf(circle.rows), [["a", [["b", [["c", []]]]]]]);
+  assert.deepEqual(treeOf(timelineOf([span("a", "a", 0, 9)]).rows), [["a", []]]);
+});
+
+test("the time of its own is when nothing inside of a span runs", () => {
+  const { rows, busiest } = timelineOf([
+    span("a", null, 0, 100),
+    span("b", "a", 10, 50),
+    span("c", "a", 30, 60), // At the same time as b.
+    span("d", "a", 90, 500), // Goes on after a.
+  ]);
+  assert.equal(rows[0]!.own, 40);
+  assert.equal(busiest?.span.id, "d");
+});
+
+test("queries that ran again and again are found, when they took a while", () => {
+  const repeat = (count: number, ms: number, query: string) =>
+    Array.from({ length: count }, (_, n) => span(`${query}${n}`, "a", n, n + ms, query));
+  const root = span("a", null, 0, 1000);
+  const { repeated } = timelineOf([
+    root,
+    ...repeat(48, 10, "SELECT 1"),
+    ...repeat(4, 200, "SELECT 2"),
+    ...repeat(10, 1, "SELECT 3"),
+  ]);
+  assert.deepEqual(
+    repeated.map(({ query, times, ms }) => [query, times, ms]),
+    [["SELECT 1", 48, 480]],
+  );
+});
+
+test("a timeline with too much shows the longest, opens a few, and is quick", () => {
+  const root = span("root", null, 0, 1e6);
+  const flat = Array.from({ length: 20_000 }, (_, n) => span(`f${n}`, "root", n, n + 1 + n / 1e5));
+  const started = performance.now();
+  const wide = timelineOf([root, ...flat]);
+  assert.equal(everyRow(wide.rows).length, 2000);
+  assert.deepEqual([wide.shorter, wide.rows[0]!.shorter], [18_001, 18_001]);
+
+  const chain = Array.from({ length: 20_000 }, (_, n) =>
+    span(`c${n}`, n ? `c${n - 1}` : null, n, 40_000 - n),
+  );
+  const deep = timelineOf(chain);
+  assert.ok(performance.now() - started < 2000);
+  const depthOf = ({ inside }: Row): number => 1 + Math.max(0, ...inside.map(depthOf));
+  assert.equal(depthOf(deep.rows[0]!), 41);
+
+  // Many groups: only as many are open as fit, and the way to the busiest.
+  const groups = Array.from({ length: 10 }, (_, n) => [
+    span(`g${n}`, "root", n * 1000, n * 1000 + 900 - n),
+    ...Array.from({ length: 12 }, (__, m) =>
+      span(
+        `g${n}-${m}`,
+        `g${n}`,
+        n * 1000 + m * 50,
+        n * 1000 + m * 50 + (n === 9 && m === 11 ? 700 : 40),
+      ),
+    ),
+  ]).flat();
+  const { rows } = timelineOf([span("root", null, 0, 10_000), ...groups]);
+  const open = everyRow(rows).filter(({ isOpen }) => isOpen);
+  assert.deepEqual(
+    open.map(({ span: { id } }) => id),
+    ["root", "g0"],
+  );
+});

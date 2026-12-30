@@ -1,5 +1,6 @@
 // Counts every request that a trace tells of, and keeps the details of only a few. The counts are
 // in SQLite, one row for each endpoint, hour and release. The details are events of the kind "trace".
+import { setImmediate } from "node:timers/promises";
 import { MAX_DATA, sameEnv, type Event, type Filter, type Store } from "./store.ts";
 
 /** Where something comes from. */
@@ -40,6 +41,8 @@ export interface TracePart extends Place {
 }
 
 const HOUR = 3_600_000;
+/** In hours. */
+const WEEK = 168;
 /** The most endpoints that a project may use in a day. A name with an ID in it would make more. */
 const MAX_ENDPOINTS = 1000;
 /** The most releases of an endpoint in an hour, and the most characters of one. */
@@ -72,6 +75,57 @@ function stepAt(counts: number[], share: number): number {
 }
 const msAt = (step: number) => Number((2 ** ((step - 0.5) / 2)).toPrecision(3));
 
+type Row = Record<string, unknown>;
+const SUMS = ["failed", ...STEPS].map((name) => `sum(${name}) AS ${name}`).join(", ");
+/** Of some rows with counts, together. */
+export function numbersOf(rows: Row[]): Numbers {
+  const sum = (name: string) => rows.reduce((all, row) => all + Number(row[name]), 0);
+  const counts = STEPS.map(sum);
+  return {
+    requests: counts.reduce((all, n) => all + n, 0),
+    failed: sum("failed"),
+    p50: msAt(stepAt(counts, 0.5)),
+    p95: msAt(stepAt(counts, 0.95)),
+    total: Math.round(counts.reduce((all, n, step) => all + n * msAt(step), 0)),
+  };
+}
+
+/** The fewest requests whose numbers say something. */
+const MIN_REQUESTS = 50;
+/**
+ * Whether something got worse (1) or better (-1). A duration has to be two steps away: one can be
+ * a tiny change across the border between two.
+ */
+export function change(now: Numbers, before: Numbers, what: "failed" | "p50" | "p95"): number {
+  if (Math.min(now.requests, before.requests) < MIN_REQUESTS) return 0;
+  const isMuchMore = (a: Numbers, b: Numbers) =>
+    what === "failed"
+      ? a.failed >= 5 && a.failed / a.requests > 2 * (b.failed / b.requests) + 0.005
+      : a[what] > 1.9 * b[what];
+  return Number(isMuchMore(now, before)) - Number(isMuchMore(before, now));
+}
+
+const placeOf = (row: Row) => ({
+  id: Number(row["id"]),
+  project: Number(row["project"]),
+  env: String(row["env"]) || null,
+  service: String(row["service"]) || null,
+  endpoint: String(row["name"]),
+});
+
+/** Does something with each, and lets others get their turn after every 10 ms. */
+async function inSteps<T, R>(all: T[], work: (one: T) => R): Promise<R[]> {
+  const done: R[] = [];
+  let end = performance.now() + 10;
+  for (const one of all) {
+    done.push(work(one));
+    if (performance.now() < end) continue;
+    await setImmediate();
+    end = performance.now() + 10;
+  }
+  return done;
+}
+
 /** An endpoint in the hour of a request. */
 interface Hour {
   endpoint: number;
@@ -87,17 +141,36 @@ interface Hour {
   room: number;
 }
 
-export interface Endpoint {
-  project: number;
-  /** None for those beyond the most, which are counted together. */
-  env: string | null;
-  service: string | null;
-  endpoint: string;
+export interface Numbers {
   requests: number;
   failed: number;
   /** In milliseconds. */
   p50: number;
   p95: number;
+  /** Of all requests together, as near as the steps are. */
+  total: number;
+}
+/** The numbers of some hours, by their place in time. */
+export type Course = Map<number, Numbers>;
+
+export interface Endpoint extends Numbers {
+  id: number;
+  project: number;
+  /** None for those beyond the most, which are counted together. */
+  env: string | null;
+  service: string | null;
+  endpoint: string;
+  /** One week before. */
+  before?: Numbers;
+}
+
+/** A request whose details were kept. */
+export interface Kept {
+  trace: string;
+  time: number;
+  release: string;
+  failed: boolean;
+  ms: number;
 }
 
 /** How many endpoints a project used in the last 24 hours. Counted once, as it can be asked often. */
@@ -107,6 +180,7 @@ interface Today {
 
 export class Traces {
   #store: Store;
+  #turn: Promise<unknown> = Promise.resolve();
   constructor(store: Store) {
     this.#store = store;
   }
@@ -153,7 +227,15 @@ export class Traces {
         if (hasFailed) for (const one of [added, found]) one.failed++;
       }
       if (!isKept) continue;
+      // The longest request says in which list of kept ones it is, and where. Its time is a number,
+      // so there is no secret in it.
+      const longest = requests.toSorted((a, b) => b.ms - a.ms)[0];
       const place = { time, env, service, release, trace };
+      let says = longest && {
+        type: longest.endpoint,
+        level: longest.hasFailed ? "fail" : "ok",
+        message: String(Math.round(longest.ms * 1000) / 1000),
+      };
       let [some, room]: [Span[], number] = [[], 0];
       for (const details of spans) {
         const span = details((value) => this.#store.redactData(value));
@@ -161,7 +243,9 @@ export class Traces {
         // An event that is larger would lose some of its text.
         if (size > room) {
           [some, room] = [[], MAX_DATA - 100];
-          events.push({ ...place, kind: "trace", data: { format: "trace", spans: some } });
+          events.push({ ...place, ...says, kind: "trace", data: { format: "trace", spans: some } });
+          // Only the first of several, or it would be listed twice.
+          says = undefined;
         }
         some.push(span);
         room -= size;
@@ -250,38 +334,85 @@ export class Traces {
     return Number(this.#store.run(sql, ...place, hour).lastInsertRowid);
   }
 
-  /** The endpoints with the most requests since a time, by whole hours. */
+  /**
+   * The endpoints that had requests since a time, by whole hours, those with the most first. With
+   * `now`, also how each was in the same hours one week before.
+   */
   endpoints(
     from: number,
     { env, project, release }: Filter & { release?: string | undefined },
-    limit: number,
-  ): Endpoint[] {
-    return this.#store
-      .rows(
-        `SELECT endpoints.*, sum(failed) AS failed, ${STEPS.map((one) => `sum(${one}) AS ${one}`).join(", ")}
-         FROM endpoints CROSS JOIN requests ON endpoint = id AND hour >= ?1
-         WHERE (?2 IS NULL OR env IN (?2, '')) AND (?3 IS NULL OR project = ?3)
-           AND (?4 IS NULL OR release = ?4) GROUP BY id`,
-        Math.floor(from / HOUR),
+    now?: number,
+  ): Promise<Endpoint[]> {
+    const first = Math.floor(from / HOUR);
+    const only = release === undefined ? "" : "AND release = ?";
+    const values = release === undefined ? [] : [release.slice(0, MAX_RELEASE)];
+    const sum = (id: number, start: number, end: number) => {
+      const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ? ${only}`;
+      return numbersOf(this.#store.rows(sql, id, start, end, ...values));
+    };
+    return this.#inTurn(async () => {
+      const found = this.#store.rows(
+        `SELECT * FROM endpoints WHERE project IN (SELECT id FROM projects) AND last >= ?1
+           AND (?2 IS NULL OR env IN (?2, '')) AND (?3 IS NULL OR project = ?3)`,
+        first,
         env === undefined ? null : sameEnv(env),
         project ?? null,
-        release?.slice(0, MAX_RELEASE) ?? null,
-      )
-      .map((row): Endpoint => {
-        const counts = STEPS.map((step) => Number(row[step]));
+      );
+      const all = await inSteps(found, (row): Endpoint => {
+        const id = Number(row["id"]);
         return {
-          project: Number(row["project"]),
-          env: String(row["env"]) || null,
-          service: String(row["service"]) || null,
-          endpoint: String(row["name"]),
-          requests: counts.reduce((sum, n) => sum + n, 0),
-          failed: Number(row["failed"]),
-          p50: msAt(stepAt(counts, 0.5)),
-          p95: msAt(stepAt(counts, 0.95)),
+          ...placeOf(row),
+          ...sum(id, first, Number.MAX_SAFE_INTEGER),
+          ...(now && { before: sum(id, first - WEEK, Math.floor(now / HOUR) - WEEK) }),
         };
-      })
-      .sort((a, b) => b.requests - a.requests)
-      .slice(0, limit);
+      });
+      return all.filter(({ requests }) => requests).sort((a, b) => b.requests - a.requests);
+    });
+  }
+
+  /** How these endpoints were in each part of `size` hours since a time. */
+  courses(ids: number[], from: number, size: number): Promise<Map<number, Course>> {
+    const sql = `SELECT hour / ${size} AS part, ${SUMS} FROM requests
+      WHERE endpoint = ? AND hour >= ? GROUP BY part`;
+    const courseOf = (id: number) => {
+      const rows = this.#store.rows(sql, id, Math.floor(from / HOUR));
+      return [id, new Map(rows.map((row) => [Number(row["part"]), numbersOf([row])]))] as const;
+    };
+    return this.#inTurn(async () => new Map(await inSteps(ids, courseOf)));
+  }
+
+  /** One endpoint, and its numbers in each hour since a time, for each release. */
+  endpoint(id: number, from: number) {
+    const [row] = this.#store.rows("SELECT * FROM endpoints WHERE id = ?", id);
+    if (!row) return undefined;
+    const sql = "SELECT * FROM requests WHERE endpoint = ? AND hour >= ? ORDER BY hour, release";
+    return { ...placeOf(row), rows: this.#store.rows(sql, id, Math.floor(from / HOUR)) };
+  }
+
+  /** The requests of an endpoint whose details were kept. */
+  async kept(
+    { project, env, service, endpoint }: Pick<Endpoint, "project" | "env" | "service" | "endpoint">,
+    from: number,
+    order: "slowest" | "failed" | "latest",
+    limit: number,
+  ): Promise<Kept[]> {
+    const found = await this.#store.query(
+      `SELECT trace, epoch_ms(time)::DOUBLE AS time, coalesce(release, '') AS release,
+         level = 'fail' AS failed, TRY_CAST(message AS DOUBLE) AS ms
+       FROM events WHERE kind = 'trace' AND type = $1 AND project = $2 AND time >= epoch_ms($3::BIGINT)
+         AND lower(trim(env, E' \\t\\r\\n')) = lower($4) AND coalesce(service, '') = $5
+         ${order === "failed" ? "AND level = 'fail'" : ""}
+       ORDER BY ${order === "slowest" ? "ms DESC NULLS LAST, " : ""}seq DESC LIMIT ${limit}`,
+      [endpoint, project, from, env ?? "", service ?? ""],
+    );
+    return found as unknown as Kept[];
+  }
+
+  /** One list after the other, or many at once would hold up everything together. */
+  #inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const turn = this.#turn.then(work);
+    this.#turn = turn.catch(() => undefined);
+    return turn;
   }
 
   /** Once a clock that was ahead is right again. The next hour stays: it is here soon. */

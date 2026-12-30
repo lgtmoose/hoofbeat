@@ -456,9 +456,9 @@ test("no span costs the error that comes with it, whatever is in it", async (t) 
     add(...given);
     throw new Error("a fault");
   });
-  const counted = () =>
-    store.traces.endpoints(0, {}, 1000).reduce((sum, { requests }) => sum + requests, 0);
-  const before = counted();
+  const counted = async () =>
+    (await store.traces.endpoints(0, {})).reduce((sum, { requests }) => sum + requests, 0);
+  const before = await counted();
   assert.ok(before > 0);
   assert.deepEqual(JSON.parse(await envelope('{"type":"span"}', JSON.stringify(SPANS))), {
     ignored: ["span"],
@@ -467,6 +467,6 @@ test("no span costs the error that comes with it, whatever is in it", async (t) 
     partialSuccess: { rejectedSpans: "1", errorMessage: "The spans could not be stored." },
   });
   assert.equal(store.issues("open")[0]?.count, errors);
-  assert.equal(counted(), before);
+  assert.equal(await counted(), before);
   assert.equal(printed.length, 2);
 });

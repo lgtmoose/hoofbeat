@@ -182,6 +182,7 @@ function help() {
       ["/", "Search in this list"],
       ["j  k", "Next and previous row"],
       ["Enter", "Open the row"],
+      ["← →", "Close and open a row of a timeline"],
       ["x", "Choose the row"],
       ["e", "Mark as fixed"],
       ["g h", "Jobs"],
@@ -199,6 +200,26 @@ function help() {
   keys.showModal();
 }
 
+/** The rows of a timeline that aren't inside of a closed one. */
+const spans = () =>
+  all(".timeline li > details > summary").filter(
+    (one) => !one.parentElement.parentElement.closest("details:not([open])"),
+  );
+/** Goes through a timeline as through folders. */
+function walk(key) {
+  const here = document.activeElement.closest(".timeline li > details > summary");
+  if (!here) return false;
+  const row = here.parentElement;
+  const step = { ArrowDown: 1, ArrowUp: -1 }[key];
+  const rows = spans();
+  if (step) rows[Math.max(0, rows.indexOf(here) + step)]?.focus();
+  else if (key === "ArrowRight" && !row.open) row.open = true;
+  else if (key === "ArrowRight") rows[rows.indexOf(here) + 1]?.focus();
+  else if (key === "ArrowLeft" && row.open) row.open = false;
+  else if (key === "ArrowLeft") $("summary", row.parentElement.closest("details") ?? row).focus();
+  else return false;
+}
+
 const PAGES = { h: "/", e: "/errors", a: "/alerts", r: "/releases" };
 let went = 0;
 function press(key) {
@@ -210,6 +231,10 @@ function press(key) {
     return link?.click();
   }
   went = key === "g" ? Date.now() : 0;
+  if (row === null && "jk".includes(key) && $(".timeline")) {
+    if (walk(key === "j" ? "ArrowDown" : "ArrowUp") === false) spans()[0]?.focus();
+    return;
+  }
   if (key === "/") $("main input[type=search]")?.focus();
   else if (key === "?") help();
   else if (key === "j") step(1);
@@ -237,7 +262,7 @@ addEventListener("keydown", (event) => {
   if (event.ctrlKey || event.metaKey || event.altKey || (event.repeat && !"jk".includes(event.key)))
     return;
   if ($("dialog[open]") || target.closest?.(TYPED)) return;
-  if (press(event.key) !== false) event.preventDefault();
+  if (walk(event.key) !== false || press(event.key) !== false) event.preventDefault();
 });
 
 addEventListener("click", (event) => {
