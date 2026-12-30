@@ -6,6 +6,7 @@ import {
   zstdDecompressSync,
   type InputType,
 } from "node:zlib";
+import { MARKER } from "./redact.ts";
 import {
   duration,
   intervalSeconds,
@@ -714,6 +715,8 @@ interface Sent {
   attributes: () => Fields;
   /** Answers a request, and the pattern of its address if that is known apart from `http.route`. */
   isServer: boolean;
+  /** Neither that nor a call to something else. */
+  isInner: boolean;
   route?: string | undefined;
   hasFailed: boolean;
 }
@@ -770,15 +773,21 @@ export function withoutValues(sql: string, system: string): string | undefined {
   return end < sql.length ? `${kept}…` : kept;
 }
 
+/** Up to the next space, but what stands for a secret has some of its own. */
+const QUERIES = new RegExp(
+  String.raw`(?:(?<=\S)\?|[?#](?=[^\s=?#]*=))(?:${MARKER.source}|\S)*`,
+  "gi",
+);
+
 /**
  * What is stored of a span, without what a query string or a query can give away. `clean` removes
- * secrets. It comes before anything is cut, as half a secret can't be recognised.
+ * secrets. It comes before anything else is cut, as half a secret can't be recognised.
  */
 function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
   const given = span.attributes();
   const first = (...names: string[]) => names.map((name) => text(given[name])).find(Boolean);
   const system = first("db.system.name", "db.system") ?? "";
-  const plain = (value: string) => value.replace(/(?<=\S)\?\S*/g, "");
+  const plain = (value: string) => value.replace(QUERIES, "");
   const cut = (value: string, most: number) => value.slice(0, most).toWellFormed();
   const kept = Object.entries(given)
     .filter(
@@ -789,19 +798,19 @@ function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
         value !== undefined,
     )
     .slice(0, MAX_ATTRIBUTES)
-    .map(([name, value]) => {
-      if (SQL.test(name)) return [name, withoutValues(String(value), system)];
-      if (typeof value !== "string") return [name, value];
-      return [name, name === "http.route" ? value.replace(QUERY, "") : plain(value)];
-    });
+    .map(([name, value]) => [name, SQL.test(name) ? withoutValues(String(value), system) : value]);
   const cleaned = Object.entries(clean(Object.fromEntries(kept) as Fields)).map(([name, value]) => {
-    const short = typeof value === "object" ? plain(JSON.stringify(value)) : value;
-    return [cut(name, MAX_NAME), typeof short === "string" ? cut(short, 1000) : short];
+    if (value === undefined || typeof value === "number" || typeof value === "boolean")
+      return [cut(name, MAX_NAME), value];
+    const all = typeof value === "string" ? value : JSON.stringify(value);
+    const isRoute = name === "http.route";
+    const short = isRoute ? all.replace(QUERY, "") : plain(all);
+    return [cut(name, MAX_NAME), cut(SQL.test(name) ? all : short, 1000)];
   });
   let name = text(span.name, Infinity) ?? "";
   // It can be the whole query, above all from Sentry's SDKs.
   const isQuery = system || /^db\b/.test(first("sentry.op") ?? "") || Object.keys(given).some((one) => SQL.test(one)); // prettier-ignore
-  if (!isQuery) name = plain(name);
+  if (!isQuery) name = plain(clean(name));
   else if (!/^[a-z_.-]+$/i.test(name))
     name =
       withoutValues(name, system) ??
@@ -823,6 +832,7 @@ function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
   };
 }
 
+const idOf = (id: unknown) => String(id).toLowerCase();
 const SPAN_ID = /^(?!0+$)[0-9a-f]{16}$/i;
 const TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/i;
 
@@ -830,6 +840,8 @@ const TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/i;
 interface Server {
   id: string;
   parent: string;
+  /** The one that it is inside of, if both are one request. */
+  outer?: Server | undefined;
   method: string;
   route: string | undefined;
   time: number;
@@ -840,7 +852,7 @@ interface Server {
 /** Spans by their trace and by what sent them, and how many can't be read. */
 function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: number } {
   if (sent.length > MAX_EVENTS) throw tooMany();
-  const parts = new Map<string, TracePart & { from: number; servers: Server[] }>();
+  const parts = new Map<string, TracePart & { from: number; sent: Sent[]; servers: Server[] }>();
   let refused = 0;
   for (const span of sent) {
     const { start, end, place } = span;
@@ -860,10 +872,12 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
       time: plausible(start, now),
       from: start,
       requests: [],
+      sent: [],
       servers: [],
       spans: [],
     };
     parts.set(key, part);
+    part.sent.push(span);
     part.spans.push((clean) => details(span, part.from, clean));
     if (!span.isServer) continue;
     const given = span.attributes();
@@ -872,8 +886,8 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     if (!method) continue;
     const status = Number(given["http.response.status_code"] ?? given["http.status_code"]);
     part.servers.push({
-      id: String(span.id).toLowerCase(),
-      parent: String(span.parent).toLowerCase(),
+      id: idOf(span.id),
+      parent: idOf(span.parent),
       method,
       route: (text(given["http.route"]) ?? span.route)?.replace(QUERY, ""),
       time: plausible(start, now),
@@ -882,18 +896,29 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
       hasFailed: status > 0 ? status >= 500 : span.hasFailed,
     });
   }
-  for (const { servers, requests } of parts.values()) {
-    const byId = new Map(servers.map((one) => [one.id, one]));
-    const around = (one: Server) => (one.parent === one.id ? undefined : byId.get(one.parent));
+  for (const { sent, servers, requests } of parts.values()) {
     // A framework, such as Next.js, can have a span of its own inside that of Node's server. They
     // are one request, and often only the inner one knows the route.
-    for (const one of servers) {
-      let outer = one;
-      for (let depth = 0; depth < 10; depth++) outer = around(outer) ?? outer;
-      outer.route ||= one.route;
+    if (servers.length > 1) {
+      const byId = new Map(servers.map((one) => [one.id, one]));
+      const inner = new Map(
+        sent.filter((one) => one.isInner).map((one) => [idOf(one.id), idOf(one.parent)]),
+      );
+      for (const one of servers) {
+        let id: string | undefined = one.parent;
+        // Those of middleware can be in between. They could also go round in a circle.
+        for (let depth = 0; depth < 100 && id && !byId.has(id); depth++) id = inner.get(id);
+        const found = byId.get(id ?? "");
+        if (found !== one) one.outer = found;
+      }
+      for (const one of servers) {
+        let last = one;
+        for (let depth = 0; depth < 10; depth++) last = last.outer ?? last;
+        last.route ||= one.route;
+      }
     }
     for (const one of servers) {
-      if (around(one)) continue;
+      if (one.outer) continue;
       const { method, route, time, ms, hasFailed } = one;
       // Never its address, which can have an ID in it.
       requests.push({ endpoint: `${method} ${route || "without a route"}`, time, ms, hasFailed });
@@ -927,6 +952,7 @@ export function parseOtlpTraces(input: Fields, now: number) {
               ...attributes(span["attributes"]),
             }),
             isServer: span["kind"] === 2,
+            isInner: !(Number(span["kind"]) > 1),
             hasFailed: fields(span["status"])["code"] === 2,
           };
         });
@@ -937,6 +963,8 @@ export function parseOtlpTraces(input: Fields, now: number) {
 /** Sentry's names for what is the fault of a caller. Any other, also a text of the app's, is a failure. */
 const NO_FAULT =
   /^(?:ok|unset|cancelled|invalid_argument|not_found|already_exists|permission_denied|resource_exhausted|failed_precondition|aborted|out_of_range|unauthenticated)$/;
+/** An operation that is a call to something else, or the answer to one. */
+const CALL = /client|server|queue/;
 /** Where the name of a request comes from, when it is a pattern. */
 const PATTERNS = ["route", "view", "component"];
 const patternIn = (name: unknown, source: unknown) =>
@@ -963,6 +991,7 @@ function ofTransaction(input: Fields): Sent[] {
     end: sentryTime(span["timestamp"]),
     attributes: () => ({ ...more, ...fields(span["data"]), "sentry.op": span["op"] }),
     isServer: false,
+    isInner: !CALL.test(String(span["op"])),
     hasFailed: !NO_FAULT.test(text(span["status"]) ?? "ok"),
   });
   const name = input["transaction"];
@@ -1001,6 +1030,7 @@ function ofSpan(span: Fields): Sent {
     attributes: () =>
       Object.fromEntries(Object.entries(sent).map(([name, one]) => [name, fields(one)["value"]])),
     isServer: get("sentry.op") === "http.server",
+    isInner: !CALL.test(String(get("sentry.op"))),
     route: patternIn(span["name"], get("sentry.segment.name.source")),
     hasFailed:
       span["status"] === "error" && !NO_FAULT.test(text(get("sentry.status.message")) ?? ""),

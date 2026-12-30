@@ -351,6 +351,11 @@ test("half a secret isn't left, nor what was given to a query", async (t) => {
   const span = request("/:lang?/about?a=hunter2", {
     trace,
     key,
+    dsn: "postgres://app:hunter?2secret@db/shop",
+    "url.full": "https://shop.example/a#code=hunter2",
+    asked: "?name=hunter2",
+    // What stands for the first secret has a space.
+    link: "https://shop.example/a?password=hunter2&name=hunter2",
     "db.query.parameter.0": "hunter2",
     "db.postgresql.values": "hunter2",
     "db.params": "hunter2",
@@ -362,15 +367,19 @@ test("half a secret isn't left, nor what was given to a query", async (t) => {
   await send([
     {
       ...span,
-      name: "GET /a?code=hunter2",
+      name: "GET /a?code=hunter2 postgres://app:hunter?2secret@db/shop",
       attributes: [{ key: "form", value: nested }, ...span.attributes],
     },
   ]);
   const [{ name, attributes }] = (await read(`/traces/${trace}`))["spans"];
-  assert.doesNotMatch(JSON.stringify(await store.query("FROM events")), /hunter2|AKIA/);
-  assert.equal(name, "GET /a");
+  assert.doesNotMatch(JSON.stringify(await store.query("FROM events")), /hunter|2secret|AKIA/);
+  assert.equal(name, "GET /a postgres://app:[password removed]@db/shop");
   assert.equal(attributes["http.route"], "/:lang?/about");
   assert.equal(attributes["db.name"], "shop");
+  assert.deepEqual(
+    ["link", "url.full", "asked"].map((one) => attributes[one]),
+    ["https://shop.example/a", "https://shop.example/a", ""],
+  );
   assert.equal(attributes.form, '{"password":"[password removed]","b":"c"}');
 });
 
@@ -456,15 +465,48 @@ test("a framework's span inside that of the server is the same request", async (
     // The app calls itself, which is another request.
     { ...own(undefined, call, inner), kind: 3 },
     own("/api", "d".repeat(16), call),
+    // Those of middleware are in between.
+    own("/deep", "1".repeat(16), "2".repeat(16)),
+    { ...own(undefined, "2".repeat(16), "3".repeat(16)), kind: 1 },
+    { ...own(undefined, "3".repeat(16), "4".repeat(16)), kind: 1 },
+    own(undefined, "4".repeat(16)),
+    // These go round in a circle.
+    own("/circle", "5".repeat(16), "6".repeat(16)),
+    { ...own(undefined, "6".repeat(16), "7".repeat(16)), kind: 1 },
+    { ...own(undefined, "7".repeat(16), "6".repeat(16)), kind: 1 },
   ]);
   const { endpoints } = await read("/endpoints");
   assert.deepEqual(
     endpoints.map((one: any) => [one.endpoint, one.requests, one.failed]).toSorted(),
     [
       ["GET /api", 1, 1],
+      ["GET /circle", 1, 1],
+      ["GET /deep", 1, 0],
       ["GET /shop/[id]", 1, 0],
     ],
   );
+});
+
+test("a long trace is kept in several events, and a very long one says that it is cut", async (t) => {
+  const { store, send, read } = await start(t);
+  const trace = newTrace();
+  const long = Object.fromEntries(Array.from({ length: 9 }, (_, n) => [`n${n}`, "é".repeat(999)]));
+  await send(Array.from({ length: 30 }, () => request("/a", { trace, ...long })));
+  const { spans, cut } = await read(`/traces/${trace}`);
+  assert.deepEqual([spans.length, cut], [30, undefined]);
+  for (const { attributes } of spans)
+    assert.deepEqual([attributes.n0, attributes.n8], [long["n0"], long["n8"]]);
+
+  const other = newTrace();
+  const event = { time: NOW, kind: "trace" as const, trace: other };
+  const data = { spans: [{ ids: `${ID}-`, at: 0, name: "x", ms: 1, attributes: {} }] };
+  const add = (count: number) =>
+    store.write(() => store.addEvents(1, Array(count).fill({ ...event, data })));
+  await add(200);
+  assert.equal((await read(`/traces/${other}`))["cut"], undefined);
+  await add(1);
+  const most = await read(`/traces/${other}`);
+  assert.deepEqual([most["spans"].length, most["cut"]], [200, true]);
 });
 
 test("bad and too many spans are refused, and names have a limit", async (t) => {

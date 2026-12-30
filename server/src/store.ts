@@ -256,7 +256,7 @@ const BATCH = 5000;
 /** The most of a batch that is in memory at once, in characters. */
 const BATCH_SIZE = 20_000_000;
 /** The bytes of one event. DuckDB takes 2,048 of them into its memory at once, or stops working. */
-const MAX_DATA = 100_000;
+export const MAX_DATA = 100_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */
@@ -1435,25 +1435,31 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
-  /** The spans of a trace that were kept, by time. */
+  /** The spans of a trace that were kept, by time. `cut` says that some of them are left out. */
   async trace(id: string) {
     const parts = await this.#read(
       `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
-       WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT 200`,
+       WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT 201`,
       [id],
     );
-    return parts
+    let isCut = parts.length > 200;
+    const spans = parts
+      .slice(0, 200)
       .flatMap(({ time, data, ...place }) => {
         const { spans } = JSON.parse(String(data)) as { spans: (Span | string)[] };
         // One that was too large says in between how many were cut.
         return spans.flatMap((span) => {
-          if (typeof span === "string") return [];
+          if (typeof span === "string") {
+            isCut = true;
+            return [];
+          }
           const { ids, at, ...rest } = span;
           const [own, parent] = ids.split("-");
           return [{ id: own, parent: parent || null, ...place, time: time + at, ...rest }];
         });
       })
       .sort((a, b) => a.time - b.time);
+    return { spans, ...(isCut && { cut: true }) };
   }
 
   /** For what nobody waits for. No page and no event waits for it either. */

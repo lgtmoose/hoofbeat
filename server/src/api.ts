@@ -357,11 +357,12 @@ export function api(
       }),
     },
     "GET /traces/{trace}": {
-      summary: "Reads the spans of a trace that were kept, by time",
+      summary:
+        "Reads the spans of a trace that were kept, by time. With `cut`, there are more than it can answer",
       run: async ({ trace }) => {
-        const spans = await store.trace(trace);
-        if (!spans.length) throw new BadInput("No span of this trace was kept.", 404);
-        return { spans };
+        const found = await store.trace(trace);
+        if (!found.spans.length) throw new BadInput("No span of this trace was kept.", 404);
+        return found;
       },
     },
     "POST /backup": {

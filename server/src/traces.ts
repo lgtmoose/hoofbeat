@@ -1,6 +1,6 @@
 // Counts every request that a trace tells of, and keeps the details of only a few. The counts are
 // in SQLite, one row for each endpoint, hour and release. The details are events of the kind "trace".
-import { sameEnv, type Event, type Filter, type Store } from "./store.ts";
+import { MAX_DATA, sameEnv, type Event, type Filter, type Store } from "./store.ts";
 
 /** Where something comes from. */
 export interface Place {
@@ -55,8 +55,6 @@ const FIRST = 3;
 const FAILED = 100;
 /** One trace in so many is kept as well, by its ID, so every service keeps the same ones. */
 const SHARE = 100;
-/** The most spans in one event, which has room for 100 KB. */
-const SPANS = 100;
 
 /**
  * Durations are counted in 33 steps, each √2 times the one before: up to 1 ms, 1.4 ms, 2 ms and so
@@ -147,11 +145,17 @@ export class Traces {
       }
       if (!isKept) continue;
       const place = { time, env, service, release, trace };
-      for (let from = 0; from < spans.length; from += SPANS) {
-        const some = spans
-          .slice(from, from + SPANS)
-          .map((details) => details((value) => this.#store.redactData(value)));
-        events.push({ ...place, kind: "trace", data: { format: "trace", spans: some } });
+      let [some, room]: [Span[], number] = [[], 0];
+      for (const details of spans) {
+        const span = details((value) => this.#store.redactData(value));
+        const size = Buffer.byteLength(JSON.stringify(span)) + 1;
+        // An event that is larger would lose some of its text.
+        if (size > room) {
+          [some, room] = [[], MAX_DATA - 100];
+          events.push({ ...place, kind: "trace", data: { format: "trace", spans: some } });
+        }
+        some.push(span);
+        room -= size;
       }
     }
     const names = ["endpoint", "hour", "release", "failed", ...STEPS];
