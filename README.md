@@ -263,6 +263,7 @@ Your apps can go on sending to Sentry through Hoofbeat, so only one DSN changes.
 - **The copy still has personal data in it.** It is what your app sent, before Hoofbeat [removes anything](#secrets-and-personal-data), because Sentry got the same before.
 - **Hoofbeat never waits for Sentry.** A copy leaves after the app has its answer, and has 10 seconds. At most 100 copies of a project are on their way at once, and 20 MB, with 60 MB for all projects together. Above that, copies are dropped, so one Sentry that hangs doesn't hold up other projects. A copy of more than 32 KB is packed before it leaves. It needs room for its unpacked size until then, so a large one can be dropped while others are on their way, and after that only its packed size counts. Each copy does take some work: on one core, 200 events of 4 kB a second, or 50 of 40 kB, are answered as fast as without copies. At 500 of 4 kB, 99% were answered within 0.4 to 1 second instead of 0.1.
 - **When Hoofbeat can't store or read an envelope,** such as with a full disk, Sentry still gets its copy. But it goes nowhere if its key is wrong, if it is more than 20 MB unpacked, if it can't be unpacked, or if Hoofbeat is too busy to read it. All but the first count as dropped, unless the key is only inside the envelope, as with a tunnel.
+- **Errors that Hoofbeat [drops](#errors-you-dont-want)** still go to Sentry. The copy is all that your app sent.
 - **When Sentry answers 429,** copies wait out its `Retry-After`, an hour at most, and are dropped until then. Only envelopes with the same types of data wait, so a used-up quota for replays doesn't stop errors or traces.
 - **The Projects page and the API count** what was passed on, failed and dropped since the last start, with the last reason. Another DSN starts at 0.
 - **The DSN needs HTTPS and a public host.** Only with `HOOFBEAT_CHECK_PRIVATE=true` can it be a Sentry of your own at a private address. It can't be Hoofbeat's own DSN, and a copy that comes from a Hoofbeat isn't passed on again.
@@ -433,6 +434,29 @@ Errors with the same type, thrown at the same place in your own code, are one is
 The Errors page searches titles, places and services.
 
 Some places say too little, so there the message counts too, without its numbers, IDs and quoted text: a function without a name, a library that your code doesn't show up in, and Go's `errors.New`, `errors.Join` and `fmt.Errorf` without `%w`. In Go, `fmt.Errorf("user %s not found", name)` is therefore one issue for each name. Write `%q` instead of `%s`, and they are one issue, apart from names with a `"` in them. `%w` helps only if the error that it wraps has a type of its own, such as `*fs.PathError`. Of a Python `ExceptionGroup`, only the last error in it counts.
+
+### Errors you don't want
+
+Some errors aren't yours to fix. Hoofbeat drops two kinds from the start: those that a browser extension throws, and those that happen in the browser of a known web crawler, such as Googlebot. An admin can keep either kind, and add rules, under "Errors to drop" of a project on the Projects page.
+
+```
+message: *is not defined*
+type: ChunkLoadError
+release: *-beta
+env: preview
+address: https://shop.example/old/*
+```
+
+- **A rule is a field and a text.** The whole field has to fit, and capitals don't matter. `*` is any text, also none. The message is without the type. The address is that of the page or request. Our own SDK for browsers sends only its path, such as `/old/cart`. A project can have 50 rules of up to 200 characters.
+- **You see what it would do first.** The page shows which stored issues the rules would have dropped, by the last 500 errors of the project, or fewer if those are long. Then you save.
+- **A dropped error is gone.** It isn't stored, makes no issue and alerts nobody. If it made a job fail, the message about the job doesn't name it. Errors that came before a rule stay, so mark those as fixed or ignore them.
+- **Every rule counts** how many errors it dropped, and when the last one was. The first that fits counts, those from the start before your own. If you remove a rule, its count goes too.
+- **Copies to Sentry** still have [everything](#keep-sentry-while-you-try-hoofbeat).
+- **What Hoofbeat itself finds,** such as a certificate that expires, is never dropped.
+
+Or use the API: `PUT /api/v1/projects/<id>` with `{"drop": ["env: preview"]}`, which replaces all your rules, and `"extensions": "keep"` or `"crawlers": "keep"`. `POST /api/v1/projects/<id>/filters/test` with `drop` says what such rules would have dropped, and changes nothing.
+
+Not covered: logs, pings, deploys and sessions, so a session that crashed with a dropped error still counts as crashed. Rules see an error after [secrets are removed](#secrets-and-personal-data), so they can't look for what was removed. An extension counts only when the innermost place of the last error is in it, so if an extension wraps something that your page calls, such as `fetch`, an error there is dropped too. An extension that hides where its code is from isn't recognized. A crawler counts only if it says its name in its browser's user agent, and an error on your server is kept even when a crawler caused it. Regular expressions, and rules that need two fields to fit.
 
 Minified code can only be grouped well with its [source maps](#source-maps), because its names change with every build.
 

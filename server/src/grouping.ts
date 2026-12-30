@@ -111,7 +111,7 @@ const short = (value: unknown) =>
   typeof value === "string" || typeof value === "number" ? String(value).slice(0, 500) : "";
 
 /** Where an error happened, innermost first. */
-function framesOf(event: Event): Frame[] {
+export function framesOf(event: Event): Frame[] {
   const data = event.data as Fields | undefined;
   const sent = data?.["exception"];
   const stack = data?.["attributes"]?.["exception.stacktrace"];

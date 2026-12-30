@@ -456,8 +456,8 @@ test("people, tokens and links stay when the version before this one is updated"
     DROP INDEX issues_deploy; ALTER TABLE issues DROP COLUMN deploy;
     ALTER TABLE issues DROP COLUMN came_in; ALTER TABLE issues DROP COLUMN came_from;
     ALTER TABLE issues DROP COLUMN came;
-    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; DROP TABLE visits; DROP TABLE crashes; ALTER TABLE issues DROP COLUMN back; ALTER TABLE projects DROP COLUMN sentry;
-    PRAGMA user_version = ${version - 11}`);
+    ALTER TABLE changes DROP COLUMN broke; ALTER TABLE changes DROP COLUMN noticed; ALTER TABLE issues DROP COLUMN sure; DROP TABLE maps; DROP TABLE map_files; DROP TABLE channels; ALTER TABLE issues DROP COLUMN owner; ALTER TABLE deliveries DROP COLUMN narrow; DROP TABLE activity; DROP TABLE incidents; DROP TABLE visits; DROP TABLE crashes; ALTER TABLE issues DROP COLUMN back; ALTER TABLE projects DROP COLUMN sentry; DROP TABLE filters;
+    PRAGMA user_version = ${version - 12}`);
   const read = () =>
     ["people", "tokens", "links"].map((name) => old.prepare(`SELECT * FROM ${name}`).all());
   const before = read();

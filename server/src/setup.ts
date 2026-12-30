@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
+import { BUILT_IN, dropping, parseFilters } from "./noise.ts";
 import { MARKER } from "./redact.ts";
 import type { Relay } from "./relay.ts";
 import {
@@ -189,12 +190,22 @@ export const SYNC: Shape = {
     description: "Changes nothing. `changed` in the answer names the settings that would change",
   }),
 };
+export const DROP: Field = {
+  type: ["array", "null"],
+  items: { type: "string" },
+  maxLength: 200,
+  description:
+    'All own rules for errors that are dropped, such as "message: *is not defined*". A rule begins with message, type, release, env or address, and * is any text',
+};
 export const PROJECT = {
   name: { type: "string", maxLength: 60 },
   sentryDsn: text(
     500,
     "A copy of each envelope that Sentry's SDKs send to this project goes to this DSN, with personal data. Null stops it",
   ),
+  extensions: choice(["drop", "keep"], "Errors that browser extensions throw. drop is the default"),
+  crawlers: choice(["drop", "keep"], "Errors in browsers of web crawlers. drop is the default"),
+  drop: DROP,
 } satisfies Shape;
 export const UNTIL: Field = {
   type: "string",
@@ -653,6 +664,7 @@ export const saveProject = (store: Store, relay: Relay, given: Fields, id?: numb
   store.write(() => {
     const name = (given["name"] ?? null) as string | null;
     const dsn = given["sentryDsn"] && relay.check(given["sentryDsn"] as string);
+    const drop = given["drop"] !== undefined && parseFilters((given["drop"] ?? []) as string[]);
     if (id !== undefined) projectById(store, id);
     if (store.projects().some((other) => other.name === name && other.id !== id))
       throw new BadInput("Another project already has this name.", 409);
@@ -660,8 +672,40 @@ export const saveProject = (store: Store, relay: Relay, given: Fields, id?: numb
     if (name !== null) store.run("UPDATE projects SET name = ? WHERE id = ?", name, id);
     if (dsn !== undefined)
       store.run("UPDATE projects SET sentry = ? WHERE id = ?", dsn as string | null, id);
+    for (const rule of Object.keys(BUILT_IN)) {
+      if (given[rule] === "keep")
+        store.run(
+          "INSERT INTO filters (project, rule, off) VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET off = 1",
+          id,
+          rule,
+        );
+      else if (given[rule] !== undefined)
+        store.run("UPDATE filters SET off = 0 WHERE project = ? AND rule = ?", id, rule);
+    }
+    if (drop) {
+      const had = store.filters(id).flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule));
+      for (const rule of had.filter((one) => !drop.includes(one)))
+        store.run("DELETE FROM filters WHERE project = ? AND rule = ?", id, rule);
+      for (const rule of drop.filter((one) => !had.includes(one)))
+        store.run("INSERT INTO filters (project, rule) VALUES (?, ?)", id, rule);
+    }
     return projectById(store, id);
   });
+
+/** Which stored issues those rules would have dropped, by the latest errors. Changes nothing. */
+export async function wouldDrop(store: Store, id: number, given: unknown) {
+  const rules = parseFilters((given ?? []) as string[]);
+  const errors = await store.latestErrors(projectById(store, id).id);
+  const found = new Map<number, { rule: string; issue: number; title: string; errors: number }>();
+  for (const error of errors) {
+    const rule = dropping(error, rules);
+    const issue = error.issue && store.issue(error.issue);
+    if (!rule || !issue) continue;
+    const { errors: before = 0 } = found.get(issue.id) ?? {};
+    found.set(issue.id, { rule, issue: issue.id, title: issue.title, errors: before + 1 });
+  }
+  return { looked: errors.length, issues: [...found.values()] };
+}
 
 export async function removeEnvironment(store: Store, id: number, env: unknown) {
   const { name } = projectById(store, id);

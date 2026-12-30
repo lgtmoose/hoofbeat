@@ -55,6 +55,19 @@ const CHANGES: [on: string, what: string, when?: string][] = [
     `iif(new.sentry IS NULL, 'stopped the copies to Sentry', 'changed where copies go in Sentry') || ' of the project ' || new.name`,
     "old.sentry IS NOT new.sentry",
   ],
+  [
+    "INSERT ON filters",
+    `iif(new.off, 'turned off', 'added') || ' the filter "' || new.rule || '" of the project ' || ${projectOf("new")}`,
+  ],
+  [
+    "UPDATE OF off ON filters",
+    `iif(new.off, 'turned off', 'turned on') || ' the filter "' || new.rule || '" of the project ' || ${projectOf("new")}`,
+    "old.off <> new.off",
+  ],
+  [
+    "DELETE ON filters",
+    `'removed the filter "' || old.rule || '" of the project ' || ${projectOf("old")}`,
+  ],
   ["DELETE ON projects", "'deleted the project ' || old.name"],
   [
     "INSERT ON keys",

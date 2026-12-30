@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { safeFetch } from "../src/checks.ts";
+import { serve } from "../src/http.ts";
+import { dropping, fits, parseFilters } from "../src/noise.ts";
+import { Relay } from "../src/relay.ts";
+import { Store, type Event } from "../src/store.ts";
+
+const GOOGLE =
+  "Mozilla/5.0 (Linux; Android 6.0.1) Chrome/140.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+
+test("a rule is plain text for the whole field, and * is any text", () => {
+  for (const [text, pattern, is] of [
+    ["x is not defined", "*is not defined", true],
+    ["x is not defined", "is not defined", false],
+    ["abc", "abc", true],
+    ["abc", "a*c", true],
+    ["abc", "*b*", true],
+    ["abc", "abc*", true],
+    ["abc", "a**c", true],
+    ["aba", "ab*ba", false],
+    ["a.c", "a.c", true],
+    ["abc", "a.c", false],
+    ["one\ntwo", "one*two", true],
+    ["a-b-a-c", "a*b*c", true],
+    ["abc", "a*x*c", false],
+  ] as const)
+    assert.equal(fits(text, pattern), is, `${text} ${pattern}`);
+
+  const error: Event = {
+    time: 0,
+    kind: "error",
+    message: "Script ERROR.",
+    type: "TypeError",
+    release: "1.2.3-beta",
+    env: "Staging",
+    data: { request: { url: "https://shop.example/admin/x" } },
+  };
+  for (const line of [
+    "Message:  script error*",
+    "type: typeerror",
+    "release: *-beta",
+    "env: staging",
+    "address: *://shop.example/admin/*",
+  ]) {
+    const [rule = ""] = parseFilters([line]);
+    assert.equal(dropping(error, [rule]), rule, line);
+    assert.equal(dropping({ time: 0, kind: "error" }, [rule]), undefined, line);
+  }
+  // As our own SDK for browsers sends it.
+  const steps = [
+    "12:00 page /shop",
+    "12:01 click button",
+    "12:02 page /cart/7",
+    "12:03 fetch GET /x",
+  ];
+  const own = { ...error, data: { attributes: { "hoofbeat.steps": steps } } };
+  assert.equal(dropping(own, ["address: /cart/*"]), "address: /cart/*");
+  assert.equal(dropping(own, ["address: /shop"]), undefined);
+
+  assert.deepEqual(parseFilters(["env: a", "ENV:a"]), ["env: a"]);
+  for (const bad of ["nonsense", "message:", "message: **", "url: x", "message *x*"])
+    assert.throws(() => parseFilters([bad]), /is not a rule/, bad);
+  assert.throws(() => parseFilters(Array.from({ length: 51 }, (_, n) => `env: ${n}`)), /50 rules/);
+});
+
+test("hostile text takes no longer than any other", () => {
+  const text = "ab".repeat(5000);
+  const rules = Array.from({ length: 50 }, (_, n) =>
+    n % 2 ? `message: ${"*a*b".repeat(45)}*${n}x` : `message: *b${"ab".repeat(90)}${n}*`,
+  );
+  const began = performance.now();
+  for (let n = 0; n < 20; n++)
+    dropping({ time: 0, kind: "error", message: text, data: null }, rules);
+  assert.ok(performance.now() - began < 1000);
+});
+
+test("only what an extension throws, or a crawler's browser, is dropped", () => {
+  const stack = (exception: string) => ({
+    time: 0,
+    kind: "error" as const,
+    data: { attributes: { "exception.stacktrace": exception } },
+  });
+  const frames = (...files: string[]) => ({
+    time: 0,
+    kind: "error" as const,
+    data: {
+      exception: { values: [{ stacktrace: { frames: files.map((filename) => ({ filename })) } }] },
+    },
+  });
+  const [ours, theirs] = ["https://shop.example/a.js", "chrome-extension://abcdef/b.js"];
+  for (const [event, is] of [
+    [stack(`Error: x\n    at run (${theirs}:1:2)\n    at pay (${ours}:3:4)`), true],
+    [stack(`Error: x\n    at pay (${ours}:3:4)\n    at run (${theirs}:1:2)`), false],
+    [stack(`SyntaxError: x\n    at JSON.parse (<anonymous>)\n    at run (${theirs}:1:2)`), true],
+    [stack("run@moz-extension://1-2/b.js:1:2"), true],
+    [stack(`Error: ${theirs}\n    at pay (${ours}:3:4)`), false],
+    [frames(ours, theirs), true],
+    [frames(ours, theirs, "<anonymous>"), true],
+    [frames(ours, "webkit-masked-url://hidden/"), true],
+    [frames(theirs, ours), false],
+    [frames(), false],
+  ] as const)
+    assert.equal(dropping(event, ["extensions"]) === "extensions", is, JSON.stringify(event.data));
+
+  const seen = (platform: string) => ({
+    ...frames(ours),
+    data: { platform, request: { headers: { "User-Agent": GOOGLE } } },
+  });
+  assert.equal(dropping(seen("javascript"), ["crawlers"]), "crawlers");
+  assert.equal(dropping(seen("node"), ["crawlers"]), undefined, "a server's bug stays one");
+  assert.equal(dropping(frames(ours), ["crawlers"], GOOGLE), "crawlers");
+  assert.equal(dropping(frames(ours), ["crawlers"], "Mozilla/5.0 Firefox/140.0"), undefined);
+  assert.equal(
+    dropping({ ...frames(theirs), data: "text" }, ["crawlers", "extensions"]),
+    undefined,
+  );
+});
+
+async function start(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(join(folder, "default"));
+  await store.write(() => store.addProject("shop"));
+  const copies: string[] = [];
+  const sentry = createServer((request, response) => {
+    request.on("data", (part) => copies.push(String(part))).on("end", () => response.end("{}"));
+  }).listen(0, "127.0.0.1");
+  const send = safeFetch(true);
+  const url = new URL("https://hoof.example");
+  const relay = new Relay(store, url, false, (_, init) =>
+    send(`http://127.0.0.1:${(sentry.address() as AddressInfo).port}/`, init),
+  );
+  const alerts = new Alerts(store, []);
+  const server = serve(store, alerts, "admin", url, Date.now, false, {}, undefined, relay);
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(async () => {
+    for (const one of [server, sentry]) {
+      one.closeAllConnections();
+      one.close();
+    }
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const key = store.projects()[0]?.keys[0]?.key as string;
+  const api = async (method: string, path: string, body?: object) => {
+    const response = await fetch(`${origin}/api/v1${path}`, {
+      method,
+      headers: { authorization: "Bearer admin", "content-type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    // oxlint-disable-next-line typescript/no-explicit-any
+    return (await response.json()) as any;
+  };
+  const post = async (event: object, headers: Record<string, string> = {}) => {
+    const body = `{}\n{"type":"event"}\n${JSON.stringify(event)}`;
+    const path = `${origin}/api/1/envelope/?sentry_key=${key}`;
+    assert.equal((await fetch(path, { method: "POST", headers, body })).status, 200);
+  };
+  const failure = (value: string, filename = "https://shop.example/a.js") => ({
+    platform: "javascript",
+    exception: { values: [{ type: "TypeError", value, stacktrace: { frames: [{ filename }] } }] },
+  });
+  return { store, alerts, copies, origin, key, api, post, failure };
+}
+
+test("a dropped error isn't stored and is counted, and its copy still goes to Sentry", async (t) => {
+  const { store, copies, api, post, failure, origin, key } = await start(t);
+  const pending = () => Number(store.rows("SELECT count(*) AS n FROM pending")[0]?.["n"]);
+  const extension = failure("ext", "chrome-extension://a/b.js");
+  await api("PUT", "/projects/1", {
+    sentryDsn: "https://abc@sentry.example/1",
+    drop: ["message: *boring*", "env: preview"],
+  });
+  await post(extension);
+  await post(failure("so boring"));
+  await post(failure("so boring again"));
+  await post(failure("crawled"), { "user-agent": GOOGLE });
+  const attributes = [{ key: "exception.type", value: { stringValue: "TypeError" } }];
+  await fetch(`${origin}/v1/logs`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+      "user-agent": GOOGLE,
+    },
+    body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ attributes }] }] }] }),
+  });
+  // Not an error, so it stays.
+  await post({ message: "boring log", level: "info" });
+  assert.equal(store.issues("open").length, 0);
+  assert.equal(pending(), 1);
+  const { filters } = (await api("GET", "/projects")).projects[0];
+  assert.deepEqual(
+    // oxlint-disable-next-line typescript/no-explicit-any
+    filters.map((one: any) => [one.rule, one.on, one.dropped, Date.now() - one.last < 9000]),
+    [
+      ["extensions", true, 1, true],
+      ["crawlers", true, 2, true],
+      ["message: *boring*", true, 2, true],
+      ["env: preview", true, 0, false],
+    ],
+  );
+  for (let tries = 0; copies.length < 5 && tries < 300; tries++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(copies.length, 5);
+  assert.match(copies.join(), /so boring again/);
+
+  // What stays keeps its count, and what is turned off drops nothing.
+  await api("PUT", "/projects/1", { extensions: "keep", drop: ["message: *boring*"] });
+  await post(extension);
+  await post({ ...failure("other"), environment: "preview" });
+  assert.equal(store.issues("open").length, 2);
+  assert.deepEqual(
+    store.filters(1).map(({ rule, off, dropped }) => [rule, off, dropped]),
+    [
+      ["extensions", 1, 1],
+      ["crawlers", 0, 2],
+      ["message: *boring*", 0, 2],
+    ],
+  );
+  await api("PUT", "/projects/1", { extensions: null, drop: null });
+  await post(extension);
+  await post(failure("boring"));
+  assert.equal(store.issues("open").length, 3);
+  assert.equal(store.filters(1)[0]?.dropped, 2);
+  assert.deepEqual(
+    store
+      .activity(20)
+      .map(({ what }) => what)
+      .toReversed()
+      .slice(1),
+    [
+      'added the filter "message: *boring*" of the project shop',
+      'added the filter "env: preview" of the project shop',
+      'turned off the filter "extensions" of the project shop',
+      'removed the filter "env: preview" of the project shop',
+      'turned on the filter "extensions" of the project shop',
+      'removed the filter "message: *boring*" of the project shop',
+    ],
+  );
+  await api("DELETE", "/projects/1");
+  assert.equal(store.projects().length, 0);
+});
+
+test("what Hoofbeat itself finds is never dropped", async (t) => {
+  const { store, api } = await start(t);
+  await api("PUT", "/projects/1", { drop: ["message: *certificate*"] });
+  const data = { format: "check" };
+  const message = "The certificate expires";
+  const event = { time: Date.now(), kind: "error" as const, message, data };
+  await store.write(() => store.addEvents(1, [event], { isOwn: true }));
+  assert.equal(store.issues("open").length, 1);
+  const found = await api("POST", "/projects/1/filters/test", { drop: ["message: *certificate*"] });
+  assert.deepEqual(found, { looked: 0, issues: [] });
+});
+
+test("before rules are saved, they show which stored issues they would have dropped", async (t) => {
+  const { store, api, post, failure, origin } = await start(t);
+  await post(failure("boring 1"));
+  await post(failure("boring 2"));
+  await post({ ...failure("<b>odd</b>", "https://shop.example/b.js"), release: "1" });
+  await post({ ...failure("<b>odd</b>", "https://shop.example/b.js"), release: "2" });
+  const drop = ["message: boring*", "release: 2"];
+  const found = await api("POST", "/projects/1/filters/test", { drop });
+  assert.equal(found.looked, 4);
+  assert.deepEqual(
+    // oxlint-disable-next-line typescript/no-explicit-any
+    found.issues.map((one: any) => [one.rule, one.title, one.errors]),
+    [
+      ["release: 2", "TypeError: <b>odd</b>", 1],
+      ["message: boring*", "TypeError: boring 1", 2],
+    ],
+  );
+  assert.equal(store.filters(1).length, 2, "nothing is saved");
+
+  const signIn = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Root", token: "admin" }),
+  });
+  const cookie = String(signIn.headers.get("set-cookie")).split(";")[0] as string;
+  const save = async (form: Record<string, string>) => {
+    const body = new URLSearchParams({ action: "noise", id: "1", ...form });
+    const response = await fetch(`${origin}/projects`, {
+      method: "POST",
+      headers: { cookie },
+      body,
+    });
+    return response.text();
+  };
+  const lines = drop.join("\r\n");
+  const page = await save({ crawlers: "keep", drop: lines, seen: "" });
+  assert.match(page, /Not saved yet\. Of the last 4 errors/);
+  assert.match(page, /TypeError: &lt;b&gt;odd/);
+  assert.equal(store.filters(1).length, 2);
+  assert.match(await save({ drop: "nonsense", seen: "" }), /is not a rule[^]*nonsense<\/textarea/);
+  await save({ crawlers: "keep", drop: lines, seen: lines });
+  assert.deepEqual(
+    store.filters(1).map(({ rule, off }) => [rule, off]),
+    [
+      ["extensions", 0],
+      ["crawlers", 1],
+      ["message: boring*", 0],
+      ["release: 2", 0],
+    ],
+  );
+  // The switches alone need no second look.
+  await save({ crawlers: "drop", drop: lines, seen: lines });
+  assert.equal(store.filters(1)[1]?.off, 0);
+  await save({ drop: "", seen: lines });
+  assert.equal(store.filters(1).length, 4, "taking them away is shown first too");
+  await save({ drop: "", seen: "" });
+  assert.equal(store.filters(1).length, 2);
+});
