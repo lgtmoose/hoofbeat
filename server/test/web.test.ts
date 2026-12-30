@@ -1039,7 +1039,11 @@ test("errors are found by a tag or a person, and as before by their text", async
     assert.deepEqual(await found(text), [], text);
   const page = await see("/errors/1");
   assert.match(page, /linear\.app\/acme\/team\/ENG\/new\?title=One%3A\+boom&amp;description=/);
-  assert.match(page, /href="\/errors\?text=route%3A%2Fpay&amp;status=open"/, "a tag leads to all errors with it");
+  assert.match(
+    page,
+    /href="\/errors\?text=route%3A%2Fpay&amp;status=open"/,
+    "a tag leads to all errors with it",
+  );
   await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
   assert.match(await see("/errors/1"), /route%3A%2Fpay&amp;status=fixed"/, "it is among these");
   await store.write(() => store.resolve(1, "open", "Sam", time.now));

@@ -50,6 +50,11 @@ const CHANGES: [on: string, what: string, when?: string][] = [
     "'renamed the project ' || old.name || ' to ' || new.name",
     "old.name <> new.name",
   ],
+  [
+    "UPDATE OF sentry ON projects",
+    `iif(new.sentry IS NULL, 'stopped the copies to Sentry', 'changed where copies go in Sentry') || ' of the project ' || new.name`,
+    "old.sentry IS NOT new.sentry",
+  ],
   ["DELETE ON projects", "'deleted the project ' || old.name"],
   [
     "INSERT ON keys",
