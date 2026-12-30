@@ -6,20 +6,23 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, type Channel } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
+import { parseEnvelope } from "../src/ingest.ts";
 import { save } from "../src/setup.ts";
 import { Store, type Event, type Ping } from "../src/store.ts";
 import { alertKey } from "../src/web.ts";
 
 const HOUR = 3_600_000;
 
-async function start(t: TestContext, channels: Channel[] = []) {
+async function start(t: TestContext, channels: Channel[] = [], tracker?: string) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
   await store.write(() => store.addProject("test"));
   const alerts = new Alerts(store, channels, { quiet: ["laptop"] });
   const time = { now: Date.now() };
   const url = new URL("https://hoof.example");
-  const server = serve(store, alerts, "admin", url, () => time.now).listen(0, "127.0.0.1");
+  const page = tracker ? new URL(tracker) : undefined;
+  const all = [() => time.now, false, {}, undefined, page] as const;
+  const server = serve(store, alerts, "admin", url, ...all).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -883,4 +886,195 @@ test("what was saved is said on the next page", async (t) => {
   assert.equal(refused.status, 400);
   assert.ok(!text.includes('role="status"'), "it was not saved");
   assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
+});
+
+/** An error as one of Sentry's SDKs sends it, with whatever else. */
+const fromSentry = (type: string, sent: object, stacktrace: object = {}) => {
+  const event = { exception: { values: [{ type, value: "boom", stacktrace }] }, ...sent };
+  const body = `{}\n{"type":"event"}\n${JSON.stringify(event)}`;
+  return parseEnvelope(Buffer.from(body), Date.now()).events;
+};
+
+test("the page of an error shows its own code, the steps, the request, the person and the tags", async (t) => {
+  const tracker = "https://github.com/acme/shop/issues/new?labels=bug";
+  const { see, store } = await start(t, [], tracker);
+  const attributes = {
+    "exception.stacktrace":
+      "TypeError: no price\n    at total (/app/cart.js:12:7)\n    at next (/app/node_modules/express/router.js:5:1)\n    at pay (/app/pay.js:3:1)",
+    "hoofbeat.steps": ["2026-12-24T10:31:04.120Z fetch POST /api/orders 503", "without a time"],
+    "http.request.method": "POST",
+    "http.route": "/orders/:id",
+    "http.response.status_code": "500",
+    route: "/checkout",
+  };
+  const ours = (user?: string): Event => ({
+    time: Date.now(),
+    kind: "error",
+    type: "TypeError",
+    message: "no price",
+    release: "1.4.2",
+    data: { format: "otlp", attributes: { ...attributes, ...(user && { "user.id": user }) } },
+  });
+  const frames = [
+    { filename: "/app/node_modules/pg/index.js", function: "query", lineno: 1, in_app: false },
+    {
+      filename: "/app/a.ts",
+      function: "load",
+      lineno: 9,
+      in_app: true,
+      context_line: "  go(<b>);",
+    },
+  ];
+  const sentry = (email: string) =>
+    fromSentry(
+      "Lost",
+      {
+        user: { id: "", email, ip_address: "203.0.113.7" },
+        tags: { plan: "pro" },
+        request: { method: "GET", url: "https://shop.example/a" },
+        contexts: { response: { status_code: 502 } },
+        breadcrumbs: [
+          { timestamp: 1_798_000_000.5, category: "ui.click", message: "button#pay" },
+          { category: "fetch", data: { method: "POST", url: "/api/pay", status_code: 503 } },
+        ],
+      },
+      { frames },
+    );
+  await store.write(() =>
+    store.addEvents(1, [
+      ours("7"),
+      ours("8"),
+      ours(),
+      ours("7"),
+      ...["jane@example.com", "Jane@example.com", "joe@example.com"].flatMap(sentry),
+      ...fromSentry("Nobody", { user: { ip_address: "203.0.113.7" } }),
+    ]),
+  );
+  await store.flush();
+  const words = async (path: string) =>
+    (await see(path)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  const one = await words("/errors/1");
+  assert.match(one, /4 times, to 2 people \./);
+  assert.match(
+    one,
+    /total \(\/app\/cart\.js:12\) pay \(\/app\/pay\.js:3\) The whole stack trace, with 1 line of libraries TypeError/,
+  );
+  assert.match(one, /24 Dec 10:31:04 fetch POST \/api\/orders 503 without a time/);
+  assert.match(one, /Request POST \/orders\/:id Status 500 User 7 route \/checkout Everything/);
+  const two = await words("/errors/2");
+  assert.match(two, /3 times, to 2 people \./);
+  assert.match(two, /load \(\/app\/a\.ts:9\) go\(&lt;b&gt;\); The whole/);
+  assert.match(two, /ui\.click button#pay fetch POST \/api\/pay 503 Request GET/);
+  assert.match(two, /Status 502 User \[email \w{10}\] plan pro Everything/);
+  assert.match(await words("/errors/3"), /This happened once\. Latest/, "an address is no person");
+
+  const [, link = ""] =
+    /href="([^"]+)">Create an issue/.exec((await see("/errors/1")).replaceAll("&amp;", "&")) ?? [];
+  const filled = new URL(link);
+  assert.equal(filled.origin + filled.pathname, "https://github.com/acme/shop/issues/new");
+  assert.equal(filled.searchParams.get("labels"), "bug");
+  assert.equal(filled.searchParams.get("title"), "TypeError: no price");
+  assert.match(
+    String(filled.searchParams.get("body")),
+    /^Place: total in cart\.js\n[^]*Seen: 4 times[^]*2 people[^]*Release: 1\.4\.2\n\nhttps:\/\/hoof\.example\/errors\/1$/,
+  );
+});
+
+test("errors are found by a tag or a person, and as before by their text", async (t) => {
+  const { see, store, time } = await start(t, [], "https://linear.app/acme/team/ENG/new");
+  const odd = `a/b~"c'`;
+  await store.write(() =>
+    store.addEvents(1, [
+      ...fromSentry("One", { tags: { route: "/pay", [odd]: `d"\\'` }, user: { id: 42 } }),
+      ...fromSentry("Two", { tags: { route: "/payout" }, user: { email: "jane@example.com" } }),
+      ...fromSentry("Three", { extra: { route: "/pay", id: "42" }, tags: { n: 5 } }),
+      { time: time.now, kind: "error", type: "Four:x", data: { attributes: { route: "/pay" } } },
+    ]),
+  );
+  await store.flush();
+  const found = async (text: string, more = "") => {
+    const list = await see(`/errors?${new URLSearchParams({ text }).toString()}${more}`);
+    return [...list.matchAll(/<strong>(\w+)/g)]
+      .map(([, name = ""]) => name)
+      .sort((a, b) => a.localeCompare(b));
+  };
+  assert.deepEqual(await found("route:/pay"), ["Four", "One"]);
+  assert.deepEqual(await found("route:/pay", "&project=2"), []);
+  assert.deepEqual(await found("user:42"), ["One"]);
+  assert.deepEqual(await found("user:Jane@example.com"), ["Two"], "as its code");
+  assert.deepEqual(await found("n:5"), ["Three"]);
+  assert.deepEqual(await found(`${odd}:d"\\'`), ["One"]);
+  assert.deepEqual(await found("Four:x"), ["Four"], "a title can look like a tag");
+  assert.deepEqual(await found("two: boom"), ["Two"]);
+  for (const text of ["$.x:1", "a:\0", "\0:a", "a:\ud800", "x:') OR 1=1 --", "a::b"])
+    assert.deepEqual(await found(text), [], text);
+  const page = await see("/errors/1");
+  assert.match(page, /linear\.app\/acme\/team\/ENG\/new\?title=One%3A\+boom&amp;description=/);
+  assert.match(page, /href="\/errors\?text=route%3A%2Fpay"/, "a tag leads to all errors with it");
+
+  store.searchMs = 0;
+  assert.match(await see("/errors?text=user:42"), /There is too much to look for/);
+  time.now += 31 * 24 * HOUR;
+  store.searchMs = 5000;
+  assert.deepEqual(await found("user:42"), [], "only the last 30 days");
+});
+
+test("whatever an error holds, its page is short and holds no markup from it", async (t) => {
+  const { see, store } = await start(t);
+  const bad = "<script>x</script>";
+  const many = <T>(count: number, one: (index: number) => T) =>
+    Array.from({ length: count }, (_, i) => one(i));
+  const all: object[] = [
+    {
+      user: { id: { [bad]: [bad] } },
+      tags: Object.fromEntries(many(3000, (i) => [`${i}${bad}`, i % 2 ? bad.repeat(99) : [i]])),
+      request: { method: [1], url: { bad } },
+      contexts: { response: { status_code: bad } },
+      breadcrumbs: many(5000, (i) => ({
+        timestamp: i % 2 ? 1e300 : bad,
+        category: [bad],
+        message: { bad },
+        data: i,
+      })),
+    },
+    {
+      user: [1],
+      tags: [["a", bad], null],
+      request: bad,
+      contexts: 5,
+      breadcrumbs: { values: { a: 1 } },
+    },
+    {
+      user: bad,
+      tags: bad,
+      request: null,
+      contexts: [null],
+      breadcrumbs: [null, 5, bad, { data: null }],
+    },
+  ];
+  const frames = [
+    null,
+    5,
+    bad,
+    { function: bad, filename: {}, in_app: true, context_line: [1] },
+    { filename: "a.js", in_app: false },
+    { function: bad, filename: "b.js", lineno: bad, in_app: true, context_line: bad },
+  ];
+  await store.write(() =>
+    store.addEvents(
+      1,
+      all.flatMap((sent, index) =>
+        fromSentry(`E${index ? "x".repeat(index) : ""}`, sent, { frames }),
+      ),
+    ),
+  );
+  await store.flush();
+  for (const id of [1, 2, 3]) {
+    const page = await see(`/errors/${id}`);
+    assert.match(page, /&lt;script&gt;/);
+    assert.ok(!page.includes("<script"), `error ${id}`);
+    // Everything that was sent has its own limit.
+    const [shown = ""] = page.split("Everything that was sent");
+    assert.ok(shown.length < 100_000, `error ${id}: ${shown.length}`);
+  }
 });

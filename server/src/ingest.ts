@@ -47,9 +47,9 @@ export class BadInput extends Error {
 const tooMany = () => new BadInput("Too many events in one request.", 413);
 
 type Fields = Record<string, unknown>;
-const fields = (value: unknown): Fields =>
+export const fields = (value: unknown): Fields =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Fields) : {};
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+export const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 /** Text as it is stored. The names of jobs and runs also come through here. */
 export const text = (value: unknown, max = MAX_NAME): string | undefined => {
   if (typeof value !== "string" && typeof value !== "number") return undefined;

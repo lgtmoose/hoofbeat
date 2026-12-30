@@ -8,6 +8,7 @@ import { CHARTED, numberCharts, responseTime } from "./charts.ts";
 import type { ChannelSetup } from "./channel-setup.ts";
 import { aboutCheck, checksPage } from "./checks-page.ts";
 import { eventPages, sentWith } from "./events.ts";
+import { ownCode, stepsOf, whatWas } from "./example.ts";
 import { problems, UNDELIVERED } from "./health.ts";
 import { historyPages } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
@@ -42,6 +43,7 @@ import {
   type Store,
   crashFree,
   sameEnv,
+  StoreError,
 } from "./store.ts";
 
 const DAY = 86_400_000;
@@ -51,6 +53,8 @@ const MAX_LINES = 5;
 const PAUSES = [1, 4, 24, 168];
 /** The most deploys on one page. */
 const MAX_DEPLOYS = 50;
+/** The longest text to look for among the errors. A tag has 200 characters, and its name can too. */
+const MAX_TEXT = 401;
 /** The most errors on one page. */
 const MAX_ISSUES = 200;
 const STYLE = readFileSync(new URL("style.css", import.meta.url), "utf8");
@@ -214,6 +218,8 @@ export interface WebOptions {
   clock: () => number;
   ways: Ways;
   channels: ChannelSetup;
+  /** The page of an issue tracker that makes a new issue. */
+  tracker?: URL | undefined;
 }
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
@@ -229,7 +235,7 @@ function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
 }
 
 export function web(store: Store, alerts: Alerts, options: WebOptions) {
-  const { token, url: base, clock } = options;
+  const { token, url: base, clock, tracker } = options;
   const keys = passkeys(store, base, clock);
   const { session, answer: signingIn, leave } = signIn(store, options, keys);
 
@@ -777,10 +783,22 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     });
   }
 
-  function errors(user: User, params: URLSearchParams): Page {
+  async function errors(user: User, params: URLSearchParams): Promise<Page> {
     const status = statusIn(params);
-    const text = params.get("text")?.trim().slice(0, 200) ?? "";
-    const issues = store.issues(status, { ...filterOf(params), text }, MAX_ISSUES);
+    const text = params.get("text")?.trim().slice(0, MAX_TEXT) ?? "";
+    const filter = filterOf(params);
+    // route:/checkout, but not "TypeError: x" or Cart::total
+    const [, name, value] = /^([^\s:]+):([^\s:].*)$/.exec(text) ?? [];
+    let isPart = false;
+    let having: number[] = [];
+    if (name && value)
+      try {
+        having = await store.issuesWith(name, value, clock() - 30 * DAY, filter.project);
+      } catch (error) {
+        if (!(error instanceof StoreError)) throw error;
+        isPart = true;
+      }
+    const issues = store.issues(status, { ...filter, text }, MAX_ISSUES, having);
     const names = store.rows("SELECT DISTINCT env FROM issues ORDER BY env");
     const link = (name: IssueStatus) => {
       const query = new URLSearchParams(params);
@@ -798,13 +816,23 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         <label>Text <input name="text" value="${text}" /></label>
         <button>Search</button>
       </form>
+      <p class="muted">
+        This looks in titles, places and services. A tag such as <code>route:/checkout</code>, or a
+        person such as <code>user:42</code>, finds the errors of the last 30 days that have it.
+      </p>
+      ${
+        isPart &&
+        html`<p role="alert" class="bad">
+          There is too much to look for ${text} in every error. Try again, or choose one project.
+        </p>`
+      }
       ${filters(
         "/errors",
         params,
         names.map((row) => String(row["env"])),
       )}
       <nav aria-label="Status">${STATUSES.map(link)}</nav>
-      ${!issues.length && html`<p>${text ? `No ${status} error has this text.` : `No ${status} errors.`}</p>`}
+      ${!issues.length && html`<p>${text ? `No ${status} error has this text, tag or person.` : `No ${status} errors.`}</p>`}
       ${issues.length === MAX_ISSUES && html`<p class="muted">These are the latest ${MAX_ISSUES}.</p>`}
       <form method="post">
         <ul>
@@ -849,11 +877,32 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       : button("open", "Open again", "quiet");
   };
 
+  /** The page of a tracker that makes an issue, already filled in. */
+  const newIssue = (tracker: URL, issue: Issue, hit: string) => {
+    const link = new URL(tracker);
+    const release = (JSON.parse(issue.releases) as string[]).at(-1);
+    const day = (time: number) => new Date(time).toISOString().slice(0, 10);
+    const lines = [
+      issue.place && `Place: ${issue.place}`,
+      `Environment: ${issue.env}`,
+      `Seen: ${times(issue.count)}, first on ${day(issue.first)}, last on ${day(issue.last)}`,
+      hit && `Hit in the last 30 days: ${hit}`,
+      release && `Release: ${release}`,
+      `${base.origin}/errors/${issue.id}`,
+    ];
+    link.searchParams.set("title", issue.title);
+    // GitHub and most others call it the body.
+    const name = tracker.hostname === "linear.app" ? "description" : "body";
+    link.searchParams.set(name, lines.filter(Boolean).join("\n\n"));
+    return link.href;
+  };
+
   async function errorPage(issue: Issue, user: User): Promise<Page> {
     const now = clock();
     const since = Math.floor(now / DAY) * DAY - 29 * DAY;
-    const [samples, counts] = await Promise.all([
+    const [samples, people, counts] = await Promise.all([
       store.samples(issue.id, 10),
+      store.people(issue.id, since),
       store.query(
         `SELECT (epoch_ms(time) // ${DAY})::INTEGER AS day, count(*)::INTEGER AS n
          FROM events WHERE issue = $1 AND time >= epoch_ms($2::BIGINT) GROUP BY 1`,
@@ -871,6 +920,10 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const isPart = until >= Math.max(issue.first, since);
     const releases = JSON.parse(issue.releases) as string[];
     const [newest] = samples;
+    const code = newest && ownCode(newest.readable);
+    const hit = people
+      ? `${people.toLocaleString("en")} ${people === 1 ? "person" : "people"}`
+      : "";
     const body = html`<p>
         <span class="${issue.status === "open" ? "bad" : "idle"}">${issue.status}</span>
         ${tags(issue)}
@@ -884,12 +937,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         </form>`
       }
       ${issue.alert && html`<p><a href="/alerts/${issue.alert}">See its alert</a></p>`}
+      ${tracker && html`<p><a href="${newIssue(tracker, issue, hit)}">Create an issue for this</a></p>`}
       <p class="muted">
         ${times(issue.count)}. First ${ago(issue.first)}, last ${ago(issue.last)}.
         ${releases.length > 0 && `Seen in ${releases.slice(-5).join(", ")}.`}
       </p>
       <h2>Last 30 days</h2>
       ${strip("Errors for each of the last 30 days", days)}
+      <p>
+        This happened
+        ${times([...perDay.values()].reduce((sum, n) => sum + n, 0))}${hit && html`, to <strong>${hit}</strong>`}.
+      </p>
+      ${people === undefined && html`<p class="muted">These are too many errors to count the people in them.</p>`}
       ${isPart && html`<p class="muted">Older errors were deleted, so days up to ${new Date(until).toISOString().slice(0, 10)} can be missing.</p>`}
       <h2>Latest</h2>
       ${
@@ -899,7 +958,16 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             ${ago(newest.time)} ${newest.service} ${newest.release}.
             <a href="/events/${newest.seq}#around">Around this</a>
           </p>
-          ${newest.stack && html`<pre>${newest.stack}</pre>`}
+          ${code && html`<pre>${code.text}</pre>`}
+          ${
+            newest.stack &&
+            (code
+              ? html`<details>
+                  <summary>The whole stack trace, with ${code.others} of libraries</summary>
+                  <pre>${newest.stack}</pre>
+                </details>`
+              : html`<pre>${newest.stack}</pre>`)
+          }
           ${
             newest.missing &&
             html`<p class="muted">
@@ -912,6 +980,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               <code>hoofbeat sourcemaps</code> sends the maps of a release.
             </p>`
           }
+          ${stepsOf(newest.data)} ${whatWas(newest.data)}
           <details>
             <summary>Everything that was sent</summary>
             ${sentWith(newest.data)}

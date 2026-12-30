@@ -89,6 +89,16 @@ test("an agent finds a problem, says it is on it, and marks it as fixed", async 
   const issue = await call("get_issue", { id: found.issues[0].id });
   assert.match(issue.latest[0].stack, /at pay/);
   assert.equal(issue.link, `https://hoof.example/errors/${issue.id}`);
+  assert.ok(!("people" in issue), "the error doesn't say who");
+  const known = {
+    time: Date.now(),
+    kind: "error",
+    env: "staging",
+    data: { user: { id: 7 } },
+  } as const;
+  const [ofOne] = await store.write(() => store.addEvents(1, [known, known]));
+  await store.flush();
+  assert.equal((await call("get_issue", { id: ofOne })).people, 1);
   const job = await call("get_job", {
     id: (await call("list_jobs", { search: "BACK" })).jobs[0].id,
   });

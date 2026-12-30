@@ -52,8 +52,9 @@ export function serve(
   allowPrivate = false,
   ways: Ways = {},
   channels = channelSetup(store, alerts),
+  tracker?: URL,
 ): Server {
-  const pages = web(store, alerts, { token, url, clock, ways, channels });
+  const pages = web(store, alerts, { token, url, clock, ways, channels, tracker });
   const answer = mcp(store, alerts, url, clock, allowPrivate);
   const answerApi = api(store, alerts, url, clock, channels);
   const project = (key: string | null | undefined): number => {

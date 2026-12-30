@@ -8,6 +8,8 @@ interface Frame {
   function: string;
   file: string;
   line?: string | undefined;
+  /** The line itself, which some of Sentry's SDKs send. */
+  code?: string | undefined;
   /** The app's own code, not a library. */
   own: boolean;
 }
@@ -111,7 +113,7 @@ const short = (value: unknown) =>
   typeof value === "string" || typeof value === "number" ? String(value).slice(0, 500) : "";
 
 /** Where an error happened, innermost first. */
-function framesOf(event: Event): Frame[] {
+export function framesOf(event: Event): Frame[] {
   const data = event.data as Fields | undefined;
   const sent = data?.["exception"];
   const stack = data?.["attributes"]?.["exception.stacktrace"];
@@ -133,6 +135,7 @@ function framesOf(event: Event): Frame[] {
         function: name,
         file,
         line: short(input?.["lineno"]) || undefined,
+        code: short(input?.["context_line"]).trim() || undefined,
         own: own === true,
       };
     });
