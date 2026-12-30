@@ -30,6 +30,7 @@ import {
   type Window,
 } from "./rules.ts";
 import { learnSchedule, LEARNED } from "./learn.ts";
+import type { Relay } from "./relay.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import {
@@ -231,6 +232,7 @@ export interface WebOptions {
   clock: () => number;
   ways: Ways;
   channels: ChannelSetup;
+  relay: Relay;
 }
 
 /** A link that lets whoever got the alert acknowledge it, and nothing else. */
@@ -246,7 +248,7 @@ function roleFor(pathname: string, form: URLSearchParams | undefined): Role {
 }
 
 export function web(store: Store, alerts: Alerts, options: WebOptions) {
-  const { token, url: base, clock } = options;
+  const { token, url: base, clock, relay } = options;
   const keys = passkeys(store, base, clock);
   const { session, answer: signingIn, leave } = signIn(store, options, keys);
 
@@ -1125,6 +1127,36 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const isAdmin = may(user, "admin");
     const button = (action: string, words: string, look = "quiet") =>
       isAdmin && html`<button name="action" value="${action}" class="${look}">${words}</button>`;
+    const relayTo = (id: number, dsn: string | null) => {
+      const { passed, failed, dropped, reason, at } = relay.counts(id, dsn) ?? {};
+      return html`<details ${dsn && "open"}>
+        <summary>Copies to Sentry${!dsn && ": off"}</summary>
+        <form method="post" class="fields">
+          <input type="hidden" name="id" value="${id}" />
+          <label
+            >DSN of your project in Sentry
+            <input
+              name="sentryDsn"
+              value="${dsn ?? ""}"
+              maxlength="500"
+              autocomplete="off"
+              ${!isAdmin && "readonly"}
+          /></label>
+          ${button("relay", "Save")}
+        </form>
+        ${
+          dsn &&
+          html`<p>
+            Since the last start or change: ${passed} passed on, ${failed} failed, ${dropped}
+            dropped.${at && html` The last problem, ${ago(at)}: ${reason}.`}
+          </p>`
+        }
+        <small>
+          The envelopes that Sentry's SDKs send to this project also go there, as your apps sent
+          them. Hoofbeat doesn't remove personal data from this copy. Empty turns it off.
+        </small>
+      </details>`;
+    };
     // Whoever saw the shared tokens could still use them after being removed.
     const forAdmins = html`<h2>New project</h2>
       <form method="post" class="fields">
@@ -1151,7 +1183,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         apps, and delete the old one when it is no longer used.
       </p>
       ${projects.map(
-        ({ id, name, keys }) =>
+        ({ id, name, keys, sentryDsn }) =>
           html`<section class="card answered">
             <div class="row">
               <h2>${name}</h2>
@@ -1186,6 +1218,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               )}
             </ul>
             ${!keys.length && html`<p>This project has no key, so nothing can send to it.</p>`}
+            ${(isAdmin || sentryDsn) && relayTo(id, sentryDsn)}
             ${
               isAdmin &&
               html`<details>
@@ -1228,9 +1261,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const action = form.get("action");
     const id = Number(form.get("id"));
     try {
-      if (action === "add" || action === "rename") {
-        const given = setup.check(setup.PROJECT, ["name"], setup.fromText(setup.PROJECT, form));
-        await setup.saveProject(store, given, action === "add" ? undefined : id);
+      if (action === "add" || action === "rename" || action === "relay") {
+        const needed = action === "relay" ? [] : ["name"];
+        const sent = setup.fromText(setup.PROJECT, form);
+        const given = setup.check(setup.PROJECT, needed, sent, { sentryDsn: "The Sentry DSN" });
+        await setup.saveProject(store, relay, given, action === "add" ? undefined : id);
       }
       if (action === "add-key") await setup.addKey(store, id);
       if (action === "delete-key") await setup.removeKey(store, id, form.get("key") ?? "");

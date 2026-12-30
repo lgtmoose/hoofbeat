@@ -38,6 +38,8 @@ import {
 export interface Project {
   id: number;
   name: string;
+  /** Where copies of its Sentry envelopes go. */
+  sentryDsn: string | null;
   keys: { key: string; created: number; used: number | null }[];
 }
 
@@ -535,6 +537,8 @@ const MIGRATIONS = [
      seq INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, env TEXT NOT NULL,
      id TEXT NOT NULL, time INTEGER NOT NULL, UNIQUE (project, id));
    CREATE INDEX crashes_project ON crashes (project, seq);`,
+  // The DSN that copies go to.
+  "ALTER TABLE projects ADD COLUMN sentry TEXT;",
   // What was merged into an error goes away with it. Hoofbeat's own errors get an owner. Of those
   // that a deploy brought, only the title tells.
   `ALTER TABLE issues ADD COLUMN until INTEGER;
@@ -792,13 +796,15 @@ export class Store {
   }
 
   projects(): Project[] {
-    return this.rows("SELECT id, name FROM projects ORDER BY id").map((row) => ({
-      ...(row as unknown as Project),
-      keys: this.rows(
-        "SELECT key, created, used FROM keys WHERE project = ? ORDER BY created, rowid",
-        Number(row["id"]),
-      ) as unknown as Project["keys"],
-    }));
+    return this.rows("SELECT id, name, sentry AS sentryDsn FROM projects ORDER BY id").map(
+      (row) => ({
+        ...(row as unknown as Project),
+        keys: this.rows(
+          "SELECT key, created, used FROM keys WHERE project = ? ORDER BY created, rowid",
+          Number(row["id"]),
+        ) as unknown as Project["keys"],
+      }),
+    );
   }
 
   addProject(name: string): number {

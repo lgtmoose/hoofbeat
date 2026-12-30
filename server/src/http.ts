@@ -7,6 +7,7 @@ import { problems, VERSION } from "./health.ts";
 import * as ingest from "./ingest.ts";
 import { agentToken, mcp } from "./mcp.ts";
 import { callerOf, may, nameIn, type Caller, type Ways } from "./people.ts";
+import { Relay } from "./relay.ts";
 import { same } from "./sign-in.ts";
 import { web, type Page } from "./web.ts";
 import { StoreError, type Store } from "./store.ts";
@@ -52,10 +53,11 @@ export function serve(
   allowPrivate = false,
   ways: Ways = {},
   channels = channelSetup(store, alerts),
+  relay = new Relay(store, url, allowPrivate),
 ): Server {
-  const pages = web(store, alerts, { token, url, clock, ways, channels });
+  const pages = web(store, alerts, { token, url, clock, ways, channels, relay });
   const answer = mcp(store, alerts, url, clock, allowPrivate);
-  const answerApi = api(store, alerts, url, clock, channels);
+  const answerApi = api(store, alerts, url, clock, channels, relay);
   const project = (key: string | null | undefined): number => {
     const found = store.owner(key ?? "", clock());
     if (!found) throw new BadInput("Unknown project key.", 401);
@@ -173,13 +175,30 @@ export function serve(
   }
 
   async function envelope(request: IncomingMessage, url: URL) {
+    // Once the sender is gone, its address is too.
+    const from = request.socket.remoteAddress;
     const header = String(request.headers["x-sentry-auth"] ?? "");
     const given = /sentry_key=(\w+)/.exec(header)?.[1] ?? url.searchParams.get("sentry_key");
     const known = given ? project(given) : undefined;
-    return withBody(request, async (body) => {
+    let isWhole = false;
+    const answer = withBody(request, async (body) => {
+      isWhole = true;
       // A tunnel sends no key of its own: the envelope's header names the DSN.
       const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
-      return record(known ?? project(dsn()), ingest.parseEnvelope(body, clock()));
+      const owner = known ?? project(dsn());
+      let batch: ingest.Batch | undefined;
+      try {
+        batch = ingest.parseEnvelope(body, clock());
+        return await record(owner, batch);
+      } finally {
+        // Also what can't be read or stored here: the SDK won't send it again.
+        const types = batch?.types?.sort().join() ?? "";
+        setImmediate(() => void relay.pass(owner, types, request, from, body));
+      }
+    });
+    return answer.catch((error: unknown) => {
+      if (known && !isWhole && error instanceof BadInput) relay.refused(known, request, error);
+      throw error;
     });
   }
 
