@@ -639,6 +639,8 @@ export class Store {
   /** Searches have their own connection, so a slow one holds up nothing else. */
   #reader: DuckDBConnection;
   #searches = 0;
+  /** Those of them that are over within half a second, so others can wait for them. */
+  #trends = 0;
   #turn: Promise<unknown> = Promise.resolve();
   #instance: DuckDBInstance;
   #cleaners = new Set<DuckDBConnection>();
@@ -1200,7 +1202,7 @@ export class Store {
 
   /** How many people an issue hit since `from`, or why that isn't known. Its page waits for this. */
   async people(issue: number, from: number): Promise<number | string> {
-    if (this.#searches)
+    if (this.#searches > this.#trends)
       return "The people weren't counted, because a search is running. Try again soon.";
     const names = PERSON.map((_, index) => `sent[${index + 1}]`)
       .map(
@@ -1261,6 +1263,7 @@ export class Store {
     );
     const whole = new Map(parts.map(({ id, part }) => [Number(id), Number(part)]));
     const first = Math.floor(now / 86_400_000) - days + 1;
+    this.#trends++;
     try {
       const rows = await this.#read(
         `SELECT issue, (epoch_ms(time) // 86400000 - ${first})::INTEGER AS day, count(*)::INTEGER AS n
@@ -1279,6 +1282,8 @@ export class Store {
       // A list of errors comes without it, whatever is wrong.
       if (!(error instanceof StoreError))
         console.error("Can't count the errors of each day:", error);
+    } finally {
+      this.#trends--;
     }
     return found;
   }

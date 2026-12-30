@@ -448,7 +448,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       ({ name, state: now }) =>
         (!status || now.status === status) && name.toLowerCase().includes(text),
     );
-    const places = placesOf(store, jobs);
+    const places = placesOf(store, filter);
     const line = (job: Job) => {
       const { config, state: now } = job;
       const isOdd = LOOK[now.status] !== "good";
@@ -493,7 +493,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     ${
       open.length > 0 &&
       html`<h2>Needs attention</h2>
-        ${history.table("Open alerts", open, user)}`
+        ${history.table("Open alerts", open, user, filter)}`
     }
     ${jobs.length > 0 && html`<p class="state ${broken.length ? "bad" : "good"}">${state}</p>`}
     ${!jobs.length && html`<p>No jobs ${all.length ? "here" : "yet"}. Errors are on <a href="/errors">their own page</a>.</p>`}
@@ -888,12 +888,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
       return { to: `/errors?${query.toString()}`, words: name, count, here: name === status };
     };
     const canChange = may(user, "member");
-    const places = placesOf(store, issues);
+    const places = placesOf(store, filter);
     const line = (issue: Issue) => {
       const release = (JSON.parse(issue.releases) as string[]).at(-1);
       const isNew = clock() - issue.first < DAY && "new";
       const mark = issue.reason.startsWith("Came back") ? "back" : isNew;
-      const from = [issue.place, issue.service, places(issue)].filter(Boolean).join(" · ");
+      const from = [places(issue), issue.place, issue.service].filter(Boolean).join(" · ");
       return html`<tr>
         ${
           canChange &&

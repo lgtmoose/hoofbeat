@@ -13,7 +13,15 @@ import {
   whole,
 } from "./frame.ts";
 import { may, type User } from "./people.ts";
-import { sameEnv, StoreError, type Event, type Found, type Search, type Store } from "./store.ts";
+import {
+  sameEnv,
+  StoreError,
+  type Event,
+  type Filter,
+  type Found,
+  type Search,
+  type Store,
+} from "./store.ts";
 import { html, isSaid, page, type Html, type Page } from "./web.ts";
 
 const MINUTE = 60_000;
@@ -79,17 +87,18 @@ export function eventPages(
     return job && html`<a href="/jobs/${Number(job["id"])}">The job</a>`;
   }
 
-  function rows(all: Found[], here = 0) {
-    const placeOf = ({ project, env }: Found) => ({ project, env: env ?? "" });
-    const places = placesOf(store, all.map(placeOf));
+  function rows(all: Found[], chosen: Filter, here = 0) {
+    const places = placesOf(store, chosen, false);
     const row = (event: Found) => {
-      const { seq, time, level, service } = event;
+      const { seq, time, level, service, project, env } = event;
       return html`<tr ${seq === here && html`aria-current="true"`}>
         <td class="time">${at(time)}</td>
         <td class="what"><span class="mark ${look(level)}"></span>${wordOf(event)}</td>
         <td>
           <a href="/events/${seq}">${name(event).slice(0, 500)}</a>
-          <small>${[service, places(placeOf(event))].filter(Boolean).join(" · ")}</small>
+          <small
+            >${[service, places({ project, env: env ?? "" })].filter(Boolean).join(" · ")}</small
+          >
         </td>
         <td class="link more">${owner(event)}</td>
       </tr>`;
@@ -216,7 +225,7 @@ export function eventPages(
           ${watched.size > 0 && canWatch && watch}
         </p>`
       }
-      ${shown.length > 0 && rows(shown)}
+      ${shown.length > 0 && rows(shown, filterOf(params))}
       ${pages([before && [`/events?${changed({ before: undefined }).toString()}`, "Newest"], found.length > PAGE && [`/events?${changed({ before: String(shown.at(-1)?.seq) }).toString()}`, "Older"]])}`;
     return page({ heading: "Events", body, user, at: "/events", status: problem ? 503 : 200 });
   }
@@ -258,7 +267,7 @@ export function eventPages(
         sent in the 5 minutes before and after, newest first. At most the 40 closest.
         <a href="/events?${everything.toString()}">Everything in ${env}</a>
       </p>
-      ${near ? rows(near, seq) : html`<p role="alert" class="bad">This took too long. Try again.</p>`}
+      ${near ? rows(near, { project, env: env ?? undefined }, seq) : html`<p role="alert" class="bad">This took too long. Try again.</p>`}
       <h2>Everything that was sent</h2>
       ${sentWith(data)}`;
     return page({ heading, body: split(first, about, rest), user, at: "/events" });

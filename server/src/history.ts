@@ -3,7 +3,7 @@ import { title, why, type Alert, type Alerts, type Change, type Sent } from "./a
 import { filterOf, pages, placesOf, table } from "./frame.ts";
 import { may, type User } from "./people.ts";
 import { duration, isBroken } from "./rules.ts";
-import type { Store } from "./store.ts";
+import type { Filter, Store } from "./store.ts";
 import { html, page, type Html, type Page } from "./web.ts";
 
 const PAGE = 30;
@@ -77,8 +77,8 @@ export function historyPages(store: Store, alerts: Alerts, clock: () => number, 
     </p>`;
 
   /** What is wrong, who is on it, and the buttons to answer. Of past ones, how long they took. */
-  function lines(name: string, all: Listed[], user: User, isPast = false) {
-    const places = placesOf(store, all);
+  function lines(name: string, all: Listed[], user: User, chosen: Filter, isPast = false) {
+    const places = placesOf(store, chosen);
     const row = (alert: Listed) => {
       const { id, jobs, opened, closed, deliveries } = alert;
       const broken = jobs.filter((job) => isBroken(job.status));
@@ -123,11 +123,11 @@ export function historyPages(store: Store, alerts: Alerts, clock: () => number, 
       ${
         !before &&
         html`<h2>Open</h2>
-          ${open.length ? lines("Open alerts", open.slice(0, PAGE), user) : html`<p class="good">Nothing is open.</p>`}
+          ${open.length ? lines("Open alerts", open.slice(0, PAGE), user, filter) : html`<p class="good">Nothing is open.</p>`}
           ${open.length > PAGE && html`<p class="muted">More are open. These are the newest ${PAGE}.</p>`}`
       }
       <h2>Past</h2>
-      ${past.length ? lines("Past alerts", past.slice(0, PAGE), user, true) : html`<p class="muted">${before ? "No more alerts." : "No alerts yet."}</p>`}
+      ${past.length ? lines("Past alerts", past.slice(0, PAGE), user, filter, true) : html`<p class="muted">${before ? "No more alerts." : "No alerts yet."}</p>`}
       ${pages([before && ["/alerts", "Newest"], past.length > PAGE && [`/alerts?before=${past[PAGE - 1]?.id}`, "Older"]])}`;
     return page({ heading: "Alerts", body, user, at: "/alerts", refresh: 60 });
   }

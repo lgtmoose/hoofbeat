@@ -190,7 +190,7 @@ function show(
   }
   const checks = store.jobs().filter((one) => one.site && isIn(filter)(one));
   const canChange = may(user, "member");
-  const places = placesOf(store, checks);
+  const places = placesOf(store, filter);
   const line = (job: Job) => {
     const { id, name, state, config, site } = job;
     const isOdd = LOOK[state.status] !== "good";

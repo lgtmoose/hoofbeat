@@ -29,6 +29,13 @@ const isBusy = (main) =>
   all("details[open]", main).some((one) => !born.has(one)) ||
   all("input, select, textarea", main).some(isChanged);
 
+/** Puts what is new in place of what is old, where the focus stays on the same thing. */
+function replace(old, next) {
+  if (old.innerHTML === next.innerHTML) return;
+  const focus = focused(old);
+  old.replaceChildren(...next.childNodes);
+  focus();
+}
 /** Finds what has the focus in the next page: in the row with the same address, if it is in one. */
 function focused(main) {
   const old = document.activeElement;
@@ -42,7 +49,7 @@ function focused(main) {
       one.getAttribute("href"),
       one.name,
       one.value,
-      one.tagName === "SUMMARY" && one.textContent,
+      one.tagName !== "A" && one.textContent,
     ].join();
   const key = keyOf(old);
   return () => {
@@ -74,11 +81,9 @@ async function renew() {
   isAsking = false;
   if (page === false) return warn(main);
   if (!page || isBusy(main)) return;
-  const focus = focused(main);
-  main.replaceChildren(...$("main", page).childNodes);
-  focus();
+  replace(main, $("main", page));
   all("details[open]", main).forEach((one) => born.add(one));
-  $("#pages").replaceChildren(...$("#pages", page).childNodes);
+  replace($("#pages"), $("#pages", page));
   document.title = page.title;
   fresh = new Date();
 }

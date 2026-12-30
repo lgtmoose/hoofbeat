@@ -157,12 +157,19 @@ export const search = (params: URLSearchParams, hint: string, more?: Html) =>
     }
   </form>`;
 
-/** Says where each of some things is, as far as that differs between them. */
-export function placesOf(store: Store, all: { project: number; env: string }[]) {
-  const isMany = new Set(all.map(({ project }) => project)).size > 1;
-  const areEnvs = new Set(all.map(({ env }) => sameEnv(env))).size > 1;
+/** Every environment once, as it was first written. */
+function envsOf(store: Store) {
+  const found = store.rows(
+    "SELECT env FROM jobs UNION SELECT env FROM issues UNION SELECT env FROM deploys ORDER BY env",
+  );
+  return [...new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)])).values()];
+}
+/** Says where each thing in a list is. A part is left out only when it is chosen, or when there is
+ * just one. `areKnown` is false for events, as an environment may only send logs. */
+export function placesOf(store: Store, chosen: Filter, areKnown = true) {
+  const hasEnv = !chosen.env && (!areKnown || envsOf(store).length > 1);
   return ({ project, env }: { project: number; env: string }) =>
-    [isMany && store.projectName(project), areEnvs && env].filter(Boolean).join(" · ");
+    [!chosen.project && store.projectName(project), hasEnv && env].filter(Boolean).join(" · ");
 }
 
 export const whole = (value: string | null) => {
@@ -178,10 +185,7 @@ export const filterOf = (params: URLSearchParams): Filter => ({
 /** The project and the environment that all pages are narrowed to. */
 function switcher(store: Store, at: string, url: URL) {
   const projects = store.projects().map(({ id, name }): [string, string] => [String(id), name]);
-  const found = store.rows(
-    "SELECT env FROM jobs UNION SELECT env FROM issues UNION SELECT env FROM deploys ORDER BY env",
-  );
-  const envs = [...new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)])).values()];
+  const envs = envsOf(store);
   // What is chosen is always shown, or nobody would see why so much is missing.
   const chosen = filterOf(url.searchParams);
   const env =

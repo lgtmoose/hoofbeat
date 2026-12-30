@@ -1552,6 +1552,43 @@ test("an environment is the same with a line break from a file, on every page", 
   }
 });
 
+test("a list says where its things are, also when all are in the same place", async (t) => {
+  const { store, ping, see } = await start(t);
+  const table = async (path: string, name: string) => {
+    const text = (await see(path)).split(`<table class="list" aria-label="${name}"`)[1] ?? "";
+    assert.ok(text, `${path} lists ${name}`);
+    return text.split("</table>")[0] ?? "";
+  };
+  const lists = [
+    ["/", "Open alerts"],
+    ["/", "Jobs"],
+    ["/", "What changed"],
+    ["/errors", "Errors"],
+    ["/alerts", "Open alerts"],
+    ["/events", "Events"],
+  ] as const;
+  const fill = async (env: string) => {
+    await ping("a", "fail", env);
+    await store.write(() => store.addEvents(1, [event({ kind: "error", type: "E", env })]));
+    await store.flush();
+  };
+  await fill("staging");
+  for (const [path, name] of lists)
+    if (name !== "Events") assert.doesNotMatch(await table(path, name), />\s*staging\s*</, name);
+  // It is a place of its own as soon as there is another one, even if nothing listed is there.
+  await store.write(() => {
+    store.deploy(1, { release: "1", env: "production", commits: [] }, Date.now());
+    store.addProject("other");
+  });
+  for (const [path, name] of lists) {
+    assert.match(await table(path, name), /test · staging/, name);
+    assert.match(await table(`${path}?project=1`, name), /(?<!test · )staging/, name);
+    const chosen = await table(`${path}?project=1&env=staging`, name);
+    // The title of an alert has a place of its own.
+    assert.doesNotMatch(chosen, /<small[^>]*>[^<]*staging/, name);
+  }
+});
+
 test("a search for a tag doesn't repeat by itself", async (t) => {
   const { see } = await start(t);
   assert.match(await see("/errors?text=slow"), /<main[^>]* data-live/);
@@ -1573,6 +1610,12 @@ test("the list of errors draws their days, also of merged ones, and waits for no
   // Both start in this turn, so the first still runs when the second is asked for.
   const [first, second] = [store.trends([1], 4, time.now), store.trends([1], 4, time.now)];
   assert.deepEqual([(await first).size, (await second).size], [1, 0]);
+  // It is over so soon that counting people waits for it, but not for a search after it.
+  const [days, people] = [store.trends([1], 4, time.now), store.people(1, 0)];
+  assert.deepEqual([(await days).size, typeof (await people)], [1, "number"]);
+  const both = [store.trends([1], 4, time.now), store.search({ from: 0, to: time.now }, 1)];
+  assert.match(String(await store.people(1, 0)), /a search is running/);
+  await Promise.all(both);
   // Whatever is wrong with DuckDB, the list needs only SQLite.
   const said = t.mock.method(console, "error", () => {});
   await store.query("ALTER TABLE events RENAME TO gone");

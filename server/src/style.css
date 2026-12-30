@@ -1610,7 +1610,7 @@ svg g:hover {
     width: 28px;
     font-size: 0;
   }
-  .list td:not(.full) > a + small {
+  .list td:not(.full) > a + small:not(.sub) {
     white-space: nowrap;
   }
   .items > li,
