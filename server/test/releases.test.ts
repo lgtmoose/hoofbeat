@@ -804,6 +804,23 @@ test("errors that come much more often after a deploy are told once", async (t) 
   assert.deepEqual(await compare(), [said]);
 });
 
+test("an ignored error that opens again names no deploy from long ago", async (t) => {
+  const { store, time, fail, project, alerts } = await start(t);
+  const sent = { release: "1.0", service: "", env: "production", commits: [], by: "Kim" };
+  await store.write(() => store.deploy(project, sent, time.now));
+  await fail("Refused", "1.0");
+  const told = async () => {
+    await store.write(() => alerts.group(time.now));
+    return alerts.open()[0]?.jobs[0]?.deployed?.length;
+  };
+  assert.equal(await told(), 1);
+  await store.write(() => store.resolve(1, "ignored", "Sam", time.now, { ms: DAY }));
+  time.now += 30 * DAY;
+  await fail("Refused", "1.0");
+  assert.equal(store.issue(1)?.status, "open");
+  assert.equal(await told(), undefined);
+});
+
 test("what was merged into an error counts for it when releases are compared", async (t) => {
   const { store, time, fail, project, brought } = await start(t);
   const now = time.now;

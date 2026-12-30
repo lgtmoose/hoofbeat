@@ -224,18 +224,18 @@ export function describe(event: Event, isSplit = false): Problem {
   // Sentry's frames have the function that the line is in, and PHP's text the one that it calls.
   const isClosure = typeof stack !== "string" && /^[^(]*\{closure/.test(place);
   const said = isClear ? template : message;
-  if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? "")) {
-    // One line for each error, and how many there are changes each time.
-    const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
-    usual.push(event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
-  }
+  // One line for each error, and how many there are changes each time.
+  const joined = () => [...new Set(said.split("\n", 100).map(shape))].sort().join("\n");
+  const normal = () => (event.type === "*errors.joinError" ? joined().slice(0, 300) : shape(said));
+  if (!own.length || isClosure || NAMELESS.test(place) || SAYS_NOTHING.test(event.type ?? ""))
+    usual.push(normal());
   // Sentry's SDKs can choose the group. "{{ default }}" stands for the usual one.
   const chosen = data?.["fingerprint"];
   const parts: unknown[] =
     Array.isArray(chosen) && chosen.length
       ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(short(part)) ? usual : [part]))
       : usual;
-  if (isSplit) parts.push(shape(said));
+  if (isSplit) parts.push(normal());
   const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
   return {
     hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),

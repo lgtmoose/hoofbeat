@@ -877,10 +877,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   function groups(issue: Issue, samples: Event[], user: User) {
     const parts = store.parts(issue.id);
     const canChange = may(user, "member");
-    // Is there one whose events say different things?
-    const kinds = (isSplit: boolean) =>
-      new Set(samples.map((one) => describe(one, isSplit).hash)).size;
-    const canSplit = canChange && !issue.split && kinds(true) > kinds(false);
+    const isMixed = samples.some(({ message }) => message !== samples[0]?.message);
+    const canSplit = canChange && !issue.split && isMixed;
+    // As they are grouped when they arrive. Is there one whose events say different things?
+    const all = canSplit ? samples.map((one) => store.maps.resolve(issue.project, one).event) : [];
+    const kinds = (isSplit: boolean) => new Set(all.map((one) => describe(one, isSplit).hash)).size;
     return html`${
       parts.length > 0 &&
       html`<h2>Merged into this</h2>
@@ -906,7 +907,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     }
     ${issue.split && html`<p class="muted">This was split. What happens now is grouped by its message too.</p>`}
     ${
-      canSplit &&
+      kinds(true) > kinds(false) &&
       html`<form method="post" class="actions">
         <button name="action" value="split" class="quiet">Split by message</button>
         <span class="muted"

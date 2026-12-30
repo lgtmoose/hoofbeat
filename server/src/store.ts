@@ -191,7 +191,7 @@ export interface Issue {
   until: number | null;
   times: number | null;
   more: number | null;
-  /** The error that this one was merged into. Its status is then "merged " and the one it had. */
+  /** The error that this one was merged into. Its status is then "merged". */
   part: number | null;
   /** What happens from now on is grouped by its message too. */
   split: number | null;
@@ -268,6 +268,9 @@ const TEXTS = Object.keys(COLUMNS).filter(
 
 /** What an event counts for when the disk is full: its texts, and a little for the rest. */
 const SIZE = `20 + ${TEXTS.map((name) => `coalesce(strlen("${name}"), 0)`).join(" + ")}`;
+
+/** What says how an issue goes on. Why it is new stays its own, as that names its place. */
+const MARK = "status, changed, changed_by, alert, told, job, since, cause, until, times, more";
 
 /** How many issues each environment has. Counted once for all events of a request. */
 interface Counts {
@@ -978,18 +981,16 @@ export class Store {
     let { env = "production" } = event;
     let { hash, title, place } = describe(event);
     let isShared = false;
-    const find = () =>
-      this.rows(
-        "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?",
-        project,
-        env,
-        hash,
-      )[0] as unknown as Issue | undefined;
-    let found = find();
-    if (found?.split) {
+    let isSplit = false;
+    const find = (): Issue | undefined => {
+      const sql = "SELECT * FROM issues WHERE project = ? AND env = ? AND hash = ?";
+      const [one] = this.rows(sql, project, env, hash) as unknown as Issue[];
+      if (!one?.split || isSplit || isShared) return one;
+      isSplit = true;
       ({ hash, title, place } = describe(event, true));
-      found = find();
-    }
+      return find();
+    };
+    let found = find();
     if (!found) {
       // Anyone can send with a public key, and each environment has alerts of its own.
       counts.issues ??= new Map(
@@ -1077,10 +1078,11 @@ export class Store {
     const reason = isBack
       ? `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`
       : wasIgnored(found, time);
+    // An error that was ignored comes from no deploy of now.
     if (reason)
       this.run(
         `UPDATE issues SET status = 'open', told = 0, cause = NULL, back = ?, reason = ?,
-           until = NULL, times = NULL, more = NULL WHERE id = ?`,
+           until = NULL, times = NULL, more = NULL, sure = 0, came_in = NULL WHERE id = ?`,
         Date.now(),
         reason,
         found.id,
@@ -1146,7 +1148,7 @@ export class Store {
   /** The latest errors of an issue, newest first. */
   async samples(issue: number, limit: number) {
     const rows = await this.query(
-      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, message, release, service, data,
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, type, message, release, service, data,
          project FROM events WHERE issue IN (${this.family(issue)}) ORDER BY seq DESC LIMIT $1`,
       [limit],
     );
@@ -1388,18 +1390,20 @@ export class Store {
       project === main.project && sameEnv(env) === sameEnv(main.env);
     if (!all.every(isNear))
       throw new StoreError("Only errors of the same project and environment can be merged.");
-    if (all.some(({ owner }) => owner))
+    // The warnings of an older version have no owner.
+    const isWarning = ({ id }: Issue) =>
+      this.rows("SELECT 1 FROM warnings WHERE issue = ?", id).length > 0;
+    if (all.some((one) => one.owner || isWarning(one)))
       throw new StoreError("What a check found can't be merged with other errors.");
     const chosen = JSON.stringify(all.map(({ id }) => id));
     const those = "(SELECT value FROM json_each(?1))";
     // The one that needs people most says how it goes on, so nothing gets hidden. One that they
     // were told of goes first, so they aren't told twice.
-    const state = "status, reason, changed, changed_by, alert, told, job, since, cause, until, times, more"; // prettier-ignore
     this.run(
       `UPDATE issues SET releases = ?2, (count, first, last) = (
            SELECT sum(count), min(first), max(last) FROM issues WHERE id IN ${those}),
-         (${state}, back) = (
-           SELECT ${state}, max(created, coalesce(back, 0)) FROM issues WHERE id IN ${those}
+         (${MARK}, back) = (
+           SELECT ${MARK}, max(created, coalesce(back, 0)) FROM issues WHERE id IN ${those}
            ORDER BY status <> 'open', status <> 'fixed', iif(status = 'fixed', changed, 0) DESC,
              until IS NULL AND more IS NULL, told DESC,
              EXISTS (SELECT 1 FROM alerts WHERE id = alert AND closed IS NULL) DESC, id LIMIT 1)
@@ -1421,7 +1425,7 @@ export class Store {
       main.id,
     );
     this.run(
-      `UPDATE issues SET part = ?2, told = 1, status = iif(part IS NULL, 'merged ', '') || status
+      `UPDATE issues SET part = ?2, told = 1, status = 'merged'
        WHERE (id IN ${those} OR part IN ${those}) AND id <> ?2`,
       chosen,
       main.id,
@@ -1429,14 +1433,14 @@ export class Store {
     this.#closeAlerts(now);
   }
 
-  /** Undoes a merge for one part, which gets the status that it had. */
+  /** Undoes a merge for one part. It goes on as the whole is now, also in its alert: what people
+   * were told, or marked, was about both. */
   takeOut(issue: number, part: number) {
     const own = "(SELECT count FROM issues WHERE id = ?2 AND part = ?1)";
     this.run(`UPDATE issues SET count = count - coalesce(${own}, 0) WHERE id = ?1`, issue, part);
-    // An open one was seen in each release since. One that was fixed can come back in them.
     this.run(
-      `UPDATE issues SET part = NULL, status = substr(status, 8), releases = iif(
-         status = 'merged open', (SELECT releases FROM issues WHERE id = ?1), releases)
+      `UPDATE issues SET part = NULL, (${MARK}, back, releases) = (
+         SELECT ${MARK}, back, releases FROM issues WHERE id = ?1)
        WHERE id = ?2 AND part = ?1`,
       issue,
       part,
