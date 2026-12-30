@@ -111,12 +111,18 @@ export function serve(
   }
 
   /** `made` is when the report was made. Only a late one counts from then. */
-  async function record(owner: number, batch: ingest.Batch, made = clock(), isLate = false) {
+  async function record(
+    owner: number,
+    batch: ingest.Batch,
+    made = clock(),
+    isLate = false,
+    agent?: string,
+  ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
     await store.write(() => {
       for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
-      store.addEvents(owner, batch.events);
+      store.addEvents(owner, batch.events, { agent });
       if (batch.visits?.length) store.visit(owner, batch.visits, now);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
@@ -190,7 +196,7 @@ export function serve(
       let batch: ingest.Batch | undefined;
       try {
         batch = ingest.parseEnvelope(body, clock());
-        return await record(owner, batch);
+        return await record(owner, batch, undefined, false, request.headers["user-agent"]);
       } finally {
         // Also what can't be read or stored here: the SDK won't send it again.
         const types = batch?.types?.sort().join() ?? "";
@@ -251,7 +257,8 @@ export function serve(
     return withBody(request, (body) =>
       once(request, owner, body, async () => {
         const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
-        await record(owner, { pings: [], events, ignored: [] });
+        const batch = { pings: [], events, ignored: [] };
+        await record(owner, batch, undefined, false, request.headers["user-agent"]);
         return { partialSuccess: {} };
       }),
     );

@@ -67,6 +67,8 @@ export const platform = {
   keepalive: false,
   stack: (text: string) => text.slice(0, 100_000),
   allows: (_type: string, _message: string, _stack: string) => true,
+  /** The path of the page. */
+  page: (): string | undefined => undefined,
 };
 
 const TIMEOUT = 2000;
@@ -377,6 +379,7 @@ export async function report(
     body: { stringValue: message },
     attributes: [
       ...pairs({
+        "url.path": platform.page(),
         ...Object.fromEntries(tags),
         "user.id": user,
         ...attributes,

@@ -1,10 +1,11 @@
 // What people, the API and coding agents can set up. All of them use the checks and functions here.
 // The fields are JSON Schemas, which the API and MCP also publish, so what they say is what counts.
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
+import { BUILT_IN, dropping, MAX_LENGTH, parseFilters } from "./noise.ts";
 import { MARKER } from "./redact.ts";
 import type { Relay } from "./relay.ts";
 import {
@@ -37,8 +38,9 @@ export interface Field {
   format?: "date-time";
   /** Of an object. */
   additionalProperties?: { type: "string" };
-  /** Of a list, where `maxLength` is that of each text. */
+  /** Of a list, where `maxLength` is that of each text. It needs one, unless this says 0. */
   items?: { type: "string" };
+  minItems?: 0;
 }
 export type Shape = Record<string, Field>;
 export type Kind = "job" | "check";
@@ -189,12 +191,26 @@ export const SYNC: Shape = {
     description: "Changes nothing. `changed` in the answer names the settings that would change",
   }),
 };
+export const DROP: Field = {
+  type: ["array", "null"],
+  items: { type: "string" },
+  minItems: 0,
+  maxLength: MAX_LENGTH,
+  description:
+    'All own rules for errors that are dropped, such as "message: *is not defined*". A rule begins with message, type, release, env or address, and * is any text',
+};
 export const PROJECT = {
   name: { type: "string", maxLength: 60 },
   sentryDsn: text(
     500,
     "A copy of each envelope that Sentry's SDKs send to this project goes to this DSN, with personal data. Null stops it",
   ),
+  extensions: choice(
+    ["drop", "keep"],
+    "Errors that browser extensions throw. drop is the default. keep is for a project that is an extension itself, with another SDK than ours, which never sends them",
+  ),
+  crawlers: choice(["drop", "keep"], "Errors in browsers of web crawlers. drop is the default"),
+  drop: DROP,
 } satisfies Shape;
 export const UNTIL: Field = {
   type: "string",
@@ -227,7 +243,7 @@ function wrong(field: Field, value: unknown): string | undefined {
     return typeof value === "boolean" ? undefined : "must be true or false.";
   if (types.includes("array"))
     return Array.isArray(value) &&
-      value.length &&
+      value.length >= (field.minItems ?? 1) &&
       value.every((one) => typeof one === "string" && one && one.length <= maxLength)
       ? undefined
       : `must be a list of texts, each with ${maxLength} characters at most.`;
@@ -648,11 +664,40 @@ export function projectById(store: Store, id: number): Project {
   return found;
 }
 
+/** A project's own rules for errors that are dropped. */
+export const rulesOf = (store: Store, id: number) =>
+  store.filters(id).flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule));
+
+function setRules(store: Store, id: number, rules: string[]) {
+  const had = rulesOf(store, id);
+  for (const rule of had.filter((one) => !rules.includes(one)))
+    store.run("DELETE FROM filters WHERE project = ? AND rule = ?", id, rule);
+  for (const rule of rules.filter((one) => !had.includes(one)))
+    store.run("INSERT INTO filters (project, rule) VALUES (?, ?)", id, rule);
+}
+
+/** Stands for the rules that a project has, and those that would take their place. */
+export const stampOf = (store: Store, id: number, rules: string[]) =>
+  createHash("sha256")
+    .update(JSON.stringify([rulesOf(store, id), rules]))
+    .digest("base64url");
+
+/** Saves rules only if somebody has `seen` what they would do, and in place of which. */
+export const saveRules = (store: Store, id: number, rules: string[], seen: string | null) =>
+  store.write(() => {
+    projectById(store, id);
+    // Here, as somebody else can save at the same time.
+    const isSeen = seen === stampOf(store, id, rules);
+    if (isSeen) setRules(store, id, rules);
+    return isSeen;
+  });
+
 /** Adds a project with its first key, or changes the one with this `id`. */
 export const saveProject = (store: Store, relay: Relay, given: Fields, id?: number) =>
   store.write(() => {
     const name = (given["name"] ?? null) as string | null;
     const dsn = given["sentryDsn"] && relay.check(given["sentryDsn"] as string);
+    const drop = given["drop"] !== undefined && parseFilters((given["drop"] ?? []) as string[]);
     if (id !== undefined) projectById(store, id);
     if (store.projects().some((other) => other.name === name && other.id !== id))
       throw new BadInput("Another project already has this name.", 409);
@@ -660,8 +705,35 @@ export const saveProject = (store: Store, relay: Relay, given: Fields, id?: numb
     if (name !== null) store.run("UPDATE projects SET name = ? WHERE id = ?", name, id);
     if (dsn !== undefined)
       store.run("UPDATE projects SET sentry = ? WHERE id = ?", dsn as string | null, id);
+    for (const rule of Object.keys(BUILT_IN)) {
+      if (given[rule] === "keep")
+        store.run(
+          "INSERT INTO filters (project, rule, off) VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET off = 1",
+          id,
+          rule,
+        );
+      else if (given[rule] !== undefined)
+        store.run("UPDATE filters SET off = 0 WHERE project = ? AND rule = ?", id, rule);
+    }
+    if (drop) setRules(store, id, drop);
     return projectById(store, id);
   });
+
+/** Which stored issues those rules would have dropped, by the latest errors. Changes nothing. */
+export async function wouldDrop(store: Store, id: number, given: unknown) {
+  const rules = parseFilters((given ?? []) as string[]);
+  const errors = await store.latestErrors(projectById(store, id).id);
+  const found = new Map<string, { rule: string; issue: number; title: string; errors: number }>();
+  for (const error of errors) {
+    const rule = dropping(error, rules);
+    const issue = error.issue && store.issue(error.issue);
+    if (!rule || !issue) continue;
+    const key = `${issue.id} ${rule}`;
+    const { errors: before = 0 } = found.get(key) ?? {};
+    found.set(key, { rule, issue: issue.id, title: issue.title, errors: before + 1 });
+  }
+  return { looked: errors.length, issues: [...found.values()] };
+}
 
 export async function removeEnvironment(store: Store, id: number, env: unknown) {
   const { name } = projectById(store, id);

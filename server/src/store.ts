@@ -13,6 +13,7 @@ import { describe, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
+import { BUILT_IN, dropping, type Filter as Dropped } from "./noise.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import {
@@ -291,6 +292,8 @@ interface Counts {
   issues?: Map<string, number>;
   /** Hoofbeat's own errors get an issue even when an app has sent too many. */
   isOwn?: true;
+  /** The browser that sent them. */
+  agent?: string | undefined;
 }
 
 /** An event as JSON text. It is moved without being parsed, which could take 60 times the memory. */
@@ -560,6 +563,10 @@ const MIGRATIONS = [
    CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;
    UPDATE issues SET owner = 0 WHERE owner IS NULL AND (id IN (SELECT issue FROM warnings)
      OR title GLOB '* does worse: [0-9]* times in [0-9]* minutes, and at most [0-9]* in half an hour before: *');`,
+  // The errors that a project drops, and how many that were.
+  `CREATE TABLE filters (
+     project INTEGER NOT NULL REFERENCES projects, rule TEXT NOT NULL, off INTEGER NOT NULL DEFAULT 0,
+     dropped INTEGER NOT NULL DEFAULT 0, last INTEGER, PRIMARY KEY (project, rule));`,
 ];
 
 /**
@@ -895,6 +902,7 @@ export class Store {
     await this.write(() => {
       this.#erase(id);
       this.run("DELETE FROM keys WHERE project = ?", id);
+      this.run("DELETE FROM filters WHERE project = ?", id);
       this.run("DELETE FROM map_files WHERE project = ?", id);
       this.run("DELETE FROM projects WHERE id = ?", id);
       this.run("DELETE FROM meta WHERE name = ?1 OR instr(name, ?1 || ' ') = 1", `cut ${id}`);
@@ -976,10 +984,55 @@ export class Store {
     });
   }
 
-  /** Returns the issue of each error, also when that was merged into another one. */
+  /** What a project drops. The usual ones have no row until they are used or turned off. */
+  filters(project: number): Dropped[] {
+    const sql = "SELECT rule, off, dropped, last FROM filters WHERE project = ? ORDER BY rowid";
+    const rows = this.rows(sql, project) as unknown as Dropped[];
+    const usual = Object.keys(BUILT_IN).map(
+      (rule) => rows.find((row) => row.rule === rule) ?? { rule, off: 0, dropped: 0, last: null },
+    );
+    return [...usual, ...rows.filter(({ rule }) => !(rule in BUILT_IN))];
+  }
+
+  /** The latest errors that apps sent, newest first, as far as they aren't too much to read. */
+  async latestErrors(project: number): Promise<Event[]> {
+    await this.flushSoon();
+    // What was sent is long, so it is read only of those that are wanted.
+    const rows = await this.query(
+      `SELECT issue, type, message, release, env, data FROM events WHERE seq IN (
+         SELECT seq FROM (
+           SELECT seq, sum(coalesce(bytes, 1e6)) OVER (ORDER BY seq DESC) AS size FROM (
+             SELECT seq, bytes FROM events WHERE project = $1 AND kind = 'error' AND issue IS NOT NULL
+             ORDER BY seq DESC LIMIT 500))
+         WHERE size < 5e6)
+       ORDER BY seq DESC`,
+      [project],
+    );
+    const read = (row: object) => ({ ...row, data: JSON.parse((row as { data: string }).data) });
+    const errors = rows.map(read) as unknown as (Event & { data?: { format?: string } })[];
+    return errors.filter(({ data }) => data?.format !== "check");
+  }
+
+  /**
+   * Returns the issue of each error, also when that was merged into another one. Nothing for one
+   * that is dropped.
+   */
   addEvents(project: number, events: Event[], counts: Counts = {}): (number | undefined)[] {
+    const isSent = !counts.isOwn && events.some(({ kind }) => kind === "error");
+    const rules = isSent ? this.filters(project).flatMap(({ rule, off }) => (off ? [] : rule)) : [];
     return events.map((sent) => {
       const event = this.#clean(sent);
+      const noise = event.kind === "error" && dropping(event, rules, counts.agent);
+      if (noise) {
+        this.run(
+          `INSERT INTO filters (project, rule, dropped, last) VALUES (?, ?, 1, ?)
+           ON CONFLICT DO UPDATE SET dropped = dropped + 1, last = excluded.last`,
+          project,
+          noise,
+          Date.now(),
+        );
+        return undefined;
+      }
       // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
       if (counts.isOwn) event.data = sent.data;
       const issue =
