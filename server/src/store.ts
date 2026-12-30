@@ -1624,6 +1624,11 @@ export class Store {
     return this.#redactSettings.clean(settings);
   }
 
+  /** As events are cleaned, for what is cut before it becomes one. */
+  redactData<T>(data: T): T {
+    return this.#redact.clean(data);
+  }
+
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
   #clean<T extends Event>(event: T): T {
     // The numbers that a job reports are its own.
@@ -2285,7 +2290,9 @@ export class Store {
   /**
    * Deletes events early when they take more than `most` bytes, or a quarter of the disk: the oldest
    * of the project that holds the most text, before compression, so that a flood never empties a
-   * small one. Its traces count as another project, so they never cost it an error. What else is on the disk doesn't matter, or a backup would cost events.
+   * small one. Traces go before anything else, until they are 1% of the text: a few that keep coming
+   * must not save a flood of errors. What else is on the disk doesn't matter, or a backup would cost
+   * events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
     const { blocks, bsize } = statfsSync(this.folder);
@@ -2329,8 +2336,10 @@ export class Store {
     const sizes = "sum(bytes)::DOUBLE AS size";
     const isTrace = "coalesce(kind = 'trace', false)";
     const [project = 0, size = 0, total = 0, traces = 0] = await one(
-      `SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE, ${isTrace}::INTEGER FROM events
-       GROUP BY ALL ORDER BY size DESC LIMIT 1`,
+      `SELECT * FROM (
+         SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE AS total, ${isTrace}::INTEGER AS traces
+         FROM events GROUP BY ALL)
+       ORDER BY traces = 1 AND size > total / 100 DESC, size DESC LIMIT 1`,
     );
     const whose = `project = ${project} AND ${isTrace} = ${Boolean(traces)}`;
     // Of the project with the most text, the oldest go. At most half of it, as another one may hold
@@ -2444,7 +2453,8 @@ export class Store {
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
     const [issue] = this.addEvents(project, [{ ...event, message, data }], { isOwn: true });
     // One that was marked as fixed a moment ago stays so for an hour. Then this is tried again.
-    if (this.issue(issue ?? 0)?.status !== "fixed") this.meta(told, String(now));
+    const isFixed = this.issue(issue ?? 0)?.status === "fixed";
+    this.meta(told, String(isFixed ? now - 23 * 3_600_000 : now));
   }
 
   /** One event that DuckDB refuses must not hold up the rest, so a refused batch is split. */

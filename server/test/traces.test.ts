@@ -226,6 +226,8 @@ test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
   };
   assert.deepEqual(await envelope("span", { version: 2, items: [span] }), {});
   assert.deepEqual(await envelope("span", { items: [span, {}] }), { ignored: ["span"] });
+  // Older browser SDKs send one by itself.
+  assert.deepEqual(await envelope("span", { ...span, op: "ui.click" }), { ignored: ["span"] });
 
   const { endpoints } = await read("/endpoints?release=1.0");
   assert.deepEqual(
@@ -282,14 +284,92 @@ test("what is kept of a span is short and has no secrets", async (t) => {
   assert.equal(Object.keys(span.attributes).length, 50);
   assert.equal(span.attributes.n1.length, 1000);
 
-  for (const [sql, clean, isMysql] of [
-    [`SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = 'it''s' AND e = -1.5`, `SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = ? AND e = ?`], // prettier-ignore
+  for (const [sql, clean, system] of [
+    [`SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = 'it''s' AND e = -1.5`, `SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = ? AND e = ?`, "postgresql"], // prettier-ignore
     [`a = 'cut off`, "a = ?"],
-    [String.raw`a = 'C:\' AND b = 'x'`, "a = ? AND b = ?"],
-    [String.raw`a = 'it\'s' AND b = "x"`, "a = ? AND b = ?", true],
-    [String.raw`a = 'cut\ `.trim(), "a = ?", true],
-  ] as [string, string, boolean?][])
-    assert.equal(withoutValues(sql, Boolean(isMysql)), clean);
+    [`a = 'it''s' AND b = "x" AND c = 1`, "a = ? AND b = ? AND c = ?"],
+    // Whether these end the text depends on the database.
+    [String.raw`a = E'it\'s hunter2' AND b = 'x'`, "a = E?", "postgresql"],
+    [String.raw`a = "it\"s hunter2" AND b = 'x'`, "a = ?", "clickhouse"],
+    [`a = $$it's$$ AND b = $x$hunter2$x$`, "a = ?"],
+    ["a -- it's\n = 'hunter2'", "a ?"],
+    ["a # it's\n = 'hunter2'", "a ?"],
+    ["a /* it's */ = 'hunter2' -- so\n+ #b #> 1", "a   = ?  \n+ #b #> ?"],
+  ] as [string, string, string?][])
+    assert.equal(withoutValues(sql, system), clean);
+});
+
+test("half a secret isn't left, nor what was given to a query", async (t) => {
+  const { store, send, read } = await start(t);
+  const trace = newTrace();
+  const key = `${"x".repeat(985)} AKIA${"ABCDEFGH".repeat(2)}`;
+  const span = request("/:lang?/about?a=hunter2", {
+    trace,
+    key,
+    "db.query.parameter.0": "hunter2",
+    "db.postgresql.values": "hunter2",
+    "db.params": "hunter2",
+    "db.driver.own": "hunter2",
+    "mysql.values": "hunter2",
+    "db.name": "shop",
+  });
+  const nested = { kvlistValue: { values: attributesOf({ password: "hunter2", b: "c" }) } };
+  await send([
+    {
+      ...span,
+      name: "GET /a?code=hunter2",
+      attributes: [{ key: "form", value: nested }, ...span.attributes],
+    },
+  ]);
+  const [{ name, attributes }] = (await read(`/traces/${trace}`))["spans"];
+  assert.doesNotMatch(JSON.stringify(await store.query("FROM events")), /hunter2|AKIA/);
+  assert.equal(name, "GET /a");
+  assert.equal(attributes["http.route"], "/:lang?/about");
+  assert.equal(attributes["db.name"], "shop");
+  assert.equal(attributes.form, '{"password":"[secret removed]","b":"c"}');
+});
+
+test("the pattern of an address is kept as it is", async (t) => {
+  const { send, read } = await start(t);
+  const routes = [
+    "/:lang?/about",
+    "PostsController#index",
+    "^(?P<token>[^/]+)/$",
+    "/reset/<token>/new",
+    "/reset/{token:str}/new",
+  ];
+  await send(routes.map((route) => request(route)));
+  const { endpoints } = await read("/endpoints");
+  assert.deepEqual(
+    endpoints.map((one: { endpoint: string }) => one.endpoint).toSorted(),
+    routes.map((route) => `GET ${route}`).toSorted(),
+  );
+});
+
+test("a framework's span inside that of the server is the same request", async (t) => {
+  const { send, read } = await start(t);
+  const trace = newTrace();
+  const [outer, inner, call] = ["a", "b", "c"].map((id) => id.repeat(16));
+  const own = (route: string | undefined, spanId: unknown, parentSpanId?: unknown) => ({
+    ...request(route, { trace, status: route ? 500 : 200 }),
+    spanId,
+    parentSpanId,
+  });
+  await send([
+    own("/shop/[id]", inner, outer),
+    own(undefined, outer),
+    // The app calls itself, which is another request.
+    { ...own(undefined, call, inner), kind: 3 },
+    own("/api", "d".repeat(16), call),
+  ]);
+  const { endpoints } = await read("/endpoints");
+  assert.deepEqual(
+    endpoints.map((one: any) => [one.endpoint, one.requests, one.failed]).toSorted(),
+    [
+      ["GET /api", 1, 1],
+      ["GET /shop/[id]", 1, 0],
+    ],
+  );
 });
 
 test("bad and too many spans are refused, and names have a limit", async (t) => {
@@ -325,6 +405,15 @@ test("bad and too many spans are refused, and names have a limit", async (t) => 
   const told = store.issues("open");
   assert.deepEqual([told.length, told[0]?.count], [1, 1]);
   assert.match(told[0]?.title ?? "", /More than 1000 endpoints were used in a day/);
+  // Marked as fixed, it is tried again in an hour, but not with each request.
+  await store.write(() => {
+    store.run("UPDATE issues SET status = 'fixed', changed = ?", NOW);
+    store.run("DELETE FROM meta WHERE name LIKE 'told endpoints%'");
+  });
+  const before = store.pending();
+  for (let n = 0; n < 5; n++) await send([request(`/late-${n}`)]);
+  const written = store.pending() - before;
+  assert.equal(written, 1, "only the warning");
 });
 
 test("traces go when they are old, and never cost an error its place", async (t) => {
@@ -342,7 +431,7 @@ test("traces go when they are old, and never cost an error its place", async (t)
         })),
       ),
     );
-  await add(500, "error");
+  await add(4000, "error");
   await add(3000, "trace", 1);
   await store.flush();
   await store.query("CHECKPOINT");
@@ -356,8 +445,13 @@ test("traces go when they are old, and never cost an error its place", async (t)
   await store.makeRoom(NOW, Number(size?.["n"]) * 0.7);
   await store.flush();
   assert.ok((await count("trace")) < 3000);
-  assert.equal(await count("error"), 501, "with the one that says it");
+  assert.equal(await count("error"), 4001, "with the one that says it, though they hold the most");
   assert.equal(store.cutUntil(1), 0, "no error is missing from what is usual");
+  await store.query(
+    "DELETE FROM events WHERE kind = 'trace' AND seq < (SELECT max(seq) - 20 FROM events WHERE kind = 'trace')",
+  );
+  await store.makeRoom(NOW, 1);
+  assert.ok((await count("error")) < 4001, "a few traces don't save a flood of errors");
 
   await send([request("/a")]);
   await store.flush();

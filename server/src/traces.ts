@@ -34,7 +34,7 @@ export interface TracePart extends Place {
   time: number;
   requests: Request[];
   /** Their details, which are made only for what is kept. */
-  spans: (() => Span)[];
+  spans: ((clean: <T>(value: T) => T) => Span)[];
 }
 
 const HOUR = 3_600_000;
@@ -129,7 +129,9 @@ export class Traces {
       if (!isKept) continue;
       const place = { time, env, service, release, trace };
       for (let from = 0; from < spans.length; from += SPANS) {
-        const some = spans.slice(from, from + SPANS).map((details) => details());
+        const some = spans
+          .slice(from, from + SPANS)
+          .map((details) => details((value) => this.#store.redactData(value)));
         events.push({ ...place, kind: "trace", data: { format: "trace", spans: some } });
       }
     }
@@ -176,11 +178,10 @@ export class Traces {
     project: number,
     env: string,
     service: string,
-    given: string,
+    name: string,
     now: number,
     full: { is: boolean },
   ): number {
-    const name = this.#store.redact(given);
     const today = Math.floor(now / HOUR);
     const place = [project, env, service, name];
     const [found] = this.#store.rows(

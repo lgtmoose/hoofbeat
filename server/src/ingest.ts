@@ -582,9 +582,12 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   let traces: TracePart[] = [];
   try {
     checkSize(Buffer.concat([...span, ...transaction]));
+    const lists = span.map(parseJson).map(({ items }) => items);
+    // Older browser SDKs send single spans, which are no requests.
+    if (!lists.every(Array.isArray)) ignored.add("span");
     const sent = [
       ...transaction.map(parseJson).flatMap(ofTransaction),
-      ...span.map(parseJson).flatMap(({ items }) => list(items).map(fields).map(ofSpan)),
+      ...lists.flatMap((items) => list(items).map(fields).map(ofSpan)),
     ];
     const { traces: read, refused } = partsOf(sent, now);
     traces = read;
@@ -715,61 +718,103 @@ interface Sent {
   hasFailed: boolean;
 }
 
-/** What is long and says little, or is a secret. A query string can hold anything. */
+/** What is long and says little, or is a secret. A query string can hold anything, and so can what is
+ * given to a query. */
 const LEFT_OUT =
-  /^sentry\.(?!op$)|^process\.|^http\.(?:request|response)\.header|^(?:url|http)\.(?:query|fragment)$|^exception\.stacktrace$/;
+  /^sentry\.(?!op$)|^process\.|^http\.(?:request|response)\.header|^(?:url|http)\.(?:query|fragment)$|^exception\.stacktrace$|\.(?:values|params|parameters?|bindings)(?:\.|$)/;
+/** Of a database, only what is known to be harmless, as each library adds names of its own. */
+const OF_DATABASE =
+  /^db\.(?:system|system\.name|name|namespace|operation|operation\.name|operation\.batch\.size|sql\.table|(?:mongodb\.)?collection(?:\.name)?|stored_procedure\.name|query\.summary|response\.status_code|response\.returned_rows|statement|query\.text)$/;
+const SQL = /^db\.(?:statement|query\.text)$/;
 const MAX_ATTRIBUTES = 50;
 
-/** The values in SQL become ?. MySQL also has them in double quotes, which name columns elsewhere. */
-export const withoutValues = (sql: string, isMysql: boolean) =>
+/** What is cut from the pattern of an address. "/:lang?/about" and "PostsController#index" are ones. */
+const QUERY = /[?#][\w.[\]%-]+=.*/s;
+
+/** Databases that have names in double quotes. In others, those can be values. */
+const QUOTES_NAMES =
+  /postgres|redshift|cockroach|oracle|mssql|sql_server|sqlite|clickhouse|snowflake/i;
+/**
+ * The values in SQL become ?. Databases don't agree on what a backslash, a dollar and a quote in a
+ * comment do, so nothing is kept after one.
+ */
+export const withoutValues = (sql: string, system = "") =>
   sql
     .replace(
-      isMysql
-        ? /'(?:[^'\\]|\\[^]|'')*(?:'|\\?$)|"(?:[^"\\]|\\[^]|"")*(?:"|\\?$)/g
-        : /'(?:[^']|'')*(?:'|$)/g,
-      "?",
+      /\/\*[^]*?(?:\*\/|$)|(?:--|#)[^\n'"]*(?:['"][^]*)?|\$(?:[a-z_]\w*)?\$[^]*|'(?:[^'\\]|'')*(?:'|\\[^]*|$)|"(?:[^"\\]|"")*(?:"|\\[^]*|$)/gi,
+      (found) => {
+        if (/^(?:\/\*|--[^'"]*$)/.test(found)) return " ";
+        if (/^#[^'"]*$/.test(found)) return found;
+        return /^"[^\\]*"$/.test(found) && QUOTES_NAMES.test(system) ? found : "?";
+      },
     )
     .replace(/(?<![\w$?:@.])-?\d[\w.]*/g, "?");
 
-/** What is stored of a span, short and without what a query string or SQL can give away. */
-function details(span: Sent, from: number): Span {
+/**
+ * What is stored of a span, without what a query string or SQL can give away. `clean` removes
+ * secrets. It comes before anything is cut, as half a secret can't be recognised.
+ */
+function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
   const given = span.attributes();
-  const isMysql = /mysql|maria/i.test(String(given["db.system.name"] ?? given["db.system"]));
+  const system = String(given["db.system.name"] ?? given["db.system"]);
   // Sentry has the query in the name of the span.
   const isDatabase =
     /^db\b/.test(String(given["sentry.op"])) ||
     Object.keys(given).some((name) => name.startsWith("db."));
-  const short = (value: unknown, isSql: boolean): string => {
-    const cut = text(typeof value === "object" ? JSON.stringify(value) : value, 1000) ?? "";
-    return isSql ? withoutValues(cut, isMysql) : cut.replace(/(?<=\S)\?\S*/g, "");
-  };
+  const plain = (value: string, isSql: boolean) =>
+    isSql
+      ? withoutValues(value, system).replace(/(?<=\/[^\s?]*)\?\S*/g, "")
+      : value.replace(/(?<=\S)\?\S*/g, "");
+  const cut = (value: string, most: number) => value.slice(0, most).toWellFormed();
   const kept = Object.entries(given)
-    .filter(([name, value]) => !LEFT_OUT.test(name) && value !== null && value !== undefined)
+    .filter(
+      ([name, value]) =>
+        !LEFT_OUT.test(name) &&
+        (!name.startsWith("db.") || OF_DATABASE.test(name)) &&
+        value !== null &&
+        value !== undefined,
+    )
     .slice(0, MAX_ATTRIBUTES)
-    .map(([name, value]) => [
-      name.slice(0, MAX_NAME),
-      typeof value === "number" || typeof value === "boolean"
-        ? value
-        : short(value, /^db\.(?:statement|query\.text)$/.test(name)),
-    ]);
+    .map(([name, value]) => {
+      if (typeof value !== "string") return [name, value];
+      return [
+        name,
+        name === "http.route" ? value.replace(QUERY, "") : plain(value, SQL.test(name)),
+      ];
+    });
+  const cleaned = Object.entries(clean(Object.fromEntries(kept) as Fields)).map(([name, value]) => {
+    const short = typeof value === "object" ? plain(JSON.stringify(value), false) : value;
+    return [cut(name, MAX_NAME), typeof short === "string" ? cut(short, 1000) : short];
+  });
   return {
     // Together, as an ID that is only digits could be taken for a card number.
     ids: `${String(span.id)}-${SPAN_ID.test(String(span.parent)) ? String(span.parent) : ""}`.toLowerCase(),
-    name: short(span.name, isDatabase).slice(0, MAX_NAME),
+    name: cut(clean(plain(text(span.name, Infinity) ?? "", isDatabase)), MAX_NAME),
     at: Math.round((span.start - from) * 1000) / 1000,
     ms: Math.round((span.end - span.start) * 1000) / 1000,
     ...(span.hasFailed && { failed: true }),
-    attributes: Object.fromEntries(kept) as Fields,
+    attributes: Object.fromEntries(cleaned) as Fields,
   };
 }
 
 const SPAN_ID = /^(?!0+$)[0-9a-f]{16}$/i;
 const TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/i;
 
+/** A span that answers an HTTP request. */
+interface Server {
+  id: string;
+  parent: string;
+  method: string;
+  route: string | undefined;
+  time: number;
+  ms: number;
+  hasFailed: boolean;
+}
+
 /** Spans by their trace and by what sent them, and how many can't be read. */
 function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: number } {
   if (sent.length > MAX_EVENTS) throw tooMany();
-  const parts = new Map<string, TracePart & { from: number }>();
+  const parts = new Map<string, TracePart & { from: number; servers: Server[] }>();
   let refused = 0;
   for (const span of sent) {
     const { start, end, place } = span;
@@ -789,25 +834,44 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
       time: plausible(start, now),
       from: start,
       requests: [],
+      servers: [],
       spans: [],
     };
     parts.set(key, part);
-    part.spans.push(() => details(span, part.from));
+    part.spans.push((clean) => details(span, part.from, clean));
     if (!span.isServer) continue;
     const given = span.attributes();
     const method = text(given["http.request.method"] ?? given["http.method"], 20)?.toUpperCase();
     // Without one, it isn't HTTP.
     if (!method) continue;
-    const route = text(given["http.route"]) ?? span.route;
     const status = Number(given["http.response.status_code"] ?? given["http.status_code"]);
-    part.requests.push({
-      // Never its address, which can have an ID in it.
-      endpoint: `${method} ${route?.replace(/[?#].*/s, "") || "without a route"}`,
+    part.servers.push({
+      id: String(span.id).toLowerCase(),
+      parent: String(span.parent).toLowerCase(),
+      method,
+      route: (text(given["http.route"]) ?? span.route)?.replace(QUERY, ""),
       time: plausible(start, now),
       ms: end - start,
       // Some call each 404 an error.
       hasFailed: status > 0 ? status >= 500 : span.hasFailed,
     });
+  }
+  for (const { servers, requests } of parts.values()) {
+    const byId = new Map(servers.map((one) => [one.id, one]));
+    const around = (one: Server) => (one.parent === one.id ? undefined : byId.get(one.parent));
+    // A framework, such as Next.js, can have a span of its own inside that of Node's server. They
+    // are one request, and often only the inner one knows the route.
+    for (const one of servers) {
+      let outer = one;
+      for (let depth = 0; depth < 10; depth++) outer = around(outer) ?? outer;
+      outer.route ||= one.route;
+    }
+    for (const one of servers) {
+      if (around(one)) continue;
+      const { method, route, time, ms, hasFailed } = one;
+      // Never its address, which can have an ID in it.
+      requests.push({ endpoint: `${method} ${route || "without a route"}`, time, ms, hasFailed });
+    }
   }
   return { traces: [...parts.values()], refused };
 }
