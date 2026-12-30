@@ -282,7 +282,7 @@ export async function incidentPage(
       const body = html`<p role="alert" class="bad">${refusal(error)}</p>
         <p>Nothing was published. This is what you wrote:</p>
         <pre>${form.get("text") ?? form.get("title")}</pre>`;
-      return page({ heading: "This can't be published", body, user, status: 400 });
+      return page({ heading: "This can't be published", body, user, at: "/status", status: 400 });
     }
 
   const drafted = affectedBy(store, alert);
@@ -358,5 +358,5 @@ export async function incidentPage(
       )
       .reverse()}
     ${last && may(user, "admin") && fold("Delete this incident", html`<form method="post"><button name="action" value="delete" class="danger">Delete</button></form>`)}`;
-  return page({ heading: incident?.title ?? "Write an incident", body, user });
+  return page({ heading: incident?.title ?? "Write an incident", body, user, at: "/status" });
 }

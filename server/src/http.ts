@@ -383,6 +383,13 @@ export function serve(
       response.statusCode = 202;
       return ping(request, url, match);
     }
+    if (method === "GET" && request.headers.accept?.includes("text/html")) {
+      const lost = await pages(request, url, unpacked, true);
+      if (lost) {
+        response.removeHeader("access-control-allow-origin");
+        return lost;
+      }
+    }
     throw new BadInput("Not found.", 404);
   }
 

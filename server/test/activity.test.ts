@@ -201,7 +201,7 @@ test("only admins see the page, which has all of the log in parts", async (t) =>
   });
   const see = async (path: string) => (await ask(path, undefined, root)).text();
   const first = await see("/activity");
-  assert.match(first, /<strong>Kim<\/strong> did &lt;149&gt;/);
+  assert.match(first, /<b>Kim<\/b> did &lt;149&gt;/);
   const older = /\/activity\?before=\d+/.exec(first)?.[0] ?? "";
   const second = await see(older);
   assert.match(second, /did &lt;0&gt;/);

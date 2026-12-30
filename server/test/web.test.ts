@@ -96,7 +96,26 @@ test("only a signed-in person sees the pages", async (t) => {
   }
 });
 
-test("text from outside is never markup, and pages allow no script", async (t) => {
+test("an address that nothing answers is a page in a signed-in browser only", async (t) => {
+  const { ask, cookie, store } = await start(t);
+  const accept = "text/html,*/*;q=0.8";
+  const lost = await ask("/nope", undefined, { cookie, accept });
+  assert.equal(lost.status, 404);
+  assert.equal(lost.headers.get("access-control-allow-origin"), null);
+  assert.match(await lost.text(), /<h1>Not found<\/h1>/);
+  for (const headers of [{ cookie }, { accept }]) {
+    const plain = await ask("/nope", undefined, headers as Record<string, string>);
+    assert.equal(plain.status, 404);
+    assert.deepEqual(await plain.json(), { error: "Not found." });
+  }
+  const key = store.projects()[0]?.keys[0]?.key;
+  assert.equal((await ask(`/p/${key}/backup`, undefined, { cookie, accept })).status, 202);
+});
+
+/** The page without the script of its frame. */
+const without = (text: string) => text.replace('<script src="/app.js" defer></script>', "");
+
+test("text from outside is never markup, and pages allow only our own script", async (t) => {
   const { ping, see, ask, act, store, cookie } = await start(t);
   const attack = `<script>alert(1)</script>"'><img src=x>`;
   await ping(attack, "fail", attack, attack);
@@ -135,10 +154,20 @@ test("text from outside is never markup, and pages allow no script", async (t) =
   for (const path of paths) {
     const text = await see(path);
     assert.ok(text.includes("&lt;script&gt;") || path.startsWith("/login"), path);
-    assert.ok(!/<script|<img/.test(text), path);
+    assert.ok(!/<script|<img/.test(without(text)), path);
   }
   const { headers } = await ask("/", undefined, { cookie });
-  assert.match(String(headers.get("content-security-policy")), /^default-src 'none'; style-src/);
+  const policy = String(headers.get("content-security-policy"));
+  assert.match(
+    policy,
+    /^default-src 'none'; style-src 'self';.*; script-src 'self'; connect-src 'self'$/,
+  );
+  assert.equal((await ask("/app.js")).status, 200);
+  for (const path of ["/login", "/status"]) {
+    const open = await ask(path);
+    assert.doesNotMatch(String(open.headers.get("content-security-policy")), /script-src/);
+    assert.ok(!(await open.text()).includes("<script"), path);
+  }
   assert.equal(headers.get("access-control-allow-origin"), null);
 });
 
@@ -172,7 +201,7 @@ test("an error can be fixed, ignored and opened again", async (t) => {
   const event = { time: time.now, kind: "error" as const, type: "TypeError", message: "no total" };
   await store.write(() => store.addEvents(1, [event, event]));
   await store.flush();
-  assert.match(await see("/errors"), /TypeError: no total[\s\S]*2 times/);
+  assert.match(await see("/errors"), /TypeError: no total[\s\S]*<td class="num">2</);
   for (const status of ["fixed", "ignored", "open"]) {
     await act("/errors/1", { status });
     assert.match(await see(`/errors?status=${status}`), /TypeError: no total/);
@@ -180,7 +209,7 @@ test("an error can be fixed, ignored and opened again", async (t) => {
   }
   await act("/errors/1", { status: "nonsense" });
   assert.equal(store.issue(1)?.status, "open");
-  assert.match(await see("/errors/1"), /2 times\. First/);
+  assert.match(await see("/errors/1"), /<strong>2<\/strong>\s+events/);
 });
 
 test("projects are apart, and a deleted key or project stops at once", async (t) => {
@@ -395,6 +424,23 @@ test("older events come by number, so new ones shift nothing", async (t) => {
   assert.deepEqual([third.lines[0], third.lines.length, third.older], [20, 20, undefined]);
 });
 
+test("another filter of the events keeps the rest, and starts at the newest", async (t) => {
+  const { see } = await start(t);
+  const text = await see("/events?text=slow&service=web&last=7d&before=9");
+  assert.match(text, /href="\/events\?text=slow&amp;service=web&amp;last=7d&amp;kind=log"/);
+  assert.match(text, /href="\/events\?text=slow&amp;service=web&amp;last=30d"/);
+  // The search field and the other filters are forms of their own, and send the rest along.
+  for (const [asked, others] of [
+    ["Search events", ["service", "last"]],
+    ['class="sheet"', ["text", "last"]],
+  ] as const) {
+    const form = text.split("<form").find((one) => one.split("</form>")[0]?.includes(asked));
+    for (const other of others)
+      assert.match(String(form), new RegExp(`type="hidden" name="${other}"`));
+    assert.doesNotMatch(String(form), /name="before"/);
+  }
+});
+
 test("an event shows what else happened around it", async (t) => {
   const { store, see, ping, time } = await start(t);
   const minute = 60_000;
@@ -459,10 +505,11 @@ test("the pages say what became of each message, and home names a channel that f
   assert.doesNotMatch(await see("/"), /Hoofbeat itself/);
   await alerts.deliver(time.now);
   const list = await see("/alerts");
-  assert.match(list, /Nobody has answered yet/);
-  assert.match(list, /good-one: sent/);
+  assert.match(list, /I'm on it/);
+  const alert = await see("/alerts/1");
+  assert.match(alert, /Nobody has answered yet/);
+  assert.match(alert, /good-one: sent/);
   assert.match(list, /bad-one: refused 1 time<\/span>: it answered &lt;502&gt;\.\s+Trying again/);
-  assert.match(list, /Messages: 1\s+sent, 1 not sent/);
   assert.match(await see("/"), /bad-one<\/strong> refuses alerts[^]*1 message is waiting/);
   assert.match(await see("/alerts/1"), /bad-one: refused/);
   const link = `/alerts/1?key=${alertKey("admin", 1)}`;
@@ -479,11 +526,24 @@ test("the pages say what became of each message, and home names a channel that f
   assert.doesNotMatch(await see("/"), /Hoofbeat itself/);
   await ping("a", "ok");
   const past = await see("/alerts");
-  assert.match(past, /Nothing is open[^]*over after[^]*<strong>Sam<\/strong>\s+is on it/);
+  assert.match(
+    past,
+    /Nothing is open[^]*<strong>Sam<\/strong>\s+was on it[^]*<td class="when">\s*1 hour</,
+  );
 
+  await ping("c", "fail");
+  assert.match(await see("/alerts"), /good-one: waiting[^]*Messages not sent: 2\./);
+  // Nobody was told, and why isn't known.
+  await store.write(() => store.run("DELETE FROM deliveries"));
+  const none = await see("/alerts");
+  assert.equal(none.split("No message was sent.").length, 3, "of the open one and of the past one");
+  assert.doesNotMatch(none, /quiet environment/);
   await ping("b", "fail", "laptop");
-  assert.match(await see("/alerts"), /<strong>laptop<\/strong> is a quiet environment/);
-  assert.match(await see("/alerts/2"), /<strong>laptop<\/strong> is a quiet environment/);
+  assert.match(
+    await see("/alerts"),
+    /No message was sent\.\s+<strong>laptop<\/strong> is a quiet environment/,
+  );
+  assert.match(await see("/alerts/3"), /<strong>laptop<\/strong> is a quiet environment/);
 });
 
 test("an alert whose job was deleted is not shown as sent", async (t) => {
@@ -494,6 +554,20 @@ test("an alert whose job was deleted is not shown as sent", async (t) => {
   const alert = await see("/alerts/1");
   assert.doesNotMatch(alert, /one: sent/);
   assert.match(alert, /No message was sent\./);
+});
+
+test("an error of a job's alert says what was deployed, and nothing when nothing was", async (t) => {
+  const { store, time, ping, see } = await start(t);
+  await ping("a", "fail");
+  await store.write(() => {
+    store.deploy(1, { release: "1.4", env: "production", commits: [] }, time.now);
+    const errors = ["Early", "Late"].map((type) => event({ kind: "error", type }));
+    store.addEvents(1, errors);
+    store.run("UPDATE issues SET alert = 1, deploy = nullif(id, 1) - 1, sure = 1");
+  });
+  const page = (await see("/alerts/1")).split("<h2>Errors</h2>")[1] ?? "";
+  assert.match(page, /Early<\/a>\s*<\/td>/);
+  assert.match(page, /Late<\/a>\s*<small class="sub">Deployed at [^<]*: 1\.4\.<\/small>/);
 });
 
 test("with no jobs, home still names a channel that fails", async (t) => {
@@ -508,7 +582,8 @@ test("with no jobs, home still names a channel that fails", async (t) => {
   await act("/errors/1", { status: "fixed" });
   assert.match(await see("/"), /<strong>one<\/strong> refuses alerts[^]*Send the first ping/);
   // Sam handled it, by marking the error.
-  assert.doesNotMatch(await see("/alerts"), /Nobody/);
+  assert.doesNotMatch(await see("/alerts"), /I'm on it/);
+  assert.doesNotMatch(await see("/alerts/1"), /Nobody/);
 
   time.now += HOUR;
   await store.write(() =>
@@ -640,7 +715,7 @@ test("the page of a job suggests a schedule, and learns what is usual", async (t
   const late = await act("/jobs/1", { action: "accept", numbers: '{"rows":5}' });
   assert.match(await late.text(), /The job has run again meanwhile/);
   await act("/jobs/1", { action: "accept", numbers: '{"rows":3}' });
-  assert.match(await see("/jobs/1"), /0 of the last 60/);
+  assert.match(await see("/jobs/1"), /0 of 60<\/strong> runs went wrong/);
   assert.doesNotMatch(await see("/jobs/1"), /It finished, but/);
   // Two people who add one at the same time both get the history.
   await Promise.all([
@@ -837,11 +912,11 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.equal(runsOf("mail"), "0 of the last 1 finished runs failed", "a start is not a run");
   const failing = await see("/?status=failing");
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
-  assert.match(failing, /href="\/\?" aria-current="page"/, "the same tile shows all again");
+  assert.match(failing, /href="\/\?status=failing"\s+aria-current="page"/);
   assert.match(await see("/?status=nope"), /No job is like this/);
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
-  assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
-  assert.match(await see("/jobs/2"), /Usually takes<[^]*?<dd>0 ms</);
+  assert.match(await see("/jobs/1"), /<strong>10 minutes<\/strong> usually/);
+  assert.match(await see("/jobs/2"), /<strong>0 ms<\/strong> usually/);
   assert.match(await see("/?status=late&project=1"), /href="\/\?project=1">Show all of them/);
   // This page is where somebody looks when the event database fails.
   store.query = () => Promise.reject(new Error("no disk"));
@@ -892,7 +967,7 @@ test("what was saved is said on the next page", async (t) => {
   const text = await refused.text();
   assert.equal(refused.status, 400);
   assert.ok(!text.includes('role="status"'), "it was not saved");
-  assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
+  assert.match(text, /<div class="content">\s*<p role="alert"/, "the refusal is at the top");
 });
 
 /** An error as one of Sentry's SDKs sends it, with whatever else. */
@@ -971,15 +1046,12 @@ test("the page of an error shows its own code, the steps, the request, the perso
   const words = async (path: string) =>
     (await see(path)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
   const one = await words("/errors/1");
-  assert.match(one, /4 times, to 2 people \./);
+  assert.match(one, /4 events 2 people/);
   assert.match(
     one,
     /TypeError: no price at total \(\/app\/cart\.js:12:7\) at pay \(\/app\/pay\.js:3:1\) The whole stack trace, with 1 line of libraries TypeError/,
   );
-  assert.match(
-    one,
-    /24 Dec 10:31:04 y{200} 24 Dec 10:31:04 fetch POST \/api\/orders 503 without a time/,
-  );
+  assert.match(one, / 10:31:04 y{200} 10:31:04 fetch POST \/api\/orders 503 without a time/);
   assert.match(
     one,
     /Request POST \/orders\/:id Status 500 User 7 route \/checkout user\.plan pro http\.version 2 two words a a:b c list \[&quot;d&quot;\] long z{200}… Everything/,
@@ -988,11 +1060,11 @@ test("the page of an error shows its own code, the steps, the request, the perso
   const linked = links.map(([, text = ""]) => decodeURIComponent(text));
   assert.deepEqual(linked, ["user:7", "route:/checkout", "user.plan:pro", "http.version:2"]);
   const two = await words("/errors/2");
-  assert.match(two, /3 times, to 2 people \./);
+  assert.match(two, /3 events 2 people/);
   assert.match(two, /load \(\/app\/a\.ts:9\) go\(&lt;b&gt;\); The whole/);
-  assert.match(two, /ui\.click button#pay fetch POST \/api\/pay 503 Request GET/);
+  assert.match(two, /ui\.click button#pay fetch POST \/api\/pay 503 Request and tags Request GET/);
   assert.match(two, /Status 502 User \[email \w{10}\] plan pro Everything/);
-  assert.match(await words("/errors/3"), /This happened once\. Latest/, "an address is no person");
+  assert.match(await words("/errors/3"), /1 event Last seen/, "an address is no person");
 
   const [, link = ""] =
     /href="([^"]+)">Create an issue/.exec((await see("/errors/1")).replaceAll("&amp;", "&")) ?? [];
@@ -1054,10 +1126,16 @@ test("errors are found by a tag or a person, and as before by their text", async
   assert.match(String(await store.people(1, 0)), /a search is running/);
   await Promise.all(searches);
   assert.equal(await store.people(1, 0), 1);
+  // A fast computer can still be done before it is stopped.
   store.searchMs = 0;
-  assert.match(await see("/errors/1"), /These are too many errors to count/);
-  const cut = await see("/errors?text=user:42");
-  assert.match(cut, /There is too much to look for/);
+  const until = async (path: string, words: RegExp) => {
+    for (;;) {
+      const page = await see(path);
+      if (words.test(page)) return page;
+    }
+  };
+  await until("/errors/1", /These are too many errors to count/);
+  const cut = await until("/errors?text=user:42", /There is too much to look for/);
   assert.ok(!cut.includes("No open error has"), "that isn't known");
   store.searchMs = 5000;
   await store.write(() => store.merge([1, 2], time.now));
@@ -1121,7 +1199,7 @@ test("whatever an error holds, its page is short and holds no markup from it", a
   for (const id of [1, 2, 3, 4]) {
     const page = await see(`/errors/${id}`);
     assert.match(page, /&lt;script&gt;/);
-    assert.ok(!page.includes("<script"), `error ${id}`);
+    assert.ok(!without(page).includes("<script"), `error ${id}`);
     // Everything that was sent has its own limit.
     const [shown = ""] = page.split("Everything that was sent");
     assert.ok(shown.length < 100_000, `error ${id}: ${shown.length}`);
@@ -1201,7 +1279,8 @@ test("what was removed is no person and no link, and the people are counted last
   );
   await store.flush();
   const one = await see("/errors/1");
-  assert.match(one, /This happened\s+once\./);
+  assert.match(one, /<small>once<\/small>/);
+  assert.doesNotMatch(one, /person<|people</);
   assert.match(one, /<dd>\[card number removed\]<\/dd>/);
   assert.ok(!one.includes("/errors?text="));
   assert.match(await see("/errors/2"), /text=user%3A%5Bemail/);
@@ -1240,7 +1319,7 @@ test("what was removed is no person and no link, and the people are counted last
     assert.ok(!isReading, "both at once can take too much memory");
     return people(...input);
   };
-  assert.match(await see("/errors/2"), /1 person/);
+  assert.match(await see("/errors/2"), /<strong>1<\/strong>\s*(<[^>]*>)?\s*person/);
 });
 
 test("errors can be ignored for a while, merged, taken out and split on the pages", async (t) => {
@@ -1258,7 +1337,7 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   );
   await store.flush();
   await act("/errors/1", { status: "week" });
-  assert.match(await see("/errors/1"), /ignored<\/span>[\s\S]*by Sam[\s\S]*, for 1 week/);
+  assert.match(await see("/errors/1"), /ignored<\/span\s*>[\s\S]*by Sam[\s\S]*, for 1 week/);
   await act("/errors?status=ignored", [["id", "1"], ["status", "open"]]); // prettier-ignore
   await act("/errors", [["id", "1"], ["status", "times"]]); // prettier-ignore
   assert.match(await see("/errors/1"), /, until it happens 100 more times/);
@@ -1276,10 +1355,13 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   assert.ok(list.includes(">One<") && !list.includes(">Two<"));
   // The old address leads to the one that it is part of.
   const page = await see("/errors/2");
-  assert.match(page, /<h1>One<\/h1>[\s\S]*3 times\. First[\s\S]*Merged into this[\s\S]*Two/);
-  assert.match(page, new RegExp(`${new Date(time.now).toISOString().slice(0, 10)}: 3 times`));
+  assert.match(
+    page,
+    /<h1>One<\/h1>[\s\S]*<strong>3<\/strong>\s+events[\s\S]*Merged into this[\s\S]*Two/,
+  );
+  assert.match(page, new RegExp(`${new Date(time.now).toISOString().slice(0, 13).replace("T", " ")}:00 UTC: 3 times`)); // prettier-ignore
   await act("/errors/1", { part: "2" });
-  assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*once\. First/);
+  assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*<strong>1<\/strong>\s+event\b/);
 
   assert.ok(!page.includes("Split by message"), "all of its messages are the same");
   store.run("UPDATE issues SET owner = 0 WHERE id = 4");
@@ -1310,4 +1392,324 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   // A form on another site changes nothing.
   const headers = { cookie, "sec-fetch-site": "cross-site" };
   assert.equal((await ask("/errors", { action: "merge" }, headers)).status, 403);
+});
+
+test("the side bar counts what needs somebody, and its choice goes along with every link", async (t) => {
+  const { store, ping, see, act, alerts, time } = await start(t);
+  await act("/projects", { action: "add", name: "blog" });
+  await ping("a", "fail");
+  await ping("b", "fail", "staging");
+  const odd = `x"y`;
+  const errors = [
+    event({ kind: "error", type: "One" }),
+    event({ kind: "error", type: "Two", env: odd }),
+  ];
+  await store.write(() => store.addEvents(1, errors));
+  await store.flush();
+  await store.write(() => alerts.group(time.now));
+  const counts = async (path: string) =>
+    [...(await see(path)).matchAll(/<b title="(\d+ [\w ]+)"/g)].map(([, words]) => words);
+  assert.deepEqual(await counts("/people"), ["2 failing or late", "2 open", "4 open"]);
+  assert.deepEqual(await counts("/?env=Production"), ["1 failing or late", "1 open", "2 open"]);
+  assert.deepEqual(await counts("/alerts?project=2"), []);
+  assert.match(await see("/alerts?project=2"), /Nothing is open/);
+
+  const page = await see("/errors?project=1&env=production&text=One");
+  assert.match(page, /href="\/errors\/1\?project=1&amp;env=production"/);
+  assert.match(page, /href="\/alerts\?project=1&amp;env=production"/);
+  assert.match(page, /href="\/errors\?env=production&amp;text=One"/, "all projects");
+  const one = await see(`/errors/2?${new URLSearchParams({ env: odd }).toString()}`);
+  assert.match(one, /href="\/events\/\d+\?env=x%22y#around"/);
+  assert.match(one, /href="\/errors\?env=staging"/, "another choice leads to the list");
+});
+
+test("the choice goes along with older pages, searches, answers and the quick search", async (t) => {
+  const { store, ping, see, ask, alerts, cookie, time } = await start(t);
+  const own = "project=1&env=production";
+  const inside = own.replace("&", "&amp;");
+  await ping("a", "fail");
+  await store.write(() => {
+    const tags = { route: "/pay" };
+    for (let n = 0; n < 31; n++) {
+      store.addEvents(1, [event({ kind: "error", type: `E${"x".repeat(n)}`, data: { tags } })]);
+      alerts.group((time.now += HOUR));
+      store.run("UPDATE alerts SET closed = ?", time.now);
+    }
+  });
+  await store.write(() => {
+    for (let n = 0; n < 101; n++)
+      store.run("INSERT INTO activity (time, who, what) VALUES (?, 'Sam', 'did it')", n);
+  });
+  await store.flush();
+  const links = async (path: string, wanted: string) =>
+    assert.ok((await see(path)).includes(wanted), `${path} has no ${wanted}`);
+  await links(`/alerts?${own}`, `href="/alerts?${inside}&amp;before=`);
+  await links(`/activity?${own}`, `href="/activity?${inside}&amp;before=`);
+  await links(
+    `/errors/1?${own}`,
+    `href="/errors?${inside}&amp;text=route%3A%2Fpay&amp;status=open"`,
+  );
+  await links(`/status?${own}`, `href="/incidents?${inside}"`);
+  // The way back to all isn't changed.
+  await links("/errors?project=1&text=E", 'href="/errors?text=E"');
+  await links("/events?env=production", 'name="env" value="production"');
+  assert.deepEqual(JSON.parse(await see(`/find?text=a&${own}`))[0].to, `/jobs/1?${own}`);
+
+  await store.write(() => store.run("UPDATE alerts SET closed = NULL WHERE id = 1"));
+  await links(`/alerts?${own}`, `action="/alerts/1?${inside}"`);
+  for (const [path, form, to] of [
+    ["/alerts/1", { hours: "0" }, `/alerts/1?${own}`],
+    ["/errors/1", { status: "fixed" }, `/errors/1?${own}`],
+    ["/jobs/1", { action: "publish", public: "A" }, `/jobs/1?${own}&done=saved`],
+    ["/jobs/1", { action: "delete" }, `/?${own}`],
+  ] as [string, Record<string, string>, string][]) {
+    const answer = await ask(`${path}?${own}`, form, { cookie });
+    assert.equal(answer.headers.get("location"), to);
+  }
+  const login = await ask(`/login?${own}`, { name: "Sam", token: "admin", next: "//evil.example" });
+  assert.equal(login.headers.get("location"), `/?${own}`);
+});
+
+test("the side bar offers environments of deploys, and shows a choice that it doesn't know", async (t) => {
+  const { store, see } = await start(t);
+  const bar = async (path: string) => (await see(path)).split("<main")[0] ?? "";
+  assert.doesNotMatch(await bar("/errors"), /All environments/);
+  for (const [query, words] of [
+    ["env=gone", "gone"],
+    ["project=99", "Unknown project 99"],
+  ] as const) {
+    const text = await bar(`/errors?${query}`);
+    assert.match(text, new RegExp(`<summary>[^]*>${words}<[^]*</summary>`));
+    assert.match(text, /href="\/errors\?"/, "a way back");
+    assert.match(text, new RegExp(`aria-current="true"\\s*>${words}<`));
+  }
+  // As the pages read it.
+  assert.doesNotMatch(await bar("/errors?project=x&env="), /<summary>/);
+  await store.write(() => {
+    store.deploy(1, { release: "1", env: "preview", commits: [] }, Date.now());
+    store.deploy(1, { release: "1", env: "production", commits: [] }, Date.now());
+  });
+  assert.match(await bar("/errors"), /href="\/errors\?env=preview"/);
+});
+
+test("what is deleted is no longer chosen, and the rest of the choice stays", async (t) => {
+  const { store, act, ping } = await start(t);
+  const add = (project: number, env: string) =>
+    store.write(() =>
+      store.addEvents(project, [event({ kind: "error", type: "E", env, message: "it broke" })]),
+    );
+  await store.write(() => ["second", "third"].map((name) => store.addProject(name)));
+  for (const env of ["Staging", "production"]) await add(1, env);
+  for (const env of ["staging", "only-here"]) await add(2, env);
+  await add(3, "production");
+  await ping("last", "ok", "short-lived");
+  await store.write(() => store.run("DELETE FROM alerts"));
+  const after = async (path: string, choice: string, form: Record<string, string>) => {
+    const answer = await act(`${path}?${choice}`, form);
+    assert.equal(answer.status, 303);
+    return String(answer.headers.get("location"))
+      .replace(/^[^?]*\??/, "")
+      .replace(/&?done=deleted/, "");
+  };
+  const environment = (id: string, name: string) => ({ action: "delete-environment", id, name });
+  const gone = (id: string, name: string) => ({ action: "delete", id, name });
+
+  assert.equal(
+    await after("/jobs/1", "project=1&env=short-lived", { action: "delete" }),
+    "project=1",
+  );
+  // Something else was deleted, or another project still has one.
+  const other = environment("1", "production");
+  assert.equal(await after("/projects", "project=1&env=staging", other), "project=1&env=staging");
+  await add(1, "production");
+  assert.equal(
+    await after("/projects", "project=2&env=production", other),
+    "project=2&env=production",
+  );
+  await add(1, "production");
+  assert.equal(await after("/projects", "env=production", other), "env=production");
+  assert.equal(
+    await after("/projects", "project=1&env=STAGING", environment("1", "staging ")),
+    "project=1",
+  );
+  assert.equal(await after("/projects", "env=staging", environment("2", "Staging")), "");
+  await add(1, "staging");
+  await add(2, "staging");
+  assert.equal(
+    await after("/projects", "project=2&env=staging", gone("2", "second")),
+    "env=staging",
+  );
+  assert.equal(
+    await after("/projects", "project=3&env=staging", gone("1", "test")),
+    "project=3&env=staging",
+  );
+  assert.equal(await after("/projects", "project=3&env=production", gone("3", "third")), "");
+});
+
+test("a new check belongs to the chosen project and environment", async (t) => {
+  const { store, see, act } = await start(t);
+  await store.write(() => store.addProject("other"));
+  const own = "/checks?project=2&env=staging";
+  const page = await see(own);
+  assert.match(page, /<option value="2" selected>other</);
+  assert.match(page, /name="env" value="staging"/);
+  assert.match(
+    await see("/checks?project=2"),
+    /<option value="2" selected>[^]*name="env" value="production"/,
+  );
+  // One that is refused still says where it would be, and so does the list.
+  const refused = await (await act(own, { url: "nonsense" })).text();
+  assert.match(refused, /role="alert"[^]*Nothing is checked here[^]*name="env" value="staging"/);
+  await act(own, { url: "https://a.example", name: "", project: "2", env: "staging" });
+  assert.match(await see(own), /href="\/jobs\/1\?project=2&amp;env=staging">a\.example</);
+  assert.match(await see("/checks?project=1"), /Nothing is checked here/);
+});
+
+test("the tab of Home says how the jobs are, and long headings are whole", async (t) => {
+  const { store, ping, see } = await start(t);
+  await ping("a", "ok");
+  assert.match(await see("/"), /<title>Your job is fine · Hoofbeat</);
+  await ping("b", "fail");
+  assert.match(await see("/"), /<title>1 of 2 jobs needs attention · Hoofbeat</);
+  // It isn't up to date while somebody searches in another tab.
+  assert.match(await see("/?text=a"), /<title>Jobs · Hoofbeat</);
+  const message = `It failed ${"very ".repeat(20)}badly`;
+  await store.write(() => store.addEvents(1, [event({ kind: "error", type: "E", message })]));
+  await store.flush();
+  const page = await see("/errors/1");
+  assert.match(page, new RegExp(`class="bar long">[^]*<h1>E: ${message}</h1>`));
+  assert.doesNotMatch(page, /class="lead"/);
+});
+
+test("an environment is the same with a line break from a file, on every page", async (t) => {
+  const { store, ping, see } = await start(t);
+  await ping("a-job", "fail", "staging\n");
+  await ping("b-job", "fail");
+  await store.write(() => {
+    const error = event({ kind: "error", type: "OddError", env: "staging\n" });
+    store.addEvents(1, [error]);
+    store.deploy(1, { release: "9.9", env: "staging\n", commits: [] }, Date.now());
+  });
+  await store.flush();
+  for (const env of ["staging", "Staging%0A"]) {
+    const home = await see(`/?env=${env}`);
+    for (const words of ["failing or late", "open", "open"])
+      assert.ok(home.includes(`<b title="1 ${words}">1</b>`), words);
+    assert.match(
+      home,
+      /Needs attention<\/h2>[^]*a-job[^]*1 of 1 jobs needs attention[^]*What changed[^]*a-job/,
+    );
+    assert.doesNotMatch(home, /b-job/);
+    assert.match(await see(`/errors?env=${env}`), /OddError/);
+    assert.match(await see(`/alerts?env=${env}`), /href="\/alerts\/1\?/);
+    assert.match(await see(`/releases?env=${env}`), /9\.9/);
+  }
+});
+
+test("a list says where its things are, also when all are in the same place", async (t) => {
+  const { store, ping, see } = await start(t);
+  const table = async (path: string, name: string) => {
+    const text = (await see(path)).split(`<table class="list" aria-label="${name}"`)[1] ?? "";
+    assert.ok(text, `${path} lists ${name}`);
+    return text.split("</table>")[0] ?? "";
+  };
+  const lists = [
+    ["/", "Open alerts"],
+    ["/", "Jobs"],
+    ["/", "What changed"],
+    ["/errors", "Errors"],
+    ["/alerts", "Open alerts"],
+    ["/events", "Events"],
+  ] as const;
+  const fill = async (env: string) => {
+    await ping("a", "fail", env);
+    await store.write(() => store.addEvents(1, [event({ kind: "error", type: "E", env })]));
+    await store.flush();
+  };
+  await fill("staging");
+  for (const [path, name] of lists)
+    if (name !== "Events") assert.doesNotMatch(await table(path, name), />\s*staging\s*</, name);
+  // It is a place of its own as soon as there is another one, even if nothing listed is there.
+  await store.write(() => {
+    store.deploy(1, { release: "1", env: "production", commits: [] }, Date.now());
+    store.addProject("other");
+  });
+  for (const [path, name] of lists) {
+    assert.match(await table(path, name), /test · staging/, name);
+    assert.match(await table(`${path}?project=1`, name), /(?<!test · )staging/, name);
+    const chosen = await table(`${path}?project=1&env=staging`, name);
+    // The title of an alert has a place of its own.
+    assert.doesNotMatch(chosen, /<small[^>]*>[^<]*staging/, name);
+  }
+});
+
+test("a search for a tag doesn't repeat by itself", async (t) => {
+  const { see } = await start(t);
+  assert.match(await see("/errors?text=slow"), /<main[^>]* data-live/);
+  assert.doesNotMatch(await see("/errors?text=route:/pay"), /<main[^>]* data-live/);
+});
+
+test("the list of errors draws their days, also of merged ones, and waits for no search", async (t) => {
+  const { store, see, time } = await start(t);
+  const at = (type: string, days: number) =>
+    event({ kind: "error", type, time: time.now - days * 24 * HOUR });
+  await store.write(() => store.addEvents(1, [at("One", 0), at("One", 2), at("Two", 2), at("One", 20)])); // prettier-ignore
+  await store.flush();
+  await store.write(() => store.merge([1, 2], time.now));
+  assert.deepEqual((await store.trends([1], 4, time.now)).get(1), [0, 2, 0, 1]);
+  assert.match(await see("/errors"), /<title>3 times in the last 14 days</);
+  // Hours are for a new one, and days for one that is older.
+  const day = new Date(time.now).toISOString().slice(0, 10);
+  assert.match(await see("/errors/1"), new RegExp(`Last 30 days[\\s\\S]*<title>${day}: once<`));
+  // Both start in this turn, so the first still runs when the second is asked for.
+  const [first, second] = [store.trends([1], 4, time.now), store.trends([1], 4, time.now)];
+  assert.deepEqual([(await first).size, (await second).size], [1, 0]);
+  // It is over so soon that counting people waits for it, but not for a search after it.
+  const [days, people] = [store.trends([1], 4, time.now), store.people(1, 0)];
+  assert.deepEqual([(await days).size, typeof (await people)], [1, "number"]);
+  const both = [store.trends([1], 4, time.now), store.search({ from: 0, to: time.now }, 1)];
+  assert.match(String(await store.people(1, 0)), /a search is running/);
+  await Promise.all(both);
+  // Whatever is wrong with DuckDB, the list needs only SQLite.
+  const said = t.mock.method(console, "error", () => {});
+  await store.query("ALTER TABLE events RENAME TO gone");
+  assert.match(await see("/errors"), /One/);
+  assert.match(String(said.mock.calls[0]?.arguments[0]), /Can't count the errors of each day/);
+  await store.query("ALTER TABLE gone RENAME TO events");
+});
+
+test("the quick search finds jobs and open errors, for whoever is signed in", async (t) => {
+  const { store, ping, see, ask } = await start(t);
+  await ping("<b>Import", "ok");
+  for (let n = 0; n < 12; n++) await ping(`mail-${n}`, "ok");
+  await store.write(() => store.addEvents(1, [event({ kind: "error", type: "ImportError" })]));
+  const find = async (text: string) => JSON.parse(await see(`/find?text=${text}`));
+  assert.deepEqual(
+    (await find("IMPORT")).map(({ to, words }: { to: string; words: string }) => [to, words]),
+    [
+      ["/jobs/1", "<b>Import"],
+      ["/errors/1", "ImportError"],
+    ],
+  );
+  assert.equal((await find("mail")).length, 8);
+  // Only what is chosen counts for the 8, and what looks the same says where it is.
+  await store.write(() => store.addProject("other"));
+  await store.write(() => {
+    const error = event({ kind: "error", type: "ImportError" });
+    store.ping(2, { job: "mail-z", env: "staging\n", state: "ok" }, Date.now());
+    store.addEvents(1, [{ ...error, env: "staging" }]);
+  });
+  const notes = async (text: string) =>
+    (await find(text)).map(({ words, note }: { words: string; note: string }) => [words, note]);
+  assert.deepEqual(await notes("mail&project=2&env=Staging"), [
+    ["mail-z", "Job · other · staging\n"],
+  ]);
+  assert.deepEqual((await notes("ImportError")).toSorted(), [
+    ["ImportError", "Error · test · production"],
+    ["ImportError", "Error · test · staging"],
+  ]);
+  assert.deepEqual(await notes("ImportError&env=staging"), [
+    ["ImportError", "Error · test · staging"],
+  ]);
+  assert.equal((await ask("/find?text=mail")).status, 303);
 });

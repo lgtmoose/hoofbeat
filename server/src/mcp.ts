@@ -7,7 +7,7 @@ import { BadInput } from "./ingest.ts";
 import { isBroken } from "./rules.ts";
 import * as setup from "./setup.ts";
 import type { Fields } from "./setup.ts";
-import { crashFree, type IssueStatus, type Job, type Store } from "./store.ts";
+import { crashFree, sameEnv, type IssueStatus, type Job, type Store } from "./store.ts";
 
 type Id = string | number;
 
@@ -209,7 +209,7 @@ export function mcp(
       run: ({ env }) => {
         const filter = env === undefined ? {} : { env: text(env, "env") };
         const here = (one: { env: string }) =>
-          !filter.env || one.env.toLowerCase() === filter.env.toLowerCase();
+          !filter.env || sameEnv(one.env) === sameEnv(filter.env);
         const open = alerts.open({ ...filter, limit: MAX_LISTED + 1 });
         const broken = store.jobs().filter((job) => here(job) && isBroken(job.state.status));
         const issues = store.issues("open", filter, MAX_LISTED + 1);
