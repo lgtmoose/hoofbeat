@@ -500,17 +500,36 @@ export function parseVisit({ release, env, crashed }: Fields): Visits {
 /** The longest address of a page that is read. Less of it is kept: see vitals.ts. */
 const MAX_PATH = 2000;
 /**
- * A number, a date, a UUID, 12 or more hex digits, or 16 or more letters and digits, also after a
- * short prefix such as "cus_".
+ * A word of a name in an address: a short number or a year, letters of one case, also with a capital
+ * first, as in "JavaScript", or with a short number after them, as in "oauth2".
  */
-const ID = /^(?=\D*\d)(?:[\d.,_-]+|[\da-f-]{12,}|(?:[a-z]{1,5}_)?[a-z\d]{16,})$/i;
-/** The path of a page with :id for what is likely one, or each order would be a page. */
+const PLAIN_WORD =
+  /^(?:\d{1,3}|(?:19|20)\d\d|\p{Lu}{1,12}|[\p{Lo}\p{Lm}\p{M}]+|(?=.{1,24}$)\p{Lu}?[\p{Ll}\p{M}]+(?:\p{Lu}[\p{Ll}\p{M}]{2,})*\d{0,2})$/u;
+/** Whether a part of an address reads like a name. Any other can be an ID or a secret. */
+const isName = (part: string) =>
+  /\p{L}/u.test(part) && part.split(/[-_. ]/).every((one) => PLAIN_WORD.test(one));
+
+/** A path with :id for each part that doesn't read like a name, or each order would be a page. */
 export const patternOf = (path: string) =>
   path
     .replace(/[?#][^]*/, "")
     .replace(/(?<=.)\/$/, "")
     .split("/")
-    .map((part) => (ID.test(part) ? ":id" : part))
+    .map((part) => {
+      try {
+        const name = decodeURIComponent(part).normalize();
+        return !name || isName(name) ? name : ":id";
+      } catch {
+        return ":id";
+      }
+    })
+    .join("/");
+/** The pattern of a route. What stands for a part in it stays, such as ":id", "[id]" or "$id". */
+const routeOf = (route: string) =>
+  route
+    .replace(QUERY, "")
+    .split("/")
+    .map((part) => (/^[:[{$(*]/.test(part) ? part : patternOf(part)))
     .join("/");
 
 /** Only what surely is one of these numbers. A made up value must not count as fast. */
@@ -549,7 +568,7 @@ function sentryVitals(span: Fields): Load[] {
   const sent = fields(span["attributes"]);
   const get = (name: string) => fields(sent[name])["value"];
   const values = vitalsIn((vital) => get(`browser.web_vital.${vital}.value`));
-  const page = patternOf(text(get("sentry.segment.name"), MAX_PATH) ?? "");
+  const page = routeOf(text(get("sentry.segment.name"), MAX_PATH) ?? "");
   const agent = text(get("user_agent.original"), 1000);
   if (!page.startsWith("/") || !agent || !Object.keys(values).length) return [];
   const [env, release] = [get("sentry.environment"), get("sentry.release")].map((one) => text(one));

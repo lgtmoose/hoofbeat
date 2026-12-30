@@ -1,6 +1,6 @@
 // How fast a page was for its visitor: LCP, INP and CLS, as web.dev defines them. They are sent once,
 // when the page is first hidden or left. What the browser can't tell is left out.
-import { current, platform, quietly } from "./core.ts";
+import { current, platform, quietly, warn } from "./core.ts";
 
 /** What the browser says of a paint, a shift or an input. */
 interface Entry extends PerformanceEntry {
@@ -83,8 +83,14 @@ export function measure(named?: (path: string) => string | undefined): void {
       cls: knowsShifts ? Math.round(cls * 1e4) / 1e4 : undefined,
     };
     if (Object.values(numbers).every((value) => value === undefined)) return;
+    let page: string | undefined;
+    try {
+      page = named?.(path);
+    } catch (error) {
+      warn(`can't name the page: ${String(error)}`);
+    }
     const { env, release } = settings;
-    const place = { path, page: named?.(path), device, env, release };
+    const place = { path, page, device, env, release };
     // As plain text and without headers, or the browser would first ask the server whether it may.
     void platform
       .fetch(`${target.origin}/v1/vitals?key=${target.key}`, {

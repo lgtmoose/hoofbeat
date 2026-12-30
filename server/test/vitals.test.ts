@@ -164,20 +164,33 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
     ["/orders/17/", "/orders/:id"],
     ["/orders/17/items/3?a=/b#c", "/orders/:id/items/:id"],
     ["/u/4F9C1D0E-59F1-4F6B-9C39-0A7A5F9E2B11", "/u/:id"],
-    ["/o/507f1f77bcf86cd799439011", "/o/:id"],
-    ["/pay/pi_3MtwBwLkdIwHu7ix28a3tqPa", "/pay/:id"],
-    ["/day/2026-12-30", "/day/:id"],
-    ["/v2/docs/oauth2/covid-19", "/v2/docs/oauth2/covid-19"],
-    ["/pay/cus_NffrFeUfNV2Hib42", "/pay/:id"],
+    ["/pay/pi_3MtwBwLkdIwHu7ix28a3tqPa/INV-10017", "/pay/:id/:id"],
     ["/k/01ARZ3NDEKTSV4RRFFQ69G5FAV", "/k/:id"],
+    ["/day/2026-12-30/2026", "/day/:id/:id"],
+    // Tokens, also without a digit, or of letters that no word has.
+    ["/reset/Ab3-x9_QkZ7vT1mN-pL0sYw2", "/reset/:id"],
+    ["/reset/QkZvTmNpLsYw", "/reset/:id"],
+    ["/reset/kqzjxvwpkqzjxvwpkqzjxvwpk", "/reset/:id"],
+    ["/reset/KQZJXVWPKQZJXVWP", "/reset/:id"],
+    ["/invite/jane@example.com", "/invite/:id"],
+    ["/v2/docs/oauth2/covid-19", "/v2/docs/oauth2/covid-19"],
     ["/wiki/2024_Summer_Olympics", "/wiki/2024_Summer_Olympics"],
-    ["/blog/our-10-best-tips-for-the-new-year", "/blog/our-10-best-tips-for-the-new-year"],
-    ["/internationalization/facade/decade", "/internationalization/facade/decade"],
+    ["/blog/how-to-ship-in-2026", "/blog/how-to-ship-in-2026"],
+    [
+      "/internationalization/JavaScript/FAQ/index.html",
+      "/internationalization/JavaScript/FAQ/index.html",
+    ],
+    // A browser writes these with %.
+    ["/caf%C3%A9/cafe%CC%81", "/café/café"],
+    ["/%E8%A3%BD%E5%93%81/%E3%82%B3%E3%83%BC%E3%83%92%E3%83%BC", "/製品/コーヒー"],
+    ["/my%20files", "/my files"],
+    ["/a%2Fb/a%0Ab/a%E2%80%AEb/%E9/%", "/:id/:id/:id/:id/:id"],
   ] as const)
     assert.equal(patternOf(path), pattern);
   // Not even with the worst path does it take long.
   const begin = performance.now();
-  for (const one of ["1", "a", "1-", "/", "1a", "?"]) patternOf(`/${one.repeat(1000)}!`);
+  for (const one of ["1", "a", "1-", "/", "1a", "?", "A", "aBc", "Abc", "%41", "é"])
+    patternOf(`/${one.repeat(2000 / one.length)}!`);
   assert.ok(performance.now() - begin < 50);
 
   const { send, read } = await start(t);
@@ -185,13 +198,16 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
   await send({ page: "/year/2026", path: "/y/2026", device: "phone", cls: 0 });
   // The path as it was is no name, or a function that names some pages would undo this for the rest.
   await send({ page: "/orders/17", path: "/orders/17", device: "phone", cls: 0 });
-  await send({ path: "/invite/jane@example.com", device: "phone", cls: 0 });
-  await send({ path: `/${"é".repeat(5000)}`, device: "phone", cls: 0 });
+  await send({ page: "/invite/jane@example.com", device: "phone", cls: 0 });
+  await send({ page: `/${"𝒳".repeat(500)}`, device: "phone", cls: 0 });
+  await send({ path: `/${"%E8%A3%BD".repeat(150)}`, device: "phone", cls: 0 });
   const names = (await read("/vitals"))["pages"].map((one: { page: string }) => one.page);
   assert.ok(names.includes("/year/2026"));
   assert.ok(names.includes("/orders/:id"), names.join());
   assert.doesNotMatch(names.join(), /jane/);
-  assert.equal(Math.max(...names.map((name: string) => name.length)), 200);
+  // Cut by characters, after they are decoded.
+  assert.ok(names.includes(`/${"𝒳".repeat(199)}`));
+  assert.ok(names.includes(`/${"製".repeat(150)}`));
 });
 
 test("whatever the numbers are, only a few statements are kept", async (t) => {
@@ -310,6 +326,16 @@ test("the spans that Sentry's browser SDK sends for these numbers count too", as
   assert.deepEqual([page, device], ["/orders/:id", "phone"]);
   assert.deepEqual([lcp.count, inp.count, cls.count, cls.p75], [1, 1, 1, 0]);
   assert.deepEqual((await read("/endpoints"))["endpoints"], []);
+  // A ? can be a part of a route. An older SDK may send an address instead.
+  const routes = {
+    "/:lang?/about": "/:lang?/about",
+    "/[lang]/$slug/*?token=abc": "/[lang]/$slug/*",
+    "/reset/Ab3-x9_QkZ7vT1mN-pL0sYw2": "/reset/:id",
+  };
+  for (const [route, page] of Object.entries(routes)) {
+    await envelope([span("cls", 0, { "sentry.segment.name": route })]);
+    assert.equal((await store.vitals.pages(NOW, { page })).length, 1, route);
+  }
   // Each takes a moment, so an envelope can't bring thousands.
   const many = Array.from({ length: 5000 }, () => span("inp", 90));
   assert.deepEqual(await envelope(many), { ignored: ["span"] });

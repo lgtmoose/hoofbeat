@@ -168,7 +168,7 @@ It also measures [how fast each page was](https://github.com/lgtmoose/hoofbeat#p
 | `vitals`             | The share of page loads that is measured, from 0 to 1 (1). `0` turns it off          |
 | `page`               | Names the page from its path: `(path) => path.replace(/^\/blog\/.+/, "/blog/:post")` |
 
-Without `page`, or when it returns nothing or the path as it was, the server replaces the IDs in the path.
+Without `page`, or when it throws or returns nothing or the path as it was, the server names the page: [each part of the path that doesn't read like a name becomes `:id`](https://github.com/lgtmoose/hoofbeat#page-speed).
 
 - **Small:** 4.5 KB, minified and gzipped. 1 KB of that measures the speed of pages.
 - **Sessions:** with `release` set, it also counts page loads and how many of them had an error that nothing caught, for the Releases page.

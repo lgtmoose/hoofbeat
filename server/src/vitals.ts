@@ -83,7 +83,7 @@ export class Vitals {
     const hour = Math.floor(now / HOUR);
     for (const { env, release = "", page, device, values } of loads) {
       // The address of a page can hold a secret, and half of one couldn't be recognised.
-      const name = this.#store.redactData(page).slice(0, MAX_NAME).toWellFormed();
+      const name = Array.from(this.#store.redactData(page)).slice(0, MAX_NAME).join("");
       const id = this.#page(project, sameEnv(env) || "production", name, device, now);
       const rows = this.#store.rows(
         "SELECT hour, release FROM vitals WHERE page = ? AND hour > ?",

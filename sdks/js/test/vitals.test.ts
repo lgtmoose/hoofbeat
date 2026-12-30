@@ -90,6 +90,22 @@ test("a page that is left without being hidden first is sent too", () => {
   assert.equal(sent[0]?.["page"], "/orders/:order");
 });
 
+test("a page whose name can't be made is sent without one, and the app is told once", (t) => {
+  const told = t.mock.method(console, "warn", () => undefined);
+  for (let n = 0; n < 2; n++) {
+    measure(() => {
+      throw new Error("no router yet");
+    });
+    page.dispatchEvent(new Event("pagehide"));
+  }
+  assert.deepEqual(
+    sent.map((one) => [one["path"], one["page"], one["lcp"]]),
+    Array(2).fill(["/orders/17", undefined, 1235]),
+  );
+  assert.equal(told.mock.callCount(), 1);
+  assert.match(String(told.mock.calls[0]?.arguments[0]), /name the page: Error: no router yet/);
+});
+
 test("CLS is the worst group of shifts", () => {
   const of = (...shifts: object[]) => {
     entries["layout-shift"] = shifts;
