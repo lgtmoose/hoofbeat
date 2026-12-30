@@ -10,7 +10,7 @@
     "test:browser": "node --test test/browser.mjs"
   },
   "dependencies": {
-    "@duckdb/node-api": "2.0.1-r.1",
+    "@duckdb/node-api": "2.0.1-r.2",
     "croner": "^11.2.0",
     "nodemailer": "^10.6.8"
   },
