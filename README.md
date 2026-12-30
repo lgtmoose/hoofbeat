@@ -259,7 +259,7 @@ Schedules are cron expressions with five fields, or `every 5 minutes`. The short
 
 Your apps can go on sending to Sentry through Hoofbeat, so only one DSN changes. Give the Sentry SDK in your app the DSN of a Hoofbeat project. Then, on the Projects page, open "Copies to Sentry" of that project and enter the DSN that the app had before. Or use the API: `PUT /api/v1/projects/<id>` with `{"sentryDsn": "https://..."}`, and `null` to stop. Only an admin can change it, and the Activity page shows who did.
 
-- **Everything goes on to Sentry:** also traces, replays, attachments and the rest that Hoofbeat itself ignores. Only the DSN and the key are changed. The address, browser and site of the sender go with it. If there is a proxy in front of Hoofbeat, it has to send `X-Forwarded-For`, as those in `deploy/` do.
+- **Everything goes on to Sentry:** also traces, replays, attachments and the rest that Hoofbeat itself ignores. Only the DSN and the key are changed, also the key inside a trace. The address, browser and site of the sender go with it. If there is a proxy in front of Hoofbeat, it has to send `X-Forwarded-For`, as those in `deploy/` do.
 - **The copy still has personal data in it.** It is what your app sent, before Hoofbeat [removes anything](#secrets-and-personal-data), because Sentry got the same before.
 - **Hoofbeat never waits for Sentry.** A copy leaves after the app has its answer, and has 10 seconds. At most 100 copies and 30 MB are on their way at once, for all projects together. Above that, copies are dropped. Each copy does take some work: on one core, 200 events a second are answered as fast as without copies, but at 500 the slowest 1% took about 0.6 seconds instead of 0.08.
 - **When Hoofbeat can't store or read an envelope,** such as with a full disk, Sentry still gets its copy. An envelope with a wrong key, or of more than 20 MB unpacked, goes nowhere.
@@ -269,7 +269,7 @@ Your apps can go on sending to Sentry through Hoofbeat, so only one DSN changes.
 
 Tested with a stand-in for Sentry and Sentry's Node SDK, not with Sentry itself yet.
 
-Not covered: trying again, so a copy that fails is lost, as are those on their way during a restart. The limits that Sentry reports in an answer other than 429, which the SDK doesn't hear about. The key inside a trace, which stays Hoofbeat's, so rules in Sentry for sampling traces may not apply. What comes in by other routes than the Sentry SDK's, such as pings and OpenTelemetry. Pings to other cron services.
+Not covered: trying again, so a copy that fails is lost, as are those on their way during a restart. The limits that Sentry reports in an answer other than 429, which the SDK doesn't hear about. The key inside a trace that began in an app of another Hoofbeat project, which stays as it is, so Sentry's rules for sampling that trace may not apply. What comes in by other routes than the Sentry SDK's, such as pings and OpenTelemetry. Pings to other cron services.
 
 ## How a job is judged
 

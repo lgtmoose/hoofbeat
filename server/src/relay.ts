@@ -108,10 +108,16 @@ export class Relay {
       const { origin, username, pathname } = new URL(dsn);
       const end = body.indexOf(10);
       const first = parseJson(end < 0 ? body : body.subarray(0, end));
+      // Sentry finds its rules for sampling a trace by the key in it.
+      const trace = first["trace"] as { public_key?: unknown } | null | undefined;
+      const ours = "SELECT 1 FROM keys WHERE key = ? AND project = ?";
+      const key = trace?.public_key;
+      if (trace && typeof key === "string" && this.#store.rows(ours, key, project).length)
+        trace.public_key = username;
       const line = Buffer.from(JSON.stringify({ ...first, ...("dsn" in first && { dsn }) }));
       const auth = String(headers["x-sentry-auth"] ?? "");
       const client = /sentry_client=([\w./-]+)/.exec(`${auth} ${url?.replaceAll("%2F", "/")}`)?.[1];
-      const key = `sentry_key=${username}${client ? `, sentry_client=${client}` : ""}`;
+      const sender = `sentry_key=${username}${client ? `, sentry_client=${client}` : ""}`;
       // The one before Hoofbeat, as Sentry reads it from its own proxies.
       const from = headers["x-forwarded-for"] ?? socket.remoteAddress?.replace("::ffff:", "");
       const { "user-agent": agent, origin: page, referer } = headers;
@@ -124,7 +130,7 @@ export class Relay {
             method: "POST",
             headers: {
               "content-type": "application/x-sentry-envelope",
-              "x-sentry-auth": `Sentry sentry_version=7, ${key}`,
+              "x-sentry-auth": `Sentry sentry_version=7, ${sender}`,
               [MARK]: "1",
               ...(from && { "x-forwarded-for": String(from) }),
               ...(agent && { "user-agent": agent }),

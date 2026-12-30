@@ -152,7 +152,7 @@ test("Sentry gets each envelope as it was sent, with its own DSN and from the sa
   assert.deepEqual(JSON.parse(body.subarray(0, body.indexOf(10)).toString()), {
     event_id: "e1",
     dsn: DSN,
-    trace: { public_key: key },
+    trace: { public_key: "abc123" },
   });
   assert.deepEqual(body.subarray(body.indexOf(10)), replay.subarray(replay.indexOf(10)));
 
@@ -161,6 +161,10 @@ test("Sentry gets each envelope as it was sent, with its own DSN and from the sa
   assert.deepEqual(await after(2), { passed: 2, failed: 0, dropped: 0 });
   assert.match(String(got[1]?.headers["x-sentry-auth"]), /sentry\.javascript\.react\/9\.1$/);
   assert.equal(got[1]?.headers["x-forwarded-for"], "127.0.0.1");
+  // A trace that began in an app with another key keeps that one.
+  await post(envelope(key).replace(`"public_key":"${key}"`, '"public_key":"other"'));
+  await after(3);
+  assert.match(String(got[2]?.body), /"public_key":"other"/);
   assert.match(String(got[1]?.body), /jane@example\.com/, "personal data is still in the copy");
   assert.equal(store.issues("open").length, 1);
 
@@ -170,7 +174,7 @@ test("Sentry gets each envelope as it was sent, with its own DSN and from the sa
   await point(null);
   await post(envelope(key));
   await sleep(50);
-  assert.equal(got.length, 2);
+  assert.equal(got.length, 3);
 });
 
 test("a copy goes to Sentry also when Hoofbeat can't store the envelope", async (t) => {
