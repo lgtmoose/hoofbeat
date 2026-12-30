@@ -195,6 +195,9 @@ main nav a.tile {
   flex: 1;
   min-width: 0;
 }
+.issue > button {
+  align-self: center;
+}
 .issue > small:last-child {
   text-align: right;
 }

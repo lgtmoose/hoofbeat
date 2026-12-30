@@ -358,7 +358,7 @@ export class Alerts {
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS}
            AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
-       UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
+       UNION SELECT 'errors', env FROM issues AS place WHERE coalesce(owner, 0) = 0 AND NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,
       JSON.stringify(this.channels.filter((one) => !one.isBroken).map(({ name }) => name)),
@@ -595,10 +595,12 @@ export class Alerts {
   #errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Row[] {
     return this.#store.rows(
       `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
-         last AS time, id AS issue, ${NAMED}, project AS projectId,
+         last AS time, coalesce(part, id) AS issue, ${NAMED}, project AS projectId,
          iif(sure, deploy, NULL) AS deploy
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
+         -- One that was merged into another of them isn't listed twice.
+         AND (part IS NULL OR alert IS NOT (SELECT alert FROM issues AS main WHERE main.id = issues.part))
        ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
       alert,
       first,
@@ -728,7 +730,7 @@ export function title(jobs: Change[]): string {
         ? `${broken.length} of ${count} errors still open`
         : `${count} new errors`;
     }
-    const word = only.reason.startsWith("Came back") ? "Came back" : "New error";
+    const word = /^(?:Came back|Happened) /.test(only.reason) ? "Came back" : "New error";
     return `${isBroken(only.status) ? word : "No longer open"}: ${label(only)}`;
   }
   if (only && jobs.length === 1) {

@@ -148,6 +148,23 @@ test("shows where an error is in the code that was written, and keeps two builds
   assert.match(await see(await add(traced(long, undefined))), /doesn(?:'|&#39;)t say its release/);
 });
 
+test("minified errors of two builds can be split by their messages", async (t) => {
+  const { store, origin, upload, add } = await start(t);
+  await upload("1", "assets/cart.js", ONE.map);
+  await upload("2", "assets/cart.js", TWO.map);
+  const first = await add({ ...traced(failIn(ONE.code), "1"), message: "No price" });
+  assert.equal(await add({ ...traced(failIn(TWO.code), "2"), message: "No such item" }), first);
+  await store.flush();
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
+  const page = await fetch(`${origin}/errors/${first}`, { headers: { cookie } });
+  assert.match(await page.text(), /Split by message/);
+});
+
 test("reads what Firefox, Safari and Sentry's SDKs send", async (t) => {
   const { store, upload, add, latest } = await start(t);
   await upload("1", "assets/cart.js", ONE.map);
