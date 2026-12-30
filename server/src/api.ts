@@ -346,7 +346,7 @@ export function api(
         hours: {
           type: "integer",
           minimum: 1,
-          maximum: 24 * 366,
+          maximum: 24 * 7,
           default: 24,
           description: "How many to look back. The first one counts whole",
         },

@@ -282,7 +282,8 @@ test("what is kept of a span is short and has no secrets", async (t) => {
         "url.query": "email=hunter2",
         "http.request.header.x-mine": "hunter2",
         password: "hunter2",
-        mail: "sam@example.com",
+        "rpc.method": "to sam@example.com",
+        "code.namespace": "x".repeat(9999),
         ...many,
       }),
       name: "GET /a?code=hunter2",
@@ -300,8 +301,8 @@ test("what is kept of a span is short and has no secrets", async (t) => {
   assert.equal(span.attributes["url.full"], "https://shop.example/a");
   assert.equal(query.attributes["db.statement"], "SELECT ? FROM a WHERE b = ?");
   assert.equal(span.attributes["exception.type"], "TypeError");
-  assert.equal(Object.keys(span.attributes).length, 50);
-  assert.equal(span.attributes.n1.length, 1000);
+  assert.equal(span.leftOut, 103);
+  assert.equal(span.attributes["code.namespace"].length, 1000);
 
   for (const [system, sql, clean] of [
     ["postgresql", `SELECT "a"."b1", c::text FROM t2 WHERE d = $1 AND e = 'x' AND f = -1.5 LIMIT %s`, `SELECT "a"."b1", c::text FROM t2 WHERE d = $1 AND e = ? AND f = -? LIMIT %s`], // prettier-ignore
@@ -356,43 +357,108 @@ test("what is kept of a span is short and has no secrets", async (t) => {
   assert.doesNotMatch(JSON.stringify(spans), /hunter2/);
 });
 
-test("half a secret isn't left, nor what was given to a query", async (t) => {
-  const { store, send, read } = await start(t);
+test("of a span, only attributes that are known are kept, and no address with a query", async (t) => {
+  const { store, send, envelope, read } = await start(t);
   const trace = newTrace();
-  const key = `${"x".repeat(985)} AKIA${"ABCDEFGH".repeat(2)}`;
+  const long = `${"x".repeat(985)} AKIA${"ABCDEFGH".repeat(2)}`;
   const span = request("/:lang?/about?a=hunter2", {
     trace,
-    key,
-    dsn: "postgres://app:hunter?2secret@db/shop",
-    "url.full": "https://shop.example/a#code=hunter2",
-    asked: "?name=hunter2",
-    // What stands for the first secret has a space.
-    link: "https://shop.example/a?password=hunter2&name=hunter2",
-    "db.query.parameter.0": "hunter2",
-    "db.postgresql.values": "hunter2",
-    "db.params": "hunter2",
-    "db.driver.own": "hunter2",
-    "mysql.values": "hunter2",
+    "code.function.name": long,
+    "exception.message": "user?.load is not a function: postgres://app:hunter?2secret@db/shop",
+    "url.full": "https://shop.example/a#hunter2",
+    "http.target": "/a?hunter2 b",
     "db.name": "shop",
+    // These are left out.
+    "db.query.parameter.0": "hunter2",
+    "cache.key": "session:hunter2",
+    "app.count": 1,
   });
-  const nested = { kvlistValue: { values: attributesOf({ password: "hunter2", b: "c" }) } };
+  const nested = { kvlistValue: { values: attributesOf({ password: "hunter2" }) } };
   await send([
     {
       ...span,
-      name: "GET /a?code=hunter2 postgres://app:hunter?2secret@db/shop",
-      attributes: [{ key: "form", value: nested }, ...span.attributes],
+      name: "GET https://app:hunter?2secret@shop.example/a?hunter2 b",
+      attributes: [
+        { key: "form", value: nested },
+        { key: "rpc.service", value: nested },
+        ...span.attributes,
+      ],
     },
   ]);
-  const [{ name, attributes }] = (await read(`/traces/${trace}`))["spans"];
+  const [{ name, attributes, leftOut }] = (await read(`/traces/${trace}`))["spans"];
   assert.doesNotMatch(JSON.stringify(await store.query("FROM events")), /hunter|2secret|AKIA/);
-  assert.equal(name, "GET /a postgres://app:[password removed]@db/shop");
-  assert.equal(attributes["http.route"], "/:lang?/about");
-  assert.equal(attributes["db.name"], "shop");
+  assert.equal(name, "GET https://app:[password removed]@shop.example/a");
+  assert.equal(leftOut, 5);
+  delete attributes["code.function.name"];
+  assert.deepEqual(attributes, {
+    "http.request.method": "GET",
+    "http.response.status_code": "200",
+    "http.route": "/:lang?/about",
+    "url.path": "/orders/1234",
+    "url.full": "https://shop.example/a",
+    "http.target": "/a",
+    "exception.message": "user?.load is not a function: postgres://app:[password removed]@db/shop",
+    "db.name": "shop",
+  });
+
+  const second = newTrace();
+  const seconds = NOW / 1000 - 60;
+  const spans = [
+    ["cache.get", "session:abc123"],
+    ["function", "Cart.total"],
+    ["middleware.express", "/shop/:id"],
+    [undefined, "render the cart"],
+    ["http.client", "GET https://a.example/b?c"],
+  ].map(([op, description], n) => ({
+    span_id: `${n + 1}`.repeat(16),
+    op,
+    description,
+    start_timestamp: seconds + n,
+    timestamp: seconds + n + 0.5,
+  }));
+  await envelope("transaction", {
+    contexts: { trace: { trace_id: second, span_id: ID, op: "http.server" } },
+    request: { method: "GET" },
+    transaction: "/shop/:id",
+    start_timestamp: seconds - 1,
+    timestamp: seconds + 9,
+    spans,
+  });
   assert.deepEqual(
-    ["link", "url.full", "asked"].map((one) => attributes[one]),
-    ["https://shop.example/a", "https://shop.example/a", ""],
+    (await read(`/traces/${second}`))["spans"].map((one: { name: string }) => one.name),
+    [
+      "/shop/:id",
+      "cache.get",
+      "Cart.total",
+      "/shop/:id",
+      "render the cart",
+      "GET https://a.example/b",
+    ],
   );
-  assert.equal(attributes.form, '{"password":"[password removed]","b":"c"}');
+});
+
+test("a clock that was ahead leaves no counts in the future", async (t) => {
+  const { store, read } = await start(t);
+  const add = (now: number, endpoint: string) => {
+    const one = { trace: newTrace(), env: "production", time: now, spans: [] };
+    const requests = [{ endpoint, time: now, ms: 1, hasFailed: false }];
+    return store.write(() => store.traces.add(1, [{ ...one, requests }], now));
+  };
+  await add(NOW, "GET /a");
+  await add(NOW + 90 * HOUR, "GET /a");
+  await add(NOW + 90 * HOUR, "GET /b");
+  await store.write(() => store.tick(NOW + 90 * HOUR));
+  // An hour ahead, which is usual around the end of one, stays.
+  await add(NOW + HOUR, "GET /c");
+  await store.write(() => store.tick(NOW));
+  const { endpoints } = await read("/endpoints");
+  assert.deepEqual(endpoints.map((one: any) => [one.endpoint, one.requests]).toSorted(), [
+    ["GET /a", 1],
+    ["GET /c", 1],
+  ]);
+  const [ahead] = store.rows("SELECT max(last) AS last FROM endpoints");
+  assert.equal(ahead?.["last"], Math.floor(NOW / HOUR) + 1);
+  assert.match((await read("/endpoints?hours=169"))["error"], /hours/);
 });
 
 test("nobody can fill the disk with counts", async (t) => {
@@ -548,12 +614,13 @@ test("a framework's span inside that of the server is the same request", async (
 test("a long trace is kept in several events, and a very long one says that it is cut", async (t) => {
   const { store, send, read } = await start(t);
   const trace = newTrace();
-  const long = Object.fromEntries(Array.from({ length: 9 }, (_, n) => [`n${n}`, "é".repeat(999)]));
+  const names = "code.namespace code.filepath code.function rpc.service rpc.method thread.name";
+  const long = Object.fromEntries(names.split(" ").map((name) => [name, "é".repeat(999)]));
   await send(Array.from({ length: 30 }, () => request("/a", { trace, ...long })));
   const { spans, cut } = await read(`/traces/${trace}`);
   assert.deepEqual([spans.length, cut], [30, undefined]);
   for (const { attributes } of spans)
-    assert.deepEqual([attributes.n0, attributes.n8], [long["n0"], long["n8"]]);
+    for (const [name, value] of Object.entries(long)) assert.equal(attributes[name], value);
 
   const other = newTrace();
   const event = { time: NOW, kind: "trace" as const, trace: other };

@@ -6,7 +6,6 @@ import {
   zstdDecompressSync,
   type InputType,
 } from "node:zlib";
-import { MARKER } from "./redact.ts";
 import {
   duration,
   intervalSeconds,
@@ -721,15 +720,25 @@ interface Sent {
   hasFailed: boolean;
 }
 
-/** What is long and says little, or is a secret. A query string can hold anything, and so can what is
- * given to a query. */
-const LEFT_OUT =
-  /^sentry\.(?!op$)|^process\.|^http\.(?:request|response)\.header|^(?:url|http)\.(?:query|fragment)$|^exception\.stacktrace$|\.(?:values|params|parameters?|bindings)(?:\.|$)/;
-/** Of a database, only what is known to be harmless, as each library adds names of its own. */
-const OF_DATABASE =
-  /^db\.(?:system|system\.name|name|namespace|operation|operation\.name|operation\.batch\.size|sql\.table|(?:mongodb\.)?collection(?:\.name)?|stored_procedure\.name|query\.summary|response\.status_code|response\.returned_rows|statement|query\.text)$/;
+/** The attributes that are kept, all by OpenTelemetry's names. Any other can hold anything. */
+const KEPT = new Set(
+  `http.request.method http.method http.response.status_code http.status_code http.route
+   url.full url.path url.scheme http.url http.target http.scheme http.host
+   server.address server.port net.peer.name net.peer.port net.host.name net.host.port
+   db.system db.system.name db.name db.namespace db.operation db.operation.name
+   db.operation.batch.size db.sql.table db.collection.name db.mongodb.collection
+   db.stored_procedure.name db.query.summary db.response.status_code db.response.returned_rows
+   db.statement db.query.text
+   rpc.system rpc.system.name rpc.service rpc.method rpc.grpc.status_code rpc.response.status_code
+   messaging.system messaging.operation messaging.operation.name messaging.operation.type
+   messaging.destination.name
+   exception.type exception.message error.type
+   code.function code.function.name code.namespace code.filepath code.file.path code.lineno
+   code.line.number thread.id thread.name sentry.op sentry.origin`.split(/\s+/),
+);
+/** Those that are an address, which is kept up to its query. */
+const ADDRESS = /^(?:url\.(?:full|path)|http\.(?:url|target))$/;
 const SQL = /^db\.(?:statement|query\.text)$/;
-const MAX_ATTRIBUTES = 50;
 
 /** What is cut from the pattern of an address. "/:lang?/about" and "PostsController#index" are ones. */
 const QUERY = /[?#][\w.[\]%-]+=.*/s;
@@ -778,63 +787,54 @@ export function withoutValues(sql: string, system: string): string | undefined {
   return end < sql.length ? `${kept}…` : kept;
 }
 
-/** Up to the next space, but what stands for a secret has some of its own. */
-const QUERIES = new RegExp(
-  String.raw`(?:(?<=\S)\?|[?#](?=[^\s=?#]*=))(?:${MARKER.source}|\S)*`,
-  "gi",
-);
+/** Sentry's operations whose name is one in the code, or a route. */
+const IN_CODE = /^(?:function|middleware|request_handler|router|template|view)\b/;
 
 /**
- * What is stored of a span, without what a query string or a query can give away. `clean` removes
- * secrets. It comes before anything else is cut, as half a secret can't be recognised.
+ * What is stored of a span. `clean` removes secrets. It comes before anything is cut, as half a
+ * secret can't be recognised.
  */
 function details(span: Sent, from: number, clean: <T>(value: T) => T): Span {
   const given = span.attributes();
+  const all = Object.keys(given).filter((name) => (given[name] ?? undefined) !== undefined);
   const first = (...names: string[]) => names.map((name) => text(given[name])).find(Boolean);
   const system = first("db.system.name", "db.system") ?? "";
-  const plain = (value: string) => value.replace(QUERIES, "");
+  const kept: Fields = {};
+  for (const name of all.filter((one) => KEPT.has(one))) {
+    const value = SQL.test(name) ? withoutValues(String(given[name]), system) : given[name];
+    if (["string", "number", "boolean"].includes(typeof value)) kept[name] = value;
+  }
   const cut = (value: string, most: number) => value.slice(0, most).toWellFormed();
-  const kept = Object.entries(given)
-    .filter(
-      ([name, value]) =>
-        !LEFT_OUT.test(name) &&
-        (!name.startsWith("db.") || OF_DATABASE.test(name)) &&
-        value !== null &&
-        value !== undefined,
-    )
-    .slice(0, MAX_ATTRIBUTES)
-    .map(([name, value]) => [name, SQL.test(name) ? withoutValues(String(value), system) : value]);
-  const cleaned = Object.entries(clean(Object.fromEntries(kept) as Fields)).map(([name, value]) => {
-    if (value === undefined || typeof value === "number" || typeof value === "boolean")
-      return [cut(name, MAX_NAME), value];
-    const all = typeof value === "string" ? value : JSON.stringify(value);
-    const isRoute = name === "http.route";
-    const short = isRoute ? all.replace(QUERY, "") : plain(all);
-    return [cut(name, MAX_NAME), cut(SQL.test(name) ? all : short, 1000)];
+  const address = (value: string) => value.replace(/[?#][^]*/, "");
+  const attributes = Object.entries(clean(kept)).map(([name, value]) => {
+    if (typeof value !== "string") return [name, value];
+    const route = name === "http.route" ? value.replace(QUERY, "") : value;
+    return [name, cut(ADDRESS.test(name) ? address(value) : route, 1000)];
   });
-  let name = text(span.name, Infinity) ?? "";
-  // It can be the whole query, above all from Sentry's SDKs.
-  const isQuery = system || /^db\b/.test(first("sentry.op") ?? "") || Object.keys(given).some((one) => SQL.test(one)); // prettier-ignore
-  if (!isQuery) name = plain(clean(name));
-  else if (!/^[a-z_.-]+$/i.test(name))
-    name =
-      withoutValues(name, system) ??
-      ([
-        first("db.operation.name", "db.operation"),
-        first("db.collection.name", "db.sql.table", "db.mongodb.collection"),
-      ]
-        .filter(Boolean)
-        .join(" ") ||
-        "database");
   return {
     // Together, as an ID that is only digits could be taken for a card number.
     ids: `${String(span.id)}-${SPAN_ID.test(String(span.parent)) ? String(span.parent) : ""}`.toLowerCase(),
-    name: cut(clean(name), MAX_NAME),
+    name: cut(nameOf(), MAX_NAME),
     at: Math.round((span.start - from) * 1000) / 1000,
     ms: Math.round((span.end - span.start) * 1000) / 1000,
     ...(span.hasFailed && { failed: true }),
-    attributes: Object.fromEntries(cleaned) as Fields,
+    attributes: Object.fromEntries(attributes) as Fields,
+    ...(all.length > attributes.length && { leftOut: all.length - attributes.length }),
   };
+
+  /** Some hold what the span was about, such as a query, an address or the key in a cache. */
+  function nameOf(): string {
+    const name = clean(text(span.name, Infinity) ?? "");
+    const op = first("sentry.op") ?? "";
+    if (system || /^db\b/.test(op) || all.some((one) => SQL.test(one))) {
+      if (/^[a-z_.-]+$/i.test(name)) return name;
+      const place = first("db.collection.name", "db.sql.table", "db.mongodb.collection");
+      const known = [first("db.operation.name", "db.operation"), place].filter(Boolean).join(" ");
+      return clean(withoutValues(text(span.name, Infinity) ?? "", system) ?? (known || "database"));
+    }
+    if (/^http\b/.test(op) || first("http.request.method", "http.method")) return address(name);
+    return op && !IN_CODE.test(op) ? clean(op) : name;
+  }
 }
 
 const idOf = (id: unknown) => String(id).toLowerCase();

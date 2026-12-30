@@ -18,6 +18,8 @@ export interface Span {
   ms: number;
   failed?: true;
   attributes: Record<string, unknown>;
+  /** How many more it had. */
+  leftOut?: number;
 }
 
 interface Request {
@@ -279,6 +281,16 @@ export class Traces {
       })
       .sort((a, b) => b.requests - a.requests)
       .slice(0, limit);
+  }
+
+  /** Once a clock that was ahead is right again. The next hour stays: it is here soon. */
+  setBack(now: number) {
+    const next = Math.floor(now / HOUR) + 1;
+    this.#store.run(
+      "DELETE FROM requests WHERE endpoint IN (SELECT id FROM endpoints WHERE last > ?1) AND hour > ?1",
+      next,
+    );
+    this.#store.run("UPDATE endpoints SET last = ?1 - 1 WHERE last > ?1", next);
   }
 
   /** Deletes the counts from before a time, and those of endpoints that are gone. */

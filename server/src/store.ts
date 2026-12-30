@@ -2192,6 +2192,7 @@ export class Store {
         String(now),
       );
       this.#correctDeploys(now);
+      this.traces.setBack(now);
       this.#past.clear();
     }
     if (isBack || outage || now - alive >= 10_000 || now === alive) this.meta("alive", String(now));
