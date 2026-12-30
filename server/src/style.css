@@ -329,6 +329,7 @@ h1 {
 }
 .door {
   align-self: start;
+  width: calc(100% - 32px);
   max-width: 400px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -425,9 +426,6 @@ main nav {
   border-radius: 7px;
   background: var(--raised);
   padding: 2px;
-}
-main nav:not(:has(a)) {
-  display: none;
 }
 main nav + form {
   margin-top: 14px;
@@ -566,7 +564,9 @@ nav small {
 }
 .list tr[aria-current] {
   background: var(--hover);
-  box-shadow: -3px 0 var(--link);
+}
+.list tr[aria-current] td:first-child {
+  box-shadow: inset 3px 0 var(--link);
 }
 .list td.full {
   white-space: normal;
@@ -928,10 +928,6 @@ p.state {
 }
 .row {
   justify-content: space-between;
-}
-/* A long name shrinks before what stands next to it is pushed to its own line. */
-.row > .short {
-  flex: 1 1 320px;
 }
 /* Text from outside can be long. All of it is on the page that it links to. */
 .short {
@@ -1627,6 +1623,25 @@ svg g:hover {
   .about {
     position: static;
     margin-top: 16px;
+  }
+  .list tr[aria-current] td:first-child {
+    padding-left: 9px;
+  }
+  /* As wide as the tools, or it would leave the screen. */
+  .tools {
+    position: relative;
+  }
+  .tools .menu {
+    position: static;
+  }
+  .tools .menu > :not(summary) {
+    left: 0;
+    right: 0;
+    top: 100%;
+    width: auto;
+  }
+  .about:first-child + div > h2:first-child {
+    margin-top: 28px;
   }
   .about > .props {
     display: grid;

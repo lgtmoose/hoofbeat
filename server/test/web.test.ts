@@ -401,6 +401,23 @@ test("older events come by number, so new ones shift nothing", async (t) => {
   assert.deepEqual([third.lines[0], third.lines.length, third.older], [20, 20, undefined]);
 });
 
+test("another filter of the events keeps the rest, and starts at the newest", async (t) => {
+  const { see } = await start(t);
+  const text = await see("/events?text=slow&service=web&last=7d&before=9");
+  assert.match(text, /href="\/events\?text=slow&amp;service=web&amp;last=7d&amp;kind=log"/);
+  assert.match(text, /href="\/events\?text=slow&amp;service=web&amp;last=30d"/);
+  // The search field and the other filters are forms of their own, and send the rest along.
+  for (const [asked, others] of [
+    ["Search events", ["service", "last"]],
+    ['class="sheet"', ["text", "last"]],
+  ] as const) {
+    const form = text.split("<form").find((one) => one.split("</form>")[0]?.includes(asked));
+    for (const other of others)
+      assert.match(String(form), new RegExp(`type="hidden" name="${other}"`));
+    assert.doesNotMatch(String(form), /name="before"/);
+  }
+});
+
 test("an event shows what else happened around it", async (t) => {
   const { store, see, ping, time } = await start(t);
   const minute = 60_000;
