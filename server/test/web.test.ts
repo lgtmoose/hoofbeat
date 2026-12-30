@@ -924,6 +924,11 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*once\. First/);
 
   assert.ok(!page.includes("Split by message"), "all of its messages are the same");
+  store.run("UPDATE issues SET owner = 0 WHERE id = 4");
+  assert.ok(page.includes("1 week") && !(await see("/errors/4")).includes("1 week"));
+  const once = await act("/errors", [["id", "4"], ["status", "week"]]); // prettier-ignore
+  assert.match(await once.text(), /role="alert"[^>]*>What Hoofbeat itself found/);
+  assert.equal(once.status, 400);
   assert.match(await see("/errors/5"), /Split by message/);
   await act("/errors/5", { action: "split" });
   assert.match(await see("/errors/5"), /This was split\./);

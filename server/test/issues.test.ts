@@ -933,22 +933,25 @@ test("merged errors are one, and each can be taken out again", async (t) => {
   assert.deepEqual(await step(["b"], HOUR, { release: "1.2" }), [], "it was there before the fix");
 });
 
-test("a merge never hides an open error, and tells nobody twice", async (t) => {
+test("merged errors go on in an alert that people were told of", async (t) => {
   const { store, alerts, step, time } = await setup(t);
   const merge = (...ids: number[]) => store.write(() => store.merge(ids, time.now));
-  const mark = (id: number, status: "fixed" | "ignored") =>
+  const mark = (id: number, status: "fixed" | "ignored" | "open") =>
     store.write(() => store.resolve(id, status, "Sam", time.now));
   await step(["a"], HOUR);
   await step(["b"], HOUR);
-  await step(["c"], HOUR);
-  await mark(1, "fixed");
-  await mark(2, "ignored");
-  await merge(1, 2, 3);
+  for (const status of ["fixed", "ignored"] as const) {
+    await mark(1, status);
+    await assert.rejects(merge(1, 2), /Only open errors/);
+  }
+  // Opened by hand, it has no open alert of its own.
+  await mark(1, "open");
+  await merge(1, 2);
   assert.deepEqual(
     alerts.open().map(({ id, jobs }) => [id, jobs.map(({ job, issue }) => [job, issue])]),
-    [[3, [["E: a", 1]]]],
+    [[2, [["E: a", 1]]]],
   );
-  assert.deepEqual(await step(["a", "b", "c"], 2 * HOUR), []);
+  assert.deepEqual(await step(["a", "b"], 2 * HOUR), []);
   // Taken out, it is in the same alert, which is over when both are marked.
   await store.write(() => store.takeOut(1, 2));
   assert.deepEqual(alerts.open()[0]?.jobs.map(({ issue }) => issue), [1, 2]); // prettier-ignore
@@ -956,29 +959,32 @@ test("a merge never hides an open error, and tells nobody twice", async (t) => {
   assert.equal(alerts.open().length, 1);
   await mark(2, "ignored");
   assert.equal(alerts.open().length, 0);
-  assert.deepEqual(await step(["b"], HOUR), []);
 
   // Two that wait for the same message, and one of them was told of.
   await step(["d"], MINUTE);
   await step(["e", "f"], MINUTE);
-  await merge(4, 5);
+  await merge(3, 4);
   time.now += HOUR;
   assert.deepEqual(await step([], HOUR), ["New error: E: f"]);
 
   // Those that share an alert are one line of it.
   await step(["g", "h", "i"], HOUR);
-  await merge(7, 8);
-  assert.deepEqual(alerts.open()[0]?.jobs.map(({ issue }) => issue), [7, 9]); // prettier-ignore
+  await merge(6, 7);
+  assert.deepEqual(alerts.open()[0]?.jobs.map(({ issue }) => issue), [6, 8]); // prettier-ignore
+});
 
-  // With nothing open, a fixed one goes before an ignored one.
-  for (const id of [5, 6]) await mark(id, "ignored");
-  for (const id of [7, 9]) await mark(id, "fixed");
-  await mark(3, "fixed");
-  await merge(6, 3);
-  assert.equal(store.issue(6)?.status, "fixed");
-  await merge(6, 4);
-  assert.equal(store.issue(4)?.status, "fixed");
-  assert.equal(alerts.open().length, 0);
+test("a merge keeps the latest releases of each", async (t) => {
+  const { store, step, time } = await setup(t);
+  await step(["a", "b"]);
+  const names = (name: string) => JSON.stringify(Array.from({ length: 90 }, (_, n) => name + n));
+  store.run("UPDATE issues SET releases = iif(id = 1, ?, ?)", names("a"), names("b"));
+  await store.write(() => store.merge([1, 2], time.now));
+  const releases = JSON.parse(store.issue(1)?.releases ?? "") as string[];
+  assert.deepEqual([releases.length, releases[0]], [100, "b40"]);
+  assert.deepEqual(releases.slice(-2), ["b89", "a89"]);
+  await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
+  time.now += HOUR;
+  assert.deepEqual(await step(["a"], HOUR, { release: "a89" }), []);
 });
 
 test("what is taken out again is never silent", async (t) => {
@@ -1006,7 +1012,7 @@ test("what is taken out again is never silent", async (t) => {
   assert.deepEqual(about(), [["E: b"]]);
 });
 
-test("only errors of one place can be merged, and not what a check found", async (t) => {
+test("only errors of one place can be merged, and not what Hoofbeat found", async (t) => {
   const { store, step, time } = await setup(t);
   await store.write(() => store.addProject("other"));
   await step(["a", "b"]);
@@ -1019,11 +1025,17 @@ test("only errors of one place can be merged, and not what a check found", async
   const merge = (...ids: number[]) => store.write(() => store.merge(ids, time.now));
   await assert.rejects(merge(1, 3), /same project and environment/);
   await assert.rejects(merge(1, 5), /same project and environment/);
-  await assert.rejects(merge(1, 2), /a check found/);
-  // A warning of an older version has no owner.
-  store.run("UPDATE issues SET owner = NULL");
-  store.run("INSERT INTO warnings VALUES (2, 9, 'shop.example', 1)");
-  await assert.rejects(merge(1, 2), /a check found/);
+  await assert.rejects(merge(1, 2), /Hoofbeat itself/);
+  // It is told once, so it would never open again.
+  const own = { time: time.now, kind: "error" as const, message: "expires" };
+  await store.write(() => store.addEvents(1, [own], { isOwn: true }));
+  await assert.rejects(merge(1, 6), /Hoofbeat itself/);
+  for (const how of [{ ms: HOUR }, { times: 1 }])
+    await assert.rejects(
+      store.write(() => store.resolve(6, "ignored", "Sam", time.now, how)),
+      /only be ignored for good/,
+    );
+  await store.write(() => store.resolve(6, "ignored", "Sam", time.now));
   await assert.rejects(merge(1, 1, 99, Number.NaN), /two or more/);
   assert.equal(store.countIssues({}), 5);
   await merge(4, 1);

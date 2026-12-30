@@ -44,6 +44,7 @@ import {
   type Run,
   type Store,
   crashFree,
+  isOwn,
   sameEnv,
 } from "./store.ts";
 
@@ -853,7 +854,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           issues.length > 0 &&
           html`<div class="actions bulk">
             <span>Mark as:</span> ${marks(status)}
-            ${issues.length > 1 && html`<span class="muted">Or:</span> <button name="action" value="merge" class="quiet">Merge</button>`}
+            ${status === "open" && issues.length > 1 && html`<span class="muted">Or:</span> <button name="action" value="merge" class="quiet">Merge</button>`}
           </div>`
         }
       </form>`;
@@ -861,15 +862,18 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
   }
 
   /** The buttons that change errors with this status. */
-  const marks = (status: IssueStatus) => {
+  const marks = (status: IssueStatus, canWait = true) => {
     const button = (to: string, words: string, look: string) =>
       html`<button name="status" value="${to}" class="${look}">${words}</button>`;
     return status === "open"
       ? html`${button("fixed", "Fixed", "")} ${button("ignored", "Ignored", "quiet")}
-          <span class="actions"
+        ${
+          canWait &&
+          html`<span class="actions"
             ><span class="muted">Ignore for:</span>
             ${[...WHILES].map(([to, { words }]) => button(String(to), words, "quiet"))}</span
           >`
+        }`
       : button("open", "Open again", "quiet");
   };
 
@@ -878,7 +882,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const parts = store.parts(issue.id);
     const canChange = may(user, "member");
     const isMixed = samples.some(({ message }) => message !== samples[0]?.message);
-    const canSplit = canChange && !issue.split && isMixed;
+    const canSplit = canChange && ![issue, ...parts].every(({ split }) => split) && isMixed;
     // As they are grouped when they arrive. Is there one whose events say different things?
     const all = canSplit ? samples.map((one) => store.maps.resolve(issue.project, one).event) : [];
     const kinds = (isSplit: boolean) => new Set(all.map((one) => describe(one, isSplit).hash)).size;
@@ -954,7 +958,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
         may(user, "member") &&
         html`<form method="post" class="actions">
           ${issue.status === "open" && html`<span class="muted">Mark as:</span>`}
-          ${marks(issue.status)}
+          ${marks(issue.status, !isOwn(issue))}
         </form>`
       }
       ${issue.alert && html`<p><a href="/alerts/${issue.alert}">See its alert</a></p>`}
@@ -1406,23 +1410,21 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     if (pathname === "/errors" && form) {
       const { to, ignored } = chosenIn(form);
       const ids = form.getAll("id").slice(0, MAX_ISSUES).map(Number);
-      if (form.get("action") === "merge") {
-        try {
-          await store.write(() => store.merge(ids, clock()));
-        } catch (error) {
-          return errors(user, searchParams, setup.refusal(error));
-        }
-        searchParams.set("done", "merged");
-        return redirect(`/errors?${searchParams.toString()}`);
-      }
+      const isMerge = form.get("action") === "merge";
       const from = statusIn(searchParams);
       // Somebody else may have marked one since the list was shown.
       const mark = () => {
+        if (isMerge) return store.merge(ids, clock());
         const left = ids.filter((one) => store.issue(one)?.status === from);
         for (const one of left) if (to) store.resolve(one, to, user.name, clock(), ignored);
         return left.length;
       };
-      if (to && (await store.write(mark))) searchParams.set("done", "marked");
+      try {
+        if ((isMerge || to) && (await store.write(mark))) searchParams.set("done", "marked");
+      } catch (error) {
+        return errors(user, searchParams, setup.refusal(error));
+      }
+      if (isMerge) searchParams.set("done", "merged");
       return redirect(`/errors?${searchParams.toString()}`);
     }
     if (pathname === "/errors") return errors(user, searchParams);

@@ -821,6 +821,42 @@ test("an ignored error that opens again names no deploy from long ago", async (t
   assert.equal(await told(), undefined);
 });
 
+test("a merged error doesn't name the deploy of another alert", async (t) => {
+  const { store, time, fail, project, alerts, brought } = await start(t);
+  const deploy = (release: string) =>
+    store.write(() => {
+      const sent = { release, service: "", env: "production", commits: [], by: "Kim" };
+      store.deploy(project, sent, time.now);
+    });
+  const deployed = async () => {
+    await store.write(() => alerts.group(time.now));
+    return alerts.open().map(({ jobs }) => jobs.map((job) => job.deployed?.length ?? 0));
+  };
+  await deploy("1.0");
+  await fail("Main", "1.0");
+  assert.deepEqual(await deployed(), [[1]]);
+  await store.write(() => {
+    store.resolve(1, "fixed", "Sam", time.now);
+    store.resolve(1, "open", "Sam", time.now);
+  });
+  time.now += 30 * DAY;
+  await deploy("2.0");
+  await fail("Part", "2.0");
+  assert.deepEqual(await deployed(), [[1]]);
+  // It goes on in the alert of 2.0, which 1.0 has nothing to do with.
+  await store.write(() => store.merge([1, 2], time.now));
+  assert.deepEqual(await deployed(), [[0]]);
+  // It comes back in 3.0, and then the part is in that alert, which 2.0 has nothing to do with.
+  await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
+  time.now += DAY;
+  await deploy("3.0");
+  await fail("Main", "3.0");
+  assert.deepEqual(await deployed(), [[1]]);
+  await store.write(() => store.takeOut(1, 2));
+  assert.deepEqual(await deployed(), [[1, 0]]);
+  assert.deepEqual(brought(), [["Main"], ["Part"], []]);
+});
+
 test("what was merged into an error counts for it when releases are compared", async (t) => {
   const { store, time, fail, project, brought } = await start(t);
   const now = time.now;

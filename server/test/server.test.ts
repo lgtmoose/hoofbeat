@@ -510,7 +510,9 @@ test("jobs keep everything when their table is replaced, and their numbers stay 
   // The steps before didn't keep these.
   await store.write(() => {
     store.run("UPDATE changes SET broke = NULL, noticed = NULL");
-    store.run("UPDATE issues SET sure = NULL");
+    store.run(
+      "UPDATE issues SET sure = NULL, owner = iif(id IN (SELECT issue FROM warnings), 0, NULL)",
+    );
   });
   await store.close();
 

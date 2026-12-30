@@ -358,7 +358,7 @@ export class Alerts {
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS}
            AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
-       UNION SELECT 'errors', env FROM issues AS place WHERE owner IS NULL AND NOT EXISTS (
+       UNION SELECT 'errors', env FROM issues AS place WHERE coalesce(owner, 0) = 0 AND NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,
       JSON.stringify(this.channels.filter((one) => !one.isBroken).map(({ name }) => name)),

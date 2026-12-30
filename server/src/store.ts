@@ -185,7 +185,7 @@ export interface Issue {
   since: number | null;
   /** The change of a job that it was told with. Without one, its alert is its own. */
   cause: number | null;
-  /** The check that raised it. */
+  /** The check that raised it, or 0 for something else that Hoofbeat itself found. */
   owner: number | null;
   /** Ignored until this time, or until it happens `times` more often, of which `more` are left. */
   until: number | null;
@@ -540,7 +540,8 @@ const MIGRATIONS = [
    ALTER TABLE issues ADD COLUMN more INTEGER;
    ALTER TABLE issues ADD COLUMN split INTEGER;
    ALTER TABLE issues ADD COLUMN part INTEGER REFERENCES issues ON DELETE CASCADE;
-   CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;`,
+   CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;
+   UPDATE issues SET owner = 0 WHERE owner IS NULL AND id IN (SELECT issue FROM warnings);`,
 ];
 
 /**
@@ -564,6 +565,9 @@ const remove = (path: string) => rmSync(path, { recursive: true, force: true });
 export const sameEnv = (env: string) => env.trim().toLowerCase();
 
 export class StoreError extends Error {}
+
+/** Hoofbeat tells what it found itself once, so it wouldn't come back after a while. */
+export const isOwn = ({ owner }: Issue) => owner !== null;
 
 /** For how long an issue is ignored. With neither, for good. */
 export interface Ignored {
@@ -1036,8 +1040,8 @@ export class Store {
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
-        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came, sure)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issues (project, env, hash, title, place, service, reason, first, last, releases, created, job, since, deploy, came_in, came_from, came, sure, owner)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         project,
         env,
         hash,
@@ -1052,6 +1056,7 @@ export class Store {
         job ?? null,
         job ? Date.now() : null,
         ...cause(),
+        counts.isOwn ? 0 : null,
       );
       return Number(added.lastInsertRowid);
     }
@@ -1365,6 +1370,10 @@ export class Store {
   /** Marks an issue by hand, or ignores it only for some milliseconds or so many times. An alert is
    * over when none of its issues is open. */
   resolve(id: number, status: IssueStatus, by: string, now: number, { ms, times }: Ignored = {}) {
+    const issue = this.issue(id);
+    if (!issue) return;
+    if ((ms || times) && isOwn(issue))
+      throw new StoreError("What Hoofbeat itself found can only be ignored for good.");
     this.run(
       `UPDATE issues SET status = ?, changed = ?, changed_by = ?, until = ?, times = ?5, more = ?5
        WHERE id = ?`,
@@ -1373,7 +1382,7 @@ export class Store {
       by,
       ms ? now + ms : null,
       times ?? null,
-      this.issue(id)?.id ?? 0,
+      issue.id,
     );
     this.#closeAlerts(now);
   }
@@ -1390,30 +1399,30 @@ export class Store {
       project === main.project && sameEnv(env) === sameEnv(main.env);
     if (!all.every(isNear))
       throw new StoreError("Only errors of the same project and environment can be merged.");
-    // The warnings of an older version have no owner.
-    const isWarning = ({ id }: Issue) =>
-      this.rows("SELECT 1 FROM warnings WHERE issue = ?", id).length > 0;
-    if (all.some((one) => one.owner || isWarning(one)))
-      throw new StoreError("What a check found can't be merged with other errors.");
+    // Others would need rules for whose mark counts.
+    if (all.some(({ status }) => status !== "open"))
+      throw new StoreError("Only open errors can be merged. Open the others again first.");
+    if (all.some(isOwn)) throw new StoreError("What Hoofbeat itself found can't be merged.");
     const chosen = JSON.stringify(all.map(({ id }) => id));
     const those = "(SELECT value FROM json_each(?1))";
-    // The one that needs people most says how it goes on, so nothing gets hidden. One that they
-    // were told of goes first, so they aren't told twice.
+    // The latest of each come last, as only so many are kept.
+    const releases = all
+      .flatMap((one) => [...(JSON.parse(one.releases) as string[]).toReversed().entries()])
+      .sort(([a], [b]) => a - b)
+      .map(([, release]) => release);
+    // It goes on in an alert that people were told of and that is open, so they aren't told twice.
+    // The deploy of that one didn't bring this one, nor the other way around.
     this.run(
       `UPDATE issues SET releases = ?2, (count, first, last) = (
            SELECT sum(count), min(first), max(last) FROM issues WHERE id IN ${those}),
-         (${MARK}, back) = (
-           SELECT ${MARK}, max(created, coalesce(back, 0)) FROM issues WHERE id IN ${those}
-           ORDER BY status <> 'open', status <> 'fixed', iif(status = 'fixed', changed, 0) DESC,
-             until IS NULL AND more IS NULL, told DESC,
-             EXISTS (SELECT 1 FROM alerts WHERE id = alert AND closed IS NULL) DESC, id LIMIT 1)
+         (${MARK}, back, sure) = (
+           SELECT ${MARK}, max(created, coalesce(back, 0)), iif(alert IS issues.alert, issues.sure, 0)
+           FROM issues AS one WHERE id IN ${those}
+           ORDER BY told DESC,
+             EXISTS (SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, id LIMIT 1)
        WHERE id = ?3`,
       chosen,
-      JSON.stringify(
-        [...new Set(all.flatMap(({ releases }) => JSON.parse(releases) as string[]))].slice(
-          -MAX_RELEASES,
-        ),
-      ),
+      JSON.stringify([...new Set(releases)].slice(0, MAX_RELEASES).toReversed()),
       main.id,
     );
     // What was merged into one of the others is now beside it, with a number of its own.
@@ -1439,8 +1448,10 @@ export class Store {
     const own = "(SELECT count FROM issues WHERE id = ?2 AND part = ?1)";
     this.run(`UPDATE issues SET count = count - coalesce(${own}, 0) WHERE id = ?1`, issue, part);
     this.run(
-      `UPDATE issues SET part = NULL, (${MARK}, back, releases) = (
-         SELECT ${MARK}, back, releases FROM issues WHERE id = ?1)
+      `UPDATE issues SET part = NULL, (${MARK}, releases, back, sure) = (
+         SELECT ${MARK}, releases, max(back, coalesce(issues.back, 0)),
+           iif(alert IS issues.alert, issues.sure, 0)
+         FROM issues AS main WHERE id = ?1)
        WHERE id = ?2 AND part = ?1`,
       issue,
       part,
