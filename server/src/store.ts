@@ -1587,15 +1587,17 @@ export class Store {
     return ids.find((id) => kept.has(id));
   }
 
-  /** The errors that came with a trace, around these times. */
-  async errorsOf(trace: string, from: number, to: number): Promise<Issue[]> {
+  /** The first 20 errors that came with a trace, around these times. Merged ones are one here, so
+   * `isCut` says whether there were more. */
+  async errorsOf(trace: string, from: number, to: number) {
     const found = await this.query(
       `SELECT DISTINCT issue FROM events WHERE kind = 'error' AND lower(trace) = $1
-         AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT) ORDER BY issue LIMIT 20`,
+         AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT) ORDER BY issue LIMIT 21`,
       [trace, from - ERROR_BEFORE_MS, to + ERROR_AFTER_MS],
     );
-    const all = found.flatMap(({ issue }) => this.issue(Number(issue)) ?? []);
-    return [...new Map(all.map((issue) => [issue.id, issue])).values()];
+    const all = found.slice(0, 20).flatMap(({ issue }) => this.issue(Number(issue)) ?? []);
+    const errors = [...new Map(all.map((issue) => [issue.id, issue])).values()];
+    return { errors, isCut: found.length > 20 };
   }
 
   /** The spans of a trace that were kept, by time. `cut` says that some of them are left out. */

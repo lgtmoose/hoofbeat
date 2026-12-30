@@ -518,6 +518,24 @@ test("a trace and its errors lead to each other", async (t) => {
   assert.ok(!(await see("/errors/2")).includes("/traces/"), "no link to one that wasn't kept");
 });
 
+test("a trace says when it has more errors than are listed, also with merged ones", async (t) => {
+  const { store, see, send } = await start(t);
+  const trace = "d".repeat(32);
+  await send([request("/a", { trace })]);
+  const add = (from: number, count: number) => {
+    const error = { time: NOW, kind: "error", message: "it broke", trace, data: {} } as const;
+    const all = Array.from({ length: count }, (_, n) => ({ ...error, type: `E${from + n}` }));
+    return store.write(() => store.addEvents(1, all));
+  };
+  await add(0, 20);
+  await store.write(() => store.merge([1, 2], NOW));
+  const page = await see(`/traces/${trace}`);
+  assert.equal(rowsOf(page, "Errors").length, 19);
+  assert.doesNotMatch(page, /There can be more/);
+  await add(20, 1);
+  assert.match(await see(`/traces/${trace}`), /There can be more/);
+});
+
 test("a number got worse only when it says something", () => {
   const some = { requests: 100, failed: 0, p50: 10, p95: 100, total: 0 };
   const than = (now: Partial<Numbers>, what: "failed" | "p95", before: Partial<Numbers> = {}) =>

@@ -193,4 +193,19 @@ test("the arrow keys go through a timeline as through folders", async (t) => {
   assert.equal(await press("k"), "b closed");
   assert.equal(await press("Enter"), "b open");
   assert.equal(await press("ArrowRight"), "c closed");
+
+  // One that is held goes on, and the page doesn't scroll.
+  await press("ArrowUp");
+  await press("ArrowUp");
+  await page.evaluate(() => (document.body.style.paddingBottom = "3000px"));
+  await page.keyboard.down("ArrowDown");
+  await page.keyboard.down("ArrowDown");
+  assert.equal(await press("ArrowDown"), "d closed");
+  assert.equal(await page.evaluate(() => scrollY), 0);
+  // Outside of the timeline, it does.
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.down("ArrowDown");
+  await page.keyboard.down("ArrowDown");
+  await page.keyboard.up("ArrowDown");
+  await page.waitForFunction(() => scrollY > 0);
 });

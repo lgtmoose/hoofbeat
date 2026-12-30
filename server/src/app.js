@@ -259,8 +259,8 @@ addEventListener("keydown", (event) => {
   }
   const { target } = event;
   if (event.key === "Escape") all("details.menu[open]").forEach((one) => (one.open = false));
-  if (event.ctrlKey || event.metaKey || event.altKey || (event.repeat && !"jk".includes(event.key)))
-    return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.repeat && !["j", "k", "ArrowDown", "ArrowUp"].includes(event.key)) return;
   if ($("dialog[open]") || target.closest?.(TYPED)) return;
   if (walk(event.key) !== false || press(event.key) !== false) event.preventDefault();
 });

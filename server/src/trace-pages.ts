@@ -38,8 +38,6 @@ const KEPT = { slowest: "Slowest", failed: "Failed", latest: "Latest" };
 /** The most endpoints on a page, and the most requests of one whose details were kept. */
 const MAX_LISTED = 100;
 const MAX_KEPT = 20;
-/** As many as store.errorsOf() finds. */
-const MAX_ERRORS = 20;
 const MAX_RELEASES = 20;
 /** The most characters of details in a timeline. */
 const MAX_DETAILS = 1_000_000;
@@ -329,7 +327,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const none =
       order === "failed" && numbers.requests && !numbers.failed
         ? "None of the counted requests failed in this time."
-        : "None are listed here. Either no details were kept, or they are listed with another request that came in the same message.";
+        : "None are listed here. Either no details were kept, or they are listed with another request that came in the same message, or in a longer time, as they came late.";
     const path = `/endpoints/${id}`;
     const body = html`<div class="tools">
         ${tabs("Time", choices(params, path, "hours", RANGES, range))}
@@ -436,7 +434,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const { spans, cut } = found;
     if (!spans.length) return undefined;
     const all = timelineOf(spans);
-    const errors = await store.errorsOf(id, all.from, all.to);
+    const { errors, isCut } = await store.errorsOf(id, all.from, all.to);
     const [root] = all.rows;
     const servicesOf = (what: "service" | "release" | "env") =>
       someOf(spans.flatMap((span) => span[what] ?? []));
@@ -488,7 +486,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
               </tr>`,
           ),
         )}
-        ${errors.length >= MAX_ERRORS && html`<p class="muted">There can be more.</p>`}`
+        ${isCut && html`<p class="muted">There can be more.</p>`}`
     }`;
     const rest = html`<h2>Timeline</h2>
       ${missing(all, !!cut)} ${timeline(all)}`;
