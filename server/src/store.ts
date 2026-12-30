@@ -587,6 +587,8 @@ const MIGRATIONS = [
      release TEXT NOT NULL, failed INTEGER NOT NULL,
      ${Array.from({ length: 33 }, (_, step) => `d${step} INTEGER NOT NULL`).join(", ")},
      PRIMARY KEY (endpoint, hour, release)) WITHOUT ROWID;`,
+  // How long they took together. Nothing for what was counted before.
+  "ALTER TABLE requests ADD COLUMN ms REAL;",
 ];
 
 /**

@@ -43,6 +43,8 @@ export interface TracePart extends Place {
 }
 
 const HOUR = 3_600_000;
+/** The most that one request adds to the total time. Anyone can send a longer one. */
+const MAX_MS = 24 * HOUR;
 /** In hours. */
 const WEEK = 168;
 /** The most endpoints that a project may use in a day. A name with an ID in it would make more. */
@@ -85,7 +87,12 @@ const within = (counts: number[], share: number) => {
 };
 
 type Row = Record<string, unknown>;
-const SUMS = ["failed", ...STEPS].map((name) => `sum(${name}) AS ${name}`).join(", ");
+/** What a row took in all, or about that when it was counted before that was kept. */
+const TOTAL = `coalesce(ms, ${STEPS.map((name, step) => `${name} * ${msAt(step)}`).join(" + ")})`;
+const SUMS = [
+  `sum(${TOTAL}) AS total`,
+  ...["failed", ...STEPS].map((name) => `sum(${name}) AS ${name}`),
+].join(", ");
 /** Of some rows with counts, together. */
 export function numbersOf(rows: Row[]): Numbers {
   const sum = (name: string) => rows.reduce((all, row) => all + Number(row[name]), 0);
@@ -95,7 +102,7 @@ export function numbersOf(rows: Row[]): Numbers {
     failed: sum("failed"),
     p50: within(counts, 0.5),
     p95: within(counts, 0.95),
-    total: Math.round(counts.reduce((all, n, step) => all + n * msAt(step), 0)),
+    total: Math.round(sum("total")),
   };
 }
 
@@ -163,7 +170,7 @@ interface Hour {
   /** Also with those of the hour before, to know what is slow. */
   usual: number[];
   /** What is new, for each release. */
-  added: Map<string, { failed: number; steps: number[] }>;
+  added: Map<string, { failed: number; ms: number; steps: number[] }>;
   known: Set<string>;
   /** How many more releases it may have. */
   room: number;
@@ -175,7 +182,7 @@ export interface Numbers {
   /** In milliseconds. */
   p50: number | null;
   p95: number | null;
-  /** Of all requests together, as near as the steps are. */
+  /** Of all requests together. */
   total: number;
 }
 /** The numbers of some hours, by their place in time. */
@@ -249,8 +256,9 @@ export class Traces {
         const given = release?.slice(0, MAX_RELEASE).toWellFormed() ?? "";
         const name = found.known.has(given) || found.room > 0 ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
-        const added = found.added.get(name) ?? { failed: 0, steps: STEPS.map(() => 0) };
+        const added = found.added.get(name) ?? { failed: 0, ms: 0, steps: STEPS.map(() => 0) };
         found.added.set(name, added);
+        added.ms += Math.min(request.ms, MAX_MS);
         found.known.add(name);
         for (const steps of [added.steps, found.usual]) steps[step]!++;
         found.requests++;
@@ -258,7 +266,7 @@ export class Traces {
       }
       if (!isKept) continue;
       // One request says in which list of kept ones it is, and where: the longest that failed, or else
-      // the main. Its time is a number, so there is no secret in it.
+      // the longest. Its time is a number, so there is no secret in it.
       const [main] = requests.toSorted(
         (a, b) => Number(b.hasFailed) - Number(a.hasFailed) || b.ms - a.ms,
       );
@@ -283,10 +291,10 @@ export class Traces {
         room -= size;
       }
     }
-    const names = ["endpoint", "hour", "release", "failed", ...STEPS];
+    const names = ["endpoint", "hour", "release", "failed", "ms", ...STEPS];
     const sum = names.slice(3).map((name) => `${name} = ${name} + excluded.${name}`);
     for (const { endpoint, hour, added } of hours.values())
-      for (const [release, { failed, steps }] of added)
+      for (const [release, { failed, ms, steps }] of added)
         this.#store.run(
           `INSERT INTO requests (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})
            ON CONFLICT DO UPDATE SET ${sum.join(", ")}`,
@@ -294,6 +302,7 @@ export class Traces {
           hour,
           release,
           failed,
+          ms,
           ...steps,
         );
     this.#store.addEvents(project, events);
@@ -432,7 +441,8 @@ export class Traces {
   endpoint(id: number, from: number) {
     const [row] = this.#store.rows("SELECT * FROM endpoints WHERE id = ?", id);
     if (!row) return undefined;
-    const sql = "SELECT * FROM requests WHERE endpoint = ? AND hour >= ? ORDER BY hour, release";
+    const sql = `SELECT *, ${TOTAL} AS total FROM requests
+      WHERE endpoint = ? AND hour >= ? ORDER BY hour, release`;
     const firsts = this.#store.rows(
       "SELECT release, min(hour) AS hour FROM requests WHERE endpoint = ? GROUP BY release",
       id,

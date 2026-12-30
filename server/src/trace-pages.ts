@@ -298,6 +298,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
             return ms === null ? undefined : ms / 1000;
           },
           isTime,
+          say: (seconds) => about(seconds * 1000),
         })}
       </section>`;
     };

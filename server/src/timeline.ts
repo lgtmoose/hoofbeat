@@ -84,7 +84,8 @@ const MIN_SHARE = 0.05;
 /** The text of a query, if the span has one. Its name isn't one: "SELECT orders" can be any. */
 export function queryOf({ attributes }: TraceSpan): string | undefined {
   const text = attributes["db.query.text"] ?? attributes["db.statement"];
-  return typeof text === "string" && text ? text : undefined;
+  // One that begins with a comment or a bracket is only kept as this.
+  return typeof text === "string" && text !== "…" && text ? text : undefined;
 }
 
 /** What a span asked a database for, if that is known well enough to say that two did the same. */

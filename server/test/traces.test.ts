@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
@@ -537,6 +538,31 @@ test("nobody can fill the disk with counts", async (t) => {
   assert.deepEqual([found?.endpoint, found?.requests], ["other endpoints", 1000]);
 });
 
+test("counts from before their total time was kept stay when Hoofbeat is updated", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  let store = await Store.open(folder);
+  const request = { endpoint: "GET /a", time: NOW, ms: 100, hasFailed: false };
+  const part = { trace: newTrace(), time: NOW, env: "production", requests: [request], spans: [] };
+  const read = async () => {
+    const [found] = await store.traces.endpoints(NOW - HOUR, {});
+    return [found!.requests, found!.total];
+  };
+  await store.write(() => {
+    store.addProject("a");
+    store.traces.add(1, [part], NOW);
+  });
+  assert.deepEqual(await read(), [1, 100]);
+  await store.close();
+  const old = new DatabaseSync(join(folder, "state.db"));
+  const version = Number(old.prepare("PRAGMA user_version").get()?.["user_version"]);
+  old.exec(`ALTER TABLE requests DROP COLUMN ms; PRAGMA user_version = ${version - 1}`);
+  old.close();
+  store = await Store.open(folder);
+  assert.deepEqual(await read(), [1, 108]);
+  await store.close();
+});
+
 test("counts are deleted in steps, so that others get their turn", async (t) => {
   const { store } = await start(t);
   const zeros = Array.from({ length: 33 }, () => 0).join();
@@ -549,7 +575,7 @@ test("counts are deleted in steps, so that others get their turn", async (t) => 
         const id = store.run(sql, project, `GET /${last++}`, Math.floor(hour)).lastInsertRowid;
         store.run(
           `INSERT INTO requests WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
-           SELECT ?, ? - i, 'a', 0, ${zeros} FROM n`,
+           SELECT ?, ? - i, 'a', 0, ${zeros}, 0 FROM n`,
           id,
           Math.floor(hour),
         );

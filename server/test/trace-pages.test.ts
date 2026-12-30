@@ -195,6 +195,40 @@ test("a long trace that is kept in several events is listed once", async (t) => 
   assert.ok(kept.length > 1);
 });
 
+test("the total time is what the requests really took, also past the last step", async (t) => {
+  const { store, see, send } = await start(t);
+  // 10 minutes beat 3 times 100 seconds, though both are in the last step.
+  await send([request("/long", { ms: 600_000 }), ...many(3, "/often", { ms: 100_000 })]);
+  await send([request("/long", { ms: 1 })]);
+  const totals = async () => {
+    const all = await store.traces.endpoints(NOW - HOUR, {});
+    return Object.fromEntries(all.map(({ endpoint, total }) => [endpoint, total]));
+  };
+  assert.deepEqual(await totals(), { "GET /long": 600_001, "GET /often": 300_000 });
+  const [first] = rowsOf(await see("/endpoints"), "Endpoints") as [string];
+  assert.match(first, /\/long shop 67%/);
+  // Anyone can send one that took years.
+  await send([request("/years", { ms: 1e11, time: NOW - 1e11 })]);
+  assert.equal((await totals())["GET /years"], 24 * HOUR);
+
+  // Those from before that was kept are counted by their steps.
+  store.run("UPDATE requests SET ms = NULL");
+  await send(many(3, "/often", { ms: 100_000 }));
+  assert.equal((await totals())["GET /long"], 55_101);
+  assert.equal((await totals())["GET /often"], 6 * 55_100);
+});
+
+test("a chart of times says no more than the numbers above it", async (t) => {
+  const { see, send } = await start(t);
+  await send(many(3, "/long", { ms: 600_000 }));
+  await send(many(3, "/short", { ms: 0 }));
+  const plots = async (id: number) =>
+    (await see(`/endpoints/${id}`)).split('class="plots"')[1]!.split("<h3>Failed")[0]!;
+  assert.match(await plots(1), /UTC: &gt; 46 s</);
+  assert.doesNotMatch(await plots(1), /second/);
+  assert.match(await plots(2), /UTC: &lt; 1 ms</);
+});
+
 test("a request that took as long as a card number is still listed", async (t) => {
   const { store, see, send } = await start(t);
   const slow = request("/a");
@@ -682,6 +716,15 @@ test("only what surely is the same query or operation is told as that", () => {
   assert.deepEqual(
     all((n) => ({ ...users, "db.namespace": `tenant${n}` })),
     [],
+  );
+  // All that is kept of one that begins with a comment.
+  assert.deepEqual(
+    all(() => ({ "db.statement": "…" })),
+    [],
+  );
+  assert.deepEqual(
+    all(() => ({ ...users, "db.statement": "…" })),
+    [["find on users", false, 6]],
   );
   assert.deepEqual(
     all(() => ({ "db.statement": "SELECT 1" })),
