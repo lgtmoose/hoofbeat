@@ -6,14 +6,15 @@ import { Agent } from "node:https";
 import { isIP } from "node:net";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
-import { isAllowed, type Lookup, lookUp, safeFetch, words } from "./checks.ts";
+import { isAllowed, type Lookup, lookUp, ofSystem, safeFetch, words } from "./checks.ts";
 import { BadInput, MAX_BODY, parseJson } from "./ingest.ts";
 import type { Store } from "./store.ts";
 
 const TIMEOUT = 10_000;
 /** The most copies of one project on their way at once. */
 const MAX_COPIES = 100;
-/** The same in bytes, for all projects together. One project gets a third, so the largest envelope
+/** The same in bytes, for all projects together, each as large as it is in memory: unpacked until
+ * it is packed. One project gets a third, so the largest envelope
  * still fits, and one that is slow leaves room for others. */
 const MAX_BYTES = 3 * MAX_BODY;
 /** Smaller ones aren't packed, as in Sentry's own SDK for Node. */
@@ -77,7 +78,7 @@ export class Relay {
     // Its own connections, which stay open: a new one for each copy would take most of the time.
     send = safeFetch(
       allowPrivate,
-      remembering(lookUp),
+      remembering(allowPrivate ? ofSystem : lookUp),
       new Agent({ keepAlive: true, timeout: 30_000 }),
     ),
   ) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import dns from "node:dns/promises";
 import {
   Agent,
   createServer,
@@ -8,6 +9,7 @@ import {
   type IncomingMessage,
   type RequestListener,
 } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -361,6 +363,20 @@ test("a large copy is packed, and a pause that is over makes room for others", a
   const before = sent.length;
   await pass("replay");
   assert.equal(sent.length, before, "it still waits");
+});
+
+test("a private host can also have a name that only the system knows", async (t) => {
+  t.mock.method(dns, "lookup", () => Promise.resolve([{ address: "127.0.0.1", family: 4 }]));
+  syncBuiltinESMExports();
+  t.after(() => (t.mock.restoreAll(), syncBuiltinESMExports()));
+  const dsn = "https://abc@sentry.invalid:1/1";
+  const store = {
+    rows: (sql: string) => (sql.includes("sentry") ? [{ sentry: dsn }] : []),
+  } as unknown as Store;
+  const relay = new Relay(store, new URL("https://hoof.example"), true);
+  const request = { headers: {}, url: "/" } as IncomingMessage;
+  await relay.pass(1, "event", request, undefined, Buffer.from("{}\n"));
+  assert.equal(relay.counts(1, dsn)?.reason, "The connection was refused");
 });
 
 test("a name is looked up once in 30 seconds, and again after it failed", async (t) => {

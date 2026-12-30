@@ -151,7 +151,7 @@ export async function lookUp(host: string, from: Pick<Resolver, "resolve4" | "re
 const AGENT = "Hoofbeat (+https://github.com/lgtmoose/hoofbeat)";
 
 /** As fetch() does it, so it also knows /etc/hosts. */
-const ofSystem: Lookup = async (host) =>
+export const ofSystem: Lookup = async (host) =>
   (await askSystem(host, { all: true })).map(({ address }) => address);
 
 /** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
