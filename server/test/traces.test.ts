@@ -364,7 +364,8 @@ test("traces go when they are old, and never cost an error its place", async (t)
   const wanted = { from: 0, to: NOW + HOUR };
   const found = await store.search(wanted, 5000);
   assert.ok(found.length && found.every(({ kind }) => kind !== "trace"));
-  assert.ok((await store.around(found.at(-1)!, HOUR)).every(({ kind }) => kind !== "trace"));
+  const near = await store.around({ ...found.at(-1)!, time: NOW + 1 }, HOUR);
+  assert.ok(near.length && near.every(({ kind }) => kind !== "trace"));
 
   await send([request("/b")], { "deployment.environment": "Preview" });
   assert.deepEqual(store.environments(1), ["preview", "production"]);
