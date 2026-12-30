@@ -406,15 +406,26 @@ test("the description has every route, and every route that it has answers", asy
     "GET /changes",
     "GET /deploys",
     "GET /events",
+    "GET /endpoints",
+    "GET /traces/{trace}",
     "POST /backup",
     "GET /openapi.json",
   ];
   assert.deepEqual(described.toSorted(), expected.toSorted());
 
   await store.write(() => {
-    store.addEvents(1, [{ time: Date.now(), kind: "error", type: "A", message: "x" }]);
+    store.addEvents(1, [
+      { time: Date.now(), kind: "error", type: "A", message: "x" },
+      {
+        time: Date.now(),
+        kind: "trace",
+        trace: "a".repeat(32),
+        data: { spans: [{ ids: "a-", name: "x", at: 0, ms: 1, attributes: {} }] },
+      },
+    ]);
     store.ping(1, { job: "a", env: "production", state: "ok" }, Date.now());
   });
+  await store.flush();
   await store.write(() => alerts.group(Date.now()));
   const bodies: Record<string, object> = {
     "PUT /jobs": { name: "a" },
@@ -439,7 +450,10 @@ test("the description has every route, and every route that it has answers", asy
     const [method = "", path = ""] = name.split(" ");
     const id = path.startsWith("/checks") ? 2 : 1;
     const key = store.projects()[0]?.keys[0]?.key ?? "";
-    const real = path.replace("{id}", String(id)).replace("{key}", key);
+    const real = path
+      .replace("{id}", String(id))
+      .replace("{key}", key)
+      .replace("{trace}", "a".repeat(32));
     const [status, answer] = await call(method, real, bodies[name]);
     assert.ok(status === 200 || status === 201, `${name}: ${status} ${JSON.stringify(answer)}`);
   }

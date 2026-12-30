@@ -145,7 +145,7 @@ test("Sentry gets each envelope as it was sent, with its own DSN and from the sa
     cookie: "secret",
   });
   const { ignored } = (await answer.json()) as { ignored: string[] };
-  assert.deepEqual(ignored, ["transaction", "replay_recording"]);
+  assert.deepEqual(ignored, ["replay_recording", "transaction"]);
   await after(1);
   const [{ url, headers, body } = {} as Got] = got;
   assert.equal(got.length, 1, "nothing was sent before it was turned on");

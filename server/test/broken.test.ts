@@ -139,6 +139,51 @@ const LOGS = {
     },
   ],
 };
+const SPAN = {
+  traceId: "b".repeat(32),
+  spanId: "c".repeat(16),
+  parentSpanId: "d".repeat(16),
+  name: "GET",
+  kind: 2,
+  startTimeUnixNano: String(Date.now() * 1e6),
+  endTimeUnixNano: String(Date.now() * 1e6 + 1e6),
+  attributes: [
+    { key: "http.request.method", value: { stringValue: "GET" } },
+    { key: "http.route", value: { stringValue: "/a" } },
+    { key: "db.statement", value: { stringValue: "SELECT 'a'" } },
+  ],
+  events: [{ name: "exception", attributes: [] }],
+  status: { code: 2 },
+};
+const TRACES = {
+  resourceSpans: [
+    { ...LOGS.resourceLogs[0], scopeLogs: undefined, scopeSpans: [{ spans: [SPAN] }] },
+  ],
+};
+const TRANSACTION = {
+  ...EVENT,
+  contexts: { trace: { ...EVENT.contexts.trace, op: "http.server", status: "ok", data: {} } },
+  start_timestamp: 1,
+  timestamp: 2,
+  transaction_info: { source: "route" },
+  spans: [{ span_id: "d".repeat(16), start_timestamp: 1, timestamp: 2, description: "x" }],
+};
+const SPANS = {
+  items: [
+    {
+      trace_id: "b".repeat(32),
+      span_id: "c".repeat(16),
+      name: "GET /a",
+      status: "error",
+      start_timestamp: 1,
+      end_timestamp: 2,
+      attributes: {
+        "sentry.op": { value: "http.server" },
+        "http.request.method": { value: "GET" },
+      },
+    },
+  ],
+};
 const MAP = {
   version: 3,
   file: "a.js",
@@ -197,6 +242,9 @@ test("broken input is answered, and never as a fault of the server", async (t) =
     [`/api/1/envelope/?sentry_key=${key}`, {}, SESSIONS, (value) => item("sessions", value)],
     ["/v1/sessions", { authorization: `Bearer ${key}` }, { release: "1.0", crashed: true }],
     ["/v1/logs", { ...project, ...json }, LOGS],
+    ["/v1/traces", { ...project, ...json }, TRACES],
+    [`/api/1/envelope/?sentry_key=${key}`, {}, TRANSACTION, (value) => item("transaction", value)],
+    [`/api/1/envelope/?sentry_key=${key}`, {}, SPANS, (value) => item("span", value)],
     [`/sourcemaps/${owner}/1.0.0?file=a.js`, {}, MAP],
     [`/deploy/${owner}/1.0.0`, {}, DEPLOY],
     ["/api/v1/incidents", admin, INCIDENT],

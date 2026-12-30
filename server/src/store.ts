@@ -15,6 +15,7 @@ import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
+import { Traces, type Span } from "./traces.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
@@ -75,7 +76,8 @@ export interface Ping extends PingInput {
 /** One row of the `events` table. */
 export interface Event {
   time: number;
-  kind: "error" | "log" | "ping" | "deploy";
+  /** Traces have an API of their own, and no search finds them. */
+  kind: "error" | "log" | "ping" | "deploy" | "trace";
   env?: string | undefined;
   service?: string | undefined;
   release?: string | undefined;
@@ -560,6 +562,17 @@ const MIGRATIONS = [
    CREATE INDEX issues_part ON issues (part) WHERE part IS NOT NULL;
    UPDATE issues SET owner = 0 WHERE owner IS NULL AND (id IN (SELECT issue FROM warnings)
      OR title GLOB '* does worse: [0-9]* times in [0-9]* minutes, and at most [0-9]* in half an hour before: *');`,
+  // The requests of each endpoint in each hour, counted by how long they took. See traces.ts. The
+  // hours are counted from 1970.
+  `CREATE TABLE endpoints (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     env TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, last INTEGER NOT NULL,
+     UNIQUE (project, env, service, name));
+   CREATE TABLE requests (
+     endpoint INTEGER NOT NULL REFERENCES endpoints ON DELETE CASCADE, hour INTEGER NOT NULL,
+     release TEXT NOT NULL, failed INTEGER NOT NULL,
+     ${Array.from({ length: 33 }, (_, step) => `d${step} INTEGER NOT NULL`).join(", ")},
+     PRIMARY KEY (endpoint, hour, release)) WITHOUT ROWID;`,
 ];
 
 /**
@@ -625,6 +638,7 @@ export class Store {
   #unedited = new Map<number, Moment[]>();
   #salt = "";
   readonly maps = new SourceMaps(this);
+  readonly traces = new Traces(this);
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -866,8 +880,9 @@ export class Store {
       (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
     // Anyone can make some up, so only the latest of these.
-    from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM visits WHERE project = ?1
-      GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
+    for (const table of ["visits", "endpoints"])
+      from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM ${table} WHERE project = ?1
+        GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
   }
 
@@ -936,7 +951,7 @@ export class Store {
     this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...values);
     this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...values);
     this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...values);
-    for (const table of ["alerts", "crashes", "deploys", "issues", "jobs", "visits"])
+    for (const table of ["alerts", "crashes", "deploys", "endpoints", "issues", "jobs", "visits"])
       this.run(`DELETE FROM ${table} ${where}`, ...values);
     const waiting = `SELECT seq, event ->> 'project' AS project, event ->> 'env' AS env FROM pending`;
     this.run(`DELETE FROM pending WHERE seq IN (SELECT seq FROM (${waiting}) ${where})`, ...values);
@@ -1344,7 +1359,7 @@ export class Store {
     };
     add(before, (value) => `seq < ${value}::BIGINT`);
     add(project, (value) => `project = ${value}::BIGINT`);
-    add(kind, (value) => `kind = ${value}`);
+    add(kind ?? "trace", (value) => (kind ? `kind = ${value}` : `kind <> ${value}`));
     // Whatever their case, and as `sameEnv` does, without a line break from a file.
     add(env && sameEnv(env), (value) => `lower(trim(env, E' \\t\\r\\n')) = lower(${value})`);
     add(service, (value) => `service = ${value}`);
@@ -1400,7 +1415,7 @@ export class Store {
     const found = await this.#read(
       `SELECT ${LISTED} FROM events
        WHERE time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT) AND project = $3
-         AND lower(env) IS NOT DISTINCT FROM lower($4) AND ($5 IS NULL OR service = $5 OR kind IN ('ping', 'deploy'))
+         AND kind <> 'trace' AND lower(env) IS NOT DISTINCT FROM lower($4) AND ($5 IS NULL OR service = $5 OR kind IN ('ping', 'deploy'))
        ORDER BY abs(epoch_ms(events.time) - $6::BIGINT), abs(events.seq - $7::BIGINT) LIMIT 41`,
       [time - span, time + span, project, env ?? null, service ?? null, time, seq],
     );
@@ -1417,6 +1432,27 @@ export class Store {
     if (!row) return undefined;
     const data: unknown = JSON.parse((row["data"] as string | null) ?? "null");
     return { ...(row as unknown as Found), data };
+  }
+
+  /** The spans of a trace that were kept, by time. */
+  async trace(id: string) {
+    const parts = await this.#read(
+      `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
+       WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT 200`,
+      [id],
+    );
+    return parts
+      .flatMap(({ time, data, ...place }) => {
+        const { spans } = JSON.parse(String(data)) as { spans: (Span | string)[] };
+        // One that was too large says in between how many were cut.
+        return spans.flatMap((span) => {
+          if (typeof span === "string") return [];
+          const { ids, at, ...rest } = span;
+          const [own, parent] = ids.split("-");
+          return [{ id: own, parent: parent || null, ...place, time: time + at, ...rest }];
+        });
+      })
+      .sort((a, b) => a.time - b.time);
   }
 
   /** For what nobody waits for. No page and no event waits for it either. */
@@ -2215,6 +2251,7 @@ export class Store {
       this.run("DELETE FROM visits WHERE last < ?", before);
       this.run("DELETE FROM crashes WHERE time < ?", before);
       this.maps.prune(before);
+      this.traces.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
       this.run("DELETE FROM incidents WHERE resolved < ?", history);
@@ -2248,7 +2285,7 @@ export class Store {
   /**
    * Deletes events early when they take more than `most` bytes, or a quarter of the disk: the oldest
    * of the project that holds the most text, before compression, so that a flood never empties a
-   * small one. What else is on the disk doesn't matter, or a backup would cost events.
+   * small one. Its traces count as another project, so they never cost it an error. What else is on the disk doesn't matter, or a backup would cost events.
    */
   async makeRoom(now: number, most?: number): Promise<void> {
     const { blocks, bsize } = statfsSync(this.folder);
@@ -2290,10 +2327,12 @@ export class Store {
       Object.values((await own.runAndReadAll(sql)).getRowObjectsJson()[0] ?? {}).map(Number);
     const [count = 1] = await one("SELECT count(*)::DOUBLE FROM events");
     const sizes = "sum(bytes)::DOUBLE AS size";
-    const [project = 0, size = 0, total = 0] = await one(
-      `SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE FROM events
-       GROUP BY project ORDER BY size DESC LIMIT 1`,
+    const isTrace = "coalesce(kind = 'trace', false)";
+    const [project = 0, size = 0, total = 0, traces = 0] = await one(
+      `SELECT project, ${sizes}, (sum(size) OVER ())::DOUBLE, ${isTrace}::INTEGER FROM events
+       GROUP BY ALL ORDER BY size DESC LIMIT 1`,
     );
+    const whose = `project = ${project} AND ${isTrace} = ${Boolean(traces)}`;
     // Of the project with the most text, the oldest go. At most half of it, as another one may hold
     // the most after that, and 1 GB. It goes on 10 seconds later. A flood of several megabytes a
     // second can be faster than that.
@@ -2301,18 +2340,18 @@ export class Store {
     const [last = 0] = await one(
       `SELECT last FROM (
          SELECT last, sum(size) OVER (ORDER BY last) AS until FROM (
-           SELECT max(seq)::DOUBLE AS last, ${sizes} FROM events WHERE project = ${project}
+           SELECT max(seq)::DOUBLE AS last, ${sizes} FROM events WHERE ${whose}
            GROUP BY seq // ${Math.max(50, Math.ceil(count / 1e6))}))
        WHERE until >= ${most}::DOUBLE ORDER BY last LIMIT 1`,
     );
     if (!project) return;
-    const which = `project = ${project} AND seq <= ${last}`;
+    const which = `${whose} AND seq <= ${last}`;
     const [until = 0] = await one(`SELECT epoch_ms(max(time))::DOUBLE FROM events WHERE ${which}`);
     // The clock may have been ahead.
     const cut = Math.min(Date.now(), Math.max(this.cutUntil(project), until));
     // A full disk can refuse this, and then the deletion is needed most.
     await this.write(() => {
-      this.meta(`cut ${project}`, String(cut));
+      if (!traces) this.meta(`cut ${project}`, String(cut));
       this.#tellFull(now);
     }).catch((error: unknown) =>
       console.error("Nobody can be told that events are deleted early:", error),
@@ -2390,16 +2429,22 @@ export class Store {
   /** As an error of the first project, once a day, so that it reaches the alert channels. */
   #tellFull(now: number) {
     const [project] = this.projects();
-    if (!project || Math.abs(now - Number(this.meta("told full") ?? 0)) < 86_400_000) return;
     const message =
       "Events take more of Hoofbeat's disk than they may, so the oldest are deleted early. Give it a bigger disk, send less, or set HOOFBEAT_MAX_GB.";
+    if (project) this.tellOnce(project.id, "full", message, now);
+  }
+
+  /** Warns with an error of Hoofbeat's own, once a day for each project. */
+  tellOnce(project: number, what: "full" | "endpoints", message: string, now: number) {
+    const told = what === "full" ? "told full" : `told ${what} ${project}`;
+    if (Math.abs(now - Number(this.meta(told) ?? 0)) < 86_400_000) return;
     // Nobody else can know it, and send an error that this one would be counted under.
-    const print = this.secret("disk");
+    const print = this.secret(what === "full" ? "disk" : what);
     const data = { format: "check", fingerprint: [print] };
     const event = { time: now, kind: "error" as const, service: "hoofbeat", level: "warning" };
-    const [issue] = this.addEvents(project.id, [{ ...event, message, data }], { isOwn: true });
+    const [issue] = this.addEvents(project, [{ ...event, message, data }], { isOwn: true });
     // One that was marked as fixed a moment ago stays so for an hour. Then this is tried again.
-    if (this.issue(issue ?? 0)?.status !== "fixed") this.meta("told full", String(now));
+    if (this.issue(issue ?? 0)?.status !== "fixed") this.meta(told, String(now));
   }
 
   /** One event that DuckDB refuses must not hold up the rest, so a refused batch is split. */

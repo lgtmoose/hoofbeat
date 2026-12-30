@@ -1,0 +1,261 @@
+// Counts every request that a trace tells of, and keeps the details of only a few. The counts are
+// in SQLite, one row for each endpoint, hour and release. The details are events of the kind "trace".
+import { sameEnv, type Event, type Filter, type Store } from "./store.ts";
+
+/** Where something comes from. */
+export interface Place {
+  env: string;
+  service?: string | undefined;
+  release?: string | undefined;
+}
+
+export interface Span {
+  /** Its own ID, a dash and that of its parent, if it has one. */
+  ids: string;
+  name: string;
+  /** Milliseconds from the first span that came with it. */
+  at: number;
+  ms: number;
+  failed?: true;
+  attributes: Record<string, unknown>;
+}
+
+interface Request {
+  /** The method and the pattern of the address, such as "GET /orders/:id". */
+  endpoint: string;
+  time: number;
+  ms: number;
+  hasFailed: boolean;
+}
+
+/** What one sender said of a trace at once. */
+export interface TracePart extends Place {
+  trace: string;
+  time: number;
+  requests: Request[];
+  /** Their details, which are made only for what is kept. */
+  spans: (() => Span)[];
+}
+
+const HOUR = 3_600_000;
+/** The most endpoints that a project may use in a day. A name with an ID in it would make more. */
+const MAX_ENDPOINTS = 1000;
+/** The most releases of an endpoint in an hour. */
+const MAX_RELEASES = 10;
+/** Of an endpoint, this many are kept each hour whatever they are, and this many that failed. */
+const FIRST = 3;
+const FAILED = 100;
+/** One trace in so many is kept as well, by its ID, so every service keeps the same ones. */
+const SHARE = 100;
+/** The most spans in one event, which has room for 100 KB. */
+const SPANS = 100;
+
+/**
+ * Durations are counted in 33 steps, each √2 times the one before: up to 1 ms, 1.4 ms, 2 ms and so
+ * on to 46 seconds, and all above that. The middle of a step is at most 19% off.
+ */
+const STEPS = Array.from({ length: 33 }, (_, step) => `d${step}`);
+const stepOf = (ms: number) =>
+  Math.max(0, Math.min(Math.ceil(2 * Math.log2(ms)), STEPS.length - 1));
+/** The step that this share of the requests doesn't go past, or -1 without any. */
+function stepAt(counts: number[], share: number): number {
+  let left = Math.ceil(counts.reduce((sum, n) => sum + n, 0) * share);
+  return left && counts.findIndex((n) => (left -= n) <= 0);
+}
+const msAt = (step: number) => Number((2 ** ((step - 0.5) / 2)).toPrecision(3));
+
+/** An endpoint in the hour of a request. */
+interface Hour {
+  endpoint: number;
+  hour: number;
+  requests: number;
+  failed: number;
+  /** Also with those of the hour before, to know what is slow. */
+  usual: number[];
+  /** What is new, for each release. */
+  added: Map<string, { failed: number; steps: number[] }>;
+  known: Set<string>;
+}
+
+export interface Endpoint {
+  project: number;
+  env: string;
+  service: string | null;
+  endpoint: string;
+  requests: number;
+  failed: number;
+  /** In milliseconds. */
+  p50: number;
+  p95: number;
+}
+
+export class Traces {
+  #store: Store;
+  constructor(store: Store) {
+    this.#store = store;
+  }
+
+  add(project: number, parts: TracePart[], now: number) {
+    const hours = new Map<string, Hour>();
+    const known = new Map<string, number>();
+    const events: Event[] = [];
+    const full = { is: false };
+    for (const { trace, time, env, service, release, requests, spans } of parts) {
+      let isKept = parseInt(trace.slice(-8), 16) % SHARE === 0;
+      for (const { endpoint, hasFailed, ...request } of requests) {
+        const hour = Math.floor(request.time / HOUR);
+        const key = JSON.stringify([env, service, endpoint]);
+        const id =
+          known.get(key) ??
+          this.#endpoint(project, sameEnv(env), service ?? "", endpoint, now, full);
+        known.set(key, id);
+        // Two names can be one endpoint.
+        const found = hours.get(`${id} ${hour}`) ?? this.#hour(id, hour);
+        hours.set(`${id} ${hour}`, found);
+        const step = stepOf(request.ms);
+        isKept ||=
+          found.requests < FIRST ||
+          (hasFailed && found.failed < FAILED) ||
+          step > stepAt(found.usual, 0.99);
+        const isKnown = found.known.has(release ?? "") || found.known.size < MAX_RELEASES;
+        const name = isKnown ? (release ?? "") : "other";
+        const added = found.added.get(name) ?? { failed: 0, steps: STEPS.map(() => 0) };
+        found.added.set(name, added);
+        found.known.add(name);
+        for (const steps of [added.steps, found.usual]) steps[step]!++;
+        found.requests++;
+        if (hasFailed) for (const one of [added, found]) one.failed++;
+      }
+      if (!isKept) continue;
+      const place = { time, env, service, release, trace };
+      for (let from = 0; from < spans.length; from += SPANS) {
+        const some = spans.slice(from, from + SPANS).map((details) => details());
+        events.push({ ...place, kind: "trace", data: { format: "trace", spans: some } });
+      }
+    }
+    const names = ["endpoint", "hour", "release", "failed", ...STEPS];
+    const sum = names.slice(3).map((name) => `${name} = ${name} + excluded.${name}`);
+    for (const { endpoint, hour, added } of hours.values())
+      for (const [release, { failed, steps }] of added)
+        this.#store.run(
+          `INSERT INTO requests (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})
+           ON CONFLICT DO UPDATE SET ${sum.join(", ")}`,
+          endpoint,
+          hour,
+          release,
+          failed,
+          ...steps,
+        );
+    this.#store.addEvents(project, events);
+  }
+
+  #hour(endpoint: number, hour: number): Hour {
+    const rows = this.#store.rows(
+      "SELECT * FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ?",
+      endpoint,
+      hour - 1,
+      hour,
+    );
+    const usual = STEPS.map((step) => rows.reduce((sum, row) => sum + Number(row[step]), 0));
+    const own = rows.filter((row) => row["hour"] === hour);
+    const sum = (names: string[]) =>
+      own.flatMap((row) => names.map((one) => Number(row[one]))).reduce((a, b) => a + b, 0);
+    return {
+      endpoint,
+      hour,
+      usual,
+      requests: sum(STEPS),
+      failed: sum(["failed"]),
+      known: new Set(own.map(({ release }) => String(release))),
+      added: new Map(),
+    };
+  }
+
+  /** The number of an endpoint. Beyond the most, all others are one. */
+  #endpoint(
+    project: number,
+    env: string,
+    service: string,
+    given: string,
+    now: number,
+    full: { is: boolean },
+  ): number {
+    const name = this.#store.redact(given);
+    const today = Math.floor(now / HOUR);
+    const place = [project, env, service, name];
+    const [found] = this.#store.rows(
+      "SELECT id, last FROM endpoints WHERE project = ? AND env = ? AND service = ? AND name = ?",
+      ...place,
+    );
+    if (found) {
+      if (found["last"] !== today)
+        this.#store.run("UPDATE endpoints SET last = ? WHERE id = ?", today, found["id"] as number);
+      return Number(found["id"]);
+    }
+    const count = () =>
+      Number(
+        this.#store.rows(
+          "SELECT count(*) AS n FROM endpoints WHERE project = ? AND last > ?",
+          project,
+          today - 24,
+        )[0]?.["n"],
+      );
+    const isOther = name === "other endpoints";
+    full.is ||= !isOther && count() >= MAX_ENDPOINTS;
+    if (full.is && !isOther) {
+      this.#store.tellOnce(
+        project,
+        "endpoints",
+        `More than ${MAX_ENDPOINTS} endpoints were used in a day, so the new ones are counted together as "other endpoints". Is an ID in the name of a route?`,
+        now,
+      );
+      return this.#endpoint(project, "other", "", "other endpoints", now, full);
+    }
+    const sql = "INSERT INTO endpoints (project, env, service, name, last) VALUES (?, ?, ?, ?, ?)";
+    return Number(this.#store.run(sql, ...place, today).lastInsertRowid);
+  }
+
+  /** The endpoints with the most requests since a time, by whole hours. */
+  endpoints(
+    from: number,
+    { env, project, release }: Filter & { release?: string | undefined },
+    limit: number,
+  ): Endpoint[] {
+    return this.#store
+      .rows(
+        `SELECT endpoints.*, sum(failed) AS failed, ${STEPS.map((one) => `sum(${one}) AS ${one}`).join(", ")}
+         FROM endpoints CROSS JOIN requests ON endpoint = id AND hour >= ?1
+         WHERE (?2 IS NULL OR env = ?2) AND (?3 IS NULL OR project = ?3)
+           AND (?4 IS NULL OR release = ?4) GROUP BY id`,
+        Math.floor(from / HOUR),
+        env === undefined ? null : sameEnv(env),
+        project ?? null,
+        release ?? null,
+      )
+      .map((row): Endpoint => {
+        const counts = STEPS.map((step) => Number(row[step]));
+        return {
+          project: Number(row["project"]),
+          env: String(row["env"]),
+          service: String(row["service"]) || null,
+          endpoint: String(row["name"]),
+          requests: counts.reduce((sum, n) => sum + n, 0),
+          failed: Number(row["failed"]),
+          p50: msAt(stepAt(counts, 0.5)),
+          p95: msAt(stepAt(counts, 0.95)),
+        };
+      })
+      .sort((a, b) => b.requests - a.requests)
+      .slice(0, limit);
+  }
+
+  prune(before: number) {
+    const hour = Math.floor(before / HOUR);
+    // By endpoint, as the table is sorted by that.
+    this.#store.run(
+      "DELETE FROM requests WHERE endpoint IN (SELECT id FROM endpoints) AND hour < ?",
+      hour,
+    );
+    this.#store.run("DELETE FROM endpoints WHERE last < ?", hour);
+  }
+}

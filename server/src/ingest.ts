@@ -18,6 +18,7 @@ import {
   type PingState,
 } from "./rules.ts";
 import type { DeployInput, Event, Ping, Visits } from "./store.ts";
+import type { Place, Span, TracePart } from "./traces.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
 const MAX_NAME = 200;
@@ -521,6 +522,7 @@ export interface Batch {
   pings: ParsedPing[];
   events: Event[];
   visits?: Visits[];
+  traces?: TracePart[];
   /** Item types that Hoofbeat does not store yet. */
   ignored: string[];
   /** All item types of an envelope. */
@@ -537,7 +539,14 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     return part;
   };
   const id = text(parseJson(line())["event_id"]);
-  const items: Record<string, Buffer[]> = { check_in: [], event: [], session: [], sessions: [] };
+  const items: Record<string, Buffer[]> = {
+    check_in: [],
+    event: [],
+    session: [],
+    sessions: [],
+    span: [],
+    transaction: [],
+  };
   const ignored = new Set<string>();
   const types = new Set<string>();
   for (let count = 0; offset < body.length; count++) {
@@ -559,6 +568,7 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
     else ignored.add(type);
   }
   const { check_in: pings = [], event: events = [], session = [], sessions = [] } = items;
+  const { span = [], transaction = [] } = items;
   if (pings.length > MAX_PINGS) throw tooMany();
   checkSize(Buffer.concat([...pings, ...events]));
   let visits: Visits[] = [];
@@ -569,11 +579,25 @@ export function parseEnvelope(body: Buffer, now: number): Batch {
   } catch {
     ignored.add("session"); // An error in the same envelope matters more.
   }
+  let traces: TracePart[] = [];
+  try {
+    checkSize(Buffer.concat([...span, ...transaction]));
+    const sent = [
+      ...transaction.map(parseJson).flatMap(ofTransaction),
+      ...span.map(parseJson).flatMap(({ items }) => list(items).map(fields).map(ofSpan)),
+    ];
+    const { traces: read, refused } = partsOf(sent, now);
+    traces = read;
+    if (refused) throw new BadInput("Some spans have no valid IDs or times.");
+  } catch {
+    for (const type of ["span", "transaction"]) if (items[type]?.length) ignored.add(type);
+  }
   return {
     ...(id && { id }),
     pings: pings.map(parseJson).map((input) => parsePing(text(input["monitor_slug"]) ?? "", input)),
     events: events.map((payload) => sentryEvent(parseJson(payload), now)),
     visits,
+    traces,
     ignored: [...ignored],
     types: [...types],
   };
@@ -622,6 +646,15 @@ const attributes = (input: unknown): Fields =>
       .map((attribute) => [String(attribute["key"]), otlpValue(attribute["value"])]),
   );
 
+/** What sent it, as OpenTelemetry names that. */
+const placeOf = (resource: Fields): Required<Place> => ({
+  env:
+    text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
+    "production",
+  service: text(resource["service.name"]),
+  release: text(resource["service.version"]),
+});
+
 /** OpenTelemetry logs (OTLP/HTTP JSON). A record with an exception is an error. */
 export function parseOtlpLogs(input: Fields, now: number): Event[] {
   let [count, size, values] = [0, 0, 0];
@@ -647,11 +680,7 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
         return {
           time: plausible(time, now),
           kind: type || problem ? "error" : "log",
-          env:
-            text(resource["deployment.environment.name"] ?? resource["deployment.environment"]) ??
-            "production",
-          service: text(resource["service.name"]),
-          release: text(resource["service.version"]),
+          ...placeOf(resource),
           level: text(record["severityText"])?.toLowerCase(),
           type,
           message: problem ?? text(body, MAX_MESSAGE),
@@ -667,4 +696,223 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
         };
       });
     });
+}
+
+/** A span in any format. Its times are in milliseconds. */
+interface Sent {
+  place: Place;
+  trace: unknown;
+  id: unknown;
+  parent: unknown;
+  name: unknown;
+  start: number;
+  end: number;
+  /** Only worked out for the spans that need it, as most are never stored. */
+  attributes: () => Fields;
+  /** Answers a request, and the pattern of its address if that is known apart from `http.route`. */
+  isServer: boolean;
+  route?: string | undefined;
+  hasFailed: boolean;
+}
+
+/** What is long and says little, or is a secret. A query string can hold anything. */
+const LEFT_OUT =
+  /^sentry\.(?!op$)|^process\.|^http\.(?:request|response)\.header|^(?:url|http)\.(?:query|fragment)$|^exception\.stacktrace$/;
+const MAX_ATTRIBUTES = 50;
+
+/** The values in SQL become ?. MySQL also has them in double quotes, which name columns elsewhere. */
+export const withoutValues = (sql: string, isMysql: boolean) =>
+  sql
+    .replace(
+      isMysql
+        ? /'(?:[^'\\]|\\[^]|'')*(?:'|\\?$)|"(?:[^"\\]|\\[^]|"")*(?:"|\\?$)/g
+        : /'(?:[^']|'')*(?:'|$)/g,
+      "?",
+    )
+    .replace(/(?<![\w$?:@.])-?\d[\w.]*/g, "?");
+
+/** What is stored of a span, short and without what a query string or SQL can give away. */
+function details(span: Sent, from: number): Span {
+  const given = span.attributes();
+  const isMysql = /mysql|maria/i.test(String(given["db.system.name"] ?? given["db.system"]));
+  // Sentry has the query in the name of the span.
+  const isDatabase =
+    /^db\b/.test(String(given["sentry.op"])) ||
+    Object.keys(given).some((name) => name.startsWith("db."));
+  const short = (value: unknown, isSql: boolean): string => {
+    const cut = text(typeof value === "object" ? JSON.stringify(value) : value, 1000) ?? "";
+    return isSql ? withoutValues(cut, isMysql) : cut.replace(/(?<=\S)\?\S*/g, "");
+  };
+  const kept = Object.entries(given)
+    .filter(([name, value]) => !LEFT_OUT.test(name) && value !== null && value !== undefined)
+    .slice(0, MAX_ATTRIBUTES)
+    .map(([name, value]) => [
+      name.slice(0, MAX_NAME),
+      typeof value === "number" || typeof value === "boolean"
+        ? value
+        : short(value, /^db\.(?:statement|query\.text)$/.test(name)),
+    ]);
+  return {
+    // Together, as an ID that is only digits could be taken for a card number.
+    ids: `${String(span.id)}-${SPAN_ID.test(String(span.parent)) ? String(span.parent) : ""}`.toLowerCase(),
+    name: short(span.name, isDatabase).slice(0, MAX_NAME),
+    at: Math.round((span.start - from) * 1000) / 1000,
+    ms: Math.round((span.end - span.start) * 1000) / 1000,
+    ...(span.hasFailed && { failed: true }),
+    attributes: Object.fromEntries(kept) as Fields,
+  };
+}
+
+const SPAN_ID = /^(?!0+$)[0-9a-f]{16}$/i;
+const TRACE_ID = /^(?!0+$)[0-9a-f]{32}$/i;
+
+/** Spans by their trace and by what sent them, and how many can't be read. */
+function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: number } {
+  if (sent.length > MAX_EVENTS) throw tooMany();
+  const parts = new Map<string, TracePart & { from: number }>();
+  let refused = 0;
+  for (const span of sent) {
+    const { start, end, place } = span;
+    if (
+      !TRACE_ID.test(String(span.trace)) ||
+      !SPAN_ID.test(String(span.id)) ||
+      !(start > 0 && end >= start && end < Infinity)
+    ) {
+      refused++;
+      continue;
+    }
+    const trace = String(span.trace).toLowerCase();
+    const key = JSON.stringify([trace, place.env, place.service, place.release]);
+    const part = parts.get(key) ?? {
+      ...place,
+      trace,
+      time: plausible(start, now),
+      from: start,
+      requests: [],
+      spans: [],
+    };
+    parts.set(key, part);
+    part.spans.push(() => details(span, part.from));
+    if (!span.isServer) continue;
+    const given = span.attributes();
+    const method = text(given["http.request.method"] ?? given["http.method"], 20)?.toUpperCase();
+    // Without one, it isn't HTTP.
+    if (!method) continue;
+    const route = text(given["http.route"]) ?? span.route;
+    const status = Number(given["http.response.status_code"] ?? given["http.status_code"]);
+    part.requests.push({
+      // Never its address, which can have an ID in it.
+      endpoint: `${method} ${route?.replace(/[?#].*/s, "") || "without a route"}`,
+      time: plausible(start, now),
+      ms: end - start,
+      // Some call each 404 an error.
+      hasFailed: status > 0 ? status >= 500 : span.hasFailed,
+    });
+  }
+  return { traces: [...parts.values()], refused };
+}
+
+/** OpenTelemetry traces (OTLP/HTTP JSON). */
+export function parseOtlpTraces(input: Fields, now: number) {
+  const sent = list(input["resourceSpans"])
+    .map(fields)
+    .flatMap((group) => {
+      const place = placeOf(attributes(fields(group["resource"])["attributes"]));
+      return list(group["scopeSpans"])
+        .flatMap((scope) => list(fields(scope)["spans"]).map(fields))
+        .map((span): Sent => {
+          const thrown = list(span["events"])
+            .map(fields)
+            .findLast(({ name }) => name === "exception");
+          return {
+            place,
+            trace: span["traceId"],
+            id: span["spanId"],
+            parent: span["parentSpanId"],
+            name: span["name"],
+            start: Number(span["startTimeUnixNano"]) / 1e6,
+            end: Number(span["endTimeUnixNano"]) / 1e6,
+            attributes: () => ({
+              ...attributes(thrown?.["attributes"]),
+              ...attributes(span["attributes"]),
+            }),
+            isServer: span["kind"] === 2,
+            hasFailed: fields(span["status"])["code"] === 2,
+          };
+        });
+    });
+  return partsOf(sent, now);
+}
+
+/** Sentry's names for what is the server's own fault. The others are those of a caller. */
+const FAULT = /^(?:internal_error|unknown_error|unavailable|deadline_exceeded|data_loss)$/;
+/** Where the name of a request comes from, when it is a pattern. */
+const PATTERNS = ["route", "view", "component"];
+const patternIn = (name: unknown, source: unknown) =>
+  PATTERNS.includes(String(source)) ? text(name)?.replace(/^[A-Z]{1,20} /, "") : undefined;
+const sentryTime = (sent: unknown) =>
+  typeof sent === "number" ? sent * 1000 : Date.parse(String(sent));
+
+/** Sentry's older SDKs send a request with all of its spans once it is over. */
+function ofTransaction(input: Fields): Sent[] {
+  const contexts = fields(input["contexts"]);
+  const root = fields(contexts["trace"]);
+  const place = {
+    env: text(input["environment"]) ?? "production",
+    release: text(input["release"]),
+    service: undefined,
+  };
+  const asSent = (span: Fields, more: Fields = {}): Sent => ({
+    place,
+    trace: span["trace_id"] ?? root["trace_id"],
+    id: span["span_id"],
+    parent: span["parent_span_id"],
+    name: span["description"] ?? span["op"],
+    start: sentryTime(span["start_timestamp"]),
+    end: sentryTime(span["timestamp"]),
+    attributes: () => ({ ...more, ...fields(span["data"]), "sentry.op": span["op"] }),
+    isServer: false,
+    hasFailed: FAULT.test(String(span["status"])),
+  });
+  const name = input["transaction"];
+  const { start_timestamp, timestamp, transaction_info: info } = input;
+  const main = asSent(
+    { ...root, start_timestamp, timestamp, description: name },
+    {
+      "http.request.method": fields(input["request"])["method"],
+      "http.response.status_code": fields(contexts["response"])["status_code"],
+    },
+  );
+  const isServer = root["op"] === "http.server";
+  const route = patternIn(name, fields(info)["source"]);
+  return [
+    { ...main, isServer, route },
+    ...list(input["spans"]).map((span) => asSent(fields(span))),
+  ];
+}
+
+/** The newer ones send each span once it is over. */
+function ofSpan(span: Fields): Sent {
+  const sent = fields(span["attributes"]);
+  const get = (name: string) => fields(sent[name])["value"];
+  return {
+    place: {
+      env: text(get("sentry.environment")) ?? "production",
+      release: text(get("sentry.release")),
+      service: undefined,
+    },
+    trace: span["trace_id"],
+    id: span["span_id"],
+    parent: span["parent_span_id"],
+    name: span["name"],
+    start: sentryTime(span["start_timestamp"]),
+    end: sentryTime(span["end_timestamp"]),
+    attributes: () =>
+      Object.fromEntries(Object.entries(sent).map(([name, one]) => [name, fields(one)["value"]])),
+    isServer: get("sentry.op") === "http.server",
+    route: patternIn(span["name"], get("sentry.segment.name.source")),
+    hasFailed:
+      span["status"] === "error" &&
+      FAULT.test(text(get("sentry.status.message")) ?? "unknown_error"),
+  };
 }

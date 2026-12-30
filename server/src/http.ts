@@ -118,6 +118,7 @@ export function serve(
       for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
       store.addEvents(owner, batch.events);
       if (batch.visits?.length) store.visit(owner, batch.visits, now);
+      if (batch.traces?.length) store.traces.add(owner, batch.traces, now);
     });
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
     return {
@@ -244,15 +245,24 @@ export function serve(
     });
   }
 
-  async function logs(request: IncomingMessage) {
+  /** OpenTelemetry's data. `parse` also says how many spans it can't read. */
+  async function otlp(
+    request: IncomingMessage,
+    parse: (sent: Record<string, unknown>) => Partial<ingest.Batch> & { refused?: number },
+  ) {
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
-      throw new BadInput("Only OTLP over HTTP with JSON is supported so far.", 415);
+      throw new BadInput(
+        "Only OTLP over HTTP with JSON is supported so far. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json.",
+        415,
+      );
     return withBody(request, (body) =>
       once(request, owner, body, async () => {
-        const events = ingest.parseOtlpLogs(ingest.parseJson(body), clock());
-        await record(owner, { pings: [], events, ignored: [] });
-        return { partialSuccess: {} };
+        const { refused, ...batch } = parse(ingest.parseJson(body));
+        await record(owner, { pings: [], events: [], ignored: [], ...batch });
+        const errorMessage = `${refused} spans have no valid IDs or times.`;
+        // JSON has OTLP's 64-bit numbers as text.
+        return { partialSuccess: refused ? { rejectedSpans: String(refused), errorMessage } : {} };
       }),
     );
   }
@@ -360,7 +370,10 @@ export function serve(
       response.setHeader("access-control-allow-headers", "*, authorization");
       return {};
     }
-    if (method === "POST" && pathname === "/v1/logs") return logs(request);
+    if (method === "POST" && pathname === "/v1/logs")
+      return otlp(request, (sent) => ({ events: ingest.parseOtlpLogs(sent, clock()) }));
+    if (method === "POST" && pathname === "/v1/traces")
+      return otlp(request, (sent) => ingest.parseOtlpTraces(sent, clock()));
     if (method === "POST" && pathname === "/v1/sessions") return visit(request);
     if (method === "POST" && /^\/api\/\d+\/envelope\/?$/.test(pathname))
       return envelope(request, url);

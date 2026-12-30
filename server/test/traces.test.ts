@@ -1,0 +1,378 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { serve } from "../src/http.ts";
+import { withoutValues } from "../src/ingest.ts";
+import { Store } from "../src/store.ts";
+
+const HOUR = 3_600_000;
+/** In the middle of an hour, so that no test runs over the end of one. */
+const NOW = Math.floor(Date.now() / HOUR) * HOUR - HOUR / 2;
+
+async function start(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(join(folder, "default"));
+  await store.write(() => store.addProject("test"));
+  const key = store.projects()[0]!.keys[0]!.key;
+  const server = serve(
+    ...([store, new Alerts(store, []), "admin", new URL("http://localhost"), () => NOW] as const),
+  ).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const send = async (spans: object[], resource = {}, type = "application/json") => {
+    const attributes = attributesOf({ "service.name": "shop", ...resource });
+    const response = await fetch(`${origin}/v1/traces`, {
+      method: "POST",
+      headers: { "content-type": type, authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        resourceSpans: [{ resource: { attributes }, scopeSpans: [{ spans }] }],
+      }),
+    });
+    return [response.status, (await response.json()) as any] as const;
+  };
+  const envelope = async (type: string, item: object) => {
+    const response = await fetch(`${origin}/api/1/envelope/?sentry_key=${key}`, {
+      method: "POST",
+      body: [{}, { type }, item].map((one) => JSON.stringify(one)).join("\n"),
+    });
+    return response.json();
+  };
+  const read = async (path: string) => {
+    await store.flush();
+    const response = await fetch(`${origin}/api/v1${path}`, {
+      headers: { authorization: "Bearer admin" },
+    });
+    return (await response.json()) as Record<string, any>;
+  };
+  const traces = async () =>
+    (await store.query("SELECT DISTINCT trace FROM events WHERE kind = 'trace'")).length;
+  return { store, send, envelope, read, traces };
+}
+
+const attributesOf = (all: Record<string, unknown>) =>
+  Object.entries(all).map(([key, value]) => ({
+    key,
+    value: typeof value === "number" ? { intValue: String(value) } : { stringValue: value },
+  }));
+
+let last = 0;
+/** One that isn't in the share of traces that is always kept. */
+const newTrace = (end = ++last * 100 + 1) => `ab${end.toString(16).padStart(30, "0")}`;
+const ID = "4111111111111111"; // Only digits, and the sum of a card number.
+/** A request as OpenTelemetry sends it. */
+const request = (
+  route: string | undefined,
+  { ms = 5, status = 200, trace = newTrace(), ...more }: Record<string, any> = {},
+) => ({
+  traceId: trace,
+  spanId: ID,
+  name: "GET",
+  kind: 2,
+  startTimeUnixNano: `${NOW - 60_000}000000`,
+  endTimeUnixNano: `${NOW - 60_000 + ms}000000`,
+  attributes: attributesOf({
+    "http.request.method": "GET",
+    "http.response.status_code": status,
+    "url.path": "/orders/1234",
+    ...(route && { "http.route": route }),
+    ...more,
+  }),
+});
+
+test("requests are counted by endpoint, with their failures and how long they took", async (t) => {
+  const { send, read } = await start(t);
+  const place = { "service.version": "1.0", "deployment.environment.name": "Staging" };
+  const all = Array.from({ length: 100 }, (_, n) =>
+    request("/orders/:id", { ms: n + 1, status: n < 7 ? 500 : 404 }),
+  );
+  assert.deepEqual(await send(all, place), [200, { partialSuccess: {} }]);
+  await send([request("/orders/:id?token=a")], { ...place, "service.version": "2.0" });
+  // Without a pattern, the address says nothing, or each order would be an endpoint.
+  await send([request(undefined), request(undefined, { "url.path": "/orders/2" })]);
+  // Calls to others, and what isn't HTTP.
+  await send([
+    { ...request("/x"), kind: 3 },
+    { ...request("/x"), attributes: [] },
+  ]);
+
+  const { endpoints } = await read("/endpoints");
+  const [orders, others] = endpoints;
+  assert.equal(endpoints.length, 2);
+  assert.deepEqual(
+    [orders.env, orders.service, orders.endpoint, orders.requests, orders.failed],
+    ["staging", "shop", "GET /orders/:id", 101, 7],
+  );
+  assert.ok(Math.abs(orders.p50 / 50 - 1) < 0.19, `${orders.p50} is close to 50`);
+  assert.ok(Math.abs(orders.p95 / 95 - 1) < 0.19, `${orders.p95} is close to 95`);
+  assert.deepEqual([others.endpoint, others.requests], ["GET without a route", 2]);
+  const one = await read("/endpoints?release=2.0&env=STAGING&project=test");
+  assert.deepEqual(
+    one["endpoints"].map((found: { requests: number }) => found.requests),
+    [1],
+  );
+});
+
+test("the details of slow, failed and a few other requests are kept", async (t) => {
+  const { store, send, read, traces } = await start(t);
+  const many = (count: number, more = {}) =>
+    Array.from({ length: count }, () => request("/a", more));
+  await send(many(200));
+  await store.flush();
+  assert.equal(await traces(), 3, "the first ones of an endpoint");
+  // What is slow is said by the others, and one that is always slow isn't.
+  const [slow, child] = [newTrace(), { ...request("/a"), kind: 1, name: "query" }];
+  await send([
+    { ...child, traceId: slow, parentSpanId: ID },
+    request("/a", { ms: 90, trace: slow }),
+  ]);
+  const spans = (await read(`/traces/${slow}`))["spans"];
+  assert.deepEqual(
+    spans.map((span: Record<string, any>) => [
+      span["id"],
+      span["parent"],
+      span["name"],
+      span["ms"],
+    ]),
+    [
+      [ID, ID, "query", 5],
+      [ID, null, "GET", 90],
+    ],
+  );
+  assert.deepEqual([spans[0].time, spans[0].service], [NOW - 60_000, "shop"]);
+
+  await send(many(150, { status: 503 }));
+  await store.flush();
+  assert.equal(await traces(), 3 + 1 + 100, "not all of them while everything fails");
+  await send([request("/a", { trace: newTrace(500) })]);
+  assert.equal(
+    (await read(`/traces/${newTrace(500)}`))["spans"].length,
+    1,
+    "one in 100, by its ID",
+  );
+  assert.match((await read(`/traces/${newTrace()}`))["error"], /No span of this trace/);
+  assert.equal((await read("/endpoints"))["endpoints"][0].requests, 352, "all are counted");
+});
+
+test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
+  const { envelope, read } = await start(t);
+  const [first, second] = [newTrace(), newTrace()];
+  const seconds = NOW / 1000 - 60;
+  // As @sentry/node 11.30 sends them, with `traceLifecycle: "static"`.
+  const transaction = {
+    contexts: {
+      trace: { trace_id: first, span_id: ID, op: "http.server", status: "internal_error" },
+      response: { status_code: 500 },
+    },
+    spans: [
+      {
+        trace_id: first,
+        span_id: "a".repeat(16),
+        parent_span_id: ID,
+        op: "db",
+        description: `SELECT * FROM users WHERE name = 'Sam Vimes' AND age > 42`,
+        start_timestamp: seconds + 0.01,
+        timestamp: seconds + 0.02,
+        data: {},
+      },
+    ],
+    start_timestamp: seconds,
+    timestamp: seconds + 0.05,
+    type: "transaction",
+    transaction: "GET /orders/:id",
+    transaction_info: { source: "route" },
+    request: { method: "GET" },
+    release: "1.0",
+    server_name: "pod-1",
+    environment: "Test",
+  };
+  assert.deepEqual(await envelope("transaction", transaction), {});
+  await envelope("transaction", {
+    ...transaction,
+    start_timestamp: seconds + 9,
+    timestamp: seconds + 9.05,
+    transaction: "/orders/17",
+    transaction_info: { source: "url" },
+  });
+  // And as it sends them otherwise, like version 3 of the Python SDK.
+  const values = (all: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(all).map(([name, value]) => [name, { value }]));
+  const span = {
+    trace_id: second,
+    span_id: ID,
+    name: "/orders/:id",
+    is_segment: true,
+    status: "error",
+    start_timestamp: seconds,
+    end_timestamp: seconds + 0.05,
+    attributes: values({
+      "sentry.op": "http.server",
+      "sentry.segment.name.source": "route",
+      "http.request.method": "GET",
+      "http.response.status_code": 404,
+      "sentry.release": "1.0",
+      "sentry.environment": "Test",
+      "sentry.sdk.name": "x",
+    }),
+  };
+  assert.deepEqual(await envelope("span", { version: 2, items: [span] }), {});
+  assert.deepEqual(await envelope("span", { items: [span, {}] }), { ignored: ["span"] });
+
+  const { endpoints } = await read("/endpoints?release=1.0");
+  assert.deepEqual(
+    endpoints.map((one: Record<string, any>) => [one["endpoint"], one["requests"], one["failed"]]),
+    [
+      ["GET /orders/:id", 3, 1],
+      ["GET without a route", 1, 1],
+    ],
+  );
+  assert.deepEqual([endpoints[0].env, endpoints[0].service], ["test", null]);
+  const { spans } = await read(`/traces/${first}`);
+  assert.equal(spans[1].name, "SELECT * FROM users WHERE name = ? AND age > ?");
+  assert.deepEqual([spans[1].parent, spans[1].ms, spans[0].failed], [ID, 10, true]);
+  assert.deepEqual((await read(`/traces/${second}`))["spans"][0].attributes, {
+    "sentry.op": "http.server",
+    "http.request.method": "GET",
+    "http.response.status_code": 404,
+  });
+});
+
+test("what is kept of a span is short and has no secrets", async (t) => {
+  const { store, send, read } = await start(t);
+  const trace = newTrace();
+  const thrown = attributesOf({
+    "exception.type": "TypeError",
+    "exception.message": "x",
+    "exception.stacktrace": "at y",
+  });
+  const many = Object.fromEntries(
+    Array.from({ length: 99 }, (_, n) => [`n${n}`, "x".repeat(9999)]),
+  );
+  await send([
+    {
+      ...request("/a", {
+        trace,
+        "url.full": "https://shop.example/a?email=hunter2",
+        "url.query": "email=hunter2",
+        "http.request.header.x-mine": "hunter2",
+        password: "hunter2",
+        mail: "sam@example.com",
+        ...many,
+      }),
+      name: "GET /a?code=hunter2",
+      events: [{ name: "exception", attributes: thrown }],
+    },
+    request("/a", { trace, "db.statement": "SELECT 1 FROM a WHERE b = 'hunter2'" }),
+  ]);
+  const [span, query] = (await read(`/traces/${trace}`))["spans"];
+  assert.doesNotMatch(JSON.stringify(await store.query("FROM events")), /hunter2|sam@|at y/);
+  assert.equal(span.name, "GET /a");
+  assert.equal(span.attributes["url.full"], "https://shop.example/a");
+  assert.equal(query.attributes["db.statement"], "SELECT ? FROM a WHERE b = ?");
+  assert.equal(span.attributes["exception.type"], "TypeError");
+  assert.equal(Object.keys(span.attributes).length, 50);
+  assert.equal(span.attributes.n1.length, 1000);
+
+  for (const [sql, clean, isMysql] of [
+    [`SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = 'it''s' AND e = -1.5`, `SELECT "a"."b1" FROM t2 WHERE c = $1 AND d = ? AND e = ?`], // prettier-ignore
+    [`a = 'cut off`, "a = ?"],
+    [String.raw`a = 'C:\' AND b = 'x'`, "a = ? AND b = ?"],
+    [String.raw`a = 'it\'s' AND b = "x"`, "a = ? AND b = ?", true],
+    [String.raw`a = 'cut\ `.trim(), "a = ?", true],
+  ] as [string, string, boolean?][])
+    assert.equal(withoutValues(sql, Boolean(isMysql)), clean);
+});
+
+test("bad and too many spans are refused, and names have a limit", async (t) => {
+  const { store, send, read, traces } = await start(t);
+  const [status, { error }] = await send([], {}, "application/x-protobuf");
+  assert.equal(status, 415);
+  assert.match(error, /OTEL_EXPORTER_OTLP_PROTOCOL=http\/json/);
+  const good = request("/a");
+  const [, answer] = await send([
+    good,
+    ...[{ traceId: "x" }, { spanId: "0".repeat(16) }, { endTimeUnixNano: "1" }].map((bad) => ({
+      ...good,
+      ...bad,
+    })),
+  ]);
+  assert.equal(answer.partialSuccess.rejectedSpans, "3");
+  assert.match(answer.partialSuccess.errorMessage, /3 spans have no valid IDs or times/);
+  assert.equal((await send(Array.from({ length: 10_001 }, () => ({}))))[0], 413);
+
+  for (let n = 0; n < 12; n++) await send([request("/a")], { "service.version": `v${n}` });
+  assert.equal((await read("/endpoints?release=other"))["endpoints"][0].requests, 3);
+
+  const names = (from: number) =>
+    Array.from({ length: 1000 }, (_, n) => request(`/user-${from + n}/x`));
+  await send(names(0));
+  await send(names(1000));
+  await send([request("/a")]);
+  const { endpoints } = await read("/endpoints?limit=1000");
+  assert.equal(endpoints.length, 1000, "the last 1 is behind the limit of the answer");
+  assert.deepEqual([endpoints[0].endpoint, endpoints[0].requests], ["other endpoints", 1001]);
+  assert.deepEqual([endpoints[1].endpoint, endpoints[1].requests], ["GET /a", 14]);
+  assert.equal(await traces(), 3 + 999 + 3, "a flood of names doesn't fill the disk");
+  const told = store.issues("open");
+  assert.deepEqual([told.length, told[0]?.count], [1, 1]);
+  assert.match(told[0]?.title ?? "", /More than 1000 endpoints were used in a day/);
+});
+
+test("traces go when they are old, and never cost an error its place", async (t) => {
+  const { store, send, read, traces } = await start(t);
+  const add = (count: number, kind: "trace" | "error", seconds = 0) =>
+    store.write(() =>
+      store.addEvents(
+        1,
+        Array.from({ length: count }, () => ({
+          time: NOW + seconds,
+          kind,
+          trace: newTrace(),
+          type: kind,
+          data: { spans: [], x: Array.from({ length: 300 }, () => Math.random()) },
+        })),
+      ),
+    );
+  await add(500, "error");
+  await add(3000, "trace", 1);
+  await store.flush();
+  await store.query("CHECKPOINT");
+  const count = async (kind: string) =>
+    Number(
+      (await store.query("SELECT count(*) AS n FROM events WHERE kind = $1", [kind]))[0]?.["n"],
+    );
+  const [size] = await store.query(
+    "SELECT used_blocks * block_size AS n FROM pragma_database_size()",
+  );
+  await store.makeRoom(NOW, Number(size?.["n"]) * 0.7);
+  await store.flush();
+  assert.ok((await count("trace")) < 3000);
+  assert.equal(await count("error"), 501, "with the one that says it");
+  assert.equal(store.cutUntil(1), 0, "no error is missing from what is usual");
+
+  await send([request("/a")]);
+  await store.flush();
+  const wanted = { from: 0, to: NOW + HOUR };
+  const found = await store.search(wanted, 5000);
+  assert.ok(found.length && found.every(({ kind }) => kind !== "trace"));
+  assert.ok((await store.around(found.at(-1)!, HOUR)).every(({ kind }) => kind !== "trace"));
+
+  await send([request("/b")], { "deployment.environment": "Preview" });
+  assert.deepEqual(store.environments(1), ["preview", "production"]);
+  await store.removeEnvironment(1, "preview");
+  const left = async () =>
+    (await read("/endpoints"))["endpoints"].map((one: { endpoint: string }) => one.endpoint);
+  assert.deepEqual(await left(), ["GET /a"]);
+  await store.prune(1, NOW + 26 * HOUR);
+  assert.deepEqual([await left(), await traces()], [[], 0]);
+  assert.deepEqual(store.rows("SELECT 1 FROM endpoints UNION SELECT 1 FROM requests"), []);
+});
