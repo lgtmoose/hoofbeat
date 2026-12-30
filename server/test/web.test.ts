@@ -932,6 +932,16 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   assert.match(await see("/errors/5"), /Split by message/);
   await act("/errors/5", { action: "split" });
   assert.match(await see("/errors/5"), /This was split\./);
+  // Its messages are issues now. Merged again or alone, there is nothing left to split.
+  const again = ["order 2 is late", "card 8 was refused"].map((message) =>
+    event({ kind: "error", type: "Many", message, data }),
+  );
+  await store.write(() => store.merge(store.addEvents(1, again).map(Number), time.now));
+  await store.flush();
+  assert.match(await see("/errors/6"), /Merged into this/);
+  assert.ok(!(await see("/errors/6")).includes("Split by message"));
+  await merge("5", "6");
+  assert.ok(!(await see("/errors/5")).includes("Split by message"));
 
   // A form on another site changes nothing.
   const headers = { cookie, "sec-fetch-site": "cross-site" };

@@ -594,14 +594,18 @@ export class Alerts {
 
   #errors(alert: number, first = 0, last = Number.MAX_SAFE_INTEGER): Row[] {
     return this.#store.rows(
-      `SELECT title AS job, env, iif(status = 'open', 'failing', 'ok') AS status, reason,
+      // One that was merged is as open as the whole, until its alert is over without it.
+      `SELECT title AS job, env, iif('open' IN (status, (
+           SELECT main.status FROM issues AS main JOIN alerts ON alerts.id = issues.alert
+           WHERE main.id = issues.part AND closed IS NULL)), 'failing', 'ok') AS status, reason,
          last AS time, coalesce(part, id) AS issue, ${NAMED}, project AS projectId,
          iif(sure, deploy, NULL) AS deploy
        FROM issues
        WHERE alert = ? AND coalesce(cause, 0) BETWEEN ? AND ?
-         -- One that was merged into another of them isn't listed twice.
-         AND (part IS NULL OR alert IS NOT (SELECT alert FROM issues AS main WHERE main.id = issues.part))
-       ORDER BY issues.status <> 'open', id LIMIT ${MAX_SHOWN}`,
+         -- Those that were merged are listed once. The whole has the lowest number.
+         AND (part IS NULL OR id = (SELECT min(id) FROM issues AS other
+           WHERE other.alert = issues.alert AND issues.part IN (other.id, other.part)))
+       ORDER BY status, id LIMIT ${MAX_SHOWN}`,
       alert,
       first,
       last,

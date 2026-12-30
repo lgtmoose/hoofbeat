@@ -973,6 +973,32 @@ test("merged errors go on in an alert that people were told of", async (t) => {
   assert.deepEqual(alerts.open()[0]?.jobs.map(({ issue }) => issue), [6, 8]); // prettier-ignore
 });
 
+test("a merged error is as open as the whole in the alert of a job", async (t) => {
+  const { store, alerts, step, time } = await setup(t);
+  await step(["whole"], HOUR);
+  const events = ["b", "c"].map((name) => ({ ...traced("E", name, ""), time: time.now }));
+  await store.write(() => {
+    store.addEvents(1, events);
+    store.ping(1, { job: "import", env: "production", state: "fail" }, time.now);
+    store.run("UPDATE issues SET job = 'import' WHERE id > 1");
+  });
+  await store.write(() => alerts.group(time.now));
+  const seen = () => alerts.errors(2).map(({ job, status, issue }) => [job, status, issue]);
+  assert.deepEqual(seen(), [["E: b", "failing", 2], ["E: c", "failing", 3]]); // prettier-ignore
+  await store.write(() => store.merge([1, 2, 3], time.now));
+  assert.deepEqual(seen(), [["E: b", "failing", 1]]);
+  await store.write(() => store.resolve(1, "fixed", "Sam", time.now));
+  assert.deepEqual(seen(), [["E: b", "ok", 1]]);
+  assert.deepEqual(alerts.open().map(({ id }) => id), [2]); // prettier-ignore
+
+  // An error alert that is over without it says so.
+  await step(["d"], HOUR);
+  await step(["e"], HOUR);
+  await store.write(() => store.merge([4, 5], time.now));
+  assert.ok(alerts.get(4)?.closed);
+  assert.deepEqual(alerts.changes(4).map(({ status }) => status), ["ok"]); // prettier-ignore
+});
+
 test("a merge keeps the latest releases of each", async (t) => {
   const { store, step, time } = await setup(t);
   await step(["a", "b"]);

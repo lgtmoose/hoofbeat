@@ -162,6 +162,7 @@ export interface Issue {
   id: number;
   project: number;
   env: string;
+  hash: string;
   title: string;
   place: string;
   service: string | null;
@@ -1019,8 +1020,7 @@ export class Store {
     }
     // What Hoofbeat itself finds, such as a certificate that expires, comes from no deploy. Nor
     // does a flood, which can be from several environments.
-    const cause = () => {
-      const isNone = counts.isOwn || isShared;
+    const cause = (isNone = counts.isOwn || isShared) => {
       const found = isNone ? undefined : this.#causeOf(project, event);
       // Until its own deploy is reported, the release says what to wait for.
       // A release that something else replaced long ago can also be on its way back.
@@ -1055,7 +1055,8 @@ export class Store {
         Date.now(),
         job ?? null,
         job ? Date.now() : null,
-        ...cause(),
+        // After a split, what isn't new is a new one too.
+        ...cause(counts.isOwn || isShared || isSplit),
         counts.isOwn ? 0 : null,
       );
       return Number(added.lastInsertRowid);
@@ -1415,8 +1416,9 @@ export class Store {
     this.run(
       `UPDATE issues SET releases = ?2, (count, first, last) = (
            SELECT sum(count), min(first), max(last) FROM issues WHERE id IN ${those}),
-         (${MARK}, back, sure) = (
-           SELECT ${MARK}, max(created, coalesce(back, 0)), iif(alert IS issues.alert, issues.sure, 0)
+         (${MARK}, back, sure, came_in) = (
+           SELECT ${MARK}, max(created, coalesce(back, 0)), iif(alert IS issues.alert, issues.sure, 0),
+             iif(alert IS issues.alert, issues.came_in, NULL)
            FROM issues AS one WHERE id IN ${those}
            ORDER BY told DESC,
              EXISTS (SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, id LIMIT 1)
@@ -1447,10 +1449,12 @@ export class Store {
   takeOut(issue: number, part: number) {
     const own = "(SELECT count FROM issues WHERE id = ?2 AND part = ?1)";
     this.run(`UPDATE issues SET count = count - coalesce(${own}, 0) WHERE id = ?1`, issue, part);
+    // When the whole came back and nobody was told yet, its alert is still the one from before.
+    const isSame = "alert IS issues.alert AND (told OR alert IS NULL)";
     this.run(
-      `UPDATE issues SET part = NULL, (${MARK}, releases, back, sure) = (
+      `UPDATE issues SET part = NULL, (${MARK}, releases, back, sure, came_in) = (
          SELECT ${MARK}, releases, max(back, coalesce(issues.back, 0)),
-           iif(alert IS issues.alert, issues.sure, 0)
+           iif(${isSame}, issues.sure, 0), iif(${isSame}, issues.came_in, NULL)
          FROM issues AS main WHERE id = ?1)
        WHERE id = ?2 AND part = ?1`,
       issue,

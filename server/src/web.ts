@@ -882,9 +882,15 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const parts = store.parts(issue.id);
     const canChange = may(user, "member");
     const isMixed = samples.some(({ message }) => message !== samples[0]?.message);
-    const canSplit = canChange && ![issue, ...parts].every(({ split }) => split) && isMixed;
-    // As they are grouped when they arrive. Is there one whose events say different things?
-    const all = canSplit ? samples.map((one) => store.maps.resolve(issue.project, one).event) : [];
+    const whole = new Set([issue, ...parts].flatMap(({ split, hash }) => (split ? [] : hash)));
+    // As they are grouped when they arrive, and only those that a split would change.
+    const all =
+      canChange && isMixed
+        ? samples
+            .map((one) => store.maps.resolve(issue.project, one).event)
+            .filter((one) => whole.has(describe(one).hash))
+        : [];
+    // Is there one whose events say different things?
     const kinds = (isSplit: boolean) => new Set(all.map((one) => describe(one, isSplit).hash)).size;
     return html`${
       parts.length > 0 &&

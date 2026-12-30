@@ -414,7 +414,7 @@ Errors with the same type, thrown at the same place in your own code, are one is
 - **Mark it as fixed,** and you hear about it again only if it comes back in a release that didn't have it. Without release names, that is an hour after the fix.
 - **Ignore it,** and it is still counted, but you never hear about it. Or ignore it for 1 day, 1 week or 100 more times. When it happens after that, it is open again, you are told once, and it says why: "Happened again after 1 week of being ignored".
 - **Merge errors that are the same problem.** Choose open ones of one project and environment on the Errors page. The oldest stays, and what arrives later for the others counts for it too. You aren't told again. Its page lists the others, and each can be taken out again. Both then have the mark and the alert that the merged one has now, until you mark one of them. So the oldest doesn't get back what it was before, and an alert that began with another error doesn't name the deploy of this one.
-- **Split an error whose events are different problems.** When the latest 10 say different things, its page has a button for it. From then on, each message is an error of its own, without its numbers, IDs and quoted text. The old one keeps what it had, and you mark it as fixed yourself.
+- **Split an error whose events are different problems.** When the latest 10 say different things, its page has a button for it. From then on, each message is an error of its own, without its numbers, IDs and quoted text. The old one keeps what it had, and you mark it as fixed yourself. The new ones name no deploy, because a message can be older than the split.
 
 The Errors page searches titles, places and services.
 
