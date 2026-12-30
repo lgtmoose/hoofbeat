@@ -13,7 +13,7 @@ import {
 } from "./frame.ts";
 import { may, type User } from "./people.ts";
 import { StoreError, type Store } from "./store.ts";
-import { queryOf, timelineOf, type Row, type Timeline } from "./timeline.ts";
+import { queryOf, timelineOf, type Example, type Row, type Timeline } from "./timeline.ts";
 import {
   cameAt,
   cameBefore,
@@ -501,8 +501,10 @@ const someOf = (all: string[]) => {
   const more = found.length > 5 && `and ${found.length - 5} more`;
   return [...found.slice(0, 5), more].filter(Boolean).join(", ");
 };
-const linkTo = ({ id }: { id: string }, words: string) =>
-  html`<a href="#s${id}"><code>${words.slice(0, 200)}</code></a>`;
+const linkTo = ({ span, isShown }: Example, words: string) => {
+  const text = html`<code>${words.slice(0, 200)}</code>`;
+  return isShown ? html`<a href="#s${span.id}">${text}</a>` : text;
+};
 
 /** A text that was cut, or that is as long as one can be, can go on in two ways. */
 const sameness = (what: string, isQuery: boolean) => {
@@ -513,15 +515,15 @@ const sameness = (what: string, isQuery: boolean) => {
 };
 /** What stands out, in words. */
 function findings(all: Timeline, length: number): Html {
-  const { busiest, repeated, outermost, failed, failure } = all;
+  const { busiest, repeated, outermost, bad, failed, failure } = all;
   const isMost = busiest && busiest.own > length / 2;
-  const bad = outermost.filter((span) => span.failed);
+  const count = outermost.filter((span) => span.failed).length;
   return html`<ul class="findings">
     ${
       busiest &&
       html`<li>
         ${isMost ? "Most of the time is in" : "The longest that one thing took by itself is"}
-        ${linkTo(busiest.span, queryOf(busiest.span) ?? busiest.span.name)}${isMost && " itself"}:
+        ${linkTo({ span: busiest.span, isShown: true }, queryOf(busiest.span) ?? busiest.span.name)}${isMost && " itself"}:
         <strong>${lasted(busiest.own)}</strong> of ${lasted(length)}.
         ${busiest.inside.length > 0 && "No span that is here says what it did then."}
       </li>`
@@ -536,21 +538,20 @@ function findings(all: Timeline, length: number): Html {
     )}
     ${
       outermost.length > 1 &&
-      bad.length > 0 &&
+      bad &&
       html`<li>
         <strong
-          >${bad.length.toLocaleString("en")} of its
-          ${outermost.length.toLocaleString("en")}</strong
+          >${count.toLocaleString("en")} of its ${outermost.length.toLocaleString("en")}</strong
         >
         ${outermost[0]?.request ? "requests" : "outermost spans"} failed, such as
-        ${linkTo(bad[0]!, bad[0]!.name)}.
+        ${linkTo(bad, bad.span.name)}.
       </li>`
     }
     ${
       failed > 0 &&
       html`<li>
         <strong>${many(failed, "other span")}</strong>
-        failed${failure && html`, such as ${linkTo(failure, queryOf(failure) ?? failure.name)}`}.
+        failed${failure && html`, such as ${linkTo(failure, queryOf(failure.span) ?? failure.span.name)}`}.
       </li>`
     }
   </ul>`;

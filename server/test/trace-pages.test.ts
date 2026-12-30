@@ -553,6 +553,72 @@ test("only what surely is the same query or operation is told as that", () => {
   );
 });
 
+test("a call that a library and its driver both have a span for is one", () => {
+  const users = { "db.operation": "find", "db.mongodb.collection": "users" };
+  for (const attributes of [users, { "db.statement": "SELECT 1" }]) {
+    const calls = (count: number) =>
+      Array.from({ length: count }, (_, n) => [
+        { ...span(`library${n}`, "a", n * 10, n * 10 + 10), attributes },
+        span(`pool${n}`, `library${n}`, n * 10 + 1, n * 10 + 9),
+        { ...span(`driver${n}`, `pool${n}`, n * 10 + 2, n * 10 + 8), attributes },
+      ]).flat();
+    const root = span("a", null, 0, 100);
+    assert.deepEqual(timelineOf([root, ...calls(4)]).repeated, []);
+    const [found] = timelineOf([root, ...calls(5)]).repeated;
+    assert.deepEqual([found!.times, found!.ms, found!.longest.span.id], [5, 50, "library0"]);
+  }
+
+  // However deep it is.
+  const chain = Array.from({ length: 20_000 }, (_, n) =>
+    span(`c${n}`, n ? `c${n - 1}` : null, n, 40_000 - n, n % 2 ? undefined : "SELECT 1"),
+  );
+  const started = performance.now();
+  assert.deepEqual(timelineOf(chain).repeated, []);
+  assert.ok(performance.now() - started < 2000);
+});
+
+test("what is said about a trace links only to spans that are shown", async (t) => {
+  const { see, send } = await start(t);
+  const trace = `${"a".repeat(24)}00000064`;
+  const statement = attributesOf({ "db.system": "postgresql", "db.statement": "SELECT short" });
+  const query = (ms: number) => ({
+    ...request("/a", { trace, ms }),
+    kind: 3,
+    attributes: statement,
+  });
+  const fail = (name: string, ms: number, more: object = {}) => ({
+    ...request("/a", { trace, ms, status: 500 }),
+    name,
+    ...more,
+  });
+  const inside = { parentSpanId: "b".repeat(16), kind: 3, attributes: [], status: { code: 2 } };
+  const root = { ...request("/a", { trace, ms: 9 }), spanId: "b".repeat(16) };
+  const short = [fail("bad-short", 1), fail("other-short", 1, inside)];
+  await send([
+    root,
+    ...short,
+    ...many(2100, "/a", { trace, ms: 5 }),
+    ...Array.from({ length: 9 }, () => query(1)),
+  ]);
+  const said = async () => {
+    const page = await see(`/traces/${trace}`);
+    for (const [, id] of page.matchAll(/href="#(s[^"]+)"/g))
+      assert.ok(page.includes(`id="${id}"`), `${id} isn't shown`);
+    return page.split('<ul class="findings">')[1]!.split("</ul>")[0]!;
+  };
+  const plain = await said();
+  for (const name of ["SELECT short", "bad-short", "other-short"]) {
+    assert.ok(plain.includes(`<code>${name}</code>`), `${name} is said`);
+    assert.ok(!plain.includes(`<code>${name}</code></a>`), `${name} has no link`);
+  }
+
+  // One that is shown is named instead.
+  await send([fail("bad-long", 8), fail("other-long", 8, inside)]);
+  const linked = await said();
+  for (const name of ["bad-long", "other-long"])
+    assert.ok(linked.includes(`<code>${name}</code></a>`));
+});
+
 test("a timeline of many failed spans without parents is quick", () => {
   const failed = Array.from({ length: 100_000 }, (_, n) => ({
     ...span(`f${n}`, null, 0, 1),

@@ -30,6 +30,12 @@ export interface Row {
   isOpen: boolean;
 }
 
+/** A span to name for what is said. Only one that is shown can have a link. */
+export interface Example {
+  span: TraceSpan;
+  isShown: boolean;
+}
+
 /** The same query, many times, or the same operation on one collection. */
 interface Repeated {
   what: string;
@@ -37,7 +43,7 @@ interface Repeated {
   times: number;
   ms: number;
   /** The longest of them. */
-  longest: TraceSpan;
+  longest: Example;
 }
 
 export interface Timeline {
@@ -55,10 +61,12 @@ export interface Timeline {
   lost: number;
   /** The requests that aren't inside of another span here. Without any, the spans that began it. */
   outermost: TraceSpan[];
+  /** One of those that failed. */
+  bad: Example | undefined;
   /** How many others failed. */
   failed: number;
-  /** The one of those that is over first, if it is shown. */
-  failure: TraceSpan | undefined;
+  /** The one of those that is over first, of the shown ones if there are any. */
+  failure: Example | undefined;
 }
 
 /** A browser can't show more. */
@@ -185,31 +193,40 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
   for (let row = busiest && places.get(busiest)?.host; row; row = places.get(row)?.host)
     row.isOpen = true;
 
-  const queries = new Map<string, Repeated>();
-  for (const { span } of byLength) {
-    const asked = askedBy(span);
-    if (!asked) continue;
-    const { attributes, service } = span;
+  const exampleOf = (row: Row): Example => ({ span: row.span, isShown: shown.has(row) });
+  const firstOf = (some: Row[]) => some.find((row) => shown.has(row)) ?? some[0];
+  /** What each asked a database for, or else the nearest around it that did. */
+  const questions = new Map<Row, string>();
+  const queries = new Map<string, Omit<Repeated, "longest"> & { longest: Row }>();
+  for (const row of places.keys()) {
+    const { attributes, service, ms } = row.span;
+    const asked = askedBy(row.span);
     const base = attributes["db.namespace"] ?? attributes["db.name"];
-    const key = JSON.stringify([service, base, asked]);
-    const found = queries.get(key) ?? { ...asked, times: 0, ms: 0, longest: span };
+    const parent = parents.get(row);
+    const around = parent && questions.get(parent);
+    const key = asked ? JSON.stringify([service, base, asked]) : around;
+    if (key) questions.set(row, key);
+    // A library and the driver inside of it each have a span for the same call.
+    if (!asked || !key || key === around) continue;
+    const found = queries.get(key) ?? { ...asked, times: 0, ms: 0, longest: row };
     queries.set(key, found);
+    if (ms > found.longest.span.ms) found.longest = row;
     found.times++;
-    found.ms += span.ms;
+    found.ms += ms;
   }
   const repeated = [...queries.values()]
     .filter(({ times, ms }) => times >= MIN_TIMES && ms >= MIN_SHARE * (to - from))
     .sort((a, b) => b.ms - a.ms)
-    .slice(0, 3);
+    .slice(0, 3)
+    .map((one) => ({ ...one, longest: exampleOf(one.longest) }));
   const shorter = all.length - shown.size;
   const tops = all.filter((row) => !parents.has(row));
   const requests = tops.filter(({ span }) => span.request);
   const outermost = new Set(requests.length ? requests : tops.filter(({ span }) => !span.parent));
   const failures = all.filter((row) => row.span.failed && !outermost.has(row));
-  const failure = failures.reduce<Row | undefined>((first, row) => {
-    const isBefore = !first || row.span.time + row.span.ms < first.span.time + first.span.ms;
-    return isBefore ? row : first;
-  }, undefined);
+  const endOf = ({ span }: Row) => span.time + span.ms;
+  const failure = firstOf(failures.toSorted((a, b) => endOf(a) - endOf(b)));
+  const bad = firstOf([...outermost].filter(({ span }) => span.failed));
   return {
     from,
     to,
@@ -220,7 +237,8 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     shorter,
     lost,
     outermost: [...outermost].map(({ span }) => span),
+    bad: bad && exampleOf(bad),
     failed: failures.length,
-    failure: failure && shown.has(failure) ? failure.span : undefined,
+    failure: failure && exampleOf(failure),
   };
 }
