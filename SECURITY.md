@@ -8,7 +8,7 @@ Please report vulnerabilities privately with **Report a vulnerability** on this 
 
 ## Check what you install
 
-From the release after 0.3.0, GitHub signs which commit and workflow made each file and the image. With [GitHub's command line](https://cli.github.com):
+From version 0.4.0 on, GitHub signs which commit and workflow made each file and the image. With [GitHub's command line](https://cli.github.com):
 
 ```sh
 gh attestation verify hoofbeat-linux-amd64 --repo lgtmoose/hoofbeat --signer-workflow lgtmoose/hoofbeat/.github/workflows/release.yml

@@ -127,11 +127,8 @@ jobs:
       SHOP_TOKEN: ${{ secrets.SHOP_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: false
-      - run: go install github.com/lgtmoose/hoofbeat/cli/hoofbeat@latest
+      # Installs the command.
+      - uses: lgtmoose/hoofbeat@v0.4.0
       # In a pull request, a difference (1) is fine, and an error (2) isn't.
       - if: github.event_name == 'pull_request'
         run: hoofbeat sync --check || test $? -eq 1
