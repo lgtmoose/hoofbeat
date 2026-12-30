@@ -350,21 +350,19 @@ export function api(
         },
         limit: LIMIT,
       },
-      run: ({ input: { env, project, release, hours = 24, limit = 100 } }) => ({
-        endpoints: store.traces.endpoints(
-          clock() - Number(hours) * 3_600_000,
-          {
-            env: env as string | undefined,
-            project: project === undefined ? undefined : setup.projectOf(store, project).id,
-            release: release as string | undefined,
-          },
-          Number(limit),
-        ),
-      }),
+      run: async ({ input: { env, project, release, hours = 24, limit = 100 } }) => {
+        const found = await store.traces.endpoints(clock() - Number(hours) * 3_600_000, {
+          env: env as string | undefined,
+          project: project === undefined ? undefined : setup.projectOf(store, project).id,
+          release: release as string | undefined,
+        });
+        const view = ({ id: _, total: __, since: ___, ...one }: (typeof found)[0]) => one;
+        return { endpoints: found.slice(0, Number(limit)).map(view) };
+      },
     },
     "GET /traces/{trace}": {
       summary:
-        "Reads the spans of a trace that were kept, by time. With `cut`, there are more than it can answer",
+        "Reads the spans of a trace that were kept, by time. With `cut`, some are left out, as it reads up to 10,000",
       run: async ({ trace }) => {
         const found = await store.trace(trace);
         if (!found.spans.length) throw new BadInput("No span of this trace was kept.", 404);

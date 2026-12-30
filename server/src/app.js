@@ -182,6 +182,7 @@ function help() {
       ["/", "Search in this list"],
       ["j  k", "Next and previous row"],
       ["Enter", "Open the row"],
+      ["← →", "Close and open a row of a timeline"],
       ["x", "Choose the row"],
       ["e", "Mark as fixed"],
       ["g h", "Jobs"],
@@ -199,6 +200,30 @@ function help() {
   keys.showModal();
 }
 
+/** The rows of a timeline that aren't inside of a closed one. */
+const spans = () =>
+  all(".timeline li > details > summary").filter(
+    (one) => !one.parentElement.parentElement.closest("details:not([open])"),
+  );
+const onSpan = () => document.activeElement.closest(".timeline li > details > summary");
+/** Goes through a timeline as through folders. */
+function walk(key) {
+  const here = onSpan();
+  if (!here) return false;
+  const row = here.parentElement;
+  const step = { ArrowDown: 1, ArrowUp: -1 }[key];
+  const rows = spans();
+  const next = step && rows[rows.indexOf(here) + step];
+  if (next) next.focus();
+  // At either end, the browser scrolls to what is beyond it.
+  else if (step) return false;
+  else if (key === "ArrowRight" && !row.open) row.open = true;
+  else if (key === "ArrowRight") rows[rows.indexOf(here) + 1]?.focus();
+  else if (key === "ArrowLeft" && row.open) row.open = false;
+  else if (key === "ArrowLeft") $("summary", row.parentElement.closest("details") ?? row).focus();
+  else return false;
+}
+
 const PAGES = { h: "/", e: "/errors", a: "/alerts", r: "/releases" };
 let went = 0;
 function press(key) {
@@ -210,6 +235,11 @@ function press(key) {
     return link?.click();
   }
   went = key === "g" ? Date.now() : 0;
+  if (row === null && "jk".includes(key) && $(".timeline")) {
+    if (onSpan()) walk(key === "j" ? "ArrowDown" : "ArrowUp");
+    else spans()[0]?.focus();
+    return;
+  }
   if (key === "/") $("main input[type=search]")?.focus();
   else if (key === "?") help();
   else if (key === "j") step(1);
@@ -234,10 +264,10 @@ addEventListener("keydown", (event) => {
   }
   const { target } = event;
   if (event.key === "Escape") all("details.menu[open]").forEach((one) => (one.open = false));
-  if (event.ctrlKey || event.metaKey || event.altKey || (event.repeat && !"jk".includes(event.key)))
-    return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.repeat && !["j", "k", "ArrowDown", "ArrowUp"].includes(event.key)) return;
   if ($("dialog[open]") || target.closest?.(TYPED)) return;
-  if (press(event.key) !== false) event.preventDefault();
+  if (walk(event.key) !== false || press(event.key) !== false) event.preventDefault();
 });
 
 addEventListener("click", (event) => {
