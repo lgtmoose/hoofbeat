@@ -93,7 +93,9 @@ export class Relay {
     if (dsn?.protocol !== "https:" || !/^\w+$/.test(dsn.username) || !/\/\d+$/.test(dsn.pathname))
       throw new BadInput("A Sentry DSN looks like https://<key>@<host>/<number of the project>.");
     const host = dsn.hostname.replace(/^\[|\]$/g, "");
-    if (isIP(host) ? !isAllowed(host, this.#allowPrivate) : !host.includes("."))
+    if (
+      isIP(host) ? !isAllowed(host, this.#allowPrivate) : !this.#allowPrivate && !host.includes(".")
+    )
       throw new BadInput("The host of the Sentry DSN must be public.");
     if (dsn.host === this.#url.host)
       throw new BadInput("This DSN is Hoofbeat's own. Use the one that Sentry shows.");

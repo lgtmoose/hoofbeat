@@ -408,6 +408,10 @@ test("only a public DSN of another server is taken, and copies never go in circl
     assert.match(error, why, dsn);
   }
   assert.equal(await counts(), null);
+  const own = new Relay(store, new URL("https://hoof.example"), true);
+  for (const dsn of ["https://abc@sentry/1", "https://abc@10.0.0.1:9000/1"])
+    assert.equal(own.check(dsn), dsn, "with HOOFBEAT_CHECK_PRIVATE=true");
+  assert.throws(() => own.check("https://abc@169.254.169.254/1"), /public/);
   await point("https://abc:oldsecret@sentry.example/1");
   assert.equal(store.projects()[0]?.sentryDsn, "https://abc@sentry.example/1");
   assert.equal(store.projects()[0]?.name, "shop");
