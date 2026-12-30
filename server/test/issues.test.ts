@@ -810,6 +810,35 @@ test("an error that only a channel for some jobs told of isn't lost for the othe
   assert.ok(sent.includes("New error: TypeError: late"), sent.join());
 });
 
+test("a merged error isn't lost when the message about its job is", async (t) => {
+  for (const isDeleted of [false, true]) {
+    const { store, alerts, sent, tell } = await shared(t);
+    await store.write(() => store.addEvents(1, [event("known", "1")]));
+    await tell();
+    await store.write(() => {
+      store.resolve(1, "fixed", "Kim", Date.now());
+      store.resolve(1, "open", "Kim", Date.now());
+      store.addEvents(1, [event("lost", "1", "a")]);
+    });
+    await fail(store, "a", "1");
+    await tell(HOUR, false);
+    // The job works again before anybody can be told.
+    const ok = { job: "a", env: "production", state: "ok" as const };
+    await store.write(() => store.ping(1, ok, Date.now()));
+    await tell(HOUR, false);
+    assert.deepEqual([store.issue(2)?.told, alerts.open().length], [1, 0]);
+    await store.write(() => store.merge([1, 2], Date.now()));
+    if (isDeleted)
+      await store.write(() => store.remove(store.find(1, "a", "production") as Job, Date.now()));
+    // Something that calls people doesn't for what is over.
+    else for (const channel of alerts.channels) channel.reserve = () => "x";
+    await tell(2 * HOUR);
+    await tell(3 * HOUR);
+    const told = sent.filter((title) => title.startsWith("New error"));
+    assert.deepEqual(told, Array(2).fill("New error: TypeError: known"), String(isDeleted));
+  }
+});
+
 const event = (message: string, run?: string, job?: string): Event => ({
   time: Date.now(),
   kind: "error",

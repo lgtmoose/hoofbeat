@@ -1423,7 +1423,8 @@ export class Store {
       .sort(([a], [b]) => a - b)
       .map(([, release]) => release);
     // It goes on in an alert that people were told of and that is open, so they aren't told twice.
-    // Without one, they are told if they don't know one of them yet.
+    // Without one, they are told if they don't know one of them yet. The message about a job that
+    // broke last can still get lost, and then the whole is told instead.
     // The deploy of that one didn't bring this one, nor the other way around.
     this.run(
       `UPDATE issues SET releases = ?2, (count, first, last) = (
@@ -1433,7 +1434,7 @@ export class Store {
              iif(id = issues.id, came_in, NULL)
            FROM issues AS one WHERE id IN ${those}
            ORDER BY told AND EXISTS (
-             SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, told, id LIMIT 1)
+             SELECT 1 FROM alerts WHERE id = one.alert AND closed IS NULL) DESC, told, cause DESC, id LIMIT 1)
        WHERE id = ?3`,
       chosen,
       JSON.stringify([...new Set(releases)].slice(0, MAX_RELEASES).toReversed()),
