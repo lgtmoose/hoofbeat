@@ -740,6 +740,9 @@ const KEPT = new Set(
 const ADDRESS = /^(?:url\.(?:full|path)|http\.(?:url|target))$/;
 const SQL = /^db\.(?:statement|query\.text)$/;
 
+/** Whoever sends a request can make others up, and each would be an endpoint. */
+const METHODS = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE|QUERY)$/;
+
 /** What is cut from the pattern of an address. "/:lang?/about" and "PostsController#index" are ones. */
 const QUERY = /[?#][\w.[\]%-]+=.*/s;
 
@@ -886,9 +889,10 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     part.spans.push((clean) => details(span, part.from, clean));
     if (!span.isServer) continue;
     const given = span.attributes();
-    const method = text(given["http.request.method"] ?? given["http.method"], 20)?.toUpperCase();
+    const verb = text(given["http.request.method"] ?? given["http.method"], 20)?.toUpperCase();
     // Without one, it isn't HTTP.
-    if (!method) continue;
+    if (!verb) continue;
+    const method = METHODS.test(verb) ? verb : "OTHER";
     const status = Number(given["http.response.status_code"] ?? given["http.status_code"]);
     part.servers.push({
       id: idOf(span.id),

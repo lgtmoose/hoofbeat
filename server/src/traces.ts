@@ -241,7 +241,8 @@ export class Traces {
       today.used++;
     }
     if (found) {
-      if (found["last"] !== hour)
+      // Never back: see setBack().
+      if (Number(found["last"]) < hour)
         this.#store.run("UPDATE endpoints SET last = ? WHERE id = ?", hour, found["id"] as number);
       return Number(found["id"]);
     }
