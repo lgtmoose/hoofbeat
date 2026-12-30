@@ -167,6 +167,16 @@ test("an endpoint says which release made it slower, and has its kept requests",
   assert.ok(page.includes(`href="/traces/${"b".repeat(32)}"`));
 });
 
+test("a long trace that is kept in several events is listed once", async (t) => {
+  const { store, see, send } = await start(t);
+  const root = request("/a", { ms: 900 });
+  const inside = { ...root, parentSpanId: root.spanId, kind: 1, name: "n".repeat(100) };
+  await send([root, ...Array.from({ length: 2000 }, () => ({ ...inside, spanId: newId(16) }))]);
+  assert.equal(rowsOf(await see("/endpoints/1"), "Requests with details").length, 1);
+  const kept = await store.query("SELECT seq FROM events WHERE kind = 'trace'");
+  assert.ok(kept.length > 1);
+});
+
 test("a trace and its errors lead to each other", async (t) => {
   const { store, see, send } = await start(t);
   const [trace, other] = ["d".repeat(32), "e".repeat(32)];
