@@ -981,7 +981,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               <code>hoofbeat sourcemaps</code> sends the maps of a release.
             </p>`
           }
-          ${stepsOf(newest.data)} ${whatWas(newest.data)}
+          ${stepsOf(newest.data)} ${whatWas(newest.data, issue.status)}
           <details>
             <summary>Everything that was sent</summary>
             ${sentWith(newest.data)}

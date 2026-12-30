@@ -416,7 +416,7 @@ Errors with the same type, thrown at the same place in your own code, are one is
 
 The Errors page searches titles, places and services. `route:/checkout` also finds the errors that had this tag in the last 30 days, and `user:42` those that hit this person or had such a tag. An email address works too, though only its code is stored.
 
-The page of an error shows how many people it hit in the last 30 days, if your code says who with `setUser()`, ours or Sentry's. Of the latest one it shows your own code first, then the steps before it (`addStep()`, or Sentry's breadcrumbs), the request, the person and the tags. A tag or a person leads to all errors with it, unless it is cut, a list, or has a name that the search can't take. Coding agents see the number of people in `get_issue`.
+The page of an error shows how many people it hit in the last 30 days, if your code says who with `setUser()`, ours or Sentry's. Of the latest one it shows your own code first, then the steps before it (`addStep()`, or Sentry's breadcrumbs), the request, the person and the tags. A tag or a person leads to the errors with it that have the same status, such as open, unless it is cut, a list, or has a name that the search can't take. Coding agents see the number of people in `get_issue`.
 
 **To make an issue of it,** set `HOOFBEAT_TRACKER` to the page that makes a new one, such as `https://github.com/acme/shop/issues/new` or `https://linear.app/acme/team/ENG/new`. Then the page of an error has a link that opens it with the title, the place, how often it happened, how many people it hit, the release and a link back already filled in. Hoofbeat asks for no access and keeps nothing about it, so you see and send it yourself.
 

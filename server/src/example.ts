@@ -100,8 +100,8 @@ export function stepsOf(data: unknown) {
   );
 }
 
-/** Who was affected, what was asked for, and the tags. */
-export function whatWas(data: unknown) {
+/** Who was affected, what was asked for, and the tags. Their links lead to errors with this status. */
+export function whatWas(data: unknown, status: string) {
   const sent = fields(data);
   const own = fields(sent["attributes"]);
   const [user, request] = [fields(sent["user"]), fields(sent["request"])];
@@ -112,7 +112,7 @@ export function whatWas(data: unknown) {
     own["http.request.method"] ?? request["method"],
     own["http.route"] ?? request["url"],
   ];
-  const status = print(own["http.response.status_code"] ?? response["status_code"]);
+  const answered = print(own["http.response.status_code"] ?? response["status_code"]);
   const tags = [
     ...Object.entries(fields(sent["tags"])),
     ...Object.entries(own).filter(([name]) => !SHOWN.has(name)),
@@ -124,12 +124,12 @@ export function whatWas(data: unknown) {
     const isWhole =
       !isRemoved(value) && typeof value !== "object" && shown.length <= 200 && name.length <= 200;
     return isWhole && text === text.trim() && tagIn(text)?.name === name
-      ? html`<a href="/errors?${new URLSearchParams({ text }).toString()}">${shown}</a>`
+      ? html`<a href="/errors?${new URLSearchParams({ text, status }).toString()}">${shown}</a>`
       : shown;
   };
   const facts = [
     ["Request", asked.map(print).join(" ").trim()],
-    ["Status", status],
+    ["Status", answered],
     ["User", link("user", person)],
     ...tags.slice(0, MAX_TAGS).map(([name, value]) => [print(name), link(name, value)]),
   ].filter(([, value]) => value);
