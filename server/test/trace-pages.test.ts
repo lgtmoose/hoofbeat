@@ -290,8 +290,23 @@ test("that no request failed is only said when none did", async (t) => {
   await store.flush();
   await store.query("DELETE FROM events");
   const page = await see("/endpoints/1?kept=failed");
-  assert.match(page, /No details of a failed request were kept in this time/);
+  assert.match(page, /None are listed here/);
   assert.doesNotMatch(page, /No request failed/);
+});
+
+test("a message with several requests is listed under one that failed", async (t) => {
+  const { see, send } = await start(t);
+  const trace = newId(32);
+  await send([
+    request("/long", { trace, ms: 900 }),
+    request("/short", { trace, ms: 5, status: 500 }),
+    request("/bad", { trace, ms: 9, status: 500 }),
+  ]);
+  const pages = await Promise.all([1, 2, 3].map((id) => see(`/endpoints/${id}?kept=latest`)));
+  const pageOf = (route: string) => pages.find((page) => page.includes(`<h1>GET ${route}</h1>`))!;
+  assert.match(rowsOf(pageOf("/bad"), "Requests with details")[0]!, /failed 9 ms/);
+  for (const route of ["/long", "/short"])
+    assert.match(pageOf(route), /None are listed here[^<]*with another request/);
 });
 
 test("which release came first is only said when it is known", async (t) => {
@@ -451,6 +466,11 @@ test("a trace and its errors lead to each other", async (t) => {
       { ...event, type: "Other", trace: other },
     ]),
   );
+
+  await store.flush();
+  // An error at the end of a long job is hours after what its trace began with.
+  const at = async (hours: number) => store.keptTrace([{ trace, time: NOW + hours * HOUR }]);
+  assert.deepEqual([await at(20), await at(30), await at(-3)], [trace, undefined, undefined]);
 
   const page = await see(`/traces/${trace}`);
   assert.deepEqual(

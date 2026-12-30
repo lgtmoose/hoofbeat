@@ -329,7 +329,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const none =
       order === "failed" && numbers.requests && !numbers.failed
         ? "No request failed in this time."
-        : `No details${order === "failed" ? " of a failed request" : ""} were kept in this time.`;
+        : "None are listed here. Either no details were kept, or they are listed with another request that came in the same message.";
     const path = `/endpoints/${id}`;
     const body = html`<div class="tools">
         ${tabs("Time", choices(params, path, "hours", RANGES, range))}

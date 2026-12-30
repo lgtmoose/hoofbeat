@@ -257,14 +257,16 @@ export class Traces {
         if (hasFailed) for (const one of [added, found]) one.failed++;
       }
       if (!isKept) continue;
-      // The longest request says in which list of kept ones it is, and where. Its time is a number,
-      // so there is no secret in it.
-      const longest = requests.toSorted((a, b) => b.ms - a.ms)[0];
+      // One request says in which list of kept ones it is, and where: the longest that failed, or else
+      // the main. Its time is a number, so there is no secret in it.
+      const [main] = requests.toSorted(
+        (a, b) => Number(b.hasFailed) - Number(a.hasFailed) || b.ms - a.ms,
+      );
       const place = { time, env, service, release, trace };
-      let says = longest && {
-        type: longest.endpoint,
-        level: longest.hasFailed ? "fail" : "ok",
-        message: String(Math.round(longest.ms * 1000) / 1000),
+      let says = main && {
+        type: main.endpoint,
+        level: main.hasFailed ? "fail" : "ok",
+        message: String(Math.round(main.ms * 1000) / 1000),
       };
       let [some, room]: [Span[], number] = [[], 0];
       for (const details of spans) {

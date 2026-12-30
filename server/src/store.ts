@@ -1569,7 +1569,8 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
-  /** The first of the traces of these events that has details that were kept. */
+  /** The first of the traces of these events that has details that were kept. A job can run for hours
+   * before its error, so this looks back a day. */
   async keptTrace(events: Pick<Event, "trace" | "time">[]): Promise<string | undefined> {
     const ids = [...new Set(events.flatMap(({ trace }) => trace?.toLowerCase() ?? []))];
     if (!ids.length) return undefined;
@@ -1578,7 +1579,7 @@ export class Store {
       `SELECT DISTINCT trace FROM events WHERE kind = 'trace'
          AND time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)
          AND trace IN (${ids.map((_, index) => `$${index + 3}`).join(", ")})`,
-      [Math.min(...times) - 3_600_000, Math.max(...times) + 3_600_000, ...ids],
+      [Math.min(...times) - 86_400_000, Math.max(...times) + 3_600_000, ...ids],
     );
     const kept = new Set(found.map(({ trace }) => trace));
     return ids.find((id) => kept.has(id));
