@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { parseOtlpTraces } from "../src/ingest.ts";
-import { Store } from "../src/store.ts";
+import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
 import { change, type Numbers } from "../src/traces.ts";
 
@@ -175,6 +175,72 @@ test("a long trace that is kept in several events is listed once", async (t) => 
   assert.equal(rowsOf(await see("/endpoints/1"), "Requests with details").length, 1);
   const kept = await store.query("SELECT seq FROM events WHERE kind = 'trace'");
   assert.ok(kept.length > 1);
+});
+
+test("a request that took as long as a card number is still listed", async (t) => {
+  const { store, see, send } = await start(t);
+  const slow = request("/a");
+  slow.startTimeUnixNano = "1000000";
+  slow.endTimeUnixNano = `${4222222222222 + 1}000000`;
+  await send([slow]);
+  const name = "Requests with details";
+  assert.match(rowsOf(await see("/endpoints/1"), name)[0]!, /^\w{8} \d+ weeks/);
+  // One without a time doesn't break the page either.
+  await store.query("UPDATE events SET message = NULL WHERE kind = 'trace'");
+  assert.match(rowsOf(await see("/endpoints/1"), name)[0]!, /^\w{8} – /);
+});
+
+test("an endpoint without requests has no numbers, and not very good ones", async (t) => {
+  const { see, send } = await start(t);
+  await send(many(3, "/a", { time: NOW - 30 * HOUR }), {}, NOW - 30 * HOUR);
+  const page = await see("/endpoints/1");
+  const numbers = page.split('class="numbers wide"')[1]!.split('class="plots"')[0]!;
+  assert.match(
+    numbers.replace(/<[^>]*>|\s+/g, " "),
+    /Slow +– +Typical +– +Failed +– +Requests +0 /,
+  );
+});
+
+test("a release was first seen when it first came, not in the time that is shown", async (t) => {
+  const { see, send } = await start(t);
+  // The old one is back after it was last seen 20 days ago.
+  const [old, newer] = [NOW - 20 * 24 * HOUR, NOW - 3 * HOUR];
+  await send([request("/a", { time: old })], { "service.version": "1.0" }, old);
+  await send(many(60, "/a", { ms: 300, time: newer }), { "service.version": "2.0" }, newer);
+  await send(many(60, "/a", { ms: 20 }), { "service.version": "1.0" });
+  const [first, second] = rowsOf(await see("/endpoints/1"), "Releases") as [string, string];
+  assert.match(first, /^2\.0 slower than 1\.0 3 h ago/);
+  assert.match(second, /^1\.0 20 d ago/);
+});
+
+test("a trace failed when its request did, and says what else failed", async (t) => {
+  const { see, send } = await start(t);
+  const state = async (status: number, code: number) => {
+    const root = { ...request("/a", { ms: 100, status }), status: { code } };
+    const inner = { ...root, parentSpanId: root.spanId, kind: 3, status: { code: 2 } };
+    const [outer, first] = [
+      { ...inner, spanId: newId(16), name: "retry" },
+      { ...inner, spanId: newId(16), name: "connect", endTimeUnixNano: `${NOW - 59_990}000000` },
+    ];
+    await send([root, outer, first]);
+    const page = await see(`/traces/${root.traceId}`);
+    assert.match(page, /<strong>2 other spans<\/strong>\s+failed, first\s+<a [^>]*><code>connect</);
+    return /class="state (\w+)"\s*>(\w+)</.exec(page)?.slice(1).join(" ");
+  };
+  assert.equal(await state(200, 0), "good Fine");
+  assert.equal(await state(404, 2), "good Fine");
+  assert.equal(await state(500, 0), "bad Failed");
+});
+
+test("a trace that can't be read now is a page that says so", async (t) => {
+  const { store, ask } = await start(t);
+  store.trace = async () => {
+    throw new StoreError("Too many searches are waiting. Try again soon.");
+  };
+  const response = await ask(`/traces/${"b".repeat(32)}`);
+  assert.equal(response.status, 503);
+  assert.match(String(response.headers.get("content-type")), /^text\/html/);
+  assert.match(await response.text(), /role="alert"[^]*Too many searches are waiting/);
 });
 
 test("a trace and its errors lead to each other", async (t) => {

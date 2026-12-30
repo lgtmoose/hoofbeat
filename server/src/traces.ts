@@ -71,9 +71,14 @@ const stepOf = (ms: number) =>
 /** The step that this share of the requests doesn't go past, or -1 without any. */
 function stepAt(counts: number[], share: number): number {
   let left = Math.ceil(counts.reduce((sum, n) => sum + n, 0) * share);
-  return left && counts.findIndex((n) => (left -= n) <= 0);
+  return left ? counts.findIndex((n) => (left -= n) <= 0) : -1;
 }
 const msAt = (step: number) => Number((2 ** ((step - 0.5) / 2)).toPrecision(3));
+/** How long this share of the requests took at most, or nothing without any. */
+const within = (counts: number[], share: number) => {
+  const step = stepAt(counts, share);
+  return step < 0 ? null : msAt(step);
+};
 
 type Row = Record<string, unknown>;
 const SUMS = ["failed", ...STEPS].map((name) => `sum(${name}) AS ${name}`).join(", ");
@@ -84,8 +89,8 @@ export function numbersOf(rows: Row[]): Numbers {
   return {
     requests: counts.reduce((all, n) => all + n, 0),
     failed: sum("failed"),
-    p50: msAt(stepAt(counts, 0.5)),
-    p95: msAt(stepAt(counts, 0.95)),
+    p50: within(counts, 0.5),
+    p95: within(counts, 0.95),
     total: Math.round(counts.reduce((all, n, step) => all + n * msAt(step), 0)),
   };
 }
@@ -101,7 +106,7 @@ export function change(now: Numbers, before: Numbers, what: "failed" | "p50" | "
   const isMuchMore = (a: Numbers, b: Numbers) =>
     what === "failed"
       ? a.failed >= 5 && a.failed / a.requests > 2 * (b.failed / b.requests) + 0.005
-      : a[what] > 1.9 * b[what];
+      : (a[what] ?? 0) > 1.9 * (b[what] ?? 0);
   return Number(isMuchMore(now, before)) - Number(isMuchMore(before, now));
 }
 
@@ -145,8 +150,8 @@ export interface Numbers {
   requests: number;
   failed: number;
   /** In milliseconds. */
-  p50: number;
-  p95: number;
+  p50: number | null;
+  p95: number | null;
   /** Of all requests together, as near as the steps are. */
   total: number;
 }
@@ -170,7 +175,7 @@ export interface Kept {
   time: number;
   release: string;
   failed: boolean;
-  ms: number;
+  ms: number | null;
 }
 
 /** How many endpoints a project used in the last 24 hours. Counted once, as it can be asked often. */
@@ -381,12 +386,23 @@ export class Traces {
     return this.#inTurn(async () => new Map(await inSteps(ids, courseOf)));
   }
 
-  /** One endpoint, and its numbers in each hour since a time, for each release. */
+  /**
+   * One endpoint, its numbers in each hour since a time for each release, and the hour in which each
+   * release was first seen, as far back as counts are kept.
+   */
   endpoint(id: number, from: number) {
     const [row] = this.#store.rows("SELECT * FROM endpoints WHERE id = ?", id);
     if (!row) return undefined;
     const sql = "SELECT * FROM requests WHERE endpoint = ? AND hour >= ? ORDER BY hour, release";
-    return { ...placeOf(row), rows: this.#store.rows(sql, id, Math.floor(from / HOUR)) };
+    const firsts = this.#store.rows(
+      "SELECT release, min(hour) AS hour FROM requests WHERE endpoint = ? GROUP BY release",
+      id,
+    );
+    return {
+      place: placeOf(row),
+      rows: this.#store.rows(sql, id, Math.floor(from / HOUR)),
+      firsts: new Map(firsts.map((one) => [String(one["release"]), Number(one["hour"])])),
+    };
   }
 
   /** The requests of an endpoint whose details were kept. */

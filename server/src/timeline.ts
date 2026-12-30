@@ -50,6 +50,10 @@ export interface Timeline {
   shorter: number;
   /** How many say that they are inside of one that isn't here. */
   lost: number;
+  /** How many failed besides the first row, which is the request itself. */
+  failed: number;
+  /** The one of those that failed first, which is often why the others did. */
+  firstFailed: TraceSpan | undefined;
 }
 
 /** A browser can't show more. */
@@ -175,5 +179,11 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     .sort((a, b) => b.ms - a.ms)
     .slice(0, 3);
   const shorter = all.length - shown.size;
-  return { from, to, rows, busiest, repeated, count: all.length, shorter, lost };
+  const failures = all.filter((row) => row.span.failed && row !== rows[0]);
+  const [firstFailed] = failures
+    .filter((row) => shown.has(row))
+    .map(({ span }) => span)
+    .sort((a, b) => a.time + a.ms - b.time - b.ms);
+  const [count, failed] = [all.length, failures.length];
+  return { from, to, rows, busiest, repeated, count, shorter, lost, failed, firstFailed };
 }

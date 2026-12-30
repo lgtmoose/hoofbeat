@@ -927,6 +927,8 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     if (!verb) continue;
     const method = METHODS.test(verb) ? verb : "OTHER";
     const status = numberOf(given["http.response.status_code"] ?? given["http.status_code"]);
+    // Some call each 404 an error, and others don't say that a 500 is one.
+    if (status > 0) span.hasFailed = status >= 500;
     part.servers.push({
       id: span.id,
       parent: span.parent,
@@ -934,8 +936,7 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
       route: (text(given["http.route"]) ?? span.route)?.replace(QUERY, ""),
       time: plausible(start, now),
       ms: end - start,
-      // Some call each 404 an error.
-      hasFailed: status > 0 ? status >= 500 : span.hasFailed,
+      hasFailed: span.hasFailed,
     });
   }
   for (const { sent, servers, requests } of parts.values()) {

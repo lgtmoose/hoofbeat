@@ -1797,9 +1797,11 @@ export class Store {
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
   #clean<T extends Event>(event: T): T {
-    // The numbers that a job reports are its own, and spans are cleaned before they are cut.
-    const isDone = event.kind === "ping" || event.kind === "trace";
-    const data = isDone ? event.data : this.#redact.clean(event.data);
+    // Spans are cleaned before they are cut. The message is how long a request took, and one that
+    // took very long could look like a card number.
+    if (event.kind === "trace") return { ...event };
+    // The numbers that a job reports are its own.
+    const data = event.kind === "ping" ? event.data : this.#redact.clean(event.data);
     const body = (data as { body?: unknown } | undefined)?.body;
     const message = event.message
       ? this.#redact.text(event.message)

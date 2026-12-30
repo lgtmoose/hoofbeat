@@ -12,7 +12,7 @@ import {
   type Choice,
 } from "./frame.ts";
 import { may, type User } from "./people.ts";
-import type { Store } from "./store.ts";
+import { StoreError, type Store } from "./store.ts";
 import { queryOf, timelineOf, type Row, type Timeline } from "./timeline.ts";
 import { change, numbersOf, type Course, type Endpoint, type Numbers } from "./traces.ts";
 import { html, page, short, spark, took, type Html, type Page } from "./web.ts";
@@ -22,7 +22,7 @@ const RANGES: Record<string, string> = { 1: "1 hour", 24: "24 hours", 168: "7 da
 /** What a list of endpoints can begin with, and the number that says so. */
 const ORDERS: Record<string, [words: string, of: (one: Numbers) => number]> = {
   time: ["Total time", ({ total }) => total],
-  slow: ["Slow", ({ p95 }) => p95],
+  slow: ["Slow", ({ p95 }) => p95 ?? 0],
   failing: ["Failing", ({ failed }) => failed],
   requests: ["Requests", ({ requests }) => requests],
 };
@@ -43,12 +43,14 @@ export const lasted = (ms: number) => {
     : took(ms / 1000);
 };
 /** What was counted in steps says no more than it knows. */
-const about = (ms: number) => {
+const about = (ms: number | null) => {
+  if (ms === null) return "–";
   if (ms < 1) return "< 1 ms";
   return ms > 47_000 ? "> 46 s" : lasted(Number(ms.toPrecision(2)));
 };
 const share = ({ failed, requests }: Numbers) => {
-  const percent = (100 * failed) / (requests || 1);
+  if (!requests) return "–";
+  const percent = (100 * failed) / requests;
   if (percent > 0 && percent < 0.1) return "< 0.1%";
   return `${Number(percent.toFixed(percent < 10 ? 1 : 0))}%`;
 };
@@ -132,7 +134,7 @@ export function tracePages(
     return spark(
       words,
       all.map((one) =>
-        one ? { look: lookOf(one), height: one.p95 / most } : { look: "none", height: 0 },
+        one ? { look: lookOf(one), height: (one.p95 ?? 0) / most } : { look: "none", height: 0 },
       ),
     );
   }
@@ -242,7 +244,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const hours = Number(range);
     const found = store.traces.endpoint(id, now - (hours + 168) * HOUR);
     if (!found) return undefined;
-    const { rows, ...place } = found;
+    const { rows, place, firsts } = found;
     const [first, last] = [Math.floor(now / HOUR - hours), Math.floor(now / HOUR)];
     const own = rows.filter(({ hour }) => Number(hour) >= first);
     const numbers = numbersOf(own);
@@ -269,7 +271,8 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
           runs: points,
           valueOf: (point) => {
             if (!isTime) return point[what];
-            return point.requests ? point[what] / 1000 : undefined;
+            const ms = point[what];
+            return ms === null ? undefined : ms / 1000;
           },
           isTime,
         })}
@@ -279,8 +282,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const byRelease = [...Map.groupBy(own, ({ release }) => String(release))].map(
       ([release, some]) => ({
         release,
-        // As far back as is known, or an old one could look as if it were new.
-        since: Number(rows.find((row) => row["release"] === release)?.["hour"]) * HOUR,
+        since: (firsts.get(release) ?? last) * HOUR,
         ...numbersOf(some),
       }),
     );
@@ -375,7 +377,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
                       <a href="/traces/${one.trace}">${one.trace.slice(0, 8)}</a>
                       ${one.failed && html`<small>failed</small>`}
                     </td>
-                    <td class="num">${lasted(one.ms)}</td>
+                    <td class="num">${one.ms === null ? "–" : lasted(one.ms)}</td>
                     <td class="release">${short(one.release)}</td>
                     <td class="when">${soon(one.time)}</td>
                   </tr>`,
@@ -390,7 +392,15 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
   }
 
   async function trace(user: User, id: string): Promise<Page | undefined> {
-    const { spans, cut } = await store.trace(id);
+    let found: Awaited<ReturnType<Store["trace"]>>;
+    try {
+      found = await store.trace(id);
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      const body = html`<p role="alert" class="bad">${error.message}</p>`;
+      return page({ heading: "A trace", body, user, at: "/endpoints", status: 503 });
+    }
+    const { spans, cut } = found;
     if (!spans.length) return undefined;
     const all = timelineOf(spans);
     const errors = await store.errorsOf(id, all.from, all.to);
@@ -400,8 +410,8 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const length = all.to - all.from;
     const aside = panel(
       "About this trace",
-      html`<span class="state ${spans.some(({ failed }) => failed) ? "bad" : "good"}"
-        >${spans.some(({ failed }) => failed) ? "Failed" : "Fine"}</span
+      html`<span class="state ${root?.span.failed ? "bad" : "good"}"
+        >${root?.span.failed ? "Failed" : "Fine"}</span
       >`,
       [
         [lasted(length), "in all"],
@@ -444,7 +454,7 @@ const linkTo = ({ id }: { id: string }, words: string) =>
   html`<a href="#s${id}"><code>${words.slice(0, 200)}</code></a>`;
 
 /** What stands out, in words. */
-function findings({ busiest, repeated }: Timeline, length: number): Html {
+function findings({ busiest, repeated, failed, firstFailed }: Timeline, length: number): Html {
   const isMost = busiest && busiest.own > length / 2;
   return html`<ul class="findings">
     ${
@@ -464,6 +474,13 @@ function findings({ busiest, repeated }: Timeline, length: number): Html {
           ${linkTo(longest, query)}
         </li>`,
     )}
+    ${
+      failed > 0 &&
+      html`<li>
+        <strong>${many(failed, "other span")}</strong>
+        failed${firstFailed && html`, first ${linkTo(firstFailed, queryOf(firstFailed) ?? firstFailed.name)}`}.
+      </li>`
+    }
   </ul>`;
 }
 
