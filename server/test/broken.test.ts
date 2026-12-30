@@ -549,9 +549,12 @@ test("nothing that is sent costs what comes with it, whatever is in it", async (
   const fault = [500, { error: "Hoofbeat could not handle this request." }];
   assert.deepEqual(await answerOf(to, `{}\n{"type":"span"}\n${spans}`), fault);
   assert.deepEqual(await answerOf("/v1/traces", JSON.stringify(TRACES)), fault);
+  // A refusal beside it doesn't hide it.
+  const bad = '{"type":"check_in"}\n{"monitor_slug":"a","status":"what"}';
+  assert.deepEqual(await answerOf(to, `{}\n${bad}\n{"type":"span"}\n${spans}`), fault);
   assert.equal(counts(), errors);
   assert.equal(counted(), before);
-  assert.equal(printed.length, 3);
+  assert.equal(printed.length, 4);
 
   // A project can have 50 environments, and new jobs in those.
   const inEnv = (job: string, env: string) =>

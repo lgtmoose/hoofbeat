@@ -140,15 +140,20 @@ export function serve(
       if (visits.length) store.visit(owner, visits, now);
       const names = types.filter((one) => /^(span|transaction)$/.test(one));
       if (traces.length) attempt(names, () => store.traces.add(owner, traces, now));
-      // What is lost costs nothing else. When there is nothing else, the sender must notice.
-      if (errors[0] && !stored) throw errors[0];
+      const faults = errors.filter((error) => !isRefusal(error));
+      // What is lost costs nothing else. When there is nothing else, the sender must notice, and
+      // isn't blamed for a fault of ours. What is thrown gets into the log by itself.
+      const thrown = stored ? undefined : (faults[0] ?? errors[0]);
+      for (const fault of faults)
+        if (fault !== thrown) console.error("Can't store a part of what was sent:", fault);
+      if (thrown) throw thrown;
       return { errors, ignored: [...ignored] };
     });
-    const reasons = errors.map((error) => {
-      if (isRefusal(error)) return store.redactData(error.message).slice(0, 300);
-      console.error("Can't store a part of what was sent:", error);
-      return "Hoofbeat could not store a part of this.";
-    });
+    const reasons = errors.map((error) =>
+      isRefusal(error)
+        ? store.redactData(error.message).slice(0, 300)
+        : "Hoofbeat could not store a part of this.",
+    );
     const warnings = [
       ...pings.flatMap(({ warning }) => warning ?? []),
       ...[...new Set(reasons)].slice(0, 10),
