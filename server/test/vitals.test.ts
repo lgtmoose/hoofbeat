@@ -270,6 +270,48 @@ test("nobody can fill the disk with releases of one page", async (t) => {
   assert.equal((await store.vitals.pages(NOW, {}))[0]?.cls.count, 24 * 30, "all are counted");
 });
 
+test("many releases of many pages never are in memory at once, and others get their turn", async (t) => {
+  const { store, add, read } = await start(t);
+  // The page n has n + 1 loads of each of its 10 releases, on two devices.
+  for (let n = 0; n < 6; n++)
+    for (const device of ["phone", "desktop"] as const)
+      for (let release = 0; release < 10; release++)
+        await add(NOW, ...Array(n + 1).fill({ page: `/${"abcdef"[n]}`, device, release: `v${release}` })); // prettier-ignore
+  const rows = store.rows.bind(store);
+  let split = 0;
+  let isBetween = false;
+  let turns = 0;
+  store.rows = (sql, ...values) => {
+    if (!sql.includes("GROUP BY release")) return rows(sql, ...values);
+    split++;
+    turns += Number(isBetween);
+    isBetween = false;
+    setImmediate(() => (isBetween = true));
+    for (const end = performance.now() + 11; performance.now() < end;);
+    return rows(sql, ...values);
+  };
+  const sizes: number[] = [];
+  const { sort } = Array.prototype;
+  const setSort = (value: unknown) =>
+    Object.defineProperty(Array.prototype, "sort", { value, configurable: true, writable: true });
+  t.after(() => setSort(sort));
+  setSort(function (this: unknown[], order?: () => number) {
+    sizes.push(this.length);
+    return sort.call(this, order);
+  });
+  const found = await store.vitals.pages(NOW, {}, "release", 4);
+  setSort(sort);
+  assert.equal(split, 4, "only the pages with the most loads are split");
+  assert.equal(turns, 3);
+  assert.ok(Math.max(...sizes) <= 3 * 4 + 10, sizes.join());
+  assert.deepEqual(
+    found.map(({ page, cls }) => [page, cls.count]),
+    Array(4).fill(["/f", 12]),
+  );
+  const { pages } = await read("/vitals?by=release&limit=1");
+  assert.deepEqual([pages.length, pages[0].page, split], [1, "/f", 5]);
+});
+
 test("what is old, deleted or in the future goes", async (t) => {
   const { store, add, count } = await start(t);
   await add(NOW - 50 * HOUR, { page: "/a" }, { page: "/b" });

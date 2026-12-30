@@ -128,7 +128,7 @@ export interface BrowserOptions extends Omit<Options, "uncaught"> {
 export function init(options: BrowserOptions): void {
   // A server that renders the page may load this too, and has settings of its own.
   if (typeof window === "undefined") return;
-  const { vitals = 1, page: named, ...rest } = options;
+  const { vitals = 1, page: named, ...rest } = options ?? {};
   start({ ...rest, uncaught: false });
   if (started) return;
   started = true;

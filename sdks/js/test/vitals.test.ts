@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
+import { init as start } from "../src/browser.ts";
 import { init, platform } from "../src/core.ts";
 import { measure } from "../src/vitals.ts";
 
@@ -104,6 +105,14 @@ test("a page whose name can't be made is sent without one, and the app is told o
   );
   assert.equal(told.mock.callCount(), 1);
   assert.match(String(told.mock.calls[0]?.arguments[0]), /name the page: Error: no router yet/);
+});
+
+test("the browser's init() without options doesn't stop the app, and nothing is sent", (t) => {
+  define("window", { fetch: () => undefined });
+  t.after(() => define("window", undefined));
+  for (const nothing of [undefined, null]) start(nothing as unknown as Parameters<typeof start>[0]);
+  page.dispatchEvent(new Event("pagehide"));
+  assert.deepEqual(sent, []);
 });
 
 test("CLS is the worst group of shifts", () => {

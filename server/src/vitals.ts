@@ -50,14 +50,18 @@ function valueAt(vital: Vital, step: number): number {
   const { good, poor, between } = SCALES[vital];
   return Number((good * (poor / good) ** ((step - 0.5 - GOOD) / between)).toPrecision(3));
 }
-const columnsOf = (vital: Vital) => Array.from({ length: STEPS }, (_, step) => `${vital}${step}`);
-const COLUMNS = VITALS.flatMap(columnsOf);
+/** The columns of each vital, made once, as they are read for every row. */
+const COLUMNS_OF = VITALS.map(
+  (vital) => [vital, Array.from({ length: STEPS }, (_, step) => `${vital}${step}`)] as const,
+);
+const COLUMNS = COLUMNS_OF.flatMap(([, columns]) => columns);
 const SUMS = COLUMNS.map((name) => `sum(${name}) AS ${name}`).join(", ");
 /** One text for every load, as the store keeps each statement that it has seen. */
 const ADD = `INSERT INTO vitals (page, hour, release, ${COLUMNS.join(", ")})
   VALUES (?, ?, ?, ${COLUMNS.map(() => "?").join(", ")})
   ON CONFLICT DO UPDATE SET ${COLUMNS.map((one) => `${one} = ${one} + excluded.${one}`).join(", ")}`;
 
+type Row = ReturnType<Store["rows"]>[number];
 /** The value that 75% of the loads didn't go past, or null without any, and how many they were. */
 interface Number75 {
   p75: number | null;
@@ -139,64 +143,69 @@ export class Vitals {
 
   /**
    * How fast pages were since a time, by whole hours, those with the most loads first. `by` tells
-   * devices or releases apart as well.
+   * devices or releases apart as well. Only the pages with the most loads are split by release, as
+   * there can be hundreds of releases for each.
    */
   async pages(
     from: number,
     only: Filter & { page?: string; device?: string; release?: string },
     by: "page" | "device" | "release" = "page",
+    limit = 1000,
   ): Promise<PageSpeed[]> {
     const hour = Math.floor(from / HOUR);
     const found = this.#store.rows(
-      `SELECT * FROM pages WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, ''))
-         AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5)`,
+      `SELECT project, env, name, device, json_group_array(id) AS ids FROM pages
+       WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, ''))
+         AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5)
+       GROUP BY project, env, name${by === "device" ? ", device" : ""}`,
       hour,
       only.env === undefined ? null : sameEnv(only.env),
       only.project ?? null,
       only.page ?? null,
       only.device ?? null,
     );
-    // To group takes more than twice as long.
-    const isSplit = by === "release";
-    const sql = `SELECT ${isSplit ? "release, " : ""}${SUMS} FROM vitals
-      WHERE page = ?1 AND hour >= ?2 AND (?3 IS NULL OR release = ?3) ${isSplit ? "GROUP BY release" : ""}`;
-    const all = new Map<string, { place: object; counts: Record<Vital, number[]> }>();
+    const release = only.release?.slice(0, MAX_RELEASE) ?? null;
     let end = performance.now() + 10;
-    for (const { id, project, env, name, device } of found) {
-      const release = only.release?.slice(0, MAX_RELEASE) ?? null;
-      for (const row of this.#store.rows(sql, id as number, hour, release)) {
-        const place = {
-          project,
-          env: env || null,
-          page: name,
-          ...(by === "device" && { device }),
-          ...(isSplit && { release: row["release"] || null }),
-        };
-        const key = JSON.stringify(place);
-        const known = all.get(key);
-        const added = (vital: Vital) =>
-          columnsOf(vital).map((one, step) => Number(row[one]) + (known?.counts[vital][step] ?? 0));
-        all.set(key, {
-          place,
-          counts: { lcp: added("lcp"), inp: added("inp"), cls: added("cls") },
-        });
+    const most = async (pages: Row[], isSplit: boolean) => {
+      // To group takes more than twice as long.
+      const sql = `SELECT ${isSplit ? "release, " : ""}${SUMS} FROM vitals
+        WHERE page IN (SELECT value FROM json_each(?1)) AND hour >= ?2 AND (?3 IS NULL OR release = ?3)
+        ${isSplit ? "GROUP BY release" : ""}`;
+      let best: { page: Row; speed: PageSpeed; loads: number }[] = [];
+      const cut = () => (best = best.sort((a, b) => b.loads - a.loads).slice(0, limit));
+      for (const page of pages) {
+        for (const row of this.#store.rows(sql, page["ids"] as string, hour, release)) {
+          const numbers = COLUMNS_OF.map(([vital, columns]): [Vital, Number75] => {
+            const counts = columns.map((one) => Number(row[one]));
+            const count = counts.reduce((sum, n) => sum + n, 0);
+            return [vital, { p75: count ? valueAt(vital, stepAt(counts, 0.75)) : null, count }];
+          });
+          const loads = Math.max(...numbers.map(([, { count }]) => count));
+          const speed = {
+            project: page["project"],
+            env: page["env"] || null,
+            page: page["name"],
+            ...(by === "device" && { device: page["device"] }),
+            ...(isSplit && { release: row["release"] || null }),
+            ...Object.fromEntries(numbers),
+          } as unknown as PageSpeed;
+          if (loads) best.push({ page, speed, loads });
+        }
+        // Not all of them at the end, as they can be hundreds of thousands.
+        if (best.length > 3 * limit) cut();
+        // It can be many, so others get their turn in between.
+        if (performance.now() < end) continue;
+        await new Promise((next) => setImmediate(next));
+        end = performance.now() + 10;
       }
-      // It can be many, so others get their turn in between.
-      if (performance.now() < end) continue;
-      await new Promise((next) => setImmediate(next));
-      end = performance.now() + 10;
-    }
-    const most = (one: PageSpeed) => Math.max(...VITALS.map((vital) => one[vital].count));
-    return [...all.values()]
-      .map(({ place, counts }) => {
-        const numbers = VITALS.map((vital): [Vital, Number75] => {
-          const count = counts[vital].reduce((sum, n) => sum + n, 0);
-          const p75 = count ? valueAt(vital, stepAt(counts[vital], 0.75)) : null;
-          return [vital, { p75, count }];
-        });
-        return { ...place, ...Object.fromEntries(numbers) } as unknown as PageSpeed;
-      })
-      .filter(most)
-      .sort((a, b) => most(b) - most(a));
+      return cut();
+    };
+    let best = await most(found, false);
+    if (by === "release")
+      best = await most(
+        best.map(({ page }) => page),
+        true,
+      );
+    return best.map(({ speed }) => speed);
   }
 }

@@ -377,21 +377,23 @@ export function api(
           type: "string",
           enum: ["page", "device", "release"],
           default: "page",
-          description: "With device or release, a page has a row for each of them",
+          description:
+            "With device or release, a page has a row for each of them. By release, only the pages with the most loads are looked at, as many as the limit",
         },
         hours: HOURS,
         limit: LIMIT,
       },
       run: async ({ input: { project, by, hours = 24, limit = 100, ...only } }) => {
-        const found = await store.vitals.pages(
+        const pages = await store.vitals.pages(
           clock() - Number(hours) * 3_600_000,
           {
             ...only,
             project: project === undefined ? undefined : setup.projectOf(store, project).id,
           },
           by as "page" | undefined,
+          Number(limit),
         );
-        return { pages: found.slice(0, Number(limit)) };
+        return { pages };
       },
     },
     "GET /traces/{trace}": {
