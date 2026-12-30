@@ -459,7 +459,7 @@ env: preview
 address: https://shop.example/old/*
 ```
 
-- **A rule is a field and a text.** The whole field has to fit, and capitals don't matter. `*` is any text, also none. The message is without the type. The address is that of the page or request. Our own SDK for browsers sends only its path, such as `/old/cart`. A project can have 50 rules of up to 200 characters.
+- **A rule is a field and a text.** The whole field has to fit, and capitals don't matter. `*` is any text, also none. The message is without the type. The address is that of the page or request. Our own SDK for browsers sends only its path, such as `/old/cart`, up to 200 characters. A project can have 50 rules of up to 200 characters.
 - **You see what it would do first.** The page shows which stored issues the rules would have dropped, by the last 500 errors of the project, or fewer if those are long. Then you save.
 - **A dropped error is gone.** It isn't stored, makes no issue and alerts nobody. An error that you ignore for a number of times doesn't count it. If it made a job fail, the message about the job doesn't name it. Errors that came before a rule stay, so mark those as fixed or ignore them.
 - **Every rule counts** how many errors it dropped, and when the last one was. The first that fits counts, those from the start before your own. If you remove a rule, its count goes too.

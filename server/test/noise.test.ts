@@ -64,8 +64,18 @@ test("a rule is plain text for the whole field, and * is any text", () => {
   assert.equal(dropping(own, ["address: /cart/*"]), "address: /cart/*");
   assert.equal(dropping(own, ["address: /shop"]), undefined);
 
+  const attributes = { "url.path": "/pay", "hoofbeat.steps": ["12:03 fetch GET /x"] };
+  assert.equal(dropping({ ...error, data: { attributes } }, ["address: /pay"]), "address: /pay");
+
   assert.deepEqual(parseFilters(["env: a", "ENV:a"]), ["env: a"]);
-  for (const bad of ["nonsense", "message:", "message: **", "url: x", "message *x*"])
+  for (const bad of [
+    "nonsense",
+    "message:",
+    "message: **",
+    "url: x",
+    "message *x*",
+    "message: *a*\nb",
+  ])
     assert.throws(() => parseFilters([bad]), /is not a rule/, bad);
   assert.throws(() => parseFilters(Array.from({ length: 51 }, (_, n) => `env: ${n}`)), /50 rules/);
 });
@@ -100,6 +110,9 @@ test("only what an extension throws, or a crawler's browser, is dropped", () => 
     [stack(`Error: x\n    at pay (${ours}:3:4)\n    at run (${theirs}:1:2)`), false],
     [stack(`SyntaxError: x\n    at JSON.parse (<anonymous>)\n    at run (${theirs}:1:2)`), true],
     [stack("run@moz-extension://1-2/b.js:1:2"), true],
+    [stack(`global code@safari-web-extension://1-2/b.js:1:2\npay@${ours}:3:4`), true],
+    [stack("module code@webkit-masked-url://hidden/:1:2"), true],
+    [stack(`eval code@${ours}:1:2\nrun@${theirs}:3:4`), false],
     [stack(`Error: ${theirs}\n    at pay (${ours}:3:4)`), false],
     [frames(ours, theirs), true],
     [frames(ours, theirs, "<anonymous>"), true],
@@ -346,12 +359,12 @@ test("before rules are saved, they show which stored issues they would have drop
     return response.text();
   };
   const lines = drop.join("\r\n");
-  const page = await save({ crawlers: "keep", drop: lines, seen: "" });
-  assert.match(page, /Not saved yet\. Of the last 4 errors/);
+  const page = await save({ crawlers: "keep", drop: lines, was: "" });
+  assert.match(page, /Not saved yet\.[^]*last\s+4 errors/);
   assert.match(page, /TypeError: &lt;b&gt;odd/);
   assert.equal(store.filters(1).length, 2);
-  assert.match(await save({ drop: "nonsense", seen: "" }), /is not a rule[^]*nonsense<\/textarea/);
-  await save({ crawlers: "keep", drop: lines, seen: lines });
+  assert.match(await save({ drop: "nonsense", was: "" }), /is not a rule[^]*nonsense<\/textarea/);
+  await save({ crawlers: "keep", drop: lines, was: "", checked: lines });
   assert.deepEqual(
     store.filters(1).map(({ rule, off }) => [rule, off]),
     [
@@ -362,10 +375,21 @@ test("before rules are saved, they show which stored issues they would have drop
     ],
   );
   // The switches alone need no second look.
-  await save({ crawlers: "drop", drop: lines, seen: lines });
+  await save({ crawlers: "drop", drop: lines, was: lines });
   assert.equal(store.filters(1)[1]?.off, 0);
-  await save({ drop: "", seen: lines });
+  await save({ drop: "", was: lines });
   assert.equal(store.filters(1).length, 4, "taking them away is shown first too");
-  await save({ drop: "", seen: "" });
+  await save({ drop: "", was: lines, checked: "" });
   assert.equal(store.filters(1).length, 2);
+
+  // Two admins at once: this page was opened before the other one saved.
+  const own = () => store.filters(1).flatMap(({ rule }) => (rule.includes(":") ? rule : []));
+  await api("PUT", "/projects/1", { drop: ["env: theirs"] });
+  await save({ crawlers: "keep", drop: "", was: "" });
+  assert.deepEqual([own(), store.filters(1)[1]?.off], [["env: theirs"], 1]);
+  const again = await save({ drop: "env: mine", was: "", checked: "env: mine" });
+  assert.match(again, /Not saved yet[^]*name="was" value="env: theirs"/);
+  assert.deepEqual(own(), ["env: theirs"]);
+  await save({ drop: "env: mine", was: "env: theirs", checked: "env: mine" });
+  assert.deepEqual(own(), ["env: mine"]);
 });

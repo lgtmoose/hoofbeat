@@ -1198,6 +1198,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     return page({ heading: "Releases", body, user, at: "/releases", refresh: 60 });
   }
 
+  const ownRules = (id: number) =>
+    store
+      .filters(id)
+      .flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule))
+      .join("\n");
+
   /** `draft` is what was typed and isn't saved yet, and what it would do. */
   function projectsPage(user: User, problem?: string, draft?: Draft): Page {
     const projects = store.projects();
@@ -1238,7 +1244,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const noiseOf = (id: number) => {
       const all = store.filters(id);
       const { form, found } = Number(draft?.form.get("id")) === id ? draft! : {};
-      const own = all.flatMap(({ rule }) => (rule in BUILT_IN ? [] : rule)).join("\n");
+      const own = ownRules(id);
       const rules = form?.get("drop") ?? own;
       const total = all.reduce((sum, { dropped }) => sum + dropped, 0);
       return html`<details ${form && "open"}>
@@ -1257,7 +1263,8 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
           isAdmin &&
           html`<form method="post" class="fields">
             <input type="hidden" name="id" value="${id}" />
-            <input type="hidden" name="seen" value="${found ? rules : own}" />
+            <input type="hidden" name="was" value="${own}" />
+            ${found && html`<input type="hidden" name="checked" value="${rules}" />`}
             ${Object.entries(BUILT_IN).map(([name, words]) => {
               const now = form?.get(name) ?? (all.find((one) => one.rule === name)?.off && "keep");
               return html`<label
@@ -1291,7 +1298,8 @@ ${rules}</textarea>
     const wouldDrop = ({ looked, issues }: NonNullable<Draft["found"]>) =>
       html`<div role="status">
         <p>
-          Not saved yet. Of the last ${looked} errors, these rules would have dropped
+          Not saved yet. Your own rules will be those below, in place of those above. Of the last
+          ${looked} errors, these rules would have dropped
           ${issues.reduce((sum, { errors }) => sum + errors, 0)}, from ${issues.length} issues.
         </p>
         <ul>
@@ -1411,7 +1419,16 @@ ${rules}</textarea>
     const id = Number(form.get("id"));
     const plain = (name: string) => (form.get(name) ?? "").replaceAll("\r", "").trim();
     try {
-      if (action === "noise" && plain("drop") !== plain("seen")) {
+      const isSame = plain("drop") === plain("was");
+      // Somebody else can have changed the rules since the page was opened, so rules that weren't
+      // touched are left alone, and others are only saved in place of those that were shown.
+      if (action === "noise" && isSame) form.delete("drop");
+      else if (
+        action === "noise" &&
+        (!form.has("checked") ||
+          plain("drop") !== plain("checked") ||
+          plain("was") !== ownRules(id))
+      ) {
         const { drop } = setup.fromText({ drop: setup.DROP }, form);
         const given = setup.check({ drop: setup.DROP }, [], { drop }, WORDS);
         const found = await setup.wouldDrop(store, id, given["drop"]);

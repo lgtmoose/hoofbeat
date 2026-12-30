@@ -132,7 +132,9 @@ export function init(options: Omit<Options, "uncaught">): void {
   start({ ...options, uncaught: false });
   if (started) return;
   started = true;
-  Object.assign(platform, { keepalive: true, stack: shorten, allows });
+  // The step that says it can be gone by then. As long as that is at most.
+  const path = () => location.pathname.slice(0, 200);
+  Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });
   session = countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
