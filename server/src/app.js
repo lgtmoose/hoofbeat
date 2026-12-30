@@ -205,14 +205,18 @@ const spans = () =>
   all(".timeline li > details > summary").filter(
     (one) => !one.parentElement.parentElement.closest("details:not([open])"),
   );
+const onSpan = () => document.activeElement.closest(".timeline li > details > summary");
 /** Goes through a timeline as through folders. */
 function walk(key) {
-  const here = document.activeElement.closest(".timeline li > details > summary");
+  const here = onSpan();
   if (!here) return false;
   const row = here.parentElement;
   const step = { ArrowDown: 1, ArrowUp: -1 }[key];
   const rows = spans();
-  if (step) rows[Math.max(0, rows.indexOf(here) + step)]?.focus();
+  const next = step && rows[rows.indexOf(here) + step];
+  if (next) next.focus();
+  // At either end, the browser scrolls to what is beyond it.
+  else if (step) return false;
   else if (key === "ArrowRight" && !row.open) row.open = true;
   else if (key === "ArrowRight") rows[rows.indexOf(here) + 1]?.focus();
   else if (key === "ArrowLeft" && row.open) row.open = false;
@@ -232,7 +236,8 @@ function press(key) {
   }
   went = key === "g" ? Date.now() : 0;
   if (row === null && "jk".includes(key) && $(".timeline")) {
-    if (walk(key === "j" ? "ArrowDown" : "ArrowUp") === false) spans()[0]?.focus();
+    if (onSpan()) walk(key === "j" ? "ArrowDown" : "ArrowUp");
+    else spans()[0]?.focus();
     return;
   }
   if (key === "/") $("main input[type=search]")?.focus();

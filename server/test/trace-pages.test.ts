@@ -185,6 +185,17 @@ test("an endpoint says which release made it slower, and has its kept requests",
   assert.ok(page.includes(`href="/traces/${"b".repeat(32)}"`));
 });
 
+test("requests of an environment without a name are listed where they are counted", async (t) => {
+  const { see, send } = await start(t);
+  for (const env of [" ", "\u00a0Staging\u00a0"])
+    await send([request("/a")], { "deployment.environment.name": env });
+  for (const id of [1, 2])
+    assert.equal(
+      rowsOf(await see(`/endpoints/${id}?kept=latest`), "Requests with details").length,
+      1,
+    );
+});
+
 test("a long trace that is kept in several events is listed once", async (t) => {
   const { store, see, send } = await start(t);
   const root = request("/a", { ms: 900 });

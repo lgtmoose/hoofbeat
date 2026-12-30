@@ -270,7 +270,8 @@ export class Traces {
       const [main] = requests.toSorted(
         (a, b) => Number(b.hasFailed) - Number(a.hasFailed) || b.ms - a.ms,
       );
-      const place = { time, env, service, release, trace };
+      // As it is counted, or the page of the endpoint wouldn't find it.
+      const place = { time, env: env.trim() || "production", service, release, trace };
       let says = main && {
         type: main.endpoint,
         level: main.hasFailed ? "fail" : "ok",
