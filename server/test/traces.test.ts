@@ -115,6 +115,17 @@ test("requests are counted by endpoint, with their failures and how long they to
   assert.ok(Math.abs(orders.p50 / 50 - 1) < 0.19, `${orders.p50} is close to 50`);
   assert.ok(Math.abs(orders.p95 / 95 - 1) < 0.19, `${orders.p95} is close to 95`);
   assert.deepEqual([others.endpoint, others.requests], ["GET without a route", 2]);
+  // Anyone can send a request with a method of their own.
+  await send(["AAAB", "AAAC", "query"].map((one) => request("/m", { "http.request.method": one })));
+  assert.deepEqual(
+    (await read("/endpoints"))["endpoints"]
+      .map((one: any) => [one.endpoint, one.requests])
+      .filter(([name]: [string]) => name.endsWith("/m")),
+    [
+      ["OTHER /m", 2],
+      ["QUERY /m", 1],
+    ],
+  );
   await send([request("/blank")], { "deployment.environment.name": "  " });
   const { endpoints: inProduction } = await read("/endpoints?env=production");
   const blank = inProduction.find((one: { endpoint: string }) => one.endpoint === "GET /blank");
@@ -448,12 +459,14 @@ test("a clock that was ahead leaves no counts in the future", async (t) => {
   await add(NOW + 90 * HOUR, "GET /a");
   await add(NOW + 90 * HOUR, "GET /b");
   await store.write(() => store.tick(NOW + 90 * HOUR));
+  // One that comes before the correction is noticed.
+  await add(NOW, "GET /a");
   // An hour ahead, which is usual around the end of one, stays.
   await add(NOW + HOUR, "GET /c");
   await store.write(() => store.tick(NOW));
   const { endpoints } = await read("/endpoints");
   assert.deepEqual(endpoints.map((one: any) => [one.endpoint, one.requests]).toSorted(), [
-    ["GET /a", 1],
+    ["GET /a", 2],
     ["GET /c", 1],
   ]);
   const [ahead] = store.rows("SELECT max(last) AS last FROM endpoints");
