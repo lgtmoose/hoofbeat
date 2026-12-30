@@ -1,5 +1,6 @@
 // The page of open and past alerts, and what became of each message about them.
 import { title, type Alert, type Alerts, type Sent } from "./alerts.ts";
+import { filterOf } from "./frame.ts";
 import type { User } from "./people.ts";
 import { duration, isBroken } from "./rules.ts";
 import { html, page, type Html, type Page } from "./web.ts";
@@ -52,8 +53,9 @@ export function historyPages(alerts: Alerts, clock: () => number, { ago, tags, a
   function list(user: User, params: URLSearchParams): Page {
     const given = Number(params.get("before"));
     const before = Number.isSafeInteger(given) && given > 0 ? given : undefined;
-    const open = before ? [] : alerts.list(PAGE + 1, { open: true });
-    const past = alerts.list(PAGE + 1, { open: false, before });
+    const filter = filterOf(params);
+    const open = before ? [] : alerts.list(PAGE + 1, { ...filter, open: true });
+    const past = alerts.list(PAGE + 1, { ...filter, open: false, before });
     const show = (alert: (typeof past)[number]) => {
       const { id, jobs, opened, closed, acked, deliveries } = alert;
       const reason = jobs.find((job) => isBroken(job.status))?.reason;

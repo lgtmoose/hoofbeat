@@ -1,0 +1,225 @@
+// What all pages share: the side bar with its icons and counts, tables, menus and lists of facts.
+import { may, type User } from "./people.ts";
+import { sameEnv, type Filter, type Store } from "./store.ts";
+import { html, type Html } from "./web.ts";
+
+/** Drawn on 16 by 16, with one kind of line. */
+const ICONS = {
+  jobs: "M1.5 8.5h3l2-5 3 9 2-4h3",
+  errors: "M8 1.8 14.6 13.4H1.4zM8 6.3v3.2M8 11.4v.2",
+  checks:
+    "M8 1.7a6.3 6.3 0 1 0 0 12.6A6.3 6.3 0 0 0 8 1.7M1.8 8h12.4M8 1.7c-4 4-4 8.6 0 12.6 4-4 4-8.6 0-12.6",
+  alerts:
+    "M8 1.8c-2.6 0-4.2 1.9-4.2 4.3 0 3.5-1.5 4.7-1.5 5.4h11.4c0-.7-1.5-1.9-1.5-5.4 0-2.4-1.6-4.3-4.2-4.3M6.6 13.9h2.8",
+  releases: "M8 1.7 13.7 4.9v6.2L8 14.3 2.3 11.1V4.9zM2.5 5 8 8.1 13.5 5M8 8.1v6",
+  events: "M2 3.5h12M2 8h12M2 12.5h7",
+  projects: "M1.8 12.7V3.3h4.4l1.5 1.9h6.5v7.5z",
+  channels: "M2 6.3v3.4h2.5l5 3V3.3l-5 3zM12 5.7c1.3 1.2 1.3 3.4 0 4.6",
+  people:
+    "M6 7.5a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2M1.3 13.5c0-2.4 2-4 4.7-4s4.7 1.6 4.7 4M10.7 2.6a2.6 2.6 0 0 1 0 4.7M12.3 9.9c1.5.6 2.4 1.9 2.4 3.6",
+  activity: "M8 1.7a6.3 6.3 0 1 0 0 12.6A6.3 6.3 0 0 0 8 1.7M8 4.5V8l2.5 1.5",
+  status: "M2 13.5V9.5M6 13.5V6M10 13.5V8M14 13.5V2.5",
+  more: "M3 8h.1M8 8h.1M13 8h.1",
+  search: "M7 2a5 5 0 1 0 0 10A5 5 0 0 0 7 2M10.7 10.7 14.2 14.2",
+};
+export const icon = (name: keyof typeof ICONS) =>
+  html`<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="${ICONS[name]}" /></svg>`;
+
+type Head = string | [words: string | Html, look: string];
+/** A list with column heads. A click anywhere in a row opens its first link. */
+export const table = (name: string, heads: (Head | false)[], rows: (Html | false)[]) =>
+  html`<table class="list" aria-label="${name}">
+    <thead>
+      <tr>
+        ${heads.map((head) => {
+          const [words, look] = Array.isArray(head) ? head : [head, ""];
+          return head !== false && html`<th scope="col" class="${look}">${words}</th>`;
+        })}
+      </tr>
+    </thead>
+    <tbody>
+      ${rows}
+    </tbody>
+  </table>`;
+
+/** Names with their values, below each other. What has no value is left out. */
+export const facts = (all: [name: string, value: Html | string | number | false | undefined][]) =>
+  html`<dl class="props">
+    ${all.map(
+      ([name, value]) =>
+        value !== false &&
+        value !== undefined &&
+        value !== "" &&
+        html`<div>
+          <dt>${name}</dt>
+          <dd>${value}</dd>
+        </div>`,
+    )}
+  </dl>`;
+
+/** A button that opens more buttons. */
+export const menu = (words: string, inside: Html | Html[]) =>
+  html`<details class="menu">
+    <summary>${words}</summary>
+    <div>${inside}</div>
+  </details>`;
+
+/** The choices of a list, of which one is on. */
+export const tabs = (
+  name: string,
+  all: { to: string; words: string; count?: number | undefined; here: boolean }[],
+) =>
+  html`<nav class="tabs" aria-label="${name}">
+    ${all.map(
+      ({ to, words, count, here }) =>
+        html`<a href="${to}" ${here && html`aria-current="page"`}
+          >${words}${count !== undefined && html` <small>${count.toLocaleString("en")}</small>`}</a
+        >`,
+    )}
+  </nav>`;
+
+/** The search field of a list. What else is chosen stays. */
+export const search = (params: URLSearchParams, hint: string, more?: Html) =>
+  html`<form class="search" role="search">
+    ${[...params]
+      .filter(([name]) => name !== "text")
+      .map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}" />`)}
+    ${icon("search")}
+    <input
+      type="search"
+      name="text"
+      value="${params.get("text")}"
+      placeholder="${hint}"
+      aria-label="Search"
+    />
+    ${
+      more &&
+      html`<details class="menu hint">
+        <summary aria-label="What can I search for?">?</summary>
+        <div>${more}</div>
+      </details>`
+    }
+  </form>`;
+
+/** Says where each of some things is, as far as that differs between them. */
+export function placesOf(store: Store, all: { project: number; env: string }[]) {
+  const isMany = new Set(all.map(({ project }) => project)).size > 1;
+  const areEnvs = new Set(all.map(({ env }) => sameEnv(env))).size > 1;
+  return ({ project, env }: { project: number; env: string }) =>
+    [isMany && store.projectName(project), areEnvs && env].filter(Boolean).join(" · ");
+}
+
+export const filterOf = (params: URLSearchParams): Filter => ({
+  env: params.get("env") ?? undefined,
+  project: Number(params.get("project")) || undefined,
+});
+
+/** The project and the environment that all pages are narrowed to. */
+function switcher(store: Store, at: string, url: URL) {
+  const projects = store.projects().map(({ id, name }): [string, string] => [String(id), name]);
+  const found = store.rows("SELECT env FROM jobs UNION SELECT env FROM issues ORDER BY env");
+  const envs = [...new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)])).values()];
+  // The page of one thing leads to the list that it is in.
+  const kept = url.pathname === at ? url.searchParams : filterParams(url.searchParams);
+  const choose = (key: string, words: string, all: [string, string][]) => {
+    const here = url.searchParams.get(key) ?? "";
+    const link = ([value, text]: [string, string]) => {
+      const query = new URLSearchParams(kept);
+      query.delete("before");
+      if (value) query.set(key, value);
+      else query.delete(key);
+      return html`<a
+        href="${at}?${query.toString()}"
+        ${sameEnv(here) === sameEnv(value) && html`aria-current="true"`}
+        >${text}</a
+      >`;
+    };
+    return (
+      all.length > 1 &&
+      html`<div role="group" aria-label="${words}">
+        ${[["", `All ${words}`] as [string, string], ...all].map(link)}
+      </div>`
+    );
+  };
+  const env = url.searchParams.get("env");
+  const project = projects.find(([id]) => id === url.searchParams.get("project"))?.[1];
+  const only = projects.length === 1 && projects[0]?.[1];
+  if (projects.length < 2 && envs.length < 2) return html`<p class="switch">${only}</p>`;
+  return html`<details class="menu switch">
+    <summary>
+      <span>${project ?? (only || "All projects")}</span>
+      ${envs.length > 1 && html`<small>${env || "All environments"}</small>`}
+    </summary>
+    <div>
+      ${choose("project", "projects", projects)}
+      ${choose(
+        "env",
+        "environments",
+        envs.map((one) => [one, one]),
+      )}
+    </div>
+  </details>`;
+}
+const filterParams = (params: URLSearchParams) =>
+  new URLSearchParams([...params].filter(([name]) => name === "project" || name === "env"));
+
+/** Links inside Hoofbeat take the chosen project and environment along. Text from outside can't
+ * look like one, because its quotes are escaped. */
+export function carry(text: string, params: URLSearchParams) {
+  const kept = render(filterParams(params));
+  if (!kept) return text;
+  return text.replace(
+    /href="(\/(?:(?:jobs|errors|checks|alerts|releases|events)(?:\/\d+)?)?)(#\w+)?"/g,
+    (_, path: string, place = "") => `href="${path}?${kept}${place}"`,
+  );
+}
+const render = (query: URLSearchParams) => html`${query.toString()}`.text;
+
+export function sideBar(store: Store, user: User, at: string, url: URL): Html {
+  const counts = store.counts(filterOf(url.searchParams));
+  const link = (to: string, name: keyof typeof ICONS, words: string, count = 0, what = "") =>
+    html`<a
+      href="${to}"
+      ${at === to && html`aria-current="${url.pathname === to ? "page" : "true"}"`}
+      >${icon(name)}<span>${words}</span>${
+        count > 0 && html`<b title="${count} ${what}">${count > 999 ? "999+" : count}</b>`
+      }</a
+    >`;
+  const later = html`${link("/releases", "releases", "Releases")}
+  ${link("/events", "events", "Events")}`;
+  return html`<header class="side">
+    <div class="top">
+      <a class="home" href="/" aria-label="Hoofbeat">hoofbeat</a>
+      ${switcher(store, at || "/", url)}
+      <button type="button" class="find quiet">
+        ${icon("search")}<span>Search</span><kbd>Ctrl K</kbd>
+      </button>
+    </div>
+    <nav id="pages" aria-label="Main">
+      ${link("/", "jobs", "Jobs", counts.jobs, "failing or late")}
+      ${link("/errors", "errors", "Errors", counts.errors, "open")}
+      ${link("/checks", "checks", "Checks")}
+      ${link("/alerts", "alerts", "Alerts", counts.alerts, "open")} ${later}
+      <button type="button" popovertarget="more">${icon("more")}<span>More</span></button>
+    </nav>
+    <div id="more" popover>
+      <nav aria-label="More">
+        <div class="again">${later}</div>
+        <h2>Settings</h2>
+        ${link("/projects", "projects", "Projects")}
+        ${
+          may(user, "admin") &&
+          html`${link("/channels", "channels", "Channels")} ${link("/people", "people", "People")}
+          ${link("/activity", "activity", "Activity")}`
+        }
+        ${link("/status", "status", "Status page")}
+      </nav>
+      <div class="who">
+        <a href="/account" ${at === "/account" && html`aria-current="page"`} title="Your account"
+          ><span>${user.name}</span><small>${user.role}</small></a
+        >
+        <form method="post" action="/logout"><button class="quiet">Sign out</button></form>
+      </div>
+    </div>
+  </header>`;
+}

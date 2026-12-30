@@ -89,7 +89,10 @@ test("only a signed-in person sees the pages", async (t) => {
   }
 });
 
-test("text from outside is never markup, and pages allow no script", async (t) => {
+/** The page without the script of its frame. */
+const without = (text: string) => text.replace('<script src="/app.js" defer></script>', "");
+
+test("text from outside is never markup, and pages allow only our own script", async (t) => {
   const { ping, see, ask, act, store, cookie } = await start(t);
   const attack = `<script>alert(1)</script>"'><img src=x>`;
   await ping(attack, "fail", attack, attack);
@@ -128,10 +131,20 @@ test("text from outside is never markup, and pages allow no script", async (t) =
   for (const path of paths) {
     const text = await see(path);
     assert.ok(text.includes("&lt;script&gt;") || path.startsWith("/login"), path);
-    assert.ok(!/<script|<img/.test(text), path);
+    assert.ok(!/<script|<img/.test(without(text)), path);
   }
   const { headers } = await ask("/", undefined, { cookie });
-  assert.match(String(headers.get("content-security-policy")), /^default-src 'none'; style-src/);
+  const policy = String(headers.get("content-security-policy"));
+  assert.match(
+    policy,
+    /^default-src 'none'; style-src 'self';.*; script-src 'self'; connect-src 'self'$/,
+  );
+  assert.equal((await ask("/app.js")).status, 200);
+  for (const path of ["/login", "/status"]) {
+    const open = await ask(path);
+    assert.doesNotMatch(String(open.headers.get("content-security-policy")), /script-src/);
+    assert.ok(!(await open.text()).includes("<script"), path);
+  }
   assert.equal(headers.get("access-control-allow-origin"), null);
 });
 
@@ -165,7 +178,7 @@ test("an error can be fixed, ignored and opened again", async (t) => {
   const event = { time: time.now, kind: "error" as const, type: "TypeError", message: "no total" };
   await store.write(() => store.addEvents(1, [event, event]));
   await store.flush();
-  assert.match(await see("/errors"), /TypeError: no total[\s\S]*2 times/);
+  assert.match(await see("/errors"), /TypeError: no total[\s\S]*<td class="num">2</);
   for (const status of ["fixed", "ignored", "open"]) {
     await act("/errors/1", { status });
     assert.match(await see(`/errors?status=${status}`), /TypeError: no total/);
@@ -173,7 +186,7 @@ test("an error can be fixed, ignored and opened again", async (t) => {
   }
   await act("/errors/1", { status: "nonsense" });
   assert.equal(store.issue(1)?.status, "open");
-  assert.match(await see("/errors/1"), /2 times\. First/);
+  assert.match(await see("/errors/1"), /<strong>2<\/strong>\s+events/);
 });
 
 test("projects are apart, and a deleted key or project stops at once", async (t) => {
@@ -830,7 +843,7 @@ test("the first page shows each job's latest runs, and can be narrowed to a stat
   assert.equal(runsOf("mail"), "0 of the last 1 finished runs failed", "a start is not a run");
   const failing = await see("/?status=failing");
   assert.ok(failing.includes(">import</a") && !failing.includes(">mail</a"));
-  assert.match(failing, /href="\/\?" aria-current="page"/, "the same tile shows all again");
+  assert.match(failing, /href="\/\?status=failing"\s+aria-current="page"/);
   assert.match(await see("/?status=nope"), /No job is like this/);
   assert.match(await see("/?status=ok&project=1"), /href="\/errors\?project=1"/);
   assert.match(await see("/jobs/1"), /Usually takes<[^]*?<dd>10 minutes</);
@@ -885,7 +898,11 @@ test("what was saved is said on the next page", async (t) => {
   const text = await refused.text();
   assert.equal(refused.status, 400);
   assert.ok(!text.includes('role="status"'), "it was not saved");
-  assert.match(text, /<\/h1>\s*<p role="alert"/, "the refusal is at the top");
+  assert.match(
+    text,
+    /<\/h1>\s*<\/div>\s*<div class="content">\s*<p role="alert"/,
+    "the refusal is at the top",
+  );
 });
 
 /** An error as one of Sentry's SDKs sends it, with whatever else. */
@@ -964,15 +981,12 @@ test("the page of an error shows its own code, the steps, the request, the perso
   const words = async (path: string) =>
     (await see(path)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
   const one = await words("/errors/1");
-  assert.match(one, /4 times, to 2 people \./);
+  assert.match(one, /4 events 2 people/);
   assert.match(
     one,
     /total \(\/app\/cart\.js:12\) pay \(\/app\/pay\.js:3\) The whole stack trace, with 1 line of libraries TypeError/,
   );
-  assert.match(
-    one,
-    /24 Dec 10:31:04 y{200} 24 Dec 10:31:04 fetch POST \/api\/orders 503 without a time/,
-  );
+  assert.match(one, / 10:31:04 y{200} 10:31:04 fetch POST \/api\/orders 503 without a time/);
   assert.match(
     one,
     /Request POST \/orders\/:id Status 500 User 7 route \/checkout user\.plan pro http\.version 2 two words a a:b c list \[&quot;d&quot;\] long z{200}… Everything/,
@@ -981,11 +995,11 @@ test("the page of an error shows its own code, the steps, the request, the perso
   const linked = links.map(([, text = ""]) => decodeURIComponent(text));
   assert.deepEqual(linked, ["user:7", "route:/checkout", "user.plan:pro", "http.version:2"]);
   const two = await words("/errors/2");
-  assert.match(two, /3 times, to 2 people \./);
+  assert.match(two, /3 events 2 people/);
   assert.match(two, /load \(\/app\/a\.ts:9\) go\(&lt;b&gt;\); The whole/);
-  assert.match(two, /ui\.click button#pay fetch POST \/api\/pay 503 Request GET/);
+  assert.match(two, /ui\.click button#pay fetch POST \/api\/pay 503 Request and tags Request GET/);
   assert.match(two, /Status 502 User \[email \w{10}\] plan pro Everything/);
-  assert.match(await words("/errors/3"), /This happened once\. Latest/, "an address is no person");
+  assert.match(await words("/errors/3"), /1 event Last seen/, "an address is no person");
 
   const [, link = ""] =
     /href="([^"]+)">Create an issue/.exec((await see("/errors/1")).replaceAll("&amp;", "&")) ?? [];
@@ -1102,7 +1116,7 @@ test("whatever an error holds, its page is short and holds no markup from it", a
   for (const id of [1, 2, 3, 4]) {
     const page = await see(`/errors/${id}`);
     assert.match(page, /&lt;script&gt;/);
-    assert.ok(!page.includes("<script"), `error ${id}`);
+    assert.ok(!without(page).includes("<script"), `error ${id}`);
     // Everything that was sent has its own limit.
     const [shown = ""] = page.split("Everything that was sent");
     assert.ok(shown.length < 100_000, `error ${id}: ${shown.length}`);
@@ -1124,7 +1138,7 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   );
   await store.flush();
   await act("/errors/1", { status: "week" });
-  assert.match(await see("/errors/1"), /ignored<\/span>[\s\S]*by Sam[\s\S]*, for 1 week/);
+  assert.match(await see("/errors/1"), /ignored<\/span\s*>[\s\S]*by Sam[\s\S]*, for 1 week/);
   await act("/errors?status=ignored", [["id", "1"], ["status", "open"]]); // prettier-ignore
   await act("/errors", [["id", "1"], ["status", "times"]]); // prettier-ignore
   assert.match(await see("/errors/1"), /, until it happens 100 more times/);
@@ -1142,10 +1156,13 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   assert.ok(list.includes(">One<") && !list.includes(">Two<"));
   // The old address leads to the one that it is part of.
   const page = await see("/errors/2");
-  assert.match(page, /<h1>One<\/h1>[\s\S]*3 times\. First[\s\S]*Merged into this[\s\S]*Two/);
+  assert.match(
+    page,
+    /<h1>One<\/h1>[\s\S]*<strong>3<\/strong>\s+events[\s\S]*Merged into this[\s\S]*Two/,
+  );
   assert.match(page, new RegExp(`${new Date(time.now).toISOString().slice(0, 10)}: 3 times`));
   await act("/errors/1", { part: "2" });
-  assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*once\. First/);
+  assert.match(await see("/errors/2"), /<h1>Two<\/h1>[\s\S]*<strong>1<\/strong>\s+event\b/);
 
   assert.ok(!page.includes("Split by message"), "all of its messages are the same");
   store.run("UPDATE issues SET owner = 0 WHERE id = 4");
@@ -1160,4 +1177,64 @@ test("errors can be ignored for a while, merged, taken out and split on the page
   // A form on another site changes nothing.
   const headers = { cookie, "sec-fetch-site": "cross-site" };
   assert.equal((await ask("/errors", { action: "merge" }, headers)).status, 403);
+});
+
+test("the side bar counts what needs somebody, and its choice goes along with every link", async (t) => {
+  const { store, ping, see, act, alerts, time } = await start(t);
+  await act("/projects", { action: "add", name: "blog" });
+  await ping("a", "fail");
+  await ping("b", "fail", "staging");
+  const odd = `x"y`;
+  const errors = [
+    event({ kind: "error", type: "One" }),
+    event({ kind: "error", type: "Two", env: odd }),
+  ];
+  await store.write(() => store.addEvents(1, errors));
+  await store.flush();
+  await store.write(() => alerts.group(time.now));
+  const counts = async (path: string) =>
+    [...(await see(path)).matchAll(/<b title="(\d+ [\w ]+)"/g)].map(([, words]) => words);
+  assert.deepEqual(await counts("/people"), ["2 failing or late", "2 open", "4 open"]);
+  assert.deepEqual(await counts("/?env=Production"), ["1 failing or late", "1 open", "2 open"]);
+  assert.deepEqual(await counts("/alerts?project=2"), []);
+  assert.match(await see("/alerts?project=2"), /Nothing is open/);
+
+  const page = await see("/errors?project=1&env=production&text=One");
+  assert.match(page, /href="\/errors\/1\?project=1&amp;env=production"/);
+  assert.match(page, /href="\/alerts\?project=1&amp;env=production"/);
+  assert.match(page, /href="\/errors\?env=production&amp;text=One"/, "all projects");
+  const one = await see(`/errors/2?${new URLSearchParams({ env: odd }).toString()}`);
+  assert.match(one, /href="\/events\/\d+\?env=x%22y#around"/);
+  assert.match(one, /href="\/errors\?env=staging"/, "another choice leads to the list");
+});
+
+test("the list of errors draws their days, also of merged ones, and waits for no search", async (t) => {
+  const { store, see, time } = await start(t);
+  const at = (type: string, days: number) =>
+    event({ kind: "error", type, time: time.now - days * 24 * HOUR });
+  await store.write(() => store.addEvents(1, [at("One", 0), at("One", 2), at("Two", 2), at("One", 20)])); // prettier-ignore
+  await store.flush();
+  await store.write(() => store.merge([1, 2], time.now));
+  assert.deepEqual((await store.trends([1], 4, time.now)).get(1), [0, 2, 0, 1]);
+  assert.match(await see("/errors"), /<title>3 times in the last 14 days</);
+  // Both start in this turn, so the first still runs when the second is asked for.
+  const [first, second] = [store.trends([1], 4, time.now), store.trends([1], 4, time.now)];
+  assert.deepEqual([(await first).size, (await second).size], [1, 0]);
+});
+
+test("the quick search finds jobs and open errors, for whoever is signed in", async (t) => {
+  const { store, ping, see, ask } = await start(t);
+  await ping("<b>Import", "ok");
+  for (let n = 0; n < 12; n++) await ping(`mail-${n}`, "ok");
+  await store.write(() => store.addEvents(1, [event({ kind: "error", type: "ImportError" })]));
+  const find = async (text: string) => JSON.parse(await see(`/find?text=${text}`));
+  assert.deepEqual(
+    (await find("IMPORT")).map(({ to, words }: { to: string; words: string }) => [to, words]),
+    [
+      ["/jobs/1", "<b>Import"],
+      ["/errors/1", "ImportError"],
+    ],
+  );
+  assert.equal((await find("mail")).length, 8);
+  assert.equal((await ask("/find?text=mail")).status, 303);
 });

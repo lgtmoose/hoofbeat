@@ -459,6 +459,16 @@ The Events page searches everything that was sent: errors, logs, job runs and de
 - **One search runs at a time,** for at most 5 seconds, and pings don't wait for it. On 4 cores, looking for a text in 21 million events took 1.3 seconds, and 90 million were too many.
 - **The order is by arrival,** so an event that was sent late is listed with those it arrived with.
 
+## The pages
+
+The side bar has all pages, and counts the jobs that fail or are late, the open errors and the open alerts. The project and the environment that you choose there stay in the address and go along with every link inside Hoofbeat.
+
+**Keys:** `Ctrl K` or `Cmd K` jumps to a page, a job or an open error. `/` goes to the search of a list, `j` and `k` to the next and previous row, `Enter` opens it, `x` chooses it, and `e` marks errors as fixed. `?` shows all of them.
+
+The lists of jobs, errors, alerts and releases update by themselves every 30 seconds, but not while you type, choose, select text or have something open. All of this needs JavaScript, from Hoofbeat's own address. Without it, the pages work with links and buttons, and all of these lists but the errors reload.
+
+The list of errors shows how often each came on the last 14 days. That is left out while a search runs, or when counting takes over half a second (5 million errors took 30 milliseconds here).
+
 ## API
 
 Everything under `/api/v1` takes the admin token, or [a token of a person](#people-and-roles), and answers in JSON. `/api/v1/openapi.json` describes all of it as OpenAPI 3.1, and is made from the same table that checks each request. It says which role each request needs.

@@ -135,9 +135,10 @@ test("a reader sees everything and changes nothing, on every page", async (t) =>
   for (const path of paths) {
     const [status, text] = await see(path);
     assert.equal(status, 200, path);
-    // Only signing out is left, and searching.
-    const buttons = text.split("<button").length - 1;
-    assert.equal(buttons, path === "/events" || path === "/errors" ? 2 : 1, path);
+    // Only searching is left.
+    const [, main = ""] = text.split("<main");
+    const buttons = main.split("<button").length - 1;
+    assert.equal(buttons, path === "/events" ? 1 : 0, path);
     assert.doesNotMatch(text, /href="\/people"|Show the tokens/);
     assert.ok(!text.includes(agentToken("admin", "setup")), path);
   }

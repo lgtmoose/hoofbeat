@@ -1194,10 +1194,60 @@ export class Store {
     }
   }
 
-  countIssues({ env, project }: Filter): number {
-    const sql = `SELECT count(*) AS n FROM issues WHERE status = 'open'
+  countIssues({ env, project }: Filter, status: IssueStatus = "open"): number {
+    const sql = `SELECT count(*) AS n FROM issues WHERE status = ?3
       AND (?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)`;
-    return Number(this.rows(sql, env ?? null, project ?? null)[0]?.["n"]);
+    return Number(this.rows(sql, env ?? null, project ?? null, status)[0]?.["n"]);
+  }
+
+  /** What needs somebody now, for the side bar of every page. */
+  counts(filter: Filter) {
+    const fits = "(?1 IS NULL OR lower(env) = lower(?1)) AND (?2 IS NULL OR project = ?2)";
+    const count = (from: string) =>
+      Number(
+        this.rows(
+          `SELECT count(*) AS n FROM ${from} AND ${fits}`,
+          filter.env ?? null,
+          filter.project ?? null,
+        )[0]?.["n"],
+      );
+    return {
+      jobs: count("jobs WHERE state ->> '$.status' IN ('late', 'failing')"),
+      errors: this.countIssues(filter),
+      alerts: count("alerts WHERE closed IS NULL"),
+    };
+  }
+
+  /** How often each issue happened on each of the days up to now, the last one last. Nothing if that
+   * isn't known soon, as a list doesn't wait for it. */
+  async trends(issues: number[], days: number, now: number): Promise<Map<number, number[]>> {
+    const found = new Map<number, number[]>();
+    if (this.#searches || !issues.length) return found;
+    const all = JSON.stringify(issues);
+    const parts = this.rows(
+      "SELECT id, part FROM issues WHERE part IN (SELECT value FROM json_each(?))",
+      all,
+    );
+    const whole = new Map(parts.map(({ id, part }) => [Number(id), Number(part)]));
+    const first = Math.floor(now / 86_400_000) - days + 1;
+    try {
+      const rows = await this.#read(
+        `SELECT issue, (epoch_ms(time) // 86400000 - ${first})::INTEGER AS day, count(*)::INTEGER AS n
+         FROM events WHERE time >= epoch_ms(${first * 86_400_000}::BIGINT)
+           AND issue IN (${[...issues, ...whole.keys()].join(", ")}) GROUP BY ALL`,
+        [],
+        500,
+      );
+      for (const { issue, day, n } of rows as unknown as Record<"issue" | "day" | "n", number>[]) {
+        const id = whole.get(Number(issue)) ?? Number(issue);
+        const counts = found.get(id) ?? Array.from({ length: days }, () => 0);
+        if (day < days) counts[day] = (counts[day] ?? 0) + n;
+        found.set(id, counts);
+      }
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+    }
+    return found;
   }
 
   /** Of one that was merged, this is the error that it is part of now. */

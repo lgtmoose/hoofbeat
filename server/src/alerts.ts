@@ -5,7 +5,7 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
-import type { Store } from "./store.ts";
+import type { Filter, Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
@@ -621,14 +621,20 @@ export class Alerts {
   }
 
   /** The newest alerts, and how each message fared. */
-  list(limit: number, { open, before }: { open?: boolean; before?: number | undefined } = {}) {
+  list(
+    limit: number,
+    { open, before, env, project }: Filter & { open?: boolean; before?: number | undefined } = {},
+  ) {
     return this.#store
       .rows(
         `SELECT * FROM alerts WHERE (?1 IS NULL OR (closed IS NULL) = ?1) AND (?2 IS NULL OR id < ?2)
+           AND (?4 IS NULL OR lower(env) = lower(?4)) AND (?5 IS NULL OR project = ?5)
          ORDER BY id DESC LIMIT ?3`,
         open === undefined ? null : Number(open),
         before ?? null,
         limit,
+        env ?? null,
+        project ?? null,
       )
       .map((alert) => ({
         ...(alert as unknown as Alert),

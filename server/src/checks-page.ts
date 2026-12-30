@@ -1,11 +1,12 @@
 // The page that adds and changes website checks. Everything else about a check is on its job page.
 import { addressOf, EXPECTED, KINDS, METHODS, RECORDS, RULES, SAVED } from "./check-fields.ts";
 import type { Site } from "./checks.ts";
+import { filterOf } from "./frame.ts";
 import { BadInput } from "./ingest.ts";
 import { may, type User } from "./people.ts";
 import { clock, duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
-import type { Job, Store } from "./store.ts";
+import { sameEnv, type Filter, type Job, type Store } from "./store.ts";
 import { isTooMuch, preview, searchOf } from "./watch.ts";
 import { html, lately, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
@@ -177,6 +178,7 @@ function show(
   sent?: URLSearchParams,
   problem?: string,
   found?: Html,
+  { env, project }: Filter = {},
 ): Page {
   const wrong = problem ? html`<p role="alert" class="bad">${problem}</p>` : found;
   const shared = { user, at: "/checks", status: problem ? 400 : 200 };
@@ -185,7 +187,14 @@ function show(
       <p><a href="/jobs/${job.id}">See how it is doing, pause it or delete it</a></p>`;
     return page({ heading: `Change ${job.name}`, body, ...shared });
   }
-  const checks = store.jobs().filter(({ site }) => site);
+  const checks = store
+    .jobs()
+    .filter(
+      (one) =>
+        one.site &&
+        (!project || one.project === project) &&
+        (!env || sameEnv(one.env) === sameEnv(env)),
+    );
   const canChange = may(user, "member");
   const body = html`${wrong}
     <p class="muted">
@@ -263,7 +272,16 @@ export async function checksPage(
   const job = id ? store.job(id) : undefined;
   if (id && !job?.site) return undefined;
   if (id && !may(user, "member")) return redirect(`/jobs/${id}`);
-  if (!form) return show(store, user, job, query.size ? query : undefined);
+  if (!form)
+    return show(
+      store,
+      user,
+      job,
+      query.has("url") ? query : undefined,
+      undefined,
+      undefined,
+      filterOf(query),
+    );
   const shape = SHAPES.check;
   // An empty field is the default, also when it wasn't sent.
   const none = Object.fromEntries(Object.keys(SITE).map((name) => [name, null]));
