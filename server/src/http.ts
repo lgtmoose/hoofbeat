@@ -175,6 +175,8 @@ export function serve(
   }
 
   async function envelope(request: IncomingMessage, url: URL) {
+    // Once the sender is gone, its address is too.
+    const from = request.socket.remoteAddress;
     const header = String(request.headers["x-sentry-auth"] ?? "");
     const given = /sentry_key=(\w+)/.exec(header)?.[1] ?? url.searchParams.get("sentry_key");
     const known = given ? project(given) : undefined;
@@ -182,14 +184,16 @@ export function serve(
       // A tunnel sends no key of its own: the envelope's header names the DSN.
       const dsn = () => /"dsn":\s*"https?:\/\/(\w+)/.exec(body.subarray(0, 2000).toString())?.[1];
       const owner = known ?? project(dsn());
-      let kind = "errors";
+      let kind = "unknown";
       try {
         const batch = ingest.parseEnvelope(body, clock());
-        if (!batch.events.length && !batch.pings.length) kind = "other";
+        const { pings, events, ignored } = batch;
+        const own = [pings.length ? "check_in" : "", events.length ? "event" : ""];
+        kind = [...ignored, ...own].sort().join();
         return await record(owner, batch);
       } finally {
         // Also what can't be read or stored here: the SDK won't send it again.
-        setImmediate(() => void relay.pass(owner, kind, request, body));
+        setImmediate(() => void relay.pass(owner, kind, request, from, body));
       }
     });
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type RequestListener } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,7 +10,7 @@ import { gzipSync } from "node:zlib";
 import { Alerts } from "../src/alerts.ts";
 import { safeFetch } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
-import { Relay } from "../src/relay.ts";
+import { Relay, remembering } from "../src/relay.ts";
 import { Store } from "../src/store.ts";
 
 const DSN = "https://abc123@o1.ingest.sentry.example/base/42";
@@ -191,7 +191,7 @@ test("a copy goes to Sentry also when Hoofbeat can't store the envelope", async 
 });
 
 test("a slow Sentry holds nothing up, and copies are dropped when too many wait", async (t) => {
-  const { store, got, key, point, post, after, counts } = await start(t, () => undefined);
+  const { store, got, key, api, point, post, after, counts } = await start(t, () => undefined);
   await point(DSN);
   const large = envelope(key, "attachment", { x: "a".repeat(19_000_000) });
   for (const body of [large, large]) assert.equal((await post(body)).status, 200);
@@ -204,6 +204,11 @@ test("a slow Sentry holds nothing up, and copies are dropped when too many wait"
   for (let tries = 0; got.length < 100 && tries < 300; tries++) await sleep(10);
   assert.equal(got.length, 100);
   assert.equal(store.issues("open")[0]?.count, 105);
+  // Another project has its own places.
+  await api("POST", "/projects", { name: "blog", sentryDsn: DSN });
+  await post(envelope(store.projects()[1]?.keys[0]?.key as string));
+  for (let tries = 0; got.length < 101 && tries < 300; tries++) await sleep(10);
+  assert.equal(got.length, 101);
   // Those on their way belong to the DSN that they had.
   await point(DSN.replace("42", "43"));
   assert.deepEqual(await counts(), { passed: 0, failed: 0, dropped: 0 });
@@ -226,8 +231,59 @@ test("a refusal is counted, and after a 429 only the same kind waits", async (t)
   await post(envelope(key, "transaction"));
   assert.equal((await after(3)).reason, "Sentry asked to wait");
   await post(envelope(key));
-  assert.equal((await after(4)).passed, 1);
-  assert.equal(got.length, 3);
+  await post(envelope(key, "replay_event"));
+  await post(envelope(key, "session", {}));
+  await post(envelope(key, "check_in", { monitor_slug: "a", status: "ok" }));
+  assert.equal((await after(7)).passed, 4, "nothing else waits");
+  assert.equal(got.length, 6);
+});
+
+test("the sender's address is known also when it left before the envelope was stored", async (t) => {
+  const { store, got, key, origin, point, after } = await start(t);
+  await point(DSN);
+  const write = store.write.bind(store);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const held = t.mock.method(store, "write", async (work: () => unknown) => {
+    await promise;
+    return write(work);
+  });
+  const body = envelope(key);
+  const socket = connect(Number(new URL(origin).port), "127.0.0.1");
+  socket.write(
+    `POST /api/1/envelope/ HTTP/1.1\r\nHost: a\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+  );
+  for (let tries = 0; held.mock.callCount() < 2 && tries < 300; tries++) await sleep(10);
+  socket.destroy();
+  await sleep(50);
+  resolve();
+  await after(1);
+  assert.equal(got[0]?.headers["x-forwarded-for"], "127.0.0.1");
+});
+
+test("a name is looked up once in 30 seconds, and again after it failed", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  let [asked, fails] = [0, true];
+  const lookup = remembering(() => {
+    asked++;
+    return fails ? Promise.reject(new Error("no")) : Promise.resolve(["127.0.0.1"]);
+  });
+  await assert.rejects(lookup("a.example"));
+  fails = false;
+  await Promise.all([lookup("a.example"), lookup("a.example")]);
+  t.mock.timers.tick(29_000);
+  assert.deepEqual(await lookup("a.example"), ["127.0.0.1"]);
+  assert.equal(asked, 2);
+  t.mock.timers.tick(2000);
+  await lookup("a.example");
+  assert.equal(asked, 3);
+  const init = {
+    method: "POST" as const,
+    headers: {},
+    body: "",
+    redirect: "manual" as const,
+    signal: AbortSignal.timeout(5000),
+  };
+  await assert.rejects(safeFetch(false, lookup)("https://a.example/", init), /private address/);
 });
 
 test("only a public DSN of another server is taken, and copies never go in circles", async (t) => {
