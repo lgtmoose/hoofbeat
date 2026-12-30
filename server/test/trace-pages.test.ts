@@ -244,7 +244,7 @@ test("a trace failed when its request did, and says what else failed", async (t)
     const page = await see(`/traces/${root.traceId}`);
     assert.match(
       page,
-      /<strong>2 other spans<\/strong>\s+failed, such as\s+<a [^>]*><code>connect</,
+      /<strong>2 other spans<\/strong>\s+here\s+failed, such as\s+<a [^>]*><code>connect</,
     );
     return /class="state (\w+)"\s*>(\w+)</.exec(page)?.slice(1).join(" ");
   };
@@ -285,13 +285,16 @@ test("the counts say since when they are, if that is later than the time that is
 test("that no request failed is only said when none did", async (t) => {
   const { store, see, send } = await start(t);
   await send([request("/a")]);
-  assert.match(await see("/endpoints/1?kept=failed"), /No request failed in this time/);
+  assert.match(
+    await see("/endpoints/1?kept=failed"),
+    /None of the counted requests failed in this time/,
+  );
   await send([request("/a", { status: 500 })]);
   await store.flush();
   await store.query("DELETE FROM events");
   const page = await see("/endpoints/1?kept=failed");
   assert.match(page, /None are listed here/);
-  assert.doesNotMatch(page, /No request failed/);
+  assert.doesNotMatch(page, /None of the counted/);
 });
 
 test("a message with several requests is listed under one that failed", async (t) => {
@@ -392,21 +395,46 @@ test("a trace with several requests failed when one of them did", async (t) => {
   await send([request("/a", { trace }), request("/b", { trace, status: 500, time })]);
   const page = await see(`/traces/${trace}`);
   assert.match(page, /class="state bad"\s*>Failed</);
-  assert.match(page, /<strong\s*>1 of its\s+2<\/strong\s*>\s+requests failed/);
+  assert.match(page, /<strong\s*>1 of the\s+2<\/strong\s*>\s+outermost requests here failed/);
   assert.match(page, /<h1>GET and 1 more<\/h1>/);
   assert.doesNotMatch(page, /other span/);
 
-  // One that is cut could have others that failed, and what is left of one says nothing about it.
   const fine = newId(32);
-  const left = { ...request("/a", { trace: fine }), kind: 3, parentSpanId: "f".repeat(16) };
-  await send([left, request("/slow", { trace: fine, ms: 9 })]);
+  await send([request("/slow", { trace: fine, ms: 9 })]);
   assert.match(await see(`/traces/${fine}`), /class="state good"\s*>Fine</);
   const read = store.trace.bind(store);
   store.trace = async (id) => ({ ...(await read(id)), cut: true });
-  assert.match(await see(`/traces/${fine}`), /class="state idle"\s*>Not known</);
-  const { spans } = await read(fine);
-  store.trace = async () => ({ spans: spans.filter(({ request: is }) => !is) });
-  assert.match(await see(`/traces/${fine}`), /class="state idle"\s*>Not known</);
+  assert.match(await see(`/traces/${fine}`), /class="state idle"\s*>Didn&#39;t fail</);
+});
+
+test("what is said about a trace is true of a part of it", async (t) => {
+  const { see, send } = await start(t);
+  const textOf = async (spans: object[]) => {
+    await send(spans);
+    const { traceId } = spans[0] as { traceId: string };
+    const page = (await see(`/traces/${traceId}`))
+      .replaceAll("&#39;", "'")
+      .split("<h2>Timeline")[0]!;
+    return page
+      .split("<main")[1]!
+      .replace(/<[^>]*>/g, " ")
+      .replace(/\s+/g, " ");
+  };
+  const caller = { parentSpanId: "f".repeat(16) };
+  const called = await textOf([{ ...request("/a", { ms: 6500 }), name: "GET /a", ...caller }]);
+  assert.match(called, /For 6\.5 s of 6\.5 s of GET \/a , no span that is here says what ran\./);
+  assert.match(called, /Didn't fail That is about GET \/a \. What called it isn't here\./);
+  assert.doesNotMatch(called, /itself|Fine/);
+  const failed = await textOf([{ ...request("/a", { status: 500 }), ...caller }]);
+  assert.match(failed, /Failed That is about GET \. What called it isn't here\./);
+
+  // What isn't a request ran for as long as it says. Without a request, nobody knows how it went.
+  const root = request("/a", { ms: 100 });
+  const inner = { ...root, parentSpanId: root.spanId, spanId: newId(16), name: "bank", kind: 1 };
+  const bank = { ...inner, attributes: [] };
+  assert.match(await textOf([root, bank]), /bank ran for 100 ms of 100 ms\..*Fine/);
+  const trace = `${"b".repeat(24)}00000064`;
+  assert.match(await textOf([{ ...bank, traceId: trace }]), /Not known/);
 });
 
 test("a request that failed inside of a page load or a job is what counts", async (t) => {
@@ -429,7 +457,7 @@ test("a request that failed inside of a page load or a job is what counts", asyn
   assert.equal(await stateOf({}, 200), "Fine");
   assert.equal(await stateOf({}, 500), "Failed");
   // The job itself did, for a reason that no request says.
-  assert.equal(await stateOf({ status: { code: 2 } }, 200), "Not known");
+  assert.equal(await stateOf({ status: { code: 2 } }, 200), "Didn&#39;t fail");
 });
 
 test("a trace that can't be read now is a page that says so", async (t) => {
@@ -464,6 +492,7 @@ test("a trace and its errors lead to each other", async (t) => {
     store.addEvents(1, [
       { ...event, type: "Mine", trace: trace.toUpperCase() },
       { ...event, type: "Other", trace: other },
+      { ...event, type: "Late", trace, time: NOW + 20 * HOUR },
     ]),
   );
 
@@ -475,9 +504,9 @@ test("a trace and its errors lead to each other", async (t) => {
   const page = await see(`/traces/${trace}`);
   assert.deepEqual(
     rowsOf(page, "Errors").map((row) => row.split(":")[0]),
-    ["Mine"],
+    ["Mine", "Late"],
   );
-  assert.match(page, /The same query ran\s+<strong>6 times<\/strong>, 540 ms in total:/);
+  assert.match(page, /<strong>6 spans<\/strong>\s+here ran the same query, 540 ms in\s+total:/);
   assert.match(page, /SELECT a FROM b WHERE c &lt; /);
   assert.match(page, /It had 1 more value that/);
   const link = `href="/traces/${trace}"`;

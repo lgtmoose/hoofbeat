@@ -233,6 +233,9 @@ const SAME_PLACE = `visits.project = deploys.project AND visits.env = same_env(d
   AND visits.release = deploys.release`;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
+/** An error can come so long before and after a part of its trace, as a job can run for hours. */
+const ERROR_BEFORE_MS = 3_600_000;
+const ERROR_AFTER_MS = 86_400_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -1569,8 +1572,7 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
-  /** The first of the traces of these events that has details that were kept. A job can run for hours
-   * before its error, so this looks back a day. */
+  /** The first of the traces of these events that has details that were kept. */
   async keptTrace(events: Pick<Event, "trace" | "time">[]): Promise<string | undefined> {
     const ids = [...new Set(events.flatMap(({ trace }) => trace?.toLowerCase() ?? []))];
     if (!ids.length) return undefined;
@@ -1579,7 +1581,7 @@ export class Store {
       `SELECT DISTINCT trace FROM events WHERE kind = 'trace'
          AND time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)
          AND trace IN (${ids.map((_, index) => `$${index + 3}`).join(", ")})`,
-      [Math.min(...times) - 86_400_000, Math.max(...times) + 3_600_000, ...ids],
+      [Math.min(...times) - ERROR_AFTER_MS, Math.max(...times) + ERROR_BEFORE_MS, ...ids],
     );
     const kept = new Set(found.map(({ trace }) => trace));
     return ids.find((id) => kept.has(id));
@@ -1590,7 +1592,7 @@ export class Store {
     const found = await this.query(
       `SELECT DISTINCT issue FROM events WHERE kind = 'error' AND lower(trace) = $1
          AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT) ORDER BY issue LIMIT 20`,
-      [trace, from - 3_600_000, to + 3_600_000],
+      [trace, from - ERROR_BEFORE_MS, to + ERROR_AFTER_MS],
     );
     const all = found.flatMap(({ issue }) => this.issue(Number(issue)) ?? []);
     return [...new Map(all.map((issue) => [issue.id, issue])).values()];

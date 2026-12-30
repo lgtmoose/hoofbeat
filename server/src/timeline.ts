@@ -25,7 +25,7 @@ export interface Row {
   count: number;
   /** How many of those are too short to be shown. */
   shorter: number;
-  /** The milliseconds in which surely nothing inside of it ran, at any depth. */
+  /** The milliseconds in which surely nothing ran that is here and inside of it, at any depth. */
   own: number;
   isOpen: boolean;
 }
@@ -63,8 +63,8 @@ export interface Timeline {
   begins: TraceSpan[];
   /** The requests that aren't inside of another request here. Without any, the spans that began it. */
   outermost: TraceSpan[];
-  /** One of those that failed. */
-  bad: Example | undefined;
+  /** One of those, that failed if any did. */
+  main: Example | undefined;
   /** How many others failed. */
   failed: number;
   /** The one of those that is over first, of the shown ones if there are any. */
@@ -240,7 +240,7 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
   const failures = all.filter((row) => row.span.failed && !outermost.has(row));
   const endOf = ({ span }: Row) => span.time + span.ms;
   const failure = firstOf(failures.toSorted((a, b) => endOf(a) - endOf(b)));
-  const bad = firstOf([...outermost].filter(({ span }) => span.failed));
+  const main = firstOf([...outermost].filter(({ span }) => span.failed)) ?? firstOf([...outermost]);
   return {
     from,
     to,
@@ -252,7 +252,7 @@ export function timelineOf(sent: TraceSpan[]): Timeline {
     lost,
     begins: begins.map(({ span }) => span),
     outermost: [...outermost].map(({ span }) => span),
-    bad: bad && exampleOf(bad),
+    main: main && exampleOf(main),
     failed: failures.length,
     failure: failure && exampleOf(failure),
   };

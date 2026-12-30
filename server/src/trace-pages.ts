@@ -328,7 +328,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const { requests, failed, p50, p95 } = compared(numbers, earlier, elapsedOf(now, hours));
     const none =
       order === "failed" && numbers.requests && !numbers.failed
-        ? "No request failed in this time."
+        ? "None of the counted requests failed in this time."
         : "None are listed here. Either no details were kept, or they are listed with another request that came in the same message.";
     const path = `/endpoints/${id}`;
     const body = html`<div class="tools">
@@ -441,20 +441,24 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const servicesOf = (what: "service" | "release" | "env") =>
       someOf(spans.flatMap((span) => span[what] ?? []));
     const length = all.to - all.from;
-    const { begins, outermost } = all;
-    // Others could have failed that were cut or never came, or what began it did for another reason.
-    const isKnown = !cut && outermost.length > 0 && !begins.some(({ failed }) => failed);
-    let [look, words] = isKnown ? ["good", "Fine"] : ["idle", "Not known"];
-    if (outermost.some(({ failed }) => failed)) [look, words] = ["bad", "Failed"];
+    const { begins, outermost, main } = all;
+    // Any part of a trace can be missing, so this is only about the one that it names.
+    const parent = main?.span.parent;
+    const isAlone = parent && !spans.some((span) => span.id === parent);
+    let [look, words] = main ? ["idle", "Didn't fail"] : ["idle", "Not known"];
+    const isWhole = !cut && !all.lost && !begins.some(({ failed }) => failed);
+    if (main && isWhole) [look, words] = ["good", "Fine"];
+    if (main?.span.failed) [look, words] = ["bad", "Failed"];
     const aside = panel(
-      "About this trace",
-      html`<span class="state ${look}">${words}</span>`,
+      "About what is here",
+      html`<span class="state ${look}">${words}</span>
+        ${main && html`<p>That is about ${linkTo(main, main.span.name)}.${isAlone && " What called it isn't here."}</p>`}`,
       [
-        [lasted(length), "from first to last"],
+        [lasted(length), "from the first to the last here"],
         [all.count.toLocaleString("en"), all.count === 1 ? "span here" : "spans here"],
       ],
       [
-        ["Began", ago(all.from)],
+        ["First here", ago(all.from)],
         [
           "Project",
           someOf(
@@ -509,50 +513,55 @@ const linkTo = ({ span, isShown }: Example, words: string) => {
 
 /** A text that was cut, or that is as long as one can be, can go on in two ways. */
 const sameness = (what: string, isQuery: boolean) => {
-  if (!isQuery) return "The same operation ran";
+  if (!isQuery) return "ran the same operation";
   return what.endsWith("…") || what.length >= 1000
-    ? "Queries that begin the same ran"
-    : "The same query ran";
+    ? "ran queries that begin the same"
+    : "ran the same query";
 };
-/** What stands out, in words. */
+/** What stands out, in words. Any message of a trace can be missing, so each of these has to be true
+ * of what is here. */
 function findings(all: Timeline, length: number): Html {
-  const { busiest, repeated, outermost, bad, failed, failure } = all;
-  const isMost = busiest && busiest.own > length / 2;
+  const { busiest, repeated, outermost, main, failed, failure } = all;
   const count = outermost.filter((span) => span.failed).length;
+  const named =
+    busiest &&
+    linkTo({ span: busiest.span, isShown: true }, queryOf(busiest.span) ?? busiest.span.name);
   return html`<ul class="findings">
     ${
       busiest &&
       html`<li>
-        ${isMost && "Most of the time is in"}
-        ${linkTo({ span: busiest.span, isShown: true }, queryOf(busiest.span) ?? busiest.span.name)}
-        ${isMost ? "itself:" : "ran by itself for"} ${busiest.count > 0 && "at least"}
-        <strong>${lasted(busiest.own)}</strong> of ${lasted(length)}.
-        ${busiest.inside.length > 0 && "No span that is here says what it did then."}
+        ${
+          busiest.count > 0 || busiest.span.request
+            ? html`For <strong>${lasted(busiest.own)}</strong> of ${lasted(busiest.span.ms)} of
+                ${named}, no span that is here says what ran.`
+            : html`${named} ran for <strong>${lasted(busiest.own)}</strong> of ${lasted(length)}.`
+        }
       </li>`
     }
     ${repeated.map(
       ({ what, isQuery, times, ms, longest }) =>
         html`<li>
-          ${sameness(what, isQuery)}
-          <strong>${times.toLocaleString("en")} times</strong>, ${lasted(ms)} in total:
-          ${linkTo(longest, what)}
+          <strong>${many(times, "span")}</strong> here ${sameness(what, isQuery)}, ${lasted(ms)} in
+          total: ${linkTo(longest, what)}
         </li>`,
     )}
     ${
       outermost.length > 1 &&
-      bad &&
+      count > 0 &&
+      main &&
       html`<li>
         <strong
-          >${count.toLocaleString("en")} of its ${outermost.length.toLocaleString("en")}</strong
+          >${count.toLocaleString("en")} of the ${outermost.length.toLocaleString("en")}</strong
         >
-        ${outermost[0]?.request ? "requests" : "outermost spans"} failed, such as
-        ${linkTo(bad, bad.span.name)}.
+        outermost ${outermost[0]?.request ? "requests" : "spans"} here failed, such as
+        ${linkTo(main, main.span.name)}.
       </li>`
     }
     ${
       failed > 0 &&
       html`<li>
         <strong>${many(failed, "other span")}</strong>
+        here
         failed${failure && html`, such as ${linkTo(failure, queryOf(failure.span) ?? failure.span.name)}`}.
       </li>`
     }
@@ -582,9 +591,9 @@ function timeline({ rows, from, to }: Timeline): Html {
     ]);
     room -= sent.reduce((sum, [name, value]) => sum + name.length + value.length, 0);
     return html`${facts([
-      ["Began after", lasted(time - from)],
+      ["After the first here", lasted(time - from)],
       ["Took", lasted(ms)],
-      ["Its own time", inside.length > 0 && own > 0 && `at least ${lasted(own)}`],
+      ["No span here for", inside.length > 0 && own > 0 && `at least ${lasted(own)}`],
       ["Service", service ?? ""],
       ["Release", release ?? ""],
       ...(room > 0 ? sent : []),
@@ -602,7 +611,9 @@ function timeline({ rows, from, to }: Timeline): Html {
           <span class="name"
             >${queryOf(span) ?? span.name}${span.service !== around && html` <small>${span.service}</small>`}</span
           >
-          <small class="inside" title="${many(count, "span")} inside of it">${count || ""}</small>
+          <small class="inside" title="${many(count, "span")} here, inside of it"
+            >${count || ""}</small
+          >
           <span class="ms"
             >${span.failed && html`<b class="worse">failed</b>`} ${lasted(span.ms)}</span
           >
