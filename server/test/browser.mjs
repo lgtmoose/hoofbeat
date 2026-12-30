@@ -127,11 +127,15 @@ test("a time or a chart in a row says more on hover, and still opens the row", a
   const { page, row } = await start(t);
   for (const what of ["time[title]", "svg"]) {
     const part = row("First").locator(what).first();
-    const isOnTop = await part.evaluate((one) => {
-      const { x, y, width, height } = one.getBoundingClientRect();
-      return one.contains(document.elementFromPoint(x + width / 2, y + height / 2));
-    });
-    assert.ok(isOnTop, what);
+    // Nothing can be hovered while one page turns into the next.
+    await page.waitForFunction(
+      (one) => {
+        const { x, y, width, height } = one.getBoundingClientRect();
+        return one.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      },
+      await part.elementHandle(),
+      { timeout: 5000 },
+    );
     await part.click();
     await page.waitForURL(/\/errors\/\d+/);
     await page.goBack();
