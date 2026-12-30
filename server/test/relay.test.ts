@@ -273,7 +273,7 @@ test("a name that leads to a private address gets nothing", async (t) => {
   assert.match((await after(1)).reason, /private address/);
 });
 
-test("an admin sets it on the Projects page, and others only see it", async (t) => {
+test("an admin sets it on the Projects page", async (t) => {
   const { store, origin } = await start(t);
   const signIn = await fetch(`${origin}/login`, {
     method: "POST",
