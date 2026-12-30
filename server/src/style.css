@@ -530,6 +530,11 @@ nav small {
   z-index: 1;
   display: block;
 }
+/* What says more on hover lies above the link that fills the row. The script passes a click on. */
+.list td :is([title], svg) {
+  position: relative;
+  z-index: 1;
+}
 .sub {
   display: block;
   overflow: hidden;

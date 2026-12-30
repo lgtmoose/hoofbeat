@@ -237,8 +237,15 @@ addEventListener("keydown", (event) => {
   if (press(event.key) !== false) event.preventDefault();
 });
 
-addEventListener("click", ({ target }) => {
+addEventListener("click", (event) => {
+  const { target } = event;
   if (target.closest?.(".find")) find();
+  // A time or a chart in a row lies above the link that fills it, so that it can say more on hover.
+  if (
+    target.closest?.(".list tbody [title], .list tbody svg") &&
+    !target.closest("a, button, summary")
+  )
+    target.closest("tr").querySelector("td a")?.dispatchEvent(new MouseEvent("click", event));
   // A menu closes when somebody goes on elsewhere.
   for (const one of all("details.menu[open]")) if (!one.contains(target)) one.open = false;
 });

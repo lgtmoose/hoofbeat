@@ -122,3 +122,18 @@ test("what a form did, or why it was refused, stays while the list goes on", asy
   assert.equal(await rows(), 3);
   assert.deepEqual(await said(), ["Marked."]);
 });
+
+test("a time or a chart in a row says more on hover, and still opens the row", async (t) => {
+  const { page, row } = await start(t);
+  for (const what of ["time[title]", "svg"]) {
+    const part = row("First").locator(what).first();
+    const isOnTop = await part.evaluate((one) => {
+      const { x, y, width, height } = one.getBoundingClientRect();
+      return one.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    });
+    assert.ok(isOnTop, what);
+    await part.click();
+    await page.waitForURL(/\/errors\/\d+/);
+    await page.goBack();
+  }
+});
