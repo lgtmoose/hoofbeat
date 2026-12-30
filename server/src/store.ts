@@ -758,7 +758,9 @@ export class Store {
       return true;
     } catch (error) {
       this.#db.exec("ROLLBACK TO part");
-      console.error("Can't store a part of what was sent:", error);
+      // Anyone can send what is refused, so only a fault is printed.
+      if (!(error instanceof StoreError))
+        console.error("Can't store a part of what was sent:", error);
       return false;
     } finally {
       this.#db.exec("RELEASE part");

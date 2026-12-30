@@ -121,16 +121,23 @@ export function serve(
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
     const { traces } = batch;
-    const hasAll = await store.write(() => {
-      for (const { ping } of batch.pings) store.ping(owner, { ...ping, made }, now, at);
+    const lost = await store.write(() => {
+      const refused: string[] = [];
+      for (const { ping } of batch.pings) {
+        const work = () => store.ping(owner, { ...ping, made }, now, at);
+        // One by itself is told why. In an envelope, it costs nothing else.
+        if (!batch.types) work();
+        else if (!store.attempt(work)) refused.push("check_in");
+      }
       store.addEvents(owner, batch.events, { agent });
       if (batch.visits?.length) store.visit(owner, batch.visits, now);
       // Last and apart, as nothing else may be lost with them.
-      return !traces?.length || store.attempt(() => store.traces.add(owner, traces, now));
+      if (traces?.length && !store.attempt(() => store.traces.add(owner, traces, now)))
+        refused.push(
+          ...(batch.types?.filter((one) => /^(span|transaction)$/.test(one)) ?? ["traces"]),
+        );
+      return refused;
     });
-    const lost = hasAll
-      ? []
-      : (batch.types?.filter((one) => /^(span|transaction)$/.test(one)) ?? ["traces"]);
     const ignored = [...new Set([...batch.ignored, ...lost])];
     const warnings = batch.pings.flatMap(({ warning }) => warning ?? []);
     return {
