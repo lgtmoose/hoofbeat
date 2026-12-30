@@ -6,13 +6,13 @@ import { createHash } from "node:crypto";
 import { lookup as askSystem, Resolver } from "node:dns/promises";
 import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { type Agent, request as httpsRequest } from "node:https";
 import { BlockList, connect, isIP, isIPv4, isIPv6, type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { connect as connectTls, TLSSocket } from "node:tls";
 import { createGunzip } from "node:zlib";
-import type { Send } from "./channels.ts";
+import type { Init } from "./channels.ts";
 import { VERSION } from "./health.ts";
 import { duration, isQuiet, nextDue } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
@@ -151,8 +151,11 @@ const ofSystem: Lookup = async (host) =>
 
 /** Like fetch(), but it never connects to an address that isn't allowed, wherever a name leads. */
 export const safeFetch =
-  (allowPrivate: boolean, lookup: Lookup = ofSystem): Send =>
-  async (address, { headers, body, signal, method }) => {
+  (allowPrivate: boolean, lookup: Lookup = ofSystem, agent: Agent | false = false) =>
+  async (
+    address: string,
+    { headers, body, signal, method }: Omit<Init, "body"> & { body: string | Buffer },
+  ): Promise<Response> => {
     const url = new URL(address);
     const host = url.hostname.replace(/^\[|\]$/g, "");
     const lost = (cause: unknown) => {
@@ -170,7 +173,7 @@ export const safeFetch =
       method,
       headers: { "user-agent": AGENT, ...headers, "content-length": Buffer.byteLength(body) },
       signal,
-      agent: false,
+      agent,
       autoSelectFamily: true,
       // Usually Node gives up after 250 ms, which is too short for another continent.
       autoSelectFamilyAttemptTimeout: 2000,
@@ -207,7 +210,7 @@ const WORDS = new Map([
   ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "The server doesn't send the whole certificate chain"],
   ["CERT_HAS_EXPIRED", "A certificate that signs the site's own has expired"],
 ]);
-function words(error: unknown): string {
+export function words(error: unknown): string {
   if (error instanceof Failed) return error.message;
   if (error instanceof RangeError) return "The answer is nested too deeply";
   const { code = "unknown" } = error as NodeJS.ErrnoException;

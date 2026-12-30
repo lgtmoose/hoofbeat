@@ -6,6 +6,7 @@ import { CHANNEL, type ChannelSetup } from "./channel-setup.ts";
 import { VERSION } from "./health.ts";
 import * as incidents from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
+import type { Relay } from "./relay.ts";
 import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
 import type { Fields, Kind, Shape, Who } from "./setup.ts";
@@ -63,9 +64,11 @@ export function api(
   url: URL,
   clock: () => number,
   channels: ChannelSetup,
+  relay: Relay,
 ) {
   const view = ({ keys, ...project }: Project) => ({
     ...project,
+    relayed: relay.counts(project.id, project.sentryDsn),
     environments: store.environments(project.id),
     keys: keys.map((one) => ({ ...one, dsn: setup.dsnOf(store, url, project.id, one.key) })),
   });
@@ -134,16 +137,16 @@ export function api(
       fields: setup.PROJECT,
       needed: ["name"],
       run: async ({ input, created }) => {
-        const added = view(await setup.saveProject(store, input));
+        const added = view(await setup.saveProject(store, relay, input));
         created();
         return added;
       },
     },
     "PUT /projects/{id}": {
-      summary: "Renames a project",
+      summary:
+        "Renames a project, or changes where copies for Sentry go. What you leave out stays as it is",
       fields: setup.PROJECT,
-      needed: ["name"],
-      run: async ({ id, input }) => view(await setup.saveProject(store, input, id)),
+      run: async ({ id, input }) => view(await setup.saveProject(store, relay, input, id)),
     },
     "DELETE /projects/{id}": {
       summary: "Deletes a project and everything that it ever sent",

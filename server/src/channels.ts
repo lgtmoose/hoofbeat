@@ -44,16 +44,14 @@ interface Facts {
 }
 
 /** The part of fetch() that is used here. */
-export type Send = (
-  url: string,
-  init: {
-    method: "POST";
-    headers: Record<string, string>;
-    body: string;
-    redirect: "manual";
-    signal: AbortSignal;
-  },
-) => Promise<Response>;
+export interface Init {
+  method: "POST";
+  headers: Record<string, string>;
+  body: string;
+  redirect: "manual";
+  signal: AbortSignal;
+}
+export type Send = (url: string, init: Init) => Promise<Response>;
 
 interface Request {
   url: string;

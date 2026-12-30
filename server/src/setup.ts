@@ -6,6 +6,7 @@ import * as fields from "./check-fields.ts";
 import type { Secrets, Site } from "./checks.ts";
 import { BadInput, parseConfig } from "./ingest.ts";
 import { MARKER } from "./redact.ts";
+import type { Relay } from "./relay.ts";
 import {
   newJob,
   intervalSeconds,
@@ -188,7 +189,13 @@ export const SYNC: Shape = {
     description: "Changes nothing. `changed` in the answer names the settings that would change",
   }),
 };
-export const PROJECT: Shape = { name: { type: "string", maxLength: 60 } };
+export const PROJECT = {
+  name: { type: "string", maxLength: 60 },
+  sentryDsn: text(
+    500,
+    "A copy of all that Sentry's SDKs send to this project goes to this DSN, with personal data. Null stops it",
+  ),
+} satisfies Shape;
 export const UNTIL: Field = {
   type: "string",
   format: "date-time",
@@ -641,15 +648,18 @@ export function projectById(store: Store, id: number): Project {
   return found;
 }
 
-/** Adds a project with its first key, or renames the one with this `id`. */
-export const saveProject = (store: Store, given: Fields, id?: number) =>
+/** Adds a project with its first key, or changes the one with this `id`. */
+export const saveProject = (store: Store, relay: Relay, given: Fields, id?: number) =>
   store.write(() => {
-    const name = String(given["name"]);
+    const name = (given["name"] ?? null) as string | null;
+    const dsn = given["sentryDsn"] && relay.check(given["sentryDsn"] as string);
     if (id !== undefined) projectById(store, id);
     if (store.projects().some((other) => other.name === name && other.id !== id))
       throw new BadInput("Another project already has this name.", 409);
-    if (id === undefined) return projectById(store, store.addProject(name));
-    store.run("UPDATE projects SET name = ? WHERE id = ?", name, id);
+    id ??= store.addProject(name as string);
+    if (name !== null) store.run("UPDATE projects SET name = ? WHERE id = ?", name, id);
+    if (dsn !== undefined)
+      store.run("UPDATE projects SET sentry = ? WHERE id = ?", dsn as string | null, id);
     return projectById(store, id);
   });
 

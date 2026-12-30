@@ -255,6 +255,22 @@ A run's state comes from the address. If it isn't there, it comes from a field c
 
 Schedules are cron expressions with five fields, or `every 5 minutes`. The shortest is one minute.
 
+### Keep Sentry while you try Hoofbeat
+
+Your apps can go on sending to Sentry through Hoofbeat, so only one DSN changes. Give the Sentry SDK in your app the DSN of a Hoofbeat project. Then, on the Projects page, open "Copies to Sentry" of that project and enter the DSN that the app had before. Or use the API: `PUT /api/v1/projects/<id>` with `{"sentryDsn": "https://..."}`, and `null` to stop. Only an admin can change it, and the Activity page shows who did.
+
+- **Everything goes on to Sentry:** also traces, replays, attachments and the rest that Hoofbeat itself ignores. Only the DSN and the key are changed. The address, browser and site of the sender go with it. If there is a proxy in front of Hoofbeat, it has to send `X-Forwarded-For`, as those in `deploy/` do.
+- **The copy still has personal data in it.** It is what your app sent, before Hoofbeat [removes anything](#secrets-and-personal-data), because Sentry got the same before.
+- **Hoofbeat never waits for Sentry.** A copy leaves after the app has its answer, and has 10 seconds. At most 100 copies and 30 MB are on their way at once, for all projects together. Above that, copies are dropped. Each copy does take some work: on one core, 200 events a second are answered as fast as without copies, but at 500 the slowest 1% took about 0.6 seconds instead of 0.08.
+- **When Hoofbeat can't store or read an envelope,** such as with a full disk, Sentry still gets its copy. An envelope with a wrong key, or of more than 20 MB unpacked, goes nowhere.
+- **When Sentry answers 429,** copies wait out its `Retry-After`, an hour at most, and are dropped until then. Errors and check-ins don't wait when only other data was refused.
+- **The Projects page and the API count** what was passed on, failed and dropped since the last start, with the last reason. Another DSN starts at 0.
+- **The DSN needs HTTPS and a public host.** Only with `HOOFBEAT_CHECK_PRIVATE=true` can it be a Sentry of your own at a private address. It can't be Hoofbeat's own DSN, and a copy that comes from a Hoofbeat isn't passed on again.
+
+Tested with a stand-in for Sentry and Sentry's Node SDK, not with Sentry itself yet.
+
+Not covered: trying again, so a copy that fails is lost, as are those on their way during a restart. The limits that Sentry reports in an answer other than 429, which the SDK doesn't hear about. The key inside a trace, which stays Hoofbeat's, so rules in Sentry for sampling traces may not apply. What comes in by other routes than the Sentry SDK's, such as pings and OpenTelemetry. Pings to other cron services.
+
 ## How a job is judged
 
 | Status    | Meaning                                                                                                            |
@@ -561,6 +577,8 @@ Not covered: publishing by itself, subscribing by email, a domain or a logo of y
 
 Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private keys, card numbers and common API keys, shortens IP addresses, and turns each email address into a code. The code is the same every time, so affected people can still be counted. In structured data it goes by the name of the field. In text it knows the names and forms listed in [`redact.test.ts`](server/test/redact.test.ts), and can miss others, so still avoid printing secrets. Names of jobs, services, environments and releases are kept as sent.
 
+[Copies to Sentry](#keep-sentry-while-you-try-hoofbeat), if you turn them on, are sent as they came, with nothing removed.
+
 `HOOFBEAT_REMOVE_FIELDS` removes more fields by name, and `HOOFBEAT_KEEP_FIELDS` keeps fields that were removed by mistake. Both are lists with commas.
 
 ## Old data
@@ -655,20 +673,20 @@ docker run -d --name hoofbeat -p 4417:4417 -v hoofbeat:/data hoofbeat   # with y
 
 ## Settings
 
-| Variable                 | Default                 | Meaning                                                                              |
-| ------------------------ | ----------------------- | ------------------------------------------------------------------------------------ |
-| `PORT`                   | `4417`                  | Port to listen on                                                                    |
-| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                                  |
-| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                                  |
-| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                    |
-| `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                              |
-| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                          |
-| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                     |
-| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                            |
-| `HOOFBEAT_PAGE_CHANNELS` | `true`                  | `false` turns off the channels from the page, for a copy that must not alert anybody |
-| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks and channels from the page use private addresses          |
-| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in                                      |
-| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                                                    |
+| Variable                 | Default                 | Meaning                                                                                       |
+| ------------------------ | ----------------------- | --------------------------------------------------------------------------------------------- |
+| `PORT`                   | `4417`                  | Port to listen on                                                                             |
+| `HOOFBEAT_URL`           | `http://localhost:4417` | Public address, used in the DSN, links and passkeys                                           |
+| `HOOFBEAT_DATA`          | `data`                  | Folder for all data                                                                           |
+| `HOOFBEAT_KEEP_DAYS`     | `90`                    | Days to keep runs, errors, logs and closed alerts                                             |
+| `HOOFBEAT_MAX_GB`        | a quarter of the disk   | How much logs, runs and errors may take                                                       |
+| `HOOFBEAT_REMIND_HOURS`  | `4`                     | Hours between reminders. `0` turns them off                                                   |
+| `HOOFBEAT_QUIET_ENVS`    | `development,test`      | Environments that send no alerts                                                              |
+| `HOOFBEAT_TOKEN`         | made on first start     | Admin token, which always signs in. 16 characters or more                                     |
+| `HOOFBEAT_PAGE_CHANNELS` | `true`                  | `false` turns off the channels from the page, for a copy that must not alert anybody          |
+| `HOOFBEAT_CHECK_PRIVATE` | `false`                 | `true` lets website checks, channels from the page and copies to Sentry use private addresses |
+| `HOOFBEAT_GITHUB_ID`     |                         | Client ID of the OAuth app that signs people in                                               |
+| `HOOFBEAT_GITHUB_SECRET` |                         | Its client secret                                                                             |
 
 ## Licence
 
