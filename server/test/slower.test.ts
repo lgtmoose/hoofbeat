@@ -8,7 +8,7 @@ import { Alerts, lines, title } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { compareEndpoints, isOver, spansOf, worse } from "../src/slower.ts";
 import { Store } from "../src/store.ts";
-import type { Numbers } from "../src/traces.ts";
+import { counted } from "../src/traces.ts";
 
 const HOUR = 3_600_000;
 /** The hour of the deploy. All that follows is still before the real time. */
@@ -63,46 +63,58 @@ async function start(t: TestContext) {
   return { store, project, alerts, send, deploy, look };
 }
 
-const numbers = (more: Partial<Numbers>): Numbers => ({
-  requests: 1000,
-  failed: 0,
-  p50: 100,
-  p95: 400,
-  total: 0,
-  ...more,
-});
+/** This many requests that took so many milliseconds, and so on. */
+const took = (groups: [count: number, ms: number][], failed = 0) => {
+  const row: Record<string, number> = { failed, total: 0 };
+  for (let step = 0; step < 33; step++) row[`d${step}`] = 0;
+  for (const [count, ms] of groups) row[`d${Math.ceil(2 * Math.log2(ms))}`]! += count;
+  return counted([row]);
+};
 
 test("only what is clearly worse in every part, and what people feel, is worse", () => {
-  const usual = numbers({});
-  const slow = numbers({ p50: 250 });
+  const usual = took([[1000, 100]]);
+  const slow = took([[1000, 250]]);
   assert.equal(worse([slow, slow], [usual, usual]), "p50");
-  assert.equal(worse([numbers({ p95: 900 })], [usual]), "p95");
+  assert.equal(worse([took([[900, 100], [100, 900]])], [usual]), "p95"); // prettier-ignore
   assert.equal(worse([slow, usual], [usual]), undefined);
   assert.equal(worse([slow], [usual, slow]), undefined);
   // One with too few requests says nothing.
-  assert.equal(worse([slow], [usual, numbers({ requests: 99, p50: 250 })]), "p50");
-  assert.equal(worse([slow, numbers({ requests: 99, p50: 250 })], [usual]), undefined);
+  assert.equal(worse([slow], [usual, took([[99, 250]])]), "p50");
+  assert.equal(worse([slow, took([[99, 250]])], [usual]), undefined);
   assert.equal(worse([slow], []), undefined);
   // From 2 to 4 ms is twice as long, and nobody feels it.
-  const fast = numbers({ p50: 2, p95: 40 });
-  assert.equal(worse([numbers({ p50: 4, p95: 130 })], [fast]), undefined);
-  assert.equal(worse([numbers({ p50: 4, p95: 150 })], [fast]), "p95");
-  assert.equal(worse([numbers({ failed: 9, requests: 100 })], [usual]), undefined);
-  assert.equal(worse([numbers({ failed: 10, requests: 100 })], [usual]), "failed");
-  assert.equal(worse([numbers({ failed: 9 })], [usual]), undefined);
-  assert.equal(worse([numbers({ failed: 40 })], [numbers({ failed: 20 })]), undefined);
+  assert.equal(worse([took([[1000, 4]])], [took([[1000, 2]])]), undefined);
+  assert.equal(worse([took([[100, 100]], 9)], [usual]), undefined);
+  assert.equal(worse([took([[100, 100]], 10)], [usual]), "failed");
+  assert.equal(worse([took([[1000, 100]], 9)], [usual]), undefined);
+  assert.equal(worse([took([[1000, 100]], 40)], [took([[1000, 100]], 20)]), undefined);
+});
+
+test("a time that jumps because a few more are slow is not worse", () => {
+  const some = (slow: number, all = 10_000) => took([[all - slow, 10], [slow, 2000]]); // prettier-ignore
+  assert.ok(some(450).p95! < 15 && some(600).p95! > 1500);
+  assert.equal(worse([some(600)], [some(450)]), undefined);
+  assert.equal(worse([some(1000)], [some(450)]), "p95");
+  assert.equal(worse([some(5300)], [some(4700)]), undefined);
+  assert.equal(worse([some(6700)], [some(4700)]), "p50");
+  // Of so few, it can be chance.
+  assert.equal(worse([some(13, 100)], [some(4, 100)]), undefined);
+  assert.equal(worse([some(17, 120)], [some(5, 120)]), "p95");
+  // Nor does it stay open for that.
+  assert.equal(isOver(some(600), some(450)), true);
+  assert.equal(isOver(some(700), some(450)), false);
 });
 
 test("it is over only when nothing is much worse than before", () => {
-  const usual = numbers({ failed: 5 });
+  const usual = took([[1000, 100]], 5);
   assert.equal(isOver(usual, usual), true);
-  assert.equal(isOver(numbers({ p50: 199, p95: 600 }), usual), true);
-  assert.equal(isOver(numbers({ p50: 201 }), usual), false);
-  assert.equal(isOver(numbers({ p95: 601 }), usual), false);
+  assert.equal(isOver(took([[1000, 130]]), usual), true);
+  assert.equal(isOver(took([[1000, 250]]), usual), false);
+  assert.equal(isOver(took([[900, 100], [100, 250]]), usual), false); // prettier-ignore
   // A few that fail are many of a few.
-  assert.equal(isOver(numbers({ requests: 100, failed: 4 }), usual), false);
-  assert.equal(isOver(numbers({ requests: 99 }), usual), false);
-  assert.equal(isOver(usual, numbers({ requests: 99 })), false);
+  assert.equal(isOver(took([[100, 100]], 4), usual), false);
+  assert.equal(isOver(took([[99, 100]]), usual), false);
+  assert.equal(isOver(usual, took([[99, 100]])), false);
 });
 
 test("the hour of the deploy is in no time, and the current hour isn't over", () => {

@@ -2,7 +2,7 @@ import { describe } from "./grouping.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { about, share } from "./trace-pages.ts";
-import { change, inSteps, nameOf, type Numbers } from "./traces.ts";
+import { above, change, inSteps, nameOf, type Counted } from "./traces.ts";
 import { short } from "./web.ts";
 
 const HOUR = 3_600_000;
@@ -20,19 +20,33 @@ const MAX_TOLD = 10;
 
 /** What a time needs to say something: with fewer, a few slow ones by chance would be an alert. */
 const MIN_REQUESTS = 100;
-const MIN_FAILED = 10;
+const MIN_MORE = 10;
 /** What can get worse, and the smallest differences that people feel: a share of the requests, and
  * milliseconds. */
 const FELT = { failed: 0.01, p50: 100, p95: 100 };
 type Kind = keyof typeof FELT;
-const valueOf = (of: Numbers, what: Kind) =>
+const valueOf = (of: Counted, what: Kind) =>
   what === "failed" ? of.failed / of.requests : (of[what] ?? 0);
+/** The share that failed, or that took longer than half of them, or 95%, did before. */
+const slowOf = (of: Counted, was: Counted, what: Kind) =>
+  (what === "failed" ? of.failed : above(of, was, what === "p50" ? 0.5 : 0.95)) / of.requests;
+/** How many of these there are for each other one. */
+const odds = (share: number) => share / (1 - share);
+
+/**
+ * Whether these are at least twice as many, and enough to be no chance. A time alone can jump when
+ * little changed: with 4.5% that always take 2 seconds, 95% of all are fast, and with 6% they aren't.
+ */
+function hasMore(now: Counted, was: Counted, what: Kind): boolean {
+  const [is, before] = [slowOf(now, was, what), slowOf(was, was, what)];
+  return odds(is) >= 2 * odds(before) && (is - before) * now.requests >= MIN_MORE;
+}
 
 /**
  * What is clearly worse in every part of the time after than in every time before, if anything. A
  * time before with too few requests says nothing, so the caller decides which one must have enough.
  */
-export function worse(after: Numbers[], before: Numbers[]): Kind | undefined {
+export function worse(after: Counted[], before: Counted[]): Kind | undefined {
   const known = before.filter(isEnough);
   if (!known.length || !after.every(isEnough)) return undefined;
   return (Object.keys(FELT) as Kind[]).find((what) =>
@@ -40,21 +54,25 @@ export function worse(after: Numbers[], before: Numbers[]): Kind | undefined {
       known.every(
         (was) =>
           change(now, was, what) > 0 &&
-          (what !== "failed" || now.failed >= MIN_FAILED) &&
+          hasMore(now, was, what) &&
           valueOf(now, what) - valueOf(was, what) >= FELT[what],
       ),
     ),
   );
 }
 /** Whether nothing is worse any more, by less than what is told: at most half as much again. */
-export const isOver = (now: Numbers, was: Numbers) =>
+export const isOver = (now: Counted, was: Counted) =>
   isEnough(now) &&
   isEnough(was) &&
   (Object.keys(FELT) as Kind[]).every((what) => {
     const [is, before] = [valueOf(now, what), valueOf(was, what)];
-    return is - before < FELT[what] || is <= 1.5 * before;
+    return (
+      is - before < FELT[what] ||
+      is <= 1.5 * before ||
+      odds(slowOf(now, was, what)) <= 1.5 * odds(slowOf(was, was, what))
+    );
   });
-const isEnough = ({ requests }: Numbers) => requests >= MIN_REQUESTS;
+const isEnough = ({ requests }: Counted) => requests >= MIN_REQUESTS;
 
 /** The first and the last hour of a time. */
 type Span = [from: number, to: number];
@@ -89,8 +107,8 @@ interface Found {
   name: string;
   service: string;
   what: Kind;
-  now: Numbers;
-  was: Numbers;
+  now: Counted;
+  was: Counted;
 }
 
 /**
@@ -169,7 +187,7 @@ async function slower(
 
 /** Such as "GET /cart is slower since 1.4.2: typically about 510 ms, and at most 120 ms before". */
 function says({ name, what, now, was }: Found, release: string): string {
-  const words = (of: Numbers) => (what === "failed" ? share(of) : about(of[what]));
+  const words = (of: Counted) => (what === "failed" ? share(of) : about(of[what]));
   const [how, is] = {
     failed: ["fails more often", `about ${words(now)} of its requests`],
     p50: ["is slower", `typically about ${words(now)}`],

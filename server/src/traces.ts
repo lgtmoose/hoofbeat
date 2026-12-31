@@ -113,6 +113,15 @@ export function numbersOf(rows: Row[]): Numbers {
   };
 }
 
+export const counted = (rows: Row[]): Counted => ({
+  ...numbersOf(rows),
+  steps: STEPS.map((name) => rows.reduce((all, row) => all + Number(row[name]), 0)),
+});
+
+/** The requests above the step in which this share of the requests ended before. */
+export const above = (now: Counted, before: Counted, share: number) =>
+  now.steps.slice(stepAt(before.steps, share) + 1).reduce((all, n) => all + n, 0);
+
 /** When a release came: the hour it was first counted in, and its first deploy, if that is known. */
 export interface Came {
   release: string;
@@ -191,6 +200,10 @@ export interface Numbers {
   p95: number | null;
   /** Of all requests together. */
   total: number;
+}
+/** Also how many requests each step had. */
+export interface Counted extends Numbers {
+  steps: number[];
 }
 /** The numbers of some hours, by their place in time. */
 export type Course = Map<number, Numbers>;
@@ -384,9 +397,11 @@ export class Traces {
   }
 
   /** The numbers of an endpoint from one hour to another, or only those of some releases. */
-  sum(id: number, from: number, to: number, only = "", ...values: string[]): Numbers {
+  sum = (...where: Parameters<Traces["sums"]>) => counted(this.sums(...where));
+
+  sums(id: number, from: number, to: number, only = "", ...values: string[]): Row[] {
     const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ?`;
-    return numbersOf(this.#store.rows(`${sql}${only && ` AND ${only}`}`, id, from, to, ...values));
+    return this.#store.rows(`${sql}${only && ` AND ${only}`}`, id, from, to, ...values);
   }
 
   /**
@@ -400,7 +415,8 @@ export class Traces {
   ): Promise<Endpoint[]> {
     const first = Math.floor(from / HOUR);
     const only = release === undefined ? [] : ["release = ?", nameOf(release)];
-    const sum = (id: number, start: number, end: number) => this.sum(id, start, end, ...only);
+    const sum = (id: number, start: number, end: number) =>
+      numbersOf(this.sums(id, start, end, ...only));
     const starts = new Map<string, number>();
     const sinceOf = ({ project, env, service }: Row) => {
       const key = JSON.stringify([project, env, service]);
