@@ -179,6 +179,9 @@ test("an ID in the path of a page makes no page of its own", async (t) => {
     // A number needs two words with it, and only one word can end in digits.
     ["/a/ABC-123/INV-17/AB-CD-17/covid-19", "/a/:id/:id/:id/:id"],
     ["/a/ab12-cd34/QKZPLM", "/a/:id/:id"],
+    // Nor are several numbers a name, unless they are a date or two years.
+    ["/a/order-no-123-456-789/order-no-12-34/order-no-2026-2027-2028", "/a/:id/:id/:id"],
+    ["/2026-12-30-our-new-shop/from-1914-to-1918", "/2026-12-30-our-new-shop/from-1914-to-1918"],
     ["/v2/docs/oauth2/top-10-tips", "/v2/docs/oauth2/top-10-tips"],
     ["/recap-2026/FAQ", "/recap-2026/FAQ"],
     ["/wiki/2024_Summer_Olympics", "/wiki/2024_Summer_Olympics"],
@@ -417,6 +420,8 @@ test("the spans that Sentry's browser SDK sends for these numbers count too", as
     "/:lang?/about": "/:lang?/about",
     "/[lang]/$slug/*?token=abc": "/[lang]/$slug/*",
     "/reset/Ab3-x9_QkZ7vT1mN-pL0sYw2": "/reset/:id",
+    "/about/": "/about",
+    "/": "/",
   };
   for (const [route, page] of Object.entries(routes)) {
     await envelope([span("cls", 0, { "sentry.segment.name": route })]);

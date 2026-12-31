@@ -508,16 +508,20 @@ const PLAIN_WORD =
   /^(?:\d{1,3}|(?:19|20)\d\d|\p{Lu}{1,5}|[\p{Lo}\p{Lm}\p{M}]+|(?=.{1,24}$)\p{Lu}?[\p{Ll}\p{M}]+(?:\p{Lu}[\p{Ll}\p{M}]{2,})*\d{0,2})$/u;
 /**
  * Whether a part of an address reads like a name. Any other can be an ID or a secret, such as
- * "INV-17", where a number needs two words that aren't in capitals, or "ab12-cd34".
+ * "INV-17", where a number needs two words that aren't in capitals, "ab12-cd34", or several numbers
+ * that aren't a date.
  */
 function isName(part: string): boolean {
   const words = part.split(/[-_. ]/);
   const count = (kind: RegExp) => words.filter((one) => kind.test(one)).length;
+  const [short, years] = [count(/^\d{1,3}$/), count(/^\d{4}$/)];
   return (
     /\p{L}/u.test(part) &&
     words.every((one) => PLAIN_WORD.test(one)) &&
     count(/\p{L}\d+$/u) < 2 &&
-    (!count(/^\d{1,3}$/) || count(/[^\d\p{Lu}]$/u) > 1)
+    years < 3 &&
+    short < (years ? 3 : 2) &&
+    (!short || count(/[^\d\p{Lu}]$/u) > 1)
   );
 }
 
@@ -540,6 +544,7 @@ export const patternOf = (path: string) =>
 const routeOf = (route: string) =>
   route
     .replace(QUERY, "")
+    .replace(/(?<=.)\/$/, "")
     .split("/")
     .map((part) => (/^[:[{$(*]/.test(part) ? part : patternOf(part)))
     .join("/");
