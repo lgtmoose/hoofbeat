@@ -328,35 +328,74 @@ test("a later deploy doesn't hide what the one before did, and isn't blamed for 
   const slow = { ms: 900, count: 100 };
   for (const one of ["GET /cart", "GET /pay"]) await send(one, -30, 0);
   await deploy("1.0");
-  await send("GET /cart", 1, 4, slow);
-  // This is of the next one, which is there before anyone looked.
-  await send("GET /cart", 5, 9, { ...slow, ms: 5000 });
+  await send("GET /cart", 1, 5, slow);
+  await send("GET /cart", 6, 9, { ...slow, ms: 5000 });
   await send("GET /pay", 1, 4);
   await send("GET /pay", 5, 9, slow);
-  await deploy("1.1", 4);
-  assert.deepEqual(await look(7), [
+  // It came a few minutes before anyone looked at the 3 hours of the one before.
+  await deploy("1.1", 3.8);
+  assert.deepEqual(await look(4), [
     "GET /cart is slower since 1.0: typically about 860 ms, and at most 110 ms before",
   ]);
-  await store.write(() =>
-    store.resolve(store.issues("open")[0]!.id, "fixed", "Sam", (DEPLOY + 7.5) * HOUR),
-  );
-  assert.deepEqual((await look(8)).toSorted(), [
-    "GET /cart is slower since 1.1: typically about 4.9 s, and at most 860 ms before",
+  const [cart] = store.issues("open");
+  await store.write(() => store.resolve(cart!.id, "fixed", "Sam", (DEPLOY + 4.5) * HOUR));
+  for (const hour of [5, 6, 7]) assert.deepEqual(await look(hour), []);
+  // This is its own.
+  assert.deepEqual(await look(8), [
     "GET /pay is slower since 1.1: typically about 860 ms, and at most 110 ms before",
   ]);
 });
 
-test("what one deploy did isn't told for the next one too", async (t) => {
+test("what was marked as fixed isn't opened for a deploy that was over by then", async (t) => {
   const { store, send, deploy, look } = await start(t);
-  await send("GET /cart", -30, 0);
+  await send("GET /cart", -40, -10);
+  await deploy("1.0", -10);
+  await send("GET /cart", -9, 0, { ms: 900, count: 100 });
+  assert.equal((await look(-6)).length, 1);
+  await deploy("1.1");
+  await send("GET /cart", 1, 3, { ms: 5000, count: 100 });
+  await deploy("1.2", 3.8);
+  await send("GET /cart", 4, 9);
+  const [cart] = store.issues("open");
+  await store.write(() => store.resolve(cart!.id, "fixed", "Sam", (DEPLOY + 4.15) * HOUR));
+  for (const hour of [4, 5, 8]) assert.deepEqual(await look(hour), []);
+});
+
+test("a deploy of everything is compared where no other one is near", async (t) => {
+  const { send, deploy, look } = await start(t);
+  const all = ["before", "after", "web"];
+  for (const service of all) {
+    await send(`GET /${service}`, -30, 0, { service });
+    await send(`GET /${service}`, 1, 9, { service, ms: 900, count: 100 });
+  }
+  await deploy("7", -1, { service: "before" });
   await deploy("1.0");
-  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
-  await deploy("1.1", 4);
-  assert.match((await look(7))[0] ?? "", /since 1\.0/);
-  await store.write(() =>
-    store.resolve(store.issues("open")[0]!.id, "fixed", "Sam", (DEPLOY + 7.5) * HOUR),
-  );
-  for (const hour of [8, 9, 10]) assert.deepEqual(await look(hour), []);
+  await deploy("8", 1, { service: "after" });
+  for (const hour of [4, 9])
+    assert.deepEqual(
+      (await look(hour)).map((said) => said.slice(0, 25)),
+      ["GET /web is slower since "],
+    );
+});
+
+test("a deploy is told once, also when a later one of a service is told", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  const web = { service: "web" };
+  await send("GET /web", -30, 0, web);
+  await send("GET /few", -30, 0);
+  await deploy("1.0");
+  await send("GET /web", 1, 4, { ...web, ms: 900, count: 100 });
+  // It has its 100 requests in each part only later.
+  await send("GET /few", 1, 20, { ms: 900 });
+  assert.match((await look(4))[0] ?? "", /^GET \/web .* since 1\.0/);
+  const [issue] = store.issues("open");
+  await store.write(() => store.resolve(issue!.id, "fixed", "Sam", (DEPLOY + 4.5) * HOUR));
+  await deploy("1.1", 4, web);
+  await send("GET /web", 5, 20, { ...web, ms: 5000, count: 100 });
+  for (const hour of [8, 10, 15]) {
+    const told = await look(hour);
+    assert.deepEqual([told.length, told[0]?.slice(0, 27)], [1, "GET /web is slower since 1."]);
+  }
 });
 
 test("two deploys are too close until the first ran for 3 whole hours", async (t) => {
@@ -567,6 +606,7 @@ test("a deploy that can't be compared holds up no other, and isn't tried every m
   // The same goes for what can't be closed.
   store.run("DELETE FROM issues");
   store.run("DELETE FROM meta WHERE name = 'slower'");
+  store.run("UPDATE deploys SET told = NULL");
   const rows = store.rows.bind(store);
   store.rows = (sql, ...values) => {
     if (sql.includes("AS latest")) throw new Error("broken");

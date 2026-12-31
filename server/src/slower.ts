@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { oneLine } from "./channels.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
@@ -78,6 +79,8 @@ export const isOver = (now: Counted, was: Counted) =>
   });
 const isEnough = ({ requests }: Counted) => requests >= MIN_REQUESTS;
 
+/** When the last whole hour ended whose counts are read. */
+const endOf = (now: number) => Math.floor((now - LATE) / HOUR) * HOUR;
 /** The first and the last hour of a time. */
 type Span = [from: number, to: number];
 
@@ -88,7 +91,7 @@ export function spansOf(
   now: number,
 ): { after: Span[]; before: Span[] } | undefined {
   // The hour of the deploy has some of both, so it is in none.
-  const [first, last] = [Math.ceil(deploy / HOUR), Math.floor((now - LATE) / HOUR) - 1];
+  const [first, last] = [Math.ceil(deploy / HOUR), endOf(now) / HOUR - 1];
   const count = last - first + 1;
   if (count < FEWEST || count > MOST) return undefined;
   const at = (part: number) => first + Math.floor((part * count) / 3);
@@ -118,40 +121,36 @@ interface Found {
 
 /**
  * Tells once when endpoints are clearly slower, or fail clearly more often, since a deploy, and
- * closes that when it is over. Once an hour is enough, as requests are counted by the hour.
+ * closes that when it is over. Once an hour is enough, as requests are counted by the hour. All is
+ * judged as it was when the last whole hour ended, so a deploy is always seen before the next one
+ * takes its place.
  */
 export async function compareEndpoints(store: Store, now: number): Promise<void> {
-  const hour = String(Math.floor((now - LATE) / HOUR));
-  if (store.meta("slower") === hour) return;
+  const end = endOf(now);
+  if (store.meta("slower") === String(end)) return;
   await close(store, now).catch((error: unknown) =>
     console.error("What is slower can't be closed:", error),
   );
-  const others = `FROM deploys AS other WHERE other.project = deploys.project AND other.id <> deploys.id
-    AND same_env(other.env) = same_env(deploys.env)
-    AND (other.service IN ('', deploys.service) OR deploys.service = '')`;
   const deploys = store.rows(
-    `SELECT *, (SELECT min(time) ${others} AND other.time > deploys.time) AS until
-     FROM deploys WHERE time BETWEEN ?1 AND ?2
-       AND NOT EXISTS (SELECT 1 ${others}
-         AND other.time > deploys.time - ${APART * HOUR} AND other.time <= deploys.time)
-       AND NOT EXISTS (SELECT 1 FROM issues WHERE deploy = deploys.id AND owner < 0) ORDER BY time`,
-    now - (MOST + 2) * HOUR,
-    now,
-  ) as unknown as (Deploy & { until: number | null })[];
+    "SELECT * FROM deploys WHERE told IS NULL AND time BETWEEN ? AND ?",
+    end - (MOST + 1) * HOUR,
+    end,
+  ) as unknown as Deploy[];
   for (const deploy of deploys) {
+    // There can be many in a day, so others get their turn in between.
+    await setImmediate();
     if (store.isClosing) return;
     await compare(store, deploy, now).catch((error: unknown) =>
       console.error(`The endpoints before and after ${deploy.release} can't be compared:`, error),
     );
   }
   // One that failed is tried again in the next hour, and not every minute.
-  if (!store.isClosing) await store.write(() => store.meta("slower", hour));
+  if (!store.isClosing) await store.write(() => store.meta("slower", String(end)));
 }
 
-async function compare(store: Store, deploy: Deploy & { until: number | null }, now: number) {
-  // The hour of the next deploy has some of both. What came before it is the work of this one.
-  const spans = spansOf(deploy.time, Math.min(now, (deploy.until ?? now) + LATE));
-  const found = spans ? await slower(store, deploy, spans) : [];
+async function compare(store: Store, deploy: Deploy, now: number) {
+  const spans = spansOf(deploy.time, now);
+  const found = spans ? await slower(store, deploy, spans, endOf(now)) : [];
   // Some weren't looked at when Hoofbeat stops.
   if (found.length && !store.isClosing) await store.write(() => tell(store, deploy, found, now));
 }
@@ -180,15 +179,28 @@ async function slower(
   store: Store,
   deploy: Deploy,
   { after, before }: { after: Span[]; before: Span[] },
+  end: number,
 ): Promise<Found[]> {
-  const { project, env, service, release } = deploy;
+  const { id, project, env, service, release, time } = deploy;
+  // What is deployed later, or was shortly before, can be the cause where it runs.
+  const others = store.rows(
+    `SELECT DISTINCT service FROM deploys
+     WHERE project = ? AND same_env(env) = ? AND id <> ? AND time > ? AND time < ?`,
+    project,
+    sameEnv(env),
+    id,
+    time - APART * HOUR,
+    end,
+  );
   const endpoints = store.rows(
     `SELECT id, name, service FROM endpoints
-     WHERE project = ? AND env = ? AND last >= ? AND ? IN ('', service)`,
+     WHERE project = ?1 AND env = ?2 AND last >= ?3 AND ?4 IN ('', service)
+       AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value IN ('', service))`,
     project,
     sameEnv(env),
     after[0]![0],
     service,
+    JSON.stringify(others.map((one) => one["service"])),
   ) as unknown as Pick<Found, "id" | "name" | "service">[];
   const until = beforeOf(store, deploy);
   const all = await inSteps(endpoints, (endpoint): Found | undefined => {
@@ -226,13 +238,11 @@ function says({ name, what, now, was }: Found, release: string): string {
 function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
   const { id, project, env, release } = deploy;
   // It can be gone by now, and another server can have told it.
-  const isTold = "SELECT 1 FROM issues WHERE deploy = ? AND owner < 0";
-  if (!store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length || store.rows(isTold, id).length)
-    return;
+  if (!store.rows("SELECT 1 FROM deploys WHERE id = ? AND told IS NULL", id).length) return;
   const rules = store.filters(project).flatMap(({ rule, off }) => (off ? [] : rule));
   // Read once, as there can be many of both.
   const all = store.rows(
-    "SELECT owner, env, status, releases FROM issues WHERE project = ? AND owner < 0",
+    "SELECT owner, env, status, changed, releases FROM issues WHERE project = ? AND owner < 0",
     project,
   );
   const issues = new Map(all.map((issue) => [issue["owner"], issue]));
@@ -253,10 +263,12 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
     if (one.service) event.service = one.service;
     const known = issues.get(-one.id);
     if (known) event.env = String(known["env"]);
-    // One that is open is known, and one that somebody ignored is not wanted.
+    // One that is open is known, and one that somebody ignored is not wanted. Whoever marked it as
+    // fixed knew what was there until then.
     const isNews =
       !known ||
       (known["status"] === "fixed" &&
+        Number(known["changed"]) < endOf(now) &&
         !(JSON.parse(String(known["releases"])) as string[]).includes(release));
     return isNews && !dropping(event, rules) ? [{ ...one, event, said }] : [];
   });
@@ -273,6 +285,7 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
       -endpoint,
       issue,
     );
+    store.run("UPDATE deploys SET told = 1 WHERE id = ?", id);
   }
 }
 
@@ -290,7 +303,7 @@ async function close(store: Store, now: number) {
      FROM issues JOIN deploys AS told ON told.id = deploy JOIN endpoints ON endpoints.id = -owner
      WHERE status = 'open' AND owner < 0 AND (changed IS NULL OR changed < back)`,
   ) as Record<"id" | "endpoint" | "told" | "latest", number>[];
-  const last = Math.floor((now - LATE) / HOUR) - 1;
+  const last = endOf(now) / HOUR - 1;
   const done = await inSteps(open, ({ id, endpoint, ...ids }) => {
     const [told, runs] = [ids.told, ids.latest].map(
       (one) => store.rows("SELECT * FROM deploys WHERE id = ?", one)[0] as unknown as Deploy,
