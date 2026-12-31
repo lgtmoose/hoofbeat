@@ -1,5 +1,5 @@
-// Tries the script of the pages in a real Chromium: `pnpm test:browser`. It needs Playwright, which
-// isn't a dependency because it downloads a browser, so `pnpm check` doesn't run this.
+// Tries the script of the pages in a real Chromium: `pnpm test:browser`. `pnpm check` doesn't run
+// this, as the browser is a download of its own: `pnpm exec playwright install --only-shell chromium`.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -15,13 +15,14 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 
 /** The list of errors with two in it, in a browser whose clock stands still. */
 async function start(t, viewport) {
+  // First, as without a browser nothing else may stay open.
+  const browser = await chromium.launch();
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
   await store.write(() => store.addProject("test"));
   const url = new URL("http://127.0.0.1");
   const server = serve(store, new Alerts(store, []), "admin", url).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
-  const browser = await chromium.launch();
   t.after(async () => {
     await browser.close();
     server.closeAllConnections();

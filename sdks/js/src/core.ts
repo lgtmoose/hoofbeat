@@ -388,7 +388,7 @@ export async function report(
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,
     severityText: "ERROR",
-    body: { stringValue: message },
+    // Without a `body`: the server doesn't read it, and a browser limits how much is sent.
     attributes: [
       ...pairs({
         "url.path": platform.page(),
