@@ -375,7 +375,8 @@ export class Alerts {
    * Somebody is on it: no reminders, or none for some hours. Errors never have any, so there the
    * hours don't count. Runs inside `write()`.
    */
-  acknowledge(id: number, by: string, hours: number | undefined, now: number) {
+  acknowledge(id: number, name: string, hours: number | undefined, now: number) {
+    const by = oneLine(name) || "Someone";
     const alert = this.get(id);
     const until = hours && alert?.kind !== "error" ? now + hours * 3_600_000 : null;
     if (!alert || alert.closed || (alert.acked_by === by && !until && !alert.remind)) return;

@@ -489,6 +489,21 @@ test("a search that takes too long is stopped, and only a few may wait", async (
   assert.deepEqual(await store.search(wanted, 10), []);
 });
 
+test("a job, or who answers from a link, can't turn the text of the alerts page around", async (t) => {
+  const { store, ping, see, ask } = await start(t);
+  for (const name of ["one", "two"]) await ping(`${name}\u202e\u001b\u2028x`, "fail");
+  for (const [by, name] of [
+    ["\u202e\u001b", "Someone"],
+    ["Kim\u202e\u001b\u2028K", "Kim K"],
+  ]) {
+    const link = `/alerts/1?key=${alertKey("admin", 1)}`;
+    assert.equal((await ask(link, { hours: "0", by: by! })).status, 303);
+    assert.ok((await see("/alerts")).includes(`<strong>${name}</strong>`), name);
+  }
+  assert.match(await see("/alerts"), /one x, two x|two x, one x/);
+  assert.equal(store.jobs().length, 2);
+});
+
 test("the pages say what became of each message, and home names a channel that fails", async (t) => {
   let down = true;
   const works: Channel = { name: "good-one", send: async () => "x" };
