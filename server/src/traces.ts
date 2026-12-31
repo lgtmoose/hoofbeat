@@ -268,7 +268,7 @@ export class Traces {
     const known = new Map<string, number>();
     const events: Event[] = [];
     const today: Today = {};
-    let deployed: ((env: string, service: string) => string) | undefined;
+    let isLast: ReturnType<Traces["isLast"]> | undefined;
     for (const { trace, time, env, service, release, requests, spans } of parts) {
       let isKept = parseInt(trace.slice(-8), 16) % SHARE === 0;
       for (const { endpoint, hasFailed, ...request } of requests) {
@@ -292,7 +292,7 @@ export class Traces {
           found.known.has(given) ||
           found.room > 0 ||
           // Only without room, so few messages read them.
-          given === (deployed ??= this.#deployed(project))(...place);
+          (isLast ??= this.isLast(project))(given, ...place);
         const name = hasRow ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, ms: 0, steps: STEPS.map(() => 0) };
@@ -348,19 +348,22 @@ export class Traces {
     this.#store.addEvents(project, events);
   }
 
-  /** Says which release was deployed last where a service is. Nobody can make that up. All deploys
-   * are read once, as a message can have a thousand services. */
-  #deployed(project: number): (env: string, service: string) => string {
+  /** Says whether a release was deployed last where a service is, or for any service. Nobody can make
+   * that up. All deploys are read once, as a message can have a thousand services. */
+  isLast(project: number): (release: string, env: string, service?: string) => boolean {
     // With max(), SQLite takes the release from the same row.
     const rows = this.#store.rows(
       "SELECT same_env(env) AS env, service, release, max(time) AS time FROM deploys WHERE project = ? GROUP BY 1, 2",
       project,
     );
     const last = new Map(rows.map((row) => [JSON.stringify([row["env"], row["service"]]), row]));
-    return (env, service) => {
+    return (release, env, service) => {
+      const isIt = (row?: Record<string, unknown>) =>
+        release === (row ? nameOf(String(row["release"])) : OTHER_RELEASES);
+      if (service === undefined) return rows.some((row) => row["env"] === env && isIt(row));
       const [own, all] = [service, ""].map((one) => last.get(JSON.stringify([env, one])));
       const found = Number(own?.["time"] ?? 0) > Number(all?.["time"] ?? 0) ? own : all;
-      return nameOf(String(found?.["release"] ?? OTHER_RELEASES));
+      return isIt(found);
     };
   }
 

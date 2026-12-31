@@ -220,10 +220,12 @@ export class Vitals {
 
   add(project: number, loads: Load[], now: number) {
     const hour = Math.floor(now / HOUR);
+    let isLast: ReturnType<Store["traces"]["isLast"]> | undefined;
     for (const { env, release = "", page, device, values } of loads) {
       // The address of a page can hold a secret, and half of one couldn't be recognised.
       const name = Array.from(this.#store.redactData(page)).slice(0, MAX_NAME).join("");
-      const id = this.#page(project, sameEnv(env) || "production", name, device, now);
+      const place = sameEnv(env) || "production";
+      const id = this.#page(project, place, name, device, now);
       const rows = this.#store.rows(
         "SELECT hour, release FROM vitals WHERE page = ? AND hour > ?",
         id,
@@ -231,7 +233,12 @@ export class Vitals {
       );
       const own = rows.filter((row) => row["hour"] === hour);
       const given = nameOf(release);
-      const isRoom = own.length < MAX_RELEASES && rows.length < MAX_ROWS;
+      const hasRow =
+        own.some((row) => row["release"] === given) ||
+        (own.length < MAX_RELEASES && rows.length < MAX_ROWS) ||
+        // Those that were deployed last, one for each service.
+        (own.length < 2 * MAX_RELEASES &&
+          (isLast ??= this.#store.traces.isLast(project))(given, place));
       const counted = VITALS.map((vital) => {
         const value = values[vital];
         return value === undefined ? "" : vital + stepOf(vital, value);
@@ -240,7 +247,7 @@ export class Vitals {
         ADD,
         id,
         hour,
-        isRoom || own.some((row) => row["release"] === given) ? given : OTHER_RELEASES,
+        hasRow ? given : OTHER_RELEASES,
         ...COLUMNS.map((one) => Number(counted.includes(one))),
       );
     }

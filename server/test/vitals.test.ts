@@ -278,6 +278,17 @@ test("nobody can fill the disk with releases of one page", async (t) => {
   for (const time of more) await add(time, ...releases(30));
   assert.ok(count("vitals") <= 48 + 24, `${count("vitals")} rows`);
   assert.equal((await list(NOW, {}))[0]?.cls.count, 24 * 30, "all are counted");
+  // Those that were deployed last have their own row, but not without an end either.
+  const deployed = async (env: string, time: number) => {
+    for (const [service, { release }] of releases(30).entries())
+      await store.write(() =>
+        store.deploy(1, { release, service: `${service}`, env, commits: [] }, NOW),
+      );
+    await add(time, ...releases(30));
+    return count(`vitals WHERE hour = ${Math.floor(time / HOUR)}`);
+  };
+  assert.ok((await deployed("staging", NOW + 25 * HOUR)) < 11);
+  assert.equal(await deployed("production", NOW + 26 * HOUR), 21);
 });
 
 test("the limit is about pages, and each has its releases, the newest one too", async (t) => {

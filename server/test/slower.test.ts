@@ -832,6 +832,8 @@ test("only the loads of the new release count, where they say theirs", async (t)
   const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
   for (const page of ["/slow", "/old", "/other"]) await load(page, -30, 0, 2600, old);
   await deploy("1.0", -40);
+  // It ran for a few of them before it was deployed for all.
+  await load("/slow", -9, 0, 4300, next);
   await deploy("1.1");
   // Many still have the page open, or come back to it, with what they loaded before.
   await load("/slow", 1, 4, 2600, old);
@@ -839,10 +841,31 @@ test("only the loads of the new release count, where they say theirs", async (t)
   // What is slow is the old one.
   await load("/old", 1, 4, 9000, old);
   await load("/old", 1, 4, 2600, next);
-  // Somebody made up so many releases that nobody knows any more which one it is.
+  // Somebody made up many releases, but nobody can make up a deploy.
   for (let n = 0; n < 10; n++) await load("/other", 1, 4, 9000, { release: `made-up-${n}` });
   await load("/other", 1, 4, 9000, next);
-  assert.deepEqual(await look(5), [`/slow ${SLOW}`]);
+  const told = await look(5);
+  assert.deepEqual(told.map((one) => String(one.split(" ")[0])).toSorted(), ["/other", "/slow"]);
+});
+
+test("the release that was deployed last is told apart, however many are open", async (t) => {
+  const { load, deploy, look } = await start(t);
+  const others = async (from: number, to: number, ms: number, all: string[]) => {
+    for (const release of all) await load("/checkout", from, to, ms, { release, count: 20 });
+  };
+  await others(-30, 0, 2600, ["0.8", "0.9", "1.0"]);
+  await deploy("1.1", 0, { service: "web" });
+  await others(1, 9, 2600, ["0.8", "0.9", "1.0"]);
+  await load("/checkout", 1, 9, 4300, { release: "1.1" });
+  assert.equal((await look(4)).length, 1);
+  await deploy("1.2", 10, { service: "web" });
+  // Another service has names of its own.
+  await deploy("7", 10.1, { service: "api" });
+  for (let hour = 11; hour <= 35; hour++) {
+    await others(hour, hour, 4300, ["0.8", "1.1"]);
+    await load("/checkout", hour, hour, 2600, { release: "1.2" });
+  }
+  assert.deepEqual(await look(36), []);
 });
 
 test("a page isn't told for what nobody feels, or what isn't sure", async (t) => {
@@ -949,27 +972,49 @@ test("what was told of a page closes a day after the fix, also with deploys of o
   assert.deepEqual(await look(36), [`/slow ${SLOW}`]);
 });
 
-test("a release is looked at once for pages, however many services it is deployed for", async (t) => {
-  const { store, load, deploy, look } = await start(t);
+test("a rollout is told once for pages, however many services it is for", async (t) => {
+  const { load, deploy, look } = await start(t);
   const all = Array.from({ length: 12 }, (_, n) => `/page-${n}`);
   for (const page of all) await load(page, -30, 0, 2600);
   for (const [n, service] of ["web", "api", "worker"].entries())
     await deploy("1.1", n / 10, { service });
   for (const page of all) await load(page, 1, 4, 4300);
   for (const hour of [4, 5]) assert.equal((await look(hour)).length, 10);
-  // Two days later, for one more. The pages have become slower by something else since.
-  await store.write(() => {
-    for (const { id } of store.issues("open"))
-      store.resolve(id, "fixed", "Sam", (DEPLOY + 6) * HOUR);
-  });
-  await load("/later", 10, 48, 2600, { release: "1.0" });
-  await deploy("1.1", 48, { service: "mail" });
-  await load("/later", 49, 52, 9000, { release: "1.1" });
-  assert.deepEqual(await look(52), []);
+});
+
+test("a release that was deployed before is compared with itself too", async (t) => {
+  const { load, deploy, look } = await start(t);
+  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
+  await deploy("1.1", -48, { service: "web" });
+  // It was slow already since then, but most still have the version before open.
+  await load("/old-tabs", -47, 0, 2600, { ...old, count: 200 });
+  await load("/old-tabs", -47, 9, 4300, next);
+  // Nobody had it before, as if only the API had been deployed with this name.
+  await load("/first", -47, 0, 2600, old);
+  await load("/first", 1, 9, 4300, next);
+  // These don't say their release.
+  await load("/none", -47, 0, 2600);
+  await load("/none", 1, 9, 4300);
+  await deploy("1.1", 0, { service: "api" });
+  const told = await look(4);
+  assert.deepEqual(told.map((one) => String(one.split(" ")[0])).toSorted(), ["/first", "/none"]);
+});
+
+test("a name that every build has is compared with the builds before", async (t) => {
+  const { load, deploy, look } = await start(t);
+  const latest = { release: "latest" };
+  const build = (hour: number) =>
+    deploy("latest", hour, { service: "web", commits: [{ id: `build ${hour}`, message: "x" }] });
+  for (const hour of [-48, -24]) await build(hour);
+  for (const page of ["/slow", "/same"]) await load(page, -47, 0, 2600, latest);
+  await build(0);
+  await load("/slow", 1, 9, 4300, latest);
+  await load("/same", 1, 9, 2600, latest);
+  assert.deepEqual(await look(4), [`/slow ${SLOW.replace("1.1", "latest")}`]);
 });
 
 test("what was told of a page is closed only by the release that most visitors have", async (t) => {
-  const { load, deploy, look } = await start(t);
+  const { store, load, deploy, look } = await start(t);
   const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
   await deploy("1.0", -60, { service: "web" });
   await load("/slow", -30, 0, 2600, old);
@@ -983,6 +1028,12 @@ test("what was told of a page is closed only by the release that most visitors h
   await load("/slow", 5, 35, 2600, { ...old, count: 50 });
   await load("/slow", 5, 35, 4300, next);
   assert.equal((await look(36)).length, 1);
+  // When most have one of those that are counted together, nobody knows how it is.
+  await deploy("1.2", 37, { service: "web" });
+  await load("/slow", 38, 62, 2600, { release: "1.2" });
+  await load("/slow", 38, 62, 4300, { release: "x", count: 90 });
+  await store.write(() => store.run("UPDATE vitals SET release = 'other' WHERE release = 'x'"));
+  assert.equal((await look(63)).length, 1);
 });
 
 test("a number with few loads keeps no page open, unless it is the one that was told", async (t) => {
