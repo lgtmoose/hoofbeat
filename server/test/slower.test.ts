@@ -929,6 +929,8 @@ test("pages that can't be read hide no endpoint, and the other way round", async
 
 test("what was told of a page closes a day after the fix, also with deploys of others", async (t) => {
   const { store, load, deploy, look } = await start(t);
+  // Longer than what is kept of it with the loads, and not cut in the middle of an emoji.
+  const next = `${"9".repeat(91)}${"🚀".repeat(20)}`;
   for (const page of ["/fixed", "/slow", "/ignored"]) {
     await load(page, -30, 0, 2600, { release: "1.0" });
     await load(page, 1, 9, 4300, { release: "1.1" });
@@ -937,10 +939,10 @@ test("what was told of a page closes a day after the fix, also with deploys of o
   assert.equal((await look(4)).length, 3);
   const [ignored] = store.issues("open", { text: "/ignored" });
   await store.write(() => store.resolve(ignored!.id, "ignored", "Sam", (DEPLOY + 5) * HOUR));
-  await deploy("1.2", 10, { service: "web" });
+  await deploy(next, 10, { service: "web" });
   await deploy("7", 14, { service: "api" });
-  await load("/fixed", 11, 40, 2600, { release: "1.2" });
-  for (const page of ["/slow", "/ignored"]) await load(page, 11, 40, 4300, { release: "1.2" });
+  await load("/fixed", 11, 40, 2600, { release: next });
+  for (const page of ["/slow", "/ignored"]) await load(page, 11, 40, 4300, { release: next });
   // Some still have the slow one open.
   await load("/fixed", 11, 40, 9000, { release: "1.1", count: 50 });
   assert.equal((await look(34)).length, 2);

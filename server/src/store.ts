@@ -17,7 +17,7 @@ import { BUILT_IN, dropping, type Filter as Dropped } from "./noise.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import type { TraceSpan } from "./timeline.ts";
-import { Traces, type Span } from "./traces.ts";
+import { nameOf, Traces, type Span } from "./traces.ts";
 import { Vitals } from "./vitals.ts";
 import {
   DEFAULTS,
@@ -727,6 +727,7 @@ export class Store {
     this.#db = db;
     watch(db, () => this.#by ?? null);
     db.function("same_env", { deterministic: true }, (env) => sameEnv(String(env)));
+    db.function("name_of", { deterministic: true }, (release) => nameOf(String(release)));
     db.function("one_line", { deterministic: true }, (text) => oneLine(String(text)));
     this.#instance = instance;
     this.#duck = duck;

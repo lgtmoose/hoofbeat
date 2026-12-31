@@ -189,7 +189,7 @@ const PAGES: Subject<Speeds> = {
   chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
     WHERE project = ?1 AND env = ?2 AND last >= ?3
       AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value <> ?4)`,
-  runs: `(${MAIN_RELEASE}) IN ('', substr(release, 1, 100))`,
+  runs: `(${MAIN_RELEASE}) IN ('', name_of(release))`,
   sum: (store, ...where) => store.vitals.sum(...where),
   count: ({ loads }) => loads,
   says: (release, now, after, before) => {
@@ -253,7 +253,7 @@ async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) 
   // The same release can be deployed for several services, and their pages can't be told apart.
   const again = `SELECT 1 FROM deploys AS own JOIN deploys USING (project) WHERE own.id = ?
     AND deploys.id < own.id AND same_env(deploys.env) = same_env(own.env)
-    AND substr(deploys.release, 1, 100) = substr(own.release, 1, 100)`;
+    AND name_of(deploys.release) = name_of(own.release)`;
   const isAgain = store.rows(again, deploy.id).length > 0;
   const pages = isAgain ? [] : await slower(store, PAGES, deploy, now, fixed).catch(failed);
   // Some weren't looked at when Hoofbeat stops. Written together, they are one message.
