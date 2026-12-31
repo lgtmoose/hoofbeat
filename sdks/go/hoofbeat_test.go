@@ -110,6 +110,18 @@ func (r *receiver) states() []string {
 	return states
 }
 
+// count is of the errors with this message, which must be one that no other test has. An earlier test's report that is tried again can arrive
+// here too, when this server got the port of that one.
+func (r *receiver) count(message string) int {
+	found := 0
+	for _, sent := range r.errors() {
+		if sent["exception.message"] == message {
+			found++
+		}
+	}
+	return found
+}
+
 func (r *receiver) errors() []map[string]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -373,7 +385,7 @@ func TestErrorsLeaveRoomForTheEndsOfRunsLater(t *testing.T) {
 	r := start(t)
 	r.set("500")
 	for i := 0; i < 80; i++ {
-		hoofbeat.Capture(errors.New("many"), nil)
+		hoofbeat.Capture(errors.New("room"), nil)
 	}
 	hoofbeat.Flush()
 	hoofbeat.Ping("job", hoofbeat.PingOptions{State: "ok"})
@@ -381,7 +393,7 @@ func TestErrorsLeaveRoomForTheEndsOfRunsLater(t *testing.T) {
 	r.set("202")
 	time.Sleep(3 * time.Second)
 	equal(t, r.states(), []string{"ok"})
-	if got := len(r.errors()); got == 0 || got > 50 { // Other tests can hold places for a while.
+	if got := r.count("room"); got == 0 || got > 50 { // Other tests can hold places for a while.
 		t.Errorf("%d errors", got)
 	}
 }
@@ -424,7 +436,7 @@ func TestErrorsNeverPileUp(t *testing.T) {
 	r.set("hang")
 	begin := time.Now()
 	for i := 0; i < 1000; i++ {
-		hoofbeat.Capture(errors.New("many"), nil)
+		hoofbeat.Capture(errors.New("pile"), nil)
 	}
 	if took := time.Since(begin); took > time.Second {
 		t.Errorf("Capture waited: %s", took)
@@ -433,7 +445,7 @@ func TestErrorsNeverPileUp(t *testing.T) {
 	if took := time.Since(begin); took > 5*time.Second {
 		t.Errorf("Flush took %s", took)
 	}
-	if got := len(r.errors()); got > 200 {
+	if got := r.count("pile"); got > 200 {
 		t.Errorf("%d requests", got)
 	}
 }
@@ -454,20 +466,14 @@ func TestABurstStaysUnderTheLimit(t *testing.T) {
 	close(begin)
 	group.Wait()
 	time.Sleep(time.Second) // Before the second try.
-	equal(t, len(r.errors()), 100)
+	equal(t, r.count("burst"), 100)
 	hoofbeat.Flush()
 	r.set("202")
 	for i := 0; i < 100; i++ { // Every place is free again.
 		hoofbeat.Capture(errors.New("later"), nil)
 	}
 	hoofbeat.Flush()
-	later := 0
-	for _, sent := range r.errors() { // The others are tried again too.
-		if sent["exception.message"] == "later" {
-			later++
-		}
-	}
-	equal(t, later, 100)
+	equal(t, r.count("later"), 100) // The others are tried again too.
 }
 
 func TestALongMessage(t *testing.T) {

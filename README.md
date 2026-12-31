@@ -257,7 +257,7 @@ Not covered: pages that are loaded while Hoofbeat is down, crashes within the mo
 | OpenTelemetry traces       | The same. See [Traces](#traces)                                                                                                                                   |
 | Sentry SDKs                | The DSN. Errors, cron check-ins, the number of sessions, [traces](#traces) and [page speed](#page-speed) are kept; other data is ignored, and the answer names it |
 
-Tested with unmodified clients: Sentry's Node and Python SDKs, and OpenTelemetry's Node SDK. Others should work but haven't been tried. Hoofbeat is not affiliated with these projects.
+Tested with unmodified clients: Sentry's Node and Python SDKs, OpenTelemetry's [Node and Python SDKs](#traces) and its Collector. Others should work but haven't been tried. Hoofbeat is not affiliated with these projects.
 
 A run's state comes from the address. If it isn't there, it comes from a field called `state` in a JSON or form body (`status` on Sentry's address). A state that Hoofbeat doesn't know is refused. Any other body is what the job printed, and is kept with the run. With no state at all, a ping means `ok`.
 
@@ -497,7 +497,7 @@ The Events page searches everything that was sent: errors, logs, job runs and de
 
 Hoofbeat counts every request that your apps report, and keeps the details of only a few: how many requests each endpoint had in each hour, how many failed, and how long they took. So the numbers are true, and the disk stays small. The Endpoints page shows them, and so does the [API](#api).
 
-In Node, with OpenTelemetry and nothing to change in the code:
+In Node, with OpenTelemetry:
 
 ```bash
 npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node
@@ -511,7 +511,45 @@ export OTEL_METRICS_EXPORTER=none
 node --require @opentelemetry/auto-instrumentations-node/register app.js
 ```
 
-An app with `import` needs `--experimental-loader=@opentelemetry/instrumentation/hook.mjs --import @opentelemetry/auto-instrumentations-node/register` instead, or its requests have no route. A Sentry SDK needs only the DSN and `tracesSampleRate: 1`. With less, it leaves requests out before Hoofbeat can count them. All of this was tried with Express 5.
+An app with `import` needs `--experimental-loader=@opentelemetry/instrumentation/hook.mjs --import @opentelemetry/auto-instrumentations-node/register` instead, or its requests have no route. Two more things need a line of code:
+
+- **An app without a handler for SIGTERM no longer stops on it,** as OpenTelemetry has one that only sends what is left. Add `process.on("SIGTERM", () => setTimeout(() => process.exit(), 1000))`.
+- **Fastify's routes** need its own package, `@fastify/otel`: `await app.register(new FastifyOtel().plugin())` before the first route.
+
+In Python, set the same variables and two more:
+
+```bash
+pip install opentelemetry-distro opentelemetry-exporter-otlp-json-http
+opentelemetry-bootstrap -a install
+
+export OTEL_TRACES_EXPORTER=otlp_json_http
+export OTEL_LOGS_EXPORTER=otlp_json_http
+opentelemetry-instrument flask run
+```
+
+This exporter is OpenTelemetry's own, and still a beta. Without those two, Python sends another format, which Hoofbeat refuses.
+
+- **If nothing arrives,** such as with a wrong key, both say nothing by themselves. `OTEL_LOG_LEVEL=error` in Node and `OTEL_PYTHON_LOG_CORRELATION=true` in Python make them print why.
+- **When Hoofbeat can't be reached,** both try again for about 10 seconds, and then these requests aren't counted.
+- **Errors come with the logs:** an exception that is logged with pino or with Python's `logging` is an error here, with a link to its trace. So is one that nothing catches in Flask. In Express and FastAPI, one that nothing catches is only a failed request.
+- **Health checks count** as any other endpoint. In Python, `OTEL_PYTHON_EXCLUDED_URLS=health` leaves out addresses with "health" in them.
+
+Tried with Node 24, `auto-instrumentations-node` 0.85, Express 5.3, Fastify 5.12, pg 8.23 and pino 10.4, and with Python 3.13, `opentelemetry-distro` 0.67b2, Flask 3.1 also in gunicorn 27, FastAPI 0.170 in uvicorn 0.58 and psycopg 3.3. Not tried: other frameworks, databases and languages.
+
+A Sentry SDK needs only the DSN and `tracesSampleRate: 1`. With less, it leaves requests out before Hoofbeat can count them. That was tried with Express 5.
+
+An OpenTelemetry Collector takes every format, also from other languages, and sends JSON with this exporter:
+
+```yaml
+exporters:
+  otlp_http:
+    endpoint: http://localhost:4417
+    encoding: json
+    headers: { authorization: Bearer <project key> }
+    sending_queue: { batch: { sizer: items, min_size: 512, max_size: 512, flush_timeout: 5s } }
+```
+
+Tried with version 0.167, with what both SDKs send by default. When Hoofbeat was stopped for 15 seconds, no request was lost.
 
 ```bash
 curl -H "$auth" "$api/endpoints?env=production&hours=168"
@@ -521,8 +559,8 @@ curl -H "$auth" "$api/traces/<trace ID>"
 - **The Endpoints page** lists them for the last hour, 24 hours or 7 days, those that took the most time in all first. Each has its numbers from the same time one week before, but only when its service was counted in that environment since before that time began. For 7 days, that takes more than 14 days of counts. The number of requests before is about, as the current hour isn't over. An arrow marks what got worse or better: a time at least twice as long or short, or a share of failures more than twice as high and by over 0.5%, with 5 failures or more. With less than 50 requests in one of the two weeks, there is no arrow. It counts by whole hours, so "1 hour" is the last 60 to 120 minutes. It shows the first 100, and the search finds the others.
 - **The page of an endpoint** has the same by release, says which release is slower or fails more than the one before. Which came before is known from [deploys](#releases), or else from the hour in which each was first counted. Of two in the same hour without deploys, nothing is said, and neither is when one that isn't in the list could have come in between. It also lists up to 20 of the requests with details: the slowest, the failed or the latest of those that were kept, which may not be all.
 - **The page of a trace** is a timeline. Any part of a trace can be missing, so what it says is about the spans that are here. Above it are the span with the most time in which no span that is here says what ran, and up to 3 queries that 5 spans or more ran and that took 5% of the time or more. "The same query" means the same text without its values, in the same database. A span whose text isn't kept counts only when it names an operation and a collection or table, as "the same operation". A span inside of another one for the same, such as that of a driver inside that of its library, isn't counted again. One that has a query only in its name isn't counted. When something inside of a span goes on after it, the time from the first to the last of that counts as known. When two computers' clocks differ, these times can be wrong. "Failed", "Fine" or "Didn't fail" is about one request, which it names: one that isn't inside of another request here, and that failed if any did. It is "Fine" only when what began the trace didn't fail, no span here is inside of a missing one, and the trace isn't cut. How many other spans failed is said apart from that. It shows the 2,000 longest spans, and says how many it leaves out and how many are inside of a span that never came. An error or an event links to its trace, if its details were kept and it began at most 24 hours before, and the trace lists up to 20 errors that came with it.
-- **An endpoint is a method and a route,** such as `GET /orders/:id`, in one service and environment. A request whose route isn't known counts as `GET without a route`, and never by its address, or each order would be an endpoint. The route is kept as the app sends it, only without a query string, so nothing secret should be in one. When a framework such as Next.js has a span of its own for a request inside that of Node's server, also with others of the app in between, both are one request, if they come in the same message. A project can use 1,000 endpoints in a day. New ones beyond that are counted together as "other endpoints", which belong to no environment and are in the answer for each, and an error on the Errors page says so. Of one endpoint, 10 releases are told apart in an hour, but only 48 in 24 hours, where one that runs in 3 hours counts as 3. That is enough for 2 at any time. Past that, all of them count as "other" until there is room again, apart from the one that was [deployed](#releases) last. Of the name of a release, 100 characters count.
-- **A message can have 10,000 spans, and 5 MB of JSON.** A larger one is refused with a 413, and OpenTelemetry doesn't send it again, so its requests aren't counted. Its SDKs send 512 spans at a time. A Collector has no upper limit unless you set one: give its `batch` processor `send_batch_size: 512` and `send_batch_max_size: 512`, and its `otlp_http` exporter `encoding: json`. We haven't tried one.
+- **An endpoint is a method and a route,** such as `GET /orders/:id`, in one service and environment. A request whose route isn't known counts as `GET without a route`, and never by its address, or each order would be an endpoint. Only `/` is taken from it. The route is kept as the app sends it, only without a query string, so nothing secret should be in one. When a framework such as Next.js has a span of its own for a request inside that of Node's server, also with others of the app in between, both are one request, if they come in the same message. A project can use 1,000 endpoints in a day. New ones beyond that are counted together as "other endpoints", which belong to no environment and are in the answer for each, and an error on the Errors page says so. Of one endpoint, 10 releases are told apart in an hour, but only 48 in 24 hours, where one that runs in 3 hours counts as 3. That is enough for 2 at any time. Past that, all of them count as "other" until there is room again, apart from the one that was [deployed](#releases) last. Of the name of a release, 100 characters count.
+- **A message can have 10,000 spans, and 5 MB of JSON.** A larger one is refused with a 413, and OpenTelemetry doesn't send it again, so its requests aren't counted. Its SDKs send 512 spans at a time. A Collector has no upper limit unless you set one, as `max_size` does above.
 - **You can look back 7 days,** with `hours`, though the counts are kept longer.
 - **A project key is no secret in a browser.** Whoever has it can use up the 1,000 endpoints of a day, so that your new ones count as "other endpoints", or choose IDs of traces that are always kept, so that yours are deleted sooner. It never costs you errors. Of the environments that only endpoints have, the 20 latest can be chosen in the side bar, so made up ones can take the place of yours there.
 - **A request failed** when it was answered with 500 or more. Without a status, it is what its span says. A request that is reported more than an hour late counts in the hour before it arrived.
@@ -537,7 +575,7 @@ curl -H "$auth" "$api/traces/<trace ID>"
 
 Measured on one core of a 2.1 GHz Intel Xeon, with messages of 512 spans, 8 for each request, and 4 at once: about 38,000 spans a second were taken, and every request was counted. A million spans took 4.4 MB of disk, as 3% of the traces were kept. With 100 errors a second at the same time, all errors were stored: half were answered within 2 ms at 5,000 spans a second, as without spans, and 99% within 60 to 120 ms instead of 9. With as many spans as it can take, it was 12 and 129 ms, and the slowest took 0.9 seconds. The Endpoints page of 7 days took 0.8 seconds with 1,000 endpoints in 2 releases, which is 336,000 rows, and as many of the week before. That of 24 hours took 0.2 seconds. It reads in steps, so nothing else waited longer than 20 milliseconds, and a trace of 2,000 spans held up everything for 45. The worst traces that we could make, of up to 200,000 spans or 20 MB, held it up for up to about 130.
 
-Not covered: alerts for endpoints that get slower [without a deploy](#releases), metrics, protobuf and gRPC, which are refused. Calls over gRPC, jobs, queues and page loads aren't counted (for those, see [page speed](#page-speed)), and their details are kept only for 1 trace in 100. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. The requests that count as "other endpoints" have no list of those with details. In a list of requests with details, a part of a trace in one message is one row, that of its longest request that failed, or else of its longest. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
+Not covered: alerts for endpoints that get slower [without a deploy](#releases), metrics, protobuf and gRPC, which are refused, though a Collector can turn them into JSON. Calls over gRPC, jobs, queues and page loads aren't counted (for those, see [page speed](#page-speed)), and their details are kept only for 1 trace in 100. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. The requests that count as "other endpoints" have no list of those with details. In a list of requests with details, a part of a trace in one message is one row, that of its longest request that failed, or else of its longest. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
 
 ## Page speed
 

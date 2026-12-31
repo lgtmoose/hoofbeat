@@ -610,6 +610,43 @@ test("counts are deleted in steps, so that others get their turn", async (t) => 
   assert.equal(rows(), 40 * 500);
 });
 
+test("what OpenTelemetry's Node SDK sends for Express and pg has good names", async (t) => {
+  const { send, read } = await start(t);
+  const trace = newTrace();
+  const root = { "url.path": "/", "url.query": "q=1", "url.scheme": "http" };
+  const query = (spanId: string, name: string, text: string) => ({
+    ...request(undefined, { trace }),
+    spanId,
+    name: `pg.query:${name} postgres`,
+    kind: 3,
+    attributes: attributesOf({ "db.system.name": "postgresql", "db.query.text": text }),
+  });
+  await send([
+    // Express has no route for "/" when there is a query.
+    { ...request(undefined, { trace, status: 500, ...root }), name: "GET" },
+    query("1".repeat(16), "BEGIN", "BEGIN"),
+    query("2".repeat(16), "SELECT", "SELECT name FROM orders WHERE id = $1"),
+    query("3".repeat(16), "SET", "SET app.key = 'hunter2'"),
+  ]);
+  // Older ones have the query in the address, and a route that is known is the better name.
+  await send([
+    request(undefined, { "url.path": undefined, "http.target": "/?token=hunter2" }),
+    request("/:lang?", root),
+    request(undefined, { "url.path": "//", "http.target": "/" }),
+  ]);
+  const { endpoints } = await read("/endpoints");
+  assert.deepEqual(endpoints.map((one: any) => [one.endpoint, one.requests]).toSorted(), [
+    ["GET /", 2],
+    ["GET /:lang?", 1],
+    ["GET without a route", 1],
+  ]);
+  const { spans } = await read(`/traces/${trace}`);
+  assert.deepEqual(
+    spans.map((one: { name: string }) => one.name),
+    ["GET", "pg.query:BEGIN…", "pg.query:SELECT postgres", "pg.query:SET…"],
+  );
+});
+
 test("the pattern of an address is kept as it is", async (t) => {
   const { send, read } = await start(t);
   const routes = [
@@ -691,7 +728,7 @@ test("bad and too many spans are refused, and names have a limit", async (t) => 
   const { store, send, read, traces } = await start(t);
   const [status, { error }] = await send([], {}, "application/x-protobuf");
   assert.equal(status, 415);
-  assert.match(error, /OTEL_EXPORTER_OTLP_PROTOCOL=http\/json/);
+  assert.match(error, /OTEL_EXPORTER_OTLP_PROTOCOL=http\/json, or in Python .*=otlp_json_http/);
   const good = request("/a");
   const [, answer] = await send([
     good,
