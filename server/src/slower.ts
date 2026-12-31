@@ -185,7 +185,8 @@ const PAGES: Subject<Speeds> = {
   table: "pages",
   told: 2,
   owners: PAGE_OWNERS,
-  near: "(id < ?3 OR release <> (SELECT release FROM deploys WHERE id = ?3))",
+  near: `((time, id) < (SELECT time, id FROM deploys WHERE id = ?3)
+    OR release <> (SELECT release FROM deploys WHERE id = ?3))`,
   chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
     WHERE project = ?1 AND env = ?2 AND last >= ?3
       AND NOT EXISTS (SELECT 1 FROM json_each(?5))`,

@@ -938,6 +938,15 @@ test("a rollout is told once for pages, however many services it is for", async 
   for (const hour of [4, 5]) assert.equal((await look(hour)).length, 10);
 });
 
+test("the first deploy of a rollout can be reported last", async (t) => {
+  const { load, deploy, look } = await start(t);
+  await load("/checkout", -30, 0, 2600);
+  await deploy("1.1", 4, { service: "web" });
+  await deploy("1.1", 0, { service: "api" });
+  await load("/checkout", 1, 9, 4300);
+  assert.equal((await look(6)).length, 1);
+});
+
 test("a page is compared by time, whatever release its loads or the deploy say", async (t) => {
   const build = [{ id: "a build", author: "Sam", message: "x" }];
   for (const [name, sent, count] of [
