@@ -332,18 +332,20 @@ test("a release can have the name of the one before", async (t) => {
 
 test("the release that was deployed is counted, however many others are made up", async (t) => {
   const { store, send, deploy, look } = await start(t);
+  const service = "api";
   const flood = async (from: number, to: number) => {
-    for (let n = 0; n < 12; n++) await send("GET /cart", from, to, { count: 1, release: `x${n}` });
+    for (let n = 0; n < 12; n++)
+      await send("GET /cart", from, to, { service, count: 1, release: `x${n}` });
   };
   const rows = () => Number(store.rows("SELECT count(*) AS n FROM requests")[0]?.["n"]);
-  await send("GET /cart", -30, 0, { release: "1.0" });
-  await deploy("0.9", -10, { service: "mail" });
-  await deploy("1.1");
+  await send("GET /cart", -30, 0, { service, release: "1.0" });
+  await deploy("1.1", 0, { service });
+  await deploy("7", 0.1, { service: "mail" });
   await flood(-1, 0);
   const before = rows();
   for (let hour = 1; hour <= 27; hour++) {
     await flood(hour, hour);
-    const sent = { release: "1.1", count: 100, ms: hour < 4 ? 900 : 100 };
+    const sent = { service, release: "1.1", count: 100, ms: hour < 4 ? 900 : 100 };
     await send("GET /cart", hour, hour, sent);
   }
   // Most of the others have no row, and the one before has none of its own.
