@@ -158,7 +158,7 @@ test("without requests, the page says how to send them", async (t) => {
   const { see, ask, store } = await start(t);
   const page = await see("/endpoints");
   assert.match(page, /<details class="part" open>/);
-  assert.match(page, /OTEL_EXPORTER_OTLP_ENDPOINT=https:\/\/hoof\.example /);
+  assert.match(page, /OTEL_EXPORTER_OTLP_ENDPOINT=https:\/\/hoof\.example\n/);
   assert.ok(page.includes(`Bearer%20${store.projects()[0]!.keys[0]!.key}`));
   for (const path of ["/endpoints/1", `/traces/${"a".repeat(32)}`, "/traces/x"])
     assert.equal((await ask(path)).status, 404, path);

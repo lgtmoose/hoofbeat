@@ -248,12 +248,19 @@ export function tracePages(
       <details class="part" ${isEmpty && "open"}>
         <summary>How to send requests${project && ` of ${project.name}`}</summary>
         <p>
-          In Node, with OpenTelemetry and nothing to change in the code. A Sentry SDK needs only the
-          DSN of the project and <code>tracesSampleRate: 1</code>.
+          In Node, with OpenTelemetry. An app with <code>import</code> needs other flags, and one
+          without a handler for SIGTERM no longer stops on it. For both, and for Python, see
+          <a href="https://github.com/lgtmoose/hoofbeat#traces">Traces</a> in the README. A Sentry
+          SDK needs only the DSN of the project and <code>tracesSampleRate: 1</code>.
         </p>
         <pre>
 npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node
-export OTEL_SERVICE_NAME=shop OTEL_METRICS_EXPORTER=none OTEL_EXPORTER_OTLP_ENDPOINT=${origin} OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20${key || "<project key>"}"
+export OTEL_EXPORTER_OTLP_ENDPOINT=${origin}
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20${key || "<project key>"}"
+export OTEL_SERVICE_NAME=shop
+export OTEL_RESOURCE_ATTRIBUTES=service.version=1.2.3,deployment.environment.name=production
+export OTEL_METRICS_EXPORTER=none
 node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
       </details>`;
     // Seven days are a lot to read again and again.

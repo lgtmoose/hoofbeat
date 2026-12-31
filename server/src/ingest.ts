@@ -940,7 +940,8 @@ const STATEMENT = /^\s*(?:[a-z_.]+:)?(?:select|insert|update|delete|merge|replac
 export function withoutValues(sql: string, system: string): string | undefined {
   const token = DIALECTS.find((one) => one.system.test(system))?.token;
   if (!token) return undefined;
-  if (!STATEMENT.test(sql)) return sql.trim().replace(/^([a-z]*)[^a-z][^]*$/i, "$1…");
+  if (!STATEMENT.test(sql))
+    return sql.trim().replace(/^((?:pg\.query:)?[a-z]*)[^a-z][^]*$/i, "$1…");
   let [kept, end] = ["", 0];
   for (const [all, same] of sql.matchAll(token)) {
     kept += same ?? "?";
@@ -1094,9 +1095,12 @@ function partsOf(sent: Sent[], now: number): { traces: TracePart[]; refused: num
     for (const one of servers) {
       if (one.outer) continue;
       one.span.isRequest = true;
-      const { method, route, time, ms, hasFailed } = one;
-      // Never its address, which can have an ID in it.
-      requests.push({ endpoint: `${method} ${route || "without a route"}`, time, ms, hasFailed });
+      const { method, time, ms, hasFailed } = one;
+      const { "url.path": path, "http.target": target } = one.span.attributes;
+      // Express has no route for "/?a=b". Never another address, which can have an ID in it.
+      const isRoot = /^\/(?:\?|$)/.test(plain(path ?? target));
+      const route = one.route || (isRoot ? "/" : "without a route");
+      requests.push({ endpoint: `${method} ${route}`, time, ms, hasFailed });
     }
   }
   return { traces: [...parts.values()], refused };

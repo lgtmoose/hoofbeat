@@ -292,7 +292,7 @@ export function serve(
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput(
-        "Only OTLP over HTTP with JSON is supported so far. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json.",
+        "Only OTLP over HTTP with JSON is supported so far. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json, or in Python OTEL_TRACES_EXPORTER=otlp_json_http and OTEL_LOGS_EXPORTER=otlp_json_http.",
         415,
       );
     return withBody(request, (body) =>
