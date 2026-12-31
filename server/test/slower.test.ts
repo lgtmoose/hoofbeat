@@ -1,0 +1,317 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts, lines, title } from "../src/alerts.ts";
+import { serve } from "../src/http.ts";
+import { compareEndpoints, spansOf, worse } from "../src/slower.ts";
+import { Store } from "../src/store.ts";
+import type { Numbers } from "../src/traces.ts";
+
+const HOUR = 3_600_000;
+/** The hour of the deploy. All that follows is still before the real time. */
+const DEPLOY = Math.floor(Date.now() / HOUR) - 100;
+
+interface Sent {
+  ms?: number;
+  failed?: number;
+  release?: string;
+  env?: string;
+  service?: string;
+  count?: number;
+}
+
+async function start(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(folder);
+  const project = await store.write(() => store.addProject("shop"));
+  const alerts = new Alerts(store, [], { quiet: ["Staging"] });
+  t.after(async () => {
+    await store.close();
+    rmSync(folder, { recursive: true });
+  });
+  /** Requests in each hour from one to another, counted from that of the deploy. */
+  const send = (endpoint: string, from: number, to: number, sent: Sent = {}) =>
+    store.write(() => {
+      const { ms = 100, failed = 0, count = 40, env = "production", service, release } = sent;
+      for (let hour = DEPLOY + from; hour <= DEPLOY + to; hour++) {
+        const time = hour * HOUR + 1000;
+        const requests = Array.from({ length: count }, (_, n) => ({
+          endpoint,
+          time,
+          ms,
+          hasFailed: n < failed,
+        }));
+        const place = { env, service, release, trace: "1".repeat(32), time };
+        store.traces.add(project, [{ ...place, requests, spans: [] }], time);
+      }
+    });
+  const deploy = (release: string, hour = 0, more = {}) =>
+    store.write(() => {
+      const time = (DEPLOY + hour + 0.3) * HOUR;
+      store.deploy(project, { release, env: "production", commits: [], ...more }, time);
+    });
+  /** Compares in this hour, and returns the titles of what is open. */
+  const look = async (hour: number) => {
+    const now = (DEPLOY + hour + 0.2) * HOUR;
+    await compareEndpoints(store, now);
+    await store.write(() => alerts.group(now));
+    return store.issues("open").map((issue) => issue.title);
+  };
+  return { store, project, alerts, send, deploy, look };
+}
+
+const numbers = (more: Partial<Numbers>): Numbers => ({
+  requests: 1000,
+  failed: 0,
+  p50: 100,
+  p95: 400,
+  total: 0,
+  ...more,
+});
+
+test("only what is clearly worse in every part, and what people feel, is worse", () => {
+  const usual = numbers({});
+  const slow = numbers({ p50: 250 });
+  assert.equal(worse([slow, slow], [usual, usual]), "p50");
+  assert.equal(worse([numbers({ p95: 900 })], [usual]), "p95");
+  assert.equal(worse([slow, usual], [usual]), undefined);
+  assert.equal(worse([slow], [usual, slow]), undefined);
+  // One with too few requests says nothing.
+  assert.equal(worse([slow], [usual, numbers({ requests: 99, p50: 250 })]), "p50");
+  assert.equal(worse([slow, numbers({ requests: 99, p50: 250 })], [usual]), undefined);
+  assert.equal(worse([slow], []), undefined);
+  // From 2 to 4 ms is twice as long, and nobody feels it.
+  const fast = numbers({ p50: 2, p95: 40 });
+  assert.equal(worse([numbers({ p50: 4, p95: 130 })], [fast]), undefined);
+  assert.equal(worse([numbers({ p50: 4, p95: 150 })], [fast]), "p95");
+  assert.equal(worse([numbers({ failed: 9, requests: 100 })], [usual]), undefined);
+  assert.equal(worse([numbers({ failed: 10, requests: 100 })], [usual]), "failed");
+  assert.equal(worse([numbers({ failed: 9 })], [usual]), undefined);
+  assert.equal(worse([numbers({ failed: 40 })], [numbers({ failed: 20 })]), undefined);
+});
+
+test("the hour of the deploy is in no time, and the current hour isn't over", () => {
+  const spans = (deploy: number, now: number) => spansOf(deploy * HOUR, now * HOUR);
+  assert.equal(spans(1000.5, 1003.9), undefined);
+  assert.equal(spans(1000.5, 1004.05), undefined);
+  assert.deepEqual(spans(1000.5, 1004.1), {
+    after: [
+      [1001, 1001],
+      [1002, 1002],
+      [1003, 1003],
+    ],
+    before: [
+      [976, 999],
+      [997, 999],
+      [977, 979],
+      [833, 835],
+    ],
+  });
+  assert.deepEqual(spans(1000, 1003.1)?.after[0], [1000, 1000]);
+  // The same hours of the day before never reach into the hour of the deploy.
+  assert.equal(spans(1000.5, 1024.1)?.before[2]?.[1], 999);
+  assert.equal(spans(1000.5, 1025.1), undefined);
+  assert.equal(spans(1000.5, 900), undefined);
+});
+
+test("endpoints that got worse with a deploy are told once, together, and close themselves", async (t) => {
+  const { store, alerts, send, deploy, look } = await start(t);
+  for (const one of ["GET /cart", "GET /pay", "GET /fine"])
+    await send(one, -30, 0, { release: "1.0" });
+  await deploy("1.1");
+  await send("GET /cart", 1, 8, { ms: 500, release: "1.1" });
+  // What the version before does now says nothing about this one.
+  await send("GET /cart", 1, 8, { ms: 5, release: "1.0", count: 200 });
+  await send("GET /pay", 1, 8, { failed: 8, release: "1.1" });
+  await send("GET /fine", 1, 8, { release: "1.1" });
+  // The times are the middles of their steps.
+  const cart = "GET /cart is slower since 1.1: typically about 430 ms, and at most 110 ms before";
+  const pay = "GET /pay fails more often since 1.1: about 20% of its requests, and none before";
+  assert.deepEqual(await look(3), []);
+  assert.deepEqual((await look(4)).toSorted(), [], "120 requests are 40 in each part");
+  assert.deepEqual((await look(8)).toSorted(), []);
+  await send("GET /cart", 9, 9, { ms: 500, release: "1.1" });
+  await send("GET /pay", 9, 9, { failed: 8, release: "1.1" });
+  assert.deepEqual((await look(10)).toSorted(), [cart, pay]);
+  const [alert, ...more] = alerts.open();
+  assert.deepEqual([more.length, title(alert!.jobs)], [0, "2 new errors"]);
+  assert.match(lines(alert!.jobs), /Deployed at .*: 1\.1\.$/);
+  assert.equal(alert!.jobs[0]?.reason, "New from 1.1");
+
+  // Again in the same hour, after a restart, with a clock that was set back, and later.
+  const events = async () => {
+    await store.flush();
+    return (await store.query("SELECT 1 FROM events WHERE type = 'Slower'")).length;
+  };
+  await send("GET /fine", 9, 14, { ms: 900, release: "1.1" });
+  await send("GET /cart", 10, 12, { ms: 500 });
+  await send("GET /pay", 10, 12);
+  for (const hour of [10, 9, 10, 11]) {
+    store.run("DELETE FROM meta WHERE name = 'slower'");
+    assert.equal((await look(hour)).length, 2);
+  }
+  assert.equal(await events(), 2);
+
+  // One is over by itself, and the other with the next deploy.
+  await send("GET /pay", 13, 13);
+  await send("GET /cart", 13, 13, { ms: 500 });
+  assert.deepEqual(await look(14), [cart]);
+  assert.equal(alerts.open().length, 1);
+  await deploy("1.2", 14);
+  await send("GET /cart", 14, 17, { release: "1.2" });
+  assert.deepEqual(await look(18), []);
+  assert.equal(alerts.open().length, 0);
+  const [closed] = store.issues("fixed").filter((one) => one.title === cart);
+  assert.equal(closed?.changed_by, "Hoofbeat");
+
+  // It comes back with a later one.
+  await send("GET /cart", 18, 44, { release: "1.2" });
+  await deploy("1.3", 44);
+  await send("GET /cart", 45, 47, { ms: 2000, release: "1.3", count: 100 });
+  const [again] = await look(48);
+  assert.equal(
+    again,
+    "GET /cart is slower since 1.3: typically about 1.7 s, and at most 110 ms before",
+  );
+  const [back] = alerts.open();
+  assert.equal(back?.jobs[0]?.reason, "Came back in 1.3 after Hoofbeat marked it as fixed");
+});
+
+test("nothing is told when a deploy may not be the cause", async (t) => {
+  const { send, deploy, look } = await start(t);
+  const slow = { ms: 900, count: 100 };
+  // It began before the deploy.
+  await send("GET /before", -30, -3);
+  await send("GET /before", -2, 4, slow);
+  // It is so at this time of each day, or of each week.
+  await send("GET /daily", -30, 0);
+  await send("GET /daily", -23, -21, { ...slow, count: 400 });
+  await send("GET /daily", 1, 4, slow);
+  await send("GET /weekly", -167, -165, slow);
+  await send("GET /weekly", -30, 0);
+  await send("GET /weekly", 1, 4, slow);
+  // Nobody knows how it was.
+  await send("GET /new", -2, 0);
+  await send("GET /new", 1, 4, slow);
+  await send("GET /rare", -167, -165, { count: 100 });
+  await send("GET /rare", 1, 4, slow);
+  // It is over already.
+  await send("GET /cold", -30, 0);
+  await send("GET /cold", 1, 1, slow);
+  await send("GET /cold", 2, 4, { count: 100 });
+  // The deploy was elsewhere.
+  for (const elsewhere of [{ env: "staging" }, { service: "mail" }]) {
+    await send("GET /cart", -30, 0, elsewhere);
+    await send("GET /cart", 1, 4, { ...slow, ...elsewhere });
+  }
+  await send("GET /cart", -30, 0, { service: "api" });
+  await deploy("7", 0, { service: "api" });
+  assert.deepEqual(await look(4), []);
+  await send("GET /cart", 1, 4, { ...slow, service: "api" });
+  assert.equal((await look(5)).length, 1);
+});
+
+test("without a deploy, or with two close to each other, nothing is told", async (t) => {
+  const { send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
+  assert.deepEqual(await look(4), []);
+  await deploy("1.0", -2);
+  await deploy("1.1");
+  assert.deepEqual(await look(5), []);
+});
+
+test("one that is ignored, and a project with a rule against it, hear nothing", async (t) => {
+  const { store, project, alerts, send, deploy, look } = await start(t);
+  const slower = async (at: number, release: string) => {
+    await deploy(release, at);
+    for (const one of ["GET /a", "GET /b"])
+      await send(one, at + 1, at + 3, { ms: 900, count: 100, release });
+    await send("GET /a", at + 4, at + 30);
+    await send("GET /b", at + 4, at + 30);
+    return look(at + 4);
+  };
+  for (const one of ["GET /a", "GET /b"]) await send(one, -30, 0);
+  assert.equal((await slower(0, "1.0")).length, 2);
+  await store.write(() => {
+    for (const { id, title: said } of store.issues("open"))
+      store.resolve(id, said.includes("/a") ? "ignored" : "fixed", "Sam", DEPLOY * HOUR);
+  });
+  const second = await slower(30, "2.0");
+  assert.deepEqual([second.length, second[0]?.slice(0, 6)], [1, "GET /b"]);
+  assert.equal(store.issues("ignored")[0]?.count, 1);
+  await store.write(() => {
+    store.resolve(store.issues("open")[0]!.id, "fixed", "Sam", (DEPLOY + 34) * HOUR);
+    store.run("INSERT INTO filters (project, rule) VALUES (?, 'type: slower')", project);
+  });
+  assert.deepEqual(await slower(60, "3.0"), []);
+  store.run("DELETE FROM filters");
+  assert.equal((await look(65)).length, 1);
+  assert.equal(alerts.open().length, 1);
+});
+
+test("a release can have the name of the one before", async (t) => {
+  const { send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0, { release: "latest" });
+  await deploy("latest");
+  await send("GET /cart", 1, 3, { ms: 900, count: 100, release: "latest" });
+  assert.equal((await look(4)).length, 1);
+});
+
+test("a quiet environment stays quiet, however it is spelled", async (t) => {
+  const { store, project, alerts, send, deploy, look } = await start(t);
+  const error = { time: Date.now(), kind: "error" as const, env: "Staging", message: "Refused" };
+  await store.write(() => store.addEvents(project, [error]));
+  await send("GET /cart", -30, 0, { env: "Staging" });
+  await deploy("1.0", 0, { env: "STAGING" });
+  await send("GET /cart", 1, 3, { ms: 900, count: 100, env: "Staging" });
+  await look(4);
+  const [issue] = store.issues("open", { text: "is slower" });
+  assert.equal(issue?.env, "Staging");
+  assert.equal(alerts.isQuiet(issue.env), true);
+});
+
+test("a flood of endpoints is one message with 10 of them", async (t) => {
+  const { store, alerts, send, deploy, look } = await start(t);
+  // Nobody can make up a deploy, and these names are as long as they can be.
+  const all = Array.from({ length: 30 }, (_, n) => `GET /${n}/<b>${"x".repeat(180)}`);
+  for (const one of all) await send(one, -4, 0);
+  await deploy("1.0");
+  for (const one of all) await send(one, 1, 3, { ms: 900, count: 100 });
+  await send(all[7]!, 1, 3, { ms: 900 });
+  const told = await look(4);
+  assert.equal(told.length, 10);
+  const [first, ...more] = told.filter((one) => one.includes("more endpoints"));
+  assert.match(first ?? "", /^GET \/7\/.* before, and 20 more endpoints got worse$/);
+  assert.equal(more.length, 0);
+  assert.equal(alerts.open().length, 1);
+  store.run("UPDATE issues SET status = 'open'");
+  assert.equal((await look(5)).length, 10);
+});
+
+test("the page of what got worse leads to the numbers of the endpoint", async (t) => {
+  const { store, alerts, send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await deploy("1.0");
+  await send("GET /cart", 1, 3, { ms: 900, count: 100 });
+  await look(4);
+  const url = new URL("http://localhost");
+  const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const cookie = String(login.headers.get("set-cookie")).split(";")[0]!;
+  const see = async (path: string) =>
+    (await fetch(origin + path, { headers: { cookie, connection: "close" } })).text();
+  const [issue] = store.issues("open");
+  const link = /href="(\/endpoints\/\d+[^"]*)"/.exec(await see(`/errors/${issue?.id}`))?.[1];
+  assert.match(await see(link ?? ""), /<h1[^>]*>GET \/cart/);
+});

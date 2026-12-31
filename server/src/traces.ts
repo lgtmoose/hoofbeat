@@ -52,6 +52,8 @@ const MAX_ENDPOINTS = 1000;
 /** The most releases of an endpoint in an hour, and the most characters of one. */
 const MAX_RELEASES = 10;
 const MAX_RELEASE = 100;
+/** The name of a release, as it is counted. */
+export const nameOf = (release: string) => release.slice(0, MAX_RELEASE).toWellFormed();
 /**
  * The most rows of an endpoint in 24 hours, enough for 2 releases in each. After that, an hour adds
  * only one. Anyone with the public key could fill the disk otherwise.
@@ -149,7 +151,7 @@ const placeOf = (row: Row) => ({
 });
 
 /** Does something with each, and lets others get their turn after every 10 ms. */
-async function inSteps<T, R>(all: T[], work: (one: T) => R): Promise<R[]> {
+export async function inSteps<T, R>(all: T[], work: (one: T) => R): Promise<R[]> {
   const done: R[] = [];
   let end = performance.now() + 10;
   for (const one of all) {
@@ -253,7 +255,7 @@ export class Traces {
           found.requests < FIRST ||
           (hasFailed && found.failed < FAILED) ||
           step > stepAt(found.usual, 0.99);
-        const given = release?.slice(0, MAX_RELEASE).toWellFormed() ?? "";
+        const given = nameOf(release ?? "");
         const name = found.known.has(given) || found.room > 0 ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, ms: 0, steps: STEPS.map(() => 0) };
@@ -376,6 +378,12 @@ export class Traces {
     return Number(this.#store.run(sql, ...place, hour).lastInsertRowid);
   }
 
+  /** The numbers of an endpoint from one hour to another, or only those of some releases. */
+  sum(id: number, from: number, to: number, only = "", ...values: string[]): Numbers {
+    const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ?`;
+    return numbersOf(this.#store.rows(`${sql}${only && ` AND ${only}`}`, id, from, to, ...values));
+  }
+
   /**
    * The endpoints that had requests since a time, by whole hours, those with the most first. With
    * `now`, also how each was in the same hours one week before.
@@ -386,12 +394,8 @@ export class Traces {
     now?: number,
   ): Promise<Endpoint[]> {
     const first = Math.floor(from / HOUR);
-    const only = release === undefined ? "" : "AND release = ?";
-    const values = release === undefined ? [] : [release.slice(0, MAX_RELEASE)];
-    const sum = (id: number, start: number, end: number) => {
-      const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ? ${only}`;
-      return numbersOf(this.#store.rows(sql, id, start, end, ...values));
-    };
+    const only = release === undefined ? [] : ["release = ?", nameOf(release)];
+    const sum = (id: number, start: number, end: number) => this.sum(id, start, end, ...only);
     const starts = new Map<string, number>();
     const sinceOf = ({ project, env, service }: Row) => {
       const key = JSON.stringify([project, env, service]);

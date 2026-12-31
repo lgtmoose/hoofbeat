@@ -1156,6 +1156,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               >${deploy["by"] !== null && ` by ${String(deploy["by"])}`},
               ${ago(Number(deploy["time"]))}`,
         ],
+        [
+          "Endpoint",
+          Number(issue.owner) < 0 &&
+            html`<a href="/endpoints/${-Number(issue.owner)}">See its numbers</a>`,
+        ],
         ["Trace", !!kept && html`<a href="/traces/${kept}">What happened when</a>`],
         ["Alert", !!issue.alert && html`<a href="/alerts/${issue.alert}">See its alert</a>`],
         [

@@ -192,7 +192,8 @@ export interface Issue {
   since: number | null;
   /** The change of a job that it was told with. Without one, its alert is its own. */
   cause: number | null;
-  /** The check that raised it, or 0 for something else that Hoofbeat itself found. */
+  /** The check that raised it, or 0 for something else that Hoofbeat itself found. That an endpoint
+   * got worse has the number of the endpoint below 0. */
   owner: number | null;
   /** Ignored until this time, or until it happens `times` more often, of which `more` are left. */
   until: number | null;
