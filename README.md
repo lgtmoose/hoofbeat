@@ -527,21 +527,21 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 
   ```js
   app.use((err, req, res, next) => {
-    log.error({ err }, "request failed");
+    if ((err.status ?? err.statusCode ?? 500) >= 500) log.error({ err }, "request failed");
     next(err);
   });
   ```
 
-  In FastAPI, with `import logging`:
+  In FastAPI:
 
   ```python
-  @app.middleware("http")
-  async def log_errors(request, call_next):
-      try:
-          return await call_next(request)
-      except Exception:
-          logging.exception("request failed")
-          raise
+  import logging
+  from fastapi.responses import PlainTextResponse
+
+  @app.exception_handler(Exception)
+  async def log_error(request, exc):
+      logging.error("request failed", exc_info=exc)
+      return PlainTextResponse("Internal Server Error", 500)
   ```
 
 - **Health checks count** as any other endpoint. In Python, `OTEL_PYTHON_EXCLUDED_URLS=health` leaves out addresses with "health" in them.
