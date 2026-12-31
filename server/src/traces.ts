@@ -332,7 +332,7 @@ export class Traces {
   #deployed(project: number): (env: string, service: string) => string {
     // With max(), SQLite takes the release from the same row.
     const rows = this.#store.rows(
-      "SELECT env, service, release, max(time) AS time FROM deploys WHERE project = ? GROUP BY env, service",
+      "SELECT same_env(env) AS env, service, release, max(time) AS time FROM deploys WHERE project = ? GROUP BY 1, 2",
       project,
     );
     const last = new Map(rows.map((row) => [JSON.stringify([row["env"], row["service"]]), row]));

@@ -269,8 +269,8 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
 
 /**
  * Closes what is over: a whole day of the release that runs now is as the one before the deploy that
- * was told, or as the same day one week before, as a Monday isn't like a Sunday. Less than a day
- * would leave out the hours in which it is slow. What can't be judged stays open.
+ * was told. Less than a day would leave out the hours in which it is slow. What can't be judged stays
+ * open, and so does what a person opened again.
  */
 async function close(store: Store, now: number) {
   const place = `deploys.project = issues.project AND same_env(deploys.env) = same_env(issues.env)
@@ -279,7 +279,7 @@ async function close(store: Store, now: number) {
     `SELECT issues.id, endpoints.id AS endpoint, deploy AS told,
        (SELECT id FROM deploys WHERE ${place} ORDER BY time DESC, id DESC LIMIT 1) AS latest
      FROM issues JOIN deploys AS told ON told.id = deploy JOIN endpoints ON endpoints.id = -owner
-     WHERE status = 'open' AND owner < 0`,
+     WHERE status = 'open' AND owner < 0 AND (changed IS NULL OR changed < back)`,
   ) as Record<"id" | "endpoint" | "told" | "latest", number>[];
   const last = Math.floor((now - LATE) / HOUR) - 1;
   const done = await inSteps(open, ({ id, endpoint, ...ids }) => {
@@ -288,13 +288,8 @@ async function close(store: Store, now: number) {
     );
     if (!told || !runs || last - 23 < Math.ceil(runs.time / HOUR)) return [];
     const day = sinceOf(store, runs.release, endpoint)([last - 23, last]);
-    const until = beforeOf(store, told);
-    const [first, end] = [Math.ceil(told.time / HOUR), Math.floor(told.time / HOUR) - 1];
-    const before: Span[] = [
-      [end - 23, end],
-      [first - 168, first - 145],
-    ];
-    return before.some((span) => isOver(day, until(endpoint, span))) ? id : [];
+    const end = Math.floor(told.time / HOUR) - 1;
+    return isOver(day, beforeOf(store, told)(endpoint, [end - 23, end])) ? id : [];
   });
   const over = done.flat();
   if (over.length)

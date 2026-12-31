@@ -341,22 +341,44 @@ test("a version that ran on a few machines before its deploy isn't the one befor
   assert.equal((await look(28)).length, 1);
 });
 
-test("a day like the same one a week before closes it, as a Monday isn't like a Sunday", async (t) => {
+test("a week before says nothing about whether it is over", async (t) => {
   const { send, deploy, look } = await start(t);
-  // It is slower on a weekday, and slowest in some hours of it.
-  await send("GET /cart", -170, -140, { ms: 400, count: 100 });
-  await send("GET /night", -164, -140, { count: 100 });
-  await send("GET /night", -167, -165, { ms: 400, count: 100 });
-  for (const one of ["GET /cart", "GET /night"]) await send(one, -30, 0);
+  const all = { count: 400, release: "1.0" };
+  // A short outage, and since the deploy a few fail in every hour.
+  await send("GET /cart", -170, -140, all);
+  await send("GET /cart", -160, -160, { ...all, failed: 400 });
+  await send("GET /cart", -30, 0, all);
+  await deploy("1.1");
+  await send("GET /cart", 1, 40, { count: 400, release: "1.1", failed: 20 });
+  assert.equal((await look(4)).length, 1);
+  assert.equal((await look(29)).length, 1);
+});
+
+test("what a person opened again isn't closed any more", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  const all = ["GET /cart", "GET /pay"];
+  for (const one of all) await send(one, -30, 0);
   await deploy("1.0");
-  for (const one of ["GET /cart", "GET /night"]) {
-    await send(one, 1, 3, { ms: 1500, count: 100 });
-    await send(one, 4, 30, { ms: 400, count: 100 });
+  for (const one of all) {
+    await send(one, 1, 3, { ms: 900, count: 100 });
+    await send(one, 4, 40);
   }
   assert.equal((await look(4)).length, 2);
-  assert.equal((await look(26)).length, 2);
-  const [left, ...more] = await look(28);
-  assert.deepEqual([left?.slice(0, 10), more.length], ["GET /night", 0]);
+  assert.equal((await look(28)).length, 0);
+  const [cart] = store.issues("fixed").filter((one) => one.title.includes("/cart"));
+  await store.write(() => store.resolve(cart!.id, "open", "Sam", (DEPLOY + 28.5) * HOUR));
+  assert.equal((await look(30)).length, 1);
+  // One that came back by itself still is.
+  await deploy("1.1", 40);
+  for (const one of all) {
+    await send(one, 41, 43, { ms: 2000, count: 100 });
+    await send(one, 44, 70);
+  }
+  assert.equal((await look(44)).length, 2);
+  assert.deepEqual(
+    (await look(68)).map((said) => said.slice(0, 9)),
+    ["GET /cart"],
+  );
 });
 
 test("a release can have the name of the one before", async (t) => {
@@ -398,7 +420,9 @@ test("the deploys are read once for a message, however many endpoints have no ro
   const { store, project, deploy } = await start(t);
   await deploy("0", -2, { service: "s0" });
   await deploy("1", -1);
-  await deploy("2", 0, { service: "s1" });
+  // Another spelling is the same place.
+  await deploy("0", -0.5, { service: "s1" });
+  await deploy("2", 0, { service: "s1", env: " Production" });
   const time = DEPLOY * HOUR + 1000;
   const send = (release: string) =>
     store.write(() => {
