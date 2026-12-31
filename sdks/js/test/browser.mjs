@@ -1,12 +1,16 @@
 // Tries the browser build in a real Chromium: `pnpm test:browser`. It needs Playwright, which isn't
 // a dependency because it downloads a browser, so `pnpm check` doesn't run this.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { chromium } = require("playwright");
+const { chromium, devices } = require("playwright");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const listen = (handle) =>
   new Promise((resolve) => {
@@ -17,6 +21,8 @@ const listen = (handle) =>
 const got = [];
 /** The sessions that were counted. */
 const sessions = [];
+/** How fast the pages were. */
+const speeds = [];
 const [hoofbeat, sendPort] = await listen((request, response) => {
   response.setHeader("access-control-allow-origin", "*");
   response.setHeader("access-control-allow-headers", "*, authorization");
@@ -25,6 +31,7 @@ const [hoofbeat, sendPort] = await listen((request, response) => {
   request.on("end", () => {
     if (request.method === "POST" && request.url === "/v1/sessions")
       sessions.push(JSON.parse(body));
+    else if (request.url.startsWith("/v1/vitals")) speeds.push(JSON.parse(body));
     else if (request.method === "POST") got.push({ headers: request.headers, body });
     response.setHeader("content-type", "application/json");
     response.end('{"partialSuccess":{}}');
@@ -81,17 +88,77 @@ const [site, port] = await listen((request, response) => {
     return response.end(readFileSync(new URL(`../dist/esm/${file}`, import.meta.url)));
   }
   if (folder === "react.js") return response.end(`window.modules = {${react.join(",\n")}};`);
+  if (folder === "picture.svg") {
+    response.setHeader("content-type", "image/svg+xml");
+    const circles = Array.from(
+      { length: 600 },
+      (_, n) => `<circle cx="${n}" cy="${(n * 7) % 400}" r="9" fill="hsl(${n} 90% 50%)"/>`,
+    ).join("");
+    const picture = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400">${circles}</svg>`;
+    return setTimeout(() => response.end(picture), 700);
+  }
+  if (folder === "orders") {
+    response.setHeader("content-type", "text/html");
+    return response.end(slowPage);
+  }
   if (folder === "fail") return response.writeHead(503).end();
   response.setHeader("content-type", "text/html");
   response.end(html);
 });
+
+/** The real server, for what it makes of the numbers. */
+const [free, serverPort] = await listen(() => {});
+await new Promise((resolve) => free.close(resolve));
+const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+const token = "a-long-token-for-this-test";
+const real = `localhost:${serverPort}`;
+const server = spawn(
+  process.execPath,
+  [fileURLToPath(new URL("../../../server/src/main.ts", import.meta.url))],
+  {
+    env: { ...process.env, PORT: serverPort, HOOFBEAT_DATA: folder, HOOFBEAT_TOKEN: token },
+    stdio: ["ignore", "ignore", "inherit"],
+  },
+);
+const ask = async (path) => {
+  const headers = { authorization: `Bearer ${token}` };
+  return (await fetch(`http://${real}/api/v1${path}`, { headers })).json();
+};
+let projects;
+for (let tries = 0; !projects && tries < 100; tries++) {
+  await wait(100);
+  ({ projects } = await ask("/projects").catch(() => ({})));
+}
+const { key } = projects[0].keys[0];
+/** The page shows a line at once, a large picture late, and then a text that moves both down. */
+const slowPage = `<!doctype html>
+<title>Order</title>
+<style>body { margin: 0 } img { display: block; width: 600px; height: 400px }</style>
+<div id="late"></div>
+<p>Order</p>
+<img src="/picture.svg" />
+<button>Pay</button>
+<script>
+  // What the browser itself says, apart from the SDK.
+  window.said = { "largest-contentful-paint": [], "layout-shift": [], event: [] };
+  for (const type of Object.keys(said))
+    new PerformanceObserver((list) => said[type].push(...list.getEntries()))
+      .observe({ type, buffered: true, durationThreshold: 16 });
+</script>
+<script type="module">
+  import { init } from "/dist/browser.js";
+  init({ dsn: "http://${key}@${real}/1", env: "test", release: "1.2.3" });
+  document.querySelector("button").addEventListener("click", () => {
+    for (const end = performance.now() + 300; performance.now() < end;);
+  });
+</script>`;
 
 const browser = await chromium.launch();
 const base = `http://localhost:${port}`;
 let failed = false;
 
 async function test(name, run) {
-  got.length = sessions.length = 0;
+  got.length = sessions.length = speeds.length = 0;
   const page = await browser.newPage();
   const seen = [];
   page.on("pageerror", (error) => seen.push(String(error)));
@@ -213,6 +280,8 @@ await test("an error while the page is left arrives", async (page) => {
 });
 
 await test("a big error still arrives while the page is left", async (page) => {
+  // A page that is left before it showed anything has no speed.
+  await page.waitForFunction(() => performance.getEntriesByType("paint").length);
   await page.evaluate(() =>
     addEventListener("pagehide", () => {
       throw Object.assign(new Error("é".repeat(1e6)), { stack: `Error\n${"at é\n".repeat(1e6)}` });
@@ -221,6 +290,7 @@ await test("a big error still arrives while the page is left", async (page) => {
   await page.goto("about:blank");
   await wait(500);
   assert.equal(got.length, 1);
+  assert.equal(speeds.length, 1, "and so does how fast the page was");
 });
 
 await test("many big errors at once all arrive, though the browser limits their sum", async (page) => {
@@ -371,7 +441,89 @@ await test("nothing is kept on the device", async (page) => {
   assert.deepEqual(kept, [0, 0]);
 });
 
+await test("the real server says of a page what the browser itself says", async () => {
+  const visit = async (path, options) => {
+    const context = await browser.newContext(options);
+    const page = await context.newPage();
+    await page.goto(base + path);
+    // Neither the picture nor the shift may come from an input, or they wouldn't count.
+    await page.waitForFunction(() => said["largest-contentful-paint"].some(({ url }) => url));
+    await page.evaluate(() => (document.querySelector("#late").style.height = "150px"));
+    await page.waitForFunction(() => said["layout-shift"].length > 0);
+    await wait(600);
+    await page.click("button");
+    await page.waitForFunction(() => said.event.some((one) => one.interactionId));
+    await wait(100);
+    const found = await page.evaluate(() => ({
+      lcp: said["largest-contentful-paint"].at(-1).startTime,
+      inp: Math.max(...said.event.filter((one) => one.interactionId).map((one) => one.duration)),
+      cls: said["layout-shift"].reduce((sum, one) => sum + one.value, 0),
+    }));
+    await page.goto("about:blank");
+    await wait(300);
+    await context.close();
+    return found;
+  };
+  const said = await visit("/orders/17?token=hidden-query");
+  await visit("/orders/18/", devices["Pixel 7"]);
+  const { pages } = await ask("/vitals?by=device&env=test&release=1.2.3");
+  assert.deepEqual(
+    pages.map(({ page, device }) => [page, device]).sort(),
+    [
+      ["/orders/:id", "desktop"],
+      ["/orders/:id", "phone"],
+    ],
+    JSON.stringify(pages),
+  );
+  const { lcp, inp, cls } = pages.find((one) => one.device === "desktop");
+  const near = (one, value) => {
+    assert.equal(one.count, 1);
+    assert.ok(Math.abs(one.p75 / value - 1) < 0.1, `${one.p75}, and the browser says ${value}`);
+  };
+  console.log(
+    "     the browser:",
+    JSON.stringify(said),
+    "the API:",
+    JSON.stringify({ lcp, inp, cls }),
+  );
+  assert.ok(said.lcp > 700 && said.inp > 290 && said.cls > 0.02, JSON.stringify(said));
+  near(lcp, said.lcp);
+  near(inp, said.inp);
+  near(cls, said.cls);
+  const [all] = (await ask("/vitals")).pages;
+  assert.deepEqual([all.page, all.lcp.count], ["/orders/:id", 2]);
+  assert.deepEqual((await ask("/endpoints")).endpoints, []);
+});
+
+await test("how fast a page was is sent once, also when it is hidden again", async (page) => {
+  await page.waitForFunction(() => performance.getEntriesByType("paint").length);
+  await wait(100);
+  await page.evaluate(async () => {
+    // Two more copies of the SDK: one that measures nothing, and one with a name for the page.
+    for (const [copy, options] of [{ vitals: 0 }, { page: (path) => `${path}/:any` }].entries())
+      (await import(`/dist/browser.js?${copy}`)).init({ dsn: hoofbeatDsn, ...options });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    for (const state of ["hidden", "visible", "hidden"]) {
+      Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    }
+  });
+  await page.goto("about:blank");
+  await wait(300);
+  assert.equal(speeds.length, 2);
+  assert.deepEqual(speeds.map((one) => one.page).filter(Boolean), ["/shop/:any"]);
+  speeds.sort((a) => (a.page ? 1 : -1));
+  const { lcp, inp, cls, ...place } = speeds[0];
+  assert.ok(lcp > 0);
+  assert.equal(inp, undefined, "nobody touched it");
+  assert.equal(cls, 0);
+  assert.deepEqual(place, { path: "/shop", device: "desktop", env: "test", release: "1.2.3" });
+});
+
 await browser.close();
+server.kill();
+await new Promise((resolve) => server.once("exit", resolve));
+rmSync(folder, { recursive: true });
 hoofbeat.close();
 site.close();
 process.exit(failed ? 1 : 0);

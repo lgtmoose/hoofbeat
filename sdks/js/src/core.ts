@@ -103,6 +103,18 @@ export function warn(problem: unknown) {
   warned = true;
 }
 
+/** Nothing here may get in the way of the program. */
+export function quietly<T extends unknown[]>(work: (...input: T) => void) {
+  return (...input: T) => {
+    try {
+      work(...input);
+    } catch {} // eslint-disable-line no-empty
+  };
+}
+
+/** Where it sends to, and as what. */
+export const current = () => ({ target, settings });
+
 export function init(options: Options = {}): void {
   const { env } = node ?? { env: {} as Record<string, string | undefined> };
   settings = {
