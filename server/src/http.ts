@@ -123,7 +123,8 @@ export function serve(
   ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
-    const { pings, events, visits = [], traces = [], types = [], problems = [] } = batch;
+    const { pings, events, visits = [], traces = [], vitals = [] } = batch;
+    const { types = [], problems = [] } = batch;
     const { errors, ignored } = await store.write(() => {
       const errors = [...problems];
       const ignored = new Set(batch.ignored);
@@ -140,6 +141,7 @@ export function serve(
       if (visits.length) store.visit(owner, visits, now);
       const names = types.filter((one) => /^(span|transaction)$/.test(one));
       if (traces.length) attempt(names, () => store.traces.add(owner, traces, now));
+      if (vitals.length) attempt(names, () => store.vitals.add(owner, vitals, now));
       const faults = errors.filter((error) => !isRefusal(error));
       // What is lost costs nothing else. When there is nothing else, the sender must notice, and
       // isn't blamed for a fault of ours. What is thrown gets into the log by itself.
@@ -306,13 +308,17 @@ export function serve(
     );
   }
 
-  function visit(request: IncomingMessage) {
-    const owner = project(bearer(request));
+  /** What a browser says of one load of a page. */
+  function visit(
+    request: IncomingMessage,
+    key: string | null | undefined,
+    parse: (sent: Record<string, unknown>) => Partial<ingest.Batch>,
+  ) {
+    const owner = project(key);
     // Not once(): page loads would soon push out what it remembers of jobs and errors.
-    return withBody(request, (body) => {
-      const visits = [ingest.parseVisit(ingest.parseJson(body))];
-      return record(owner, { pings: [], events: [], visits, ignored: [] });
-    });
+    return withBody(request, (body) =>
+      record(owner, { pings: [], events: [], ignored: [], ...parse(ingest.parseJson(body)) }),
+    );
   }
 
   /** A page of another site must not use a token, wherever it got one. */
@@ -413,7 +419,13 @@ export function serve(
       return otlp(request, (sent) => ({ events: ingest.parseOtlpLogs(sent, clock()) }));
     if (method === "POST" && pathname === "/v1/traces")
       return otlp(request, (sent) => ingest.parseOtlpTraces(sent, clock()));
-    if (method === "POST" && pathname === "/v1/sessions") return visit(request);
+    if (method === "POST" && pathname === "/v1/sessions")
+      return visit(request, bearer(request), (sent) => ({ visits: [ingest.parseVisit(sent)] }));
+    // With a header, a browser would first ask whether it may, while its page is being left.
+    if (method === "POST" && pathname === "/v1/vitals")
+      return visit(request, url.searchParams.get("key"), (sent) => ({
+        vitals: [ingest.parseVitals(sent)],
+      }));
     if (method === "POST" && /^\/api\/\d+\/envelope\/?$/.test(pathname))
       return envelope(request, url);
     const deployed = method === "POST" && DEPLOY_PATH.exec(pathname)?.groups;

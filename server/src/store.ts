@@ -18,6 +18,7 @@ import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import type { TraceSpan } from "./timeline.ts";
 import { Traces, type Span } from "./traces.ts";
+import { Vitals } from "./vitals.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
@@ -589,6 +590,19 @@ const MIGRATIONS = [
      PRIMARY KEY (endpoint, hour, release)) WITHOUT ROWID;`,
   // How long they took together. Nothing for what was counted before.
   "ALTER TABLE requests ADD COLUMN ms REAL;",
+  // The same for how fast each page was on each device. See vitals.ts.
+  `CREATE TABLE pages (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     env TEXT NOT NULL, name TEXT NOT NULL, device TEXT NOT NULL, last INTEGER NOT NULL,
+     UNIQUE (project, env, name, device));
+   CREATE INDEX pages_last ON pages (project, last);
+   CREATE TABLE vitals (
+     page INTEGER NOT NULL, hour INTEGER NOT NULL, release TEXT NOT NULL,
+     ${["lcp", "inp", "cls"]
+       .flatMap((name) => Array.from({ length: 40 }, (_, step) => name + step))
+       .map((name) => `${name} INTEGER NOT NULL DEFAULT 0`)
+       .join(", ")},
+     PRIMARY KEY (page, hour, release)) WITHOUT ROWID;`,
 ];
 
 /**
@@ -660,6 +674,7 @@ export class Store {
   #salt = "";
   readonly maps = new SourceMaps(this);
   readonly traces = new Traces(this);
+  readonly vitals = new Vitals(this);
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -911,13 +926,13 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Those with a job, an alert, an error, a deploy or sessions. */
+  /** Those with a job, an alert, an error, a deploy, sessions, requests or visits. */
   environments(project: number): string[] {
     const from = ["jobs", "alerts", "issues", "deploys"].map(
       (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
     // Anyone can make some up, so only the latest of these.
-    for (const table of ["visits", "endpoints"])
+    for (const table of ["visits", "endpoints", "pages"])
       from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM ${table} WHERE project = ?1
         AND env <> '' GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
@@ -991,7 +1006,16 @@ export class Store {
     this.run(`DELETE FROM changes WHERE job IN (SELECT id FROM jobs ${where})`, ...values);
     this.run(`DELETE FROM deliveries WHERE alert IN ${alerts}`, ...values);
     this.run(`DELETE FROM threads WHERE alert IN ${alerts}`, ...values);
-    for (const table of ["alerts", "crashes", "deploys", "endpoints", "issues", "jobs", "visits"])
+    for (const table of [
+      "alerts",
+      "crashes",
+      "deploys",
+      "endpoints",
+      "issues",
+      "jobs",
+      "pages",
+      "visits",
+    ])
       this.run(`DELETE FROM ${table} ${where}`, ...values);
     const waiting = `SELECT seq, event ->> 'project' AS project, event ->> 'env' AS env FROM pending`;
     this.run(`DELETE FROM pending WHERE seq IN (SELECT seq FROM (${waiting}) ${where})`, ...values);
@@ -2625,7 +2649,7 @@ export class Store {
   }
 
   /** Warns with an error of Hoofbeat's own, once a day for each project. */
-  tellOnce(project: number, what: "full" | "endpoints", message: string, now: number) {
+  tellOnce(project: number, what: "full" | "endpoints" | "pages", message: string, now: number) {
     const told = what === "full" ? "told full" : `told ${what} ${project}`;
     if (Math.abs(now - Number(this.meta(told) ?? 0)) < 86_400_000) return;
     // Nobody else can know it, and send an error that this one would be counted under.

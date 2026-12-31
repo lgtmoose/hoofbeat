@@ -238,14 +238,14 @@ Not covered: pages that are loaded while Hoofbeat is down, crashes within the mo
 
 ## What it accepts
 
-| Sender                     | What to change                                                                                                                         |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Plain HTTP                 | `/p/<key>/<job>?state=run`, `ok`, `fail` or `log`                                                                                      |
-| Cronitor pings             | The host and key                                                                                                                       |
-| Healthchecks pings by name | The host and key. Pings by UUID don't work yet                                                                                         |
-| OpenTelemetry logs         | `OTEL_EXPORTER_OTLP_ENDPOINT`, with JSON encoding and the key as a bearer token                                                        |
-| OpenTelemetry traces       | The same. See [Traces](#traces)                                                                                                        |
-| Sentry SDKs                | The DSN. Errors, cron check-ins, the number of sessions and [traces](#traces) are kept; other data is ignored, and the answer names it |
+| Sender                     | What to change                                                                                                                                                    |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plain HTTP                 | `/p/<key>/<job>?state=run`, `ok`, `fail` or `log`                                                                                                                 |
+| Cronitor pings             | The host and key                                                                                                                                                  |
+| Healthchecks pings by name | The host and key. Pings by UUID don't work yet                                                                                                                    |
+| OpenTelemetry logs         | `OTEL_EXPORTER_OTLP_ENDPOINT`, with JSON encoding and the key as a bearer token                                                                                   |
+| OpenTelemetry traces       | The same. See [Traces](#traces)                                                                                                                                   |
+| Sentry SDKs                | The DSN. Errors, cron check-ins, the number of sessions, [traces](#traces) and [page speed](#page-speed) are kept; other data is ignored, and the answer names it |
 
 Tested with unmodified clients: Sentry's Node and Python SDKs, and OpenTelemetry's Node SDK. Others should work but haven't been tried. Hoofbeat is not affiliated with these projects.
 
@@ -527,7 +527,36 @@ curl -H "$auth" "$api/traces/<trace ID>"
 
 Measured on one core of a 2.1 GHz Intel Xeon, with messages of 512 spans, 8 for each request, and 4 at once: about 38,000 spans a second were taken, and every request was counted. A million spans took 4.4 MB of disk, as 3% of the traces were kept. With 100 errors a second at the same time, all errors were stored: half were answered within 2 ms at 5,000 spans a second, as without spans, and 99% within 60 to 120 ms instead of 9. With as many spans as it can take, it was 12 and 129 ms, and the slowest took 0.9 seconds. The Endpoints page of 7 days took 0.8 seconds with 1,000 endpoints in 2 releases, which is 336,000 rows, and as many of the week before. That of 24 hours took 0.2 seconds. It reads in steps, so nothing else waited longer than 20 milliseconds, and a trace of 2,000 spans held up everything for 45. The worst traces that we could make, of up to 200,000 spans or 20 MB, held it up for up to about 130.
 
-Not covered: alerts for slow endpoints, metrics, protobuf and gRPC, which are refused, and web vitals. Calls over gRPC, jobs, queues and page loads aren't counted, and their details are kept only for 1 trace in 100. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. The requests that count as "other endpoints" have no list of those with details. In a list of requests with details, a part of a trace in one message is one row, that of its longest request that failed, or else of its longest. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
+Not covered: alerts for slow endpoints, metrics, protobuf and gRPC, which are refused. Calls over gRPC, jobs, queues and page loads aren't counted (for those, see [page speed](#page-speed)), and their details are kept only for 1 trace in 100. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. The requests that count as "other endpoints" have no list of those with details. In a list of requests with details, a part of a trace in one message is one row, that of its longest request that failed, or else of its longest. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
+
+## Page speed
+
+The [browser SDK](sdks/js/README.md#browsers) measures how fast each page was for its real visitors, by [Google's definitions](https://web.dev/articles/vitals), and Hoofbeat counts every load. There is nothing to set up, and no page for it yet, only the [API](#api):
+
+```bash
+curl -H "$auth" "$api/vitals?env=production&hours=168"
+curl -H "$auth" "$api/vitals?page=/orders/:id&by=device"
+```
+
+| Name  | What it says                                                                            | Good            | Poor         |
+| ----- | --------------------------------------------------------------------------------------- | --------------- | ------------ |
+| `lcp` | How long it took until the largest picture or text was there                            | 2500 ms or less | Over 4000 ms |
+| `inp` | How long the page took to answer the slowest click or key, leaving out one for every 50 | 200 ms or less  | Over 500 ms  |
+| `cls` | How much of the page moved by itself. It has no unit                                    | 0.1 or less     | Over 0.25    |
+
+- **Each number has its `p75` and its `count`:** the value that 75% of the loads didn't go past, and how many loads that is of. A number that a browser can't tell, or a page that nobody touched, isn't counted, so the three can have different counts. Without any, `p75` is null.
+- **By device and release:** `by=device` and `by=release` give a page a row for each of them. `limit` says for how many pages (100), those with the most loads. For each, 10 releases are told: the newest, which is the one that first came last, and those with the most loads. `cut` is true when a page had more. `device`, `release`, `page`, `env` and `project` choose. You can look back 7 days, by whole hours, though the counts are kept as many days as events.
+- **A page is the path that was loaded,** without its query. A part of it stays only when it reads like a name: words of letters in any language, and years, joined by `-`, `_`, `.` or a space, such as `how-to-ship-in-2026`. One of the words can end in one or two digits, such as `oauth2`. A number of up to 3 digits needs two words that aren't in capitals, such as `top-10-tips`, and a second one a year, as in a date, and a word in capitals can have 5 letters. Any other becomes `:id`, as it can be an ID, or a secret such as the token of a link. So a few real names get lost, such as `3d-printers` and `covid-19`, and one that is only a number does too. Names of articles and people stay, so each is a page, and so do some IDs and secrets that look like names: of only letters, such as `abc-defg-hij` or `QKZPL`, short ones such as `ab12`, and `INV-2026`. For all of these, name pages yourself with [the option `page`](sdks/js/README.md#browsers). What it returns stays as it is, only [secrets are removed](#secrets-and-personal-data) as from errors.
+- **A device** is a `phone`, a `tablet` or a `desktop`, as far as the browser says it.
+- **Values are counted in steps,** so `p75` is at most 9% off. It is always on the right side of the borders in the table. LCP under 0.15 or over 57 seconds isn't told apart, and neither is INP under 13 ms or over 4.2 seconds, or CLS over 2.1. CLS under 0.0064 is 0.
+- **A project can have 1,000 pages in a day,** where one that is seen on phones and desktops counts as 2. New ones beyond that are counted together as "other pages", which belong to no environment, and an error on the Errors page says so. For releases, the limits are those of [traces](#traces).
+- **Sentry's browser SDK** sends these numbers too, from version 11 on, for the share of loads that `tracesSampleRate` says. Hoofbeat takes them only when Sentry knows the app's router, such as with its integration for React Router. Otherwise it sends no name of the page, and they are left out. In a route, what stands for a part stays, such as `:id` or `[id]`, and the rest follows the rule above. An envelope can have 100 of them. It sends INP and CLS again when the page is hidden again and they grew. Each report counts, so `count` isn't loads here, and visitors who switch tabs often weigh more.
+- **A project key is no secret in a browser.** Whoever has it can send numbers that are wrong, or use up the 1,000 pages of a day. It never costs you errors.
+- **Private:** no cookies, no visitor ID, no IP address. Kept is only how many loads were in each step in each hour.
+
+100 pages that are seen on phones and desktops in every hour take about 130 MB in 90 days. The most that anyone can make a project take is about 3 GB, or 4 GB with releases that aren't in Latin letters. That is outside the limit for events. With 336,000 rows, each of another release, the answer for 7 days took 0.8 seconds. By release, with the counts of 90 days, it took 1.9 seconds for 100 pages, which is the most that one answer has. Such lists, also those of endpoints, are read one after the other, and nothing else waited longer than 25 milliseconds.
+
+Not covered: a page and alerts for this, single loads, which element was slow, and other numbers, such as TTFB and FCP. What happens after a page was first hidden, such as in another tab, isn't counted, and neither is a page that comes back with the browser's "back" without being loaded, which Google counts as a visit of its own. In a single-page app, all of it belongs to the page that was loaded first, as in Google's own numbers, and moving to another page isn't measured. A page that was left before it showed anything isn't counted either. A phone that dies or a browser that is ended by the system can send nothing. Crawlers and tests with a real browser count as visitors. Two sites in one project share the pages with the same path: give each its own project. For the same reasons, the numbers that Sentry's SDK sends for those two are left out. Numbers of Sentry's SDKs before version 11, and of version 11 with `traceLifecycle: "static"`. If you use both SDKs, a load counts twice.
 
 ## The pages
 
@@ -681,7 +710,7 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 ## Old data
 
-Runs, errors, logs, traces, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
+Runs, errors, logs, traces, page speed, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
 
 Logs, runs, errors and traces may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: first [traces](#traces), then the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
 

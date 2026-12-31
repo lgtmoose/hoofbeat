@@ -1,8 +1,9 @@
 // For browsers: reports what nothing catches, with the steps that led to it. It keeps nothing on
 // the device and says nothing about the visitor, unless the app calls setUser().
 import { addStep, capture, countSession, describe } from "./core.ts";
-import { init as start, platform, reported } from "./core.ts";
+import { init as start, platform, quietly, reported } from "./core.ts";
 import type { Options } from "./core.ts";
+import { measure } from "./vitals.ts";
 
 export { addStep, capture, flush, setTag, setUser } from "./core.ts";
 export type { Attributes, Options } from "./core.ts";
@@ -46,15 +47,6 @@ function allows(type: string, message: string, stack: string): boolean {
   kinds.set(kind, count + 1);
   recent.push(now);
   return true;
-}
-
-/** Nothing here may get in the way of the page. */
-function quietly<T extends unknown[]>(work: (...input: T) => void) {
-  return (...input: T) => {
-    try {
-      work(...input);
-    } catch {} // eslint-disable-line no-empty
-  };
 }
 
 function report(error: unknown): void {
@@ -125,11 +117,19 @@ function watchFetch(): void {
   };
 }
 
+export interface BrowserOptions extends Omit<Options, "uncaught"> {
+  /** The share of page loads whose speed is measured, from 0 to 1. All of them by default. */
+  vitals?: number;
+  /** Names the page for that, from its path. By default, IDs in the path become `:id`. */
+  page?: (path: string) => string | undefined;
+}
+
 /** Call it once, before the rest of the page starts. */
-export function init(options: Omit<Options, "uncaught">): void {
+export function init(options: BrowserOptions): void {
   // A server that renders the page may load this too, and has settings of its own.
   if (typeof window === "undefined") return;
-  start({ ...options, uncaught: false });
+  const { vitals = 1, page: named, ...rest } = options ?? {};
+  start({ ...rest, uncaught: false });
   if (started) return;
   started = true;
   // The step that says it can be gone by then. As long as that is at most.
@@ -149,6 +149,7 @@ export function init(options: Omit<Options, "uncaught">): void {
   document.addEventListener("click", click, { capture: true, passive: true });
   quietly(watchPages)();
   quietly(watchFetch)();
+  if (Math.random() < vitals) quietly(measure)(named);
 }
 
 /**
