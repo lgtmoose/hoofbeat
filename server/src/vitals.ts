@@ -73,6 +73,10 @@ const SUMS = [
   `sum(max(${LOADS})) AS loads`,
   ...COLUMNS.map((name) => `sum(${name}) AS ${name}`),
 ].join(", ");
+/** The release with the most loads in the last day of the page ?3. */
+export const MAIN_RELEASE = `SELECT release FROM vitals
+  WHERE page = ?3 AND hour > (SELECT last FROM pages WHERE id = ?3) - 24
+  GROUP BY release ORDER BY sum(max(${LOADS})) DESC LIMIT 1`;
 const FOUND = `FROM vitals WHERE page IN (SELECT value FROM json_each(?1))
   AND hour BETWEEN ?2 AND ?3 AND (?4 IS NULL OR release = ?4)`;
 /** `hour` can be from a clock that was ahead. */
@@ -185,16 +189,16 @@ export function slowerOf(after: Speeds[], before: Speeds[]): [Vital, Speed] | un
   }
   return undefined;
 }
-/** Whether no time is worse any more, by less than what is told: at most about 1.4 times as much. */
-export function isFastAgain(now: Speeds, was: Speeds): boolean {
-  const known = TIMES.filter((vital) => was[vital].count >= MIN_LOADS);
-  const isFine = (vital: Vital) =>
-    now[vital].count >= MIN_LOADS &&
-    (now[vital].step <= GOOD ||
-      now[vital].step - was[vital].step < 2 ||
-      odds(now[vital], was[vital]) <= 1.5 * odds(was[vital], was[vital]));
-  return known.length > 0 && known.every(isFine);
-}
+/** Whether no time is worse any more, by less than what is told: at most about 1.4 times as much. Only
+ * the one that was told must have enough loads. */
+export const isFastAgain = (now: Speeds, was: Speeds, told: Vital): boolean =>
+  TIMES.every((vital) => {
+    const [is, before] = [now[vital], was[vital]];
+    if (Math.min(is.count, before.count) < MIN_LOADS) return vital !== told;
+    return (
+      is.step <= GOOD || is.step - before.step < 2 || odds(is, before) <= 1.5 * odds(before, before)
+    );
+  });
 
 /** A page with its numbers, and those of the same hours one week before, if all of them are known. */
 export interface Listed extends Speeds {

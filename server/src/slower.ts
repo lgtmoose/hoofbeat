@@ -5,7 +5,7 @@ import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { say } from "./speed-pages.ts";
 import { about, share } from "./trace-pages.ts";
 import { above, change, inSteps, nameOf, OTHER_RELEASES, type Counted } from "./traces.ts";
-import { isFastAgain, PAGE_OWNERS, slowerOf, type Speeds } from "./vitals.ts";
+import { isFastAgain, MAIN_RELEASE, PAGE_OWNERS, slowerOf, type Speeds } from "./vitals.ts";
 import { short } from "./web.ts";
 import { hasNewName } from "./worse.ts";
 
@@ -143,13 +143,14 @@ interface Subject<T> {
   /** Those of a project and environment that ran since an hour, and that no deploy but this one can
    * have made worse: ?4 is its service or release, and ?5 are those of the ones close to it. */
   chosen: string;
-  /** Which deploys can be the one that runs now. */
+  /** Which deploys can be the one that runs now, for the endpoint or page ?3. */
   runs: string;
   sum: (store: Store, ...where: [number, number, number, string?, ...string[]]) => T;
   count: (of: T) => number;
   /** What is worse since a release, if anything. */
   says: (release: string, now: T, after: T[], before: T[]) => string | undefined;
-  isOver: (now: T, was: T) => boolean;
+  /** Whether that is over. The title says what was told. */
+  isOver: (now: T, was: T, title: string) => boolean;
 }
 const ENDPOINTS: Subject<Counted> = {
   table: "endpoints",
@@ -159,7 +160,7 @@ const ENDPOINTS: Subject<Counted> = {
   chosen: `SELECT id, name, service FROM endpoints WHERE project = ?1 AND env = ?2 AND last >= ?3
     AND ?4 IN ('', service)
     AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value IN ('', service))`,
-  runs: "deploys.service IN ('', endpoints.service)",
+  runs: "service IN ('', (SELECT service FROM endpoints WHERE id = ?3))",
   sum: (store, ...where) => store.traces.sum(...where),
   count: ({ requests }) => requests,
   says: (release, now, after, before) => {
@@ -188,8 +189,7 @@ const PAGES: Subject<Speeds> = {
   chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
     WHERE project = ?1 AND env = ?2 AND last >= ?3
       AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value <> ?4)`,
-  runs: `EXISTS (SELECT 1 FROM vitals WHERE page = pages.id AND hour > pages.last - 24
-    AND release IN ('', substr(deploys.release, 1, 100)))`,
+  runs: `(${MAIN_RELEASE}) IN ('', substr(release, 1, 100))`,
   sum: (store, ...where) => store.vitals.sum(...where),
   count: ({ loads }) => loads,
   says: (release, now, after, before) => {
@@ -199,7 +199,8 @@ const PAGES: Subject<Speeds> = {
     const over = `1 in 4 ${is} over about ${say(vital, now[vital].p75)}`;
     return sentence(how!, release, over, say(vital, was.p75));
   },
-  isOver: isFastAgain,
+  isOver: (now, was, title) =>
+    isFastAgain(now, was, title.includes(" answers slower since ") ? "inp" : "lcp"),
 };
 
 /** Such as "is slower since 1.4.2: typically about 510 ms, and at most 120 ms before". */
@@ -247,7 +248,12 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
 async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) {
   if (!spansOf(deploy.time, now)) return;
   const endpoints = await slower(store, ENDPOINTS, deploy, now, fixed);
-  const pages = await slower(store, PAGES, deploy, now, fixed);
+  // The same release can be deployed for several services, and their pages can't be told apart.
+  const again = `SELECT 1 FROM deploys AS own JOIN deploys USING (project) WHERE own.id = ?
+    AND deploys.id < own.id AND same_env(deploys.env) = same_env(own.env)
+    AND substr(deploys.release, 1, 100) = substr(own.release, 1, 100)`;
+  const isAgain = store.rows(again, deploy.id).length > 0;
+  const pages = isAgain ? [] : await slower(store, PAGES, deploy, now, fixed);
   // Some weren't looked at when Hoofbeat stops. Written together, they are one message.
   if ((endpoints.length || pages.length) && !store.isClosing)
     await store.write(() => {
@@ -389,24 +395,31 @@ function tell<T>(store: Store, subject: Subject<T>, deploy: Deploy, found: Found
  * open, and so does what a person opened again.
  */
 async function close<T>(store: Store, subject: Subject<T>, now: number) {
-  const { table, owners, runs: canRun } = subject;
-  const place = `deploys.project = issues.project AND same_env(deploys.env) = same_env(issues.env)
-    AND ${canRun}`;
+  const { table, owners } = subject;
   const open = store.rows(
-    `SELECT issues.id, ${table}.id AS one, deploy AS told,
-       (SELECT id FROM deploys WHERE ${place} ORDER BY time DESC, id DESC LIMIT 1) AS latest
-     FROM issues JOIN deploys AS told ON told.id = deploy JOIN ${table} ON ${table}.id = -owner - ${owners}
+    `SELECT issues.id, title, ${table}.id AS one, deploy
+     FROM issues JOIN ${table} ON ${table}.id = -owner - ${owners}
      WHERE status = 'open' AND owner < 0 AND (changed IS NULL OR changed < back)`,
-  ) as Record<"id" | "one" | "told" | "latest", number>[];
+  ) as { id: number; title: string; one: number; deploy: number }[];
   const last = endOf(now) / HOUR - 1;
-  const done = await inSteps(open, ({ id, one, ...ids }) => {
-    const [told, runs] = [ids.told, ids.latest].map(
-      (deploy) => store.rows("SELECT * FROM deploys WHERE id = ?", deploy)[0] as unknown as Deploy,
-    );
-    if (!told || !runs || last - 23 < Math.ceil(runs.time / HOUR)) return [];
+  const done = await inSteps(open, ({ id, title, one, deploy }) => {
+    const [told] = store.rows("SELECT * FROM deploys WHERE id = ?", deploy) as unknown as Deploy[];
+    if (!told) return [];
+    // Until a day after a deploy, most loads can be from before it.
+    const [runs] = store.rows(
+      `SELECT * FROM deploys WHERE project = ?1 AND same_env(env) = ?2 AND id >= ?4 AND ${subject.runs}
+       ORDER BY time DESC, id DESC LIMIT 1`,
+      told.project,
+      sameEnv(told.env),
+      one,
+      deploy,
+    ) as unknown as Deploy[];
+    if (!runs || last - 23 < Math.ceil(runs.time / HOUR)) return [];
     const day = sinceOf(store, subject, runs.release, one)([last - 23, last]);
     const end = Math.floor(told.time / HOUR) - 1;
-    return subject.isOver(day, beforeOf(store, subject, told)(one, [end - 23, end])) ? id : [];
+    return subject.isOver(day, beforeOf(store, subject, told)(one, [end - 23, end]), title)
+      ? id
+      : [];
   });
   const over = done.flat();
   if (over.length)
