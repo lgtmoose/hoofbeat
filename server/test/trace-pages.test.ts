@@ -9,7 +9,7 @@ import { serve } from "../src/http.ts";
 import { parseOtlpTraces } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
-import { cameBefore, change, type Came, type Numbers } from "../src/traces.ts";
+import { cameBefore, change, releaseBefore, type Came, type Numbers } from "../src/traces.ts";
 
 const HOUR = 3_600_000;
 const WEEK = 168 * HOUR;
@@ -857,4 +857,25 @@ test("a timeline with too much shows the longest, opens a few, and is quick", ()
     open.map(({ span: { id } }) => id),
     ["root", "g0"],
   );
+});
+
+test("no release is blamed for what one that isn't told may have done", async (t) => {
+  const [old, now] = [{ release: "1", hour: 5 }, { release: "3", hour: 9 }]; // prettier-ignore
+  const before = (hour: number, release = "2", deploys = new Map<string, number>()) =>
+    releaseBefore(now, [now, old], new Map([["1", 5], ["3", 9], [release, hour]]), deploys)?.release; // prettier-ignore
+  assert.deepEqual([4, 5, 7, 9, 10].map((hour) => before(hour)), ["1", undefined, undefined, undefined, "1"]); // prettier-ignore
+  // Nobody knows when those without a name came, and one that is told is in the list.
+  assert.deepEqual([before(7, ""), before(7, "other"), before(5, "1")], ["1", "1", "1"]);
+  assert.equal(before(9, "2", new Map([["2", 4 * HOUR]])), "1", "its deploy was earlier");
+
+  const { see, send } = await start(t);
+  const load = (hours: number, version: string, ms: number) =>
+    send(many(60, "/a", { ms }), { "service.version": version }, NOW - hours * HOUR);
+  await load(40, "1", 20);
+  await load(20, "1", 20);
+  await load(0, "3", 300);
+  assert.match(await see("/endpoints/1"), /slower than 1</);
+  // It had no requests in the time that is shown.
+  await load(30, "2", 300);
+  assert.doesNotMatch(await see("/endpoints/1"), /slower than/);
 });

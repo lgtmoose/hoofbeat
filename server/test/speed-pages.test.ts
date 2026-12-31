@@ -265,3 +265,27 @@ test("without any page, the exact lines say how to begin", async (t) => {
     /href="\/speed\/1\?env=only-pages&amp;hours=24"/,
   );
 });
+
+test("no release is blamed for what one that isn't told may have done", async (t) => {
+  const { see, add } = await start(t);
+  const load = (hours: number, release: string, count: number, lcp: number) =>
+    add(count, "/", { lcp }, { release }, NOW - hours * HOUR);
+  const flags = async () => /<span class="flag[^>]*>([^<]*)/.exec(await see("/speed/1"))?.[1];
+  for (let n = 0; n < 9; n++) await load(20 - n, `r${n}`, 50, 2000);
+  await load(2, "new", 50, 9000);
+  assert.equal(await flags(), "shows slower than r8", "all ten are told");
+  // Only the newest and the nine with the most loads are, so this one isn't.
+  await load(9, "between", 1, 9000);
+  assert.equal(await flags(), undefined);
+});
+
+test("endpoints and pages don't push each other's environments out of the menu", async (t) => {
+  const { store, see, add } = await start(t);
+  const requests = [{ endpoint: "GET /", time: NOW, ms: 1, hasFailed: false }];
+  const part = { trace: "a".repeat(32), env: "of-an-endpoint", time: NOW, spans: [], requests };
+  await store.write(() => store.traces.add(1, [part], NOW - 2 * HOUR));
+  for (let n = 0; n < 25; n++) await add(1, "/", { cls: 0 }, { env: `page-${n}` });
+  const page = await see("/speed");
+  assert.match(page, /env=of-an-endpoint"/);
+  assert.equal(new Set(page.match(/env=page-\d+/g)).size, 20);
+});

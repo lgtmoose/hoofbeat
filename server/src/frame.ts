@@ -162,19 +162,22 @@ export const search = (params: URLSearchParams, hint: string, more?: Html) =>
     }
   </form>`;
 
-/** The most environments that only endpoints and pages have. Anyone with a public key can make some up. */
+/** The most environments that only endpoints have, or only pages. Anyone with a public key can make
+ * some up. */
 const MAX_ENVS = 20;
 /** Every environment once, as checks spell it, or else errors. Deploys, endpoints and pages have
  * it in lower case. */
 function envsOf(store: Store) {
   // Those of the last two are the latest of the last 7 days, as the pages don't go further back.
+  const latest = ["endpoints", "pages"].map(
+    (table) => `SELECT env, 1 FROM (SELECT env FROM ${table}
+       WHERE project IN (SELECT id FROM projects) AND last >= ?1 AND env <> ''
+       GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`,
+  );
   const found = store.rows(
     `SELECT env, 4 AS place FROM jobs UNION SELECT env, 3 FROM issues UNION
      SELECT env, 2 FROM deploys UNION
-     SELECT env, 1 FROM (SELECT env FROM
-       (SELECT project, env, last FROM endpoints UNION ALL SELECT project, env, last FROM pages)
-       WHERE project IN (SELECT id FROM projects) AND last >= ? AND env <> ''
-       GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS}) ORDER BY place, env`,
+     ${latest.join(" UNION ")} ORDER BY place, env`,
     Math.floor(Date.now() / 3_600_000) - 168,
   );
   const all = new Map(found.map(({ env }) => [sameEnv(String(env)), String(env)]));

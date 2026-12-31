@@ -5,7 +5,7 @@ import { may, type User } from "./people.ts";
 import { dsnOf } from "./setup.ts";
 import type { Store } from "./store.ts";
 import { choices, chosen, elapsedOf, lasted, sinceOf, wasBefore } from "./trace-pages.ts";
-import { cameAt, cameBefore } from "./traces.ts";
+import { cameAt, releaseBefore } from "./traces.ts";
 import {
   changeOf,
   endsOf,
@@ -252,7 +252,7 @@ init({ dsn: "${dsn}", release: "1.2.3" });</pre>
     const releases = found.releases.sort((a, b) => cameAt(b) - cameAt(a));
     const compare = (index: number) => {
       const here = releases[index]!;
-      const old = releases.slice(index + 1).find((one) => cameBefore(one, here));
+      const old = releaseBefore(here, releases, found.firsts, found.deploys);
       return VITALS.map((vital) => {
         const way = old ? changeOf(vital, here, old) : 0;
         const { more, less } = WORDS[vital];

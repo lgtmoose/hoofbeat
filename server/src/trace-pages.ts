@@ -16,9 +16,9 @@ import { StoreError, type Store } from "./store.ts";
 import { queryOf, timelineOf, type Example, type Row, type Timeline } from "./timeline.ts";
 import {
   cameAt,
-  cameBefore,
   change,
   numbersOf,
+  releaseBefore,
   type Course,
   type Endpoint,
   type Numbers,
@@ -320,7 +320,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const releases = byRelease.sort((a, b) => cameAt(b) - cameAt(a));
     const compare = (index: number) => {
       const here = releases[index]!;
-      const before = releases.slice(index + 1).find((one) => cameBefore(one, here));
+      const before = releaseBefore(here, releases, firsts, deploys);
       if (!before) return false;
       const than = `than ${short(before.release)}`;
       return [

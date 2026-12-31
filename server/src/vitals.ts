@@ -84,8 +84,9 @@ const partsBy = (part: string) => `SELECT ${part} AS part, ${SUMS} ${FOUND} GROU
  * those with the most loads.
  */
 const MAX_TOLD = 10;
-const SPLIT = `WITH firsts AS MATERIALIZED (SELECT release, min(hour) AS first FROM vitals
-    WHERE page IN (SELECT value FROM json_each(?1)) GROUP BY release)
+const FIRSTS = `SELECT release, min(hour) AS first FROM vitals
+  WHERE page IN (SELECT value FROM json_each(?1)) GROUP BY release`;
+const SPLIT = `WITH firsts AS MATERIALIZED (${FIRSTS})
   SELECT *, count(*) OVER () AS releases, row_number() OVER (
     ORDER BY release IN ('', '${OTHER_RELEASES}'), first DESC, loads DESC) = 1 AS isNew
   FROM (SELECT release, ${SUMS} ${FOUND} GROUP BY release)
@@ -361,6 +362,7 @@ export class Vitals {
       const [own, before, releases, course] = (await inSteps(reads, ([sql, start, end]) =>
         this.#store.rows(sql, ids as string, start, end, null),
       )) as [Row[], Row[], Row[], Row[]];
+      const firsts = this.#store.rows(FIRSTS, ids as string);
       // A page doesn't say of which service it is, and two of them can have the same release.
       const deploys = this.#store.rows(
         `SELECT release, min(time) AS time FROM deploys WHERE project = ? AND same_env(env) = ?
@@ -384,6 +386,9 @@ export class Vitals {
           deploy: deployed.get(String(row["release"])),
           ...speedsOf([row]),
         })),
+        /** Also of those that aren't told. */
+        firsts: new Map(firsts.map((one) => [String(one["release"]), Number(one["first"])])),
+        deploys: deployed,
         /** How many there were. Only some of them are told. */
         count: Number(releases[0]?.["releases"] ?? 0),
         course: new Map(course.map((row) => [Number(row["part"]), speedsOf([row])])),
