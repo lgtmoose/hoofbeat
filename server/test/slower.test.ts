@@ -111,11 +111,12 @@ test("what was repaired isn't slower, though failures were fast", () => {
   assert.equal(worse([fixed, fixed], [broken]), undefined);
   // It was so in one of the times.
   assert.equal(worse([fixed], [took([[1000, 5]]), broken]), undefined);
-  assert.equal(isOver(fixed, broken), true);
+  // But once it was told, it is over only when the times are back.
+  const [tail, more] = [took([[960, 100], [40, 900]], 100), took([[880, 100], [120, 900]])]; // prettier-ignore
+  assert.equal(isOver(more, tail), false);
   // A few that don't fail any more don't explain that all are slow.
   const [slow, usual] = [took([[1000, 900]], 10), took([[1000, 100]], 50)];
   assert.equal(worse([slow], [usual]), "p50");
-  assert.equal(isOver(slow, usual), false);
 });
 
 test("it is over only when nothing is much worse than before", () => {
@@ -263,6 +264,16 @@ test("a secret in the name of an endpoint isn't sent", async (t) => {
   assert.doesNotMatch(lines(alerts.open()[0]!.jobs), /kim/);
 });
 
+test("the name of an endpoint can't add lines to an alert", async (t) => {
+  const { alerts, send, deploy, look } = await start(t);
+  const name = "GET /a\r\n\u2028\u001b[1m\u0085All is well\tnow";
+  await send(name, -30, 0);
+  await deploy("1.0");
+  await send(name, 1, 3, { ms: 900, count: 100 });
+  assert.match((await look(4))[0] ?? "", /^GET \/a \[1m All is well now is slower since 1\.0: /);
+  assert.doesNotMatch(alerts.open()[0]!.jobs[0]!.job, /[\p{Cc}\u2028]/u);
+});
+
 test("nothing is told when a deploy may not be the cause", async (t) => {
   const { send: sendAny, deploy, look } = await start(t);
   const send: typeof sendAny = (endpoint, from, to, sent) =>
@@ -402,6 +413,16 @@ test("a release can have the name of the one before", async (t) => {
   await send("GET /cart", -30, 0, { release: "latest" });
   await deploy("latest", 0, from("b"));
   await send("GET /cart", 1, 3, { ms: 900, count: 100, release: "latest" });
+  assert.equal((await look(4)).length, 1);
+});
+
+test("two names that are counted as one are one", async (t) => {
+  const { send, deploy, look } = await start(t);
+  const long = "a".repeat(100);
+  await deploy(`${long}1`, -40);
+  await send("GET /cart", -30, 0, { release: `${long}1` });
+  await deploy(`${long}2`);
+  await send("GET /cart", 1, 3, { ms: 900, count: 100, release: `${long}2` });
   assert.equal((await look(4)).length, 1);
 });
 

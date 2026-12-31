@@ -1,3 +1,4 @@
+import { oneLine } from "./channels.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { about, share } from "./trace-pages.ts";
@@ -72,8 +73,7 @@ export const isOver = (now: Counted, was: Counted) =>
     return (
       is - before < FELT[what] ||
       is <= 1.5 * before ||
-      odds(slowOf(now, was, what)) <= 1.5 * odds(slowOf(was, was, what)) ||
-      isRepair(now, was, what)
+      odds(slowOf(now, was, what)) <= 1.5 * odds(slowOf(was, was, what))
     );
   });
 const isEnough = ({ requests }: Counted) => requests >= MIN_REQUESTS;
@@ -234,8 +234,8 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
   );
   const issues = new Map(all.map((issue) => [issue["owner"], issue]));
   const events = found.flatMap((one): (Found & { event: Event; said: string })[] => {
-    // Before it is cut: half a secret can't be recognised.
-    const said = says({ ...one, name: store.redactData(one.name) }, release);
+    // Before it is cut: half a secret can't be recognised. Anyone with the public key can choose it.
+    const said = says({ ...one, name: store.redactData(oneLine(one.name)) }, release);
     const event: Event = {
       time: now,
       kind: "error",

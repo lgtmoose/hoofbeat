@@ -1,5 +1,6 @@
 import { describe } from "./grouping.ts";
 import type { Deploy, Event, Store } from "./store.ts";
+import { nameOf } from "./traces.ts";
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -68,20 +69,21 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   });
 }
 
-/** Whether no deploy before had this name. One such as "latest" is that of the version before too. */
+/** Whether no deploy before had this name, as it is counted. One such as "latest" is that of the
+ * version before too. */
 export function hasNewName(store: Store, deploy: Deploy): boolean {
   const { id, project, env, service, release, time } = deploy;
-  // One of another service that is an hour old at most can be from the same rollout.
-  return !store.rows(
-    `SELECT 1 FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND release = ?3 AND id < ?6
-       AND (service = ?5 OR time < ?4 AND (service = '' OR ?5 = ''))`,
+  const before = store.rows(
+    // One of another service that is an hour old at most can be from the same rollout.
+    `SELECT DISTINCT release FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND id < ?5
+       AND (service = ?4 OR time < ?3 AND (service = '' OR ?4 = ''))`,
     project,
     env,
-    release,
     time - 2 * PART,
     service,
     id,
-  ).length;
+  );
+  return before.every((one) => nameOf(String(one["release"])) !== nameOf(release));
 }
 
 /** Those that rose, the one with the most first. */

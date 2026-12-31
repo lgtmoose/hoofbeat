@@ -293,11 +293,14 @@ function reserve(message: Message, thread: string | undefined, opened: number): 
   return JSON.stringify({ keys: [...keys, next], acknowledged: false } satisfies Incident);
 }
 
+/** Without line breaks and control characters, so nobody can add lines of their own. */
+export const oneLine = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
+
 function factsOf(message: Message, keys: string[], thread: string | undefined): Facts {
   const broken = message.jobs.some((job) => isBroken(job.status));
   const isTest = message.event === "test";
   const key = keys.at(-1) ?? "";
-  const title = cut(message.title.replace(/[\s\p{Cc}]+/gu, " ").trim(), MAX_TITLE);
+  const title = cut(oneLine(message.title), MAX_TITLE);
   // Each job has its share, so one long error can't hide the others.
   const say = (changes: Message["jobs"]) =>
     cut(
