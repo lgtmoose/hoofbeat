@@ -428,7 +428,7 @@ Then send a test, with the button on the page or with `curl -X POST -H "Authoriz
 - **ntfy and Pushover** are urgent when something breaks that wasn't broken before and in reminders, and normal for the rest, or when the problem was over or answered before the message could be sent. Urgent goes past Pushover's quiet hours.
 - **PagerDuty and Teams** only say that they took a message, not that it was shown.
 - **Long errors are cut** in these channels: a message has at most 1,000 characters, and each job has the same share of them. The link leads to the rest. Text from jobs can't mention anyone or hide a link behind other words, but an app may still make an address that is written out in an error clickable.
-- **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are. `deploys` lists what was [deployed](#releases) when the jobs in it broke.
+- **Webhooks** carry `X-Coworker-Timestamp` and `X-Coworker-Signature`: `v0=` and the hex HMAC-SHA256 of `v0:<timestamp>:<body>`. LGTMoose's coworker routines accept them as they are. `deploys` lists what was [deployed](#releases) when the jobs in it broke. The names and reasons in `jobs` and `changes` are as they were sent, line breaks and control characters included.
 
 ## Errors
 

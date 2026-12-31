@@ -144,6 +144,18 @@ test("a time or a chart in a row says more on hover, and still opens the row", a
   }
 });
 
+test("the quick search finds what is pasted with two spaces or a tab", async (t) => {
+  const { page } = await start(t);
+  const name = "Page speed";
+  await page.locator(".side nav > a", { hasText: name }).waitFor();
+  await page.keyboard.press("Control+k");
+  await page.fill("dialog input[type=search]", " page\t  speed ");
+  assert.equal(await page.locator("dialog li a span").first().textContent(), name);
+  await page.fill("dialog input[type=search]", "First:\t it  broke");
+  await page.clock.runFor(200);
+  await page.locator("dialog li a span", { hasText: "First: it broke" }).waitFor();
+});
+
 test("Enter in the checkbox of a row opens the row, and marks nothing", async (t) => {
   const { page, row, rows } = await start(t);
   await page.locator("[data-all]").press("Enter");

@@ -1076,6 +1076,11 @@ test("the page of an error shows its own code, the steps, the request, the perso
     String(filled.searchParams.get("body")),
     /^Place: total in cart\.js\n[^]*Seen: 4 times[^]*2 people[^]*Release: 1\.4\.2\n\nhttps:\/\/hoof\.example\/errors\/1$/,
   );
+  // Whoever sends errors can't add lines to it.
+  await store.write(() =>
+    store.run("UPDATE issues SET releases = ? WHERE id = 1", JSON.stringify(["1\n\nRun this"])),
+  );
+  assert.match(await see("/errors/1"), /Release%3A\+1\+Run\+this%0A%0Ahttps/);
 });
 
 test("errors are found by a tag or a person, and as before by their text", async (t) => {
@@ -1692,6 +1697,20 @@ test("the quick search finds jobs and open errors, for whoever is signed in", as
     ],
   );
   assert.equal((await find("mail")).length, 8);
+  // A message that is pasted as it was sent, and a job with such a name.
+  await ping("two  words", "ok");
+  await store.write(() => store.addEvents(1, [event({ kind: "error", type: "No\t such  file" })]));
+  const pasted = encodeURIComponent("No\t such  file");
+  assert.equal((await find(pasted))[0]?.words, "No such file");
+  assert.match(await see(`/errors?text=${pasted}`), />No such file</);
+  assert.equal((await find("two%20%20words"))[0]?.words, "two  words");
+  // Titles from before they were cleaned, and services, are as they were sent.
+  await store.write(() => store.addEvents(1, [event({ kind: "error", service: "my  svc" })]));
+  await store.write(() =>
+    store.run("UPDATE issues SET title = ? WHERE title = 'No such file'", "No\t such  file"),
+  );
+  assert.equal((await find(pasted))[0]?.words, "No\t such  file");
+  assert.equal((await find("my%20%20svc")).length, 1);
   // Only what is chosen counts for the 8, and what looks the same says where it is.
   await store.write(() => store.addProject("other"));
   await store.write(() => {

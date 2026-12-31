@@ -9,7 +9,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { watch, type Activity } from "./activity.ts";
 import { canRepeat, type Secrets, type Site } from "./checks.ts";
-import { describe, stackOf } from "./grouping.ts";
+import { describe, oneLine, stackOf } from "./grouping.ts";
 import { MIN_FREE } from "./health.ts";
 import { MAX_MESSAGE, text } from "./ingest.ts";
 import { firstMoment, hear, trim, type Moment } from "./late.ts";
@@ -727,6 +727,7 @@ export class Store {
     this.#db = db;
     watch(db, () => this.#by ?? null);
     db.function("same_env", { deterministic: true }, (env) => sameEnv(String(env)));
+    db.function("one_line", { deterministic: true }, (text) => oneLine(String(text)));
     this.#instance = instance;
     this.#duck = duck;
     this.#reader = reader;
@@ -1186,7 +1187,7 @@ export class Store {
         : found && time - found.time < EARLY_MS;
       return [found?.id ?? null, waits, waits && (service ?? null), waits && time, isSure ? 1 : 0];
     };
-    const where = [service, release].filter(Boolean).join(" ");
+    const where = oneLine([service, release].filter(Boolean).join(" "));
     if (!found) {
       counts.issues?.set(env, (counts.issues.get(env) ?? 0) + 1);
       const added = this.run(
@@ -1235,7 +1236,7 @@ export class Store {
     );
     const isBack = found.status === "fixed" && back;
     const reason = isBack
-      ? `Came back${release ? ` in ${release}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`
+      ? `Came back${release ? ` in ${oneLine(release)}` : ""} after ${found.changed_by ?? "someone"} marked it as fixed`
       : wasIgnored(found, time);
     // An error that was ignored comes from no deploy of now.
     if (reason)
@@ -1274,7 +1275,7 @@ export class Store {
     return this.rows(
       `SELECT * FROM issues WHERE status = ?1 AND (?2 IS NULL OR same_env(env) = same_env(?2))
          AND (?3 IS NULL OR project = ?3)
-         AND (instr(lower(title || ' ' || place || ' ' || coalesce(service, '')), lower(?5))
+         AND (instr(lower(one_line(title || ' ' || place || ' ' || coalesce(service, ''))), lower(?5))
            OR id IN (SELECT coalesce(part, id) FROM issues
              WHERE id IN (SELECT value FROM json_each(?6))))
        ORDER BY last DESC LIMIT ?4`,
@@ -1282,7 +1283,7 @@ export class Store {
       env ?? null,
       project ?? null,
       limit,
-      text,
+      oneLine(text),
       JSON.stringify(also),
     ) as unknown as Issue[];
   }

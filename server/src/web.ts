@@ -27,7 +27,7 @@ import {
   tabs,
 } from "./frame.ts";
 import { problems, UNDELIVERED } from "./health.ts";
-import { describe } from "./grouping.ts";
+import { describe, oneLine } from "./grouping.ts";
 import { historyPages, lookOf } from "./history.ts";
 import { affectedBy, card, feed, incidentPage, PAST_DAYS, shown } from "./incidents.ts";
 import { BadInput } from "./ingest.ts";
@@ -1036,7 +1036,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     link.searchParams.set("title", issue.title);
     // GitHub and most others call it the body.
     const name = tracker.hostname === "linear.app" ? "description" : "body";
-    link.searchParams.set(name, lines.filter(Boolean).join("\n\n"));
+    link.searchParams.set(name, lines.flatMap((line) => (line ? oneLine(line) : [])).join("\n\n"));
     return link.href;
   };
 
@@ -1882,11 +1882,13 @@ ${rules}</textarea>
 
   /** What the quick search finds in the chosen project and environment: jobs and open errors. */
   function quick(params: URLSearchParams) {
-    const wanted = (params.get("text") ?? "").trim().slice(0, 100).toLowerCase();
+    const wanted = oneLine(params.get("text") ?? "")
+      .slice(0, 100)
+      .toLowerCase();
     const filter = filterOf(params);
     const jobs = store
       .jobs()
-      .filter((job) => isIn(filter)(job) && job.name.toLowerCase().includes(wanted));
+      .filter((job) => isIn(filter)(job) && oneLine(job.name).toLowerCase().includes(wanted));
     const note = (what: string, { project, env }: Job | Issue, place = "") =>
       [what, store.projectName(project), env, place].filter(Boolean).join(" · ");
     return [

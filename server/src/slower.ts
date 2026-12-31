@@ -1,5 +1,5 @@
 import { setImmediate } from "node:timers/promises";
-import { oneLine } from "./channels.ts";
+import { oneLine } from "./grouping.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { about, share } from "./trace-pages.ts";

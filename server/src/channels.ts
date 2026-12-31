@@ -2,6 +2,7 @@
 // their answer means. Written from each service's public documentation. Slack, email and the signed
 // webhook are in alerts.ts.
 import { cut, lines, type Channel, type Message } from "./alerts.ts";
+import { oneLine } from "./grouping.ts";
 import { isBroken } from "./rules.ts";
 
 const TIMEOUT = 10_000;
@@ -293,22 +294,13 @@ function reserve(message: Message, thread: string | undefined, opened: number): 
   return JSON.stringify({ keys: [...keys, next], acknowledged: false } satisfies Incident);
 }
 
-/** Without line breaks and control characters, so nobody can add lines of their own. */
-export const oneLine = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
-
 function factsOf(message: Message, keys: string[], thread: string | undefined): Facts {
   const broken = message.jobs.some((job) => isBroken(job.status));
   const isTest = message.event === "test";
   const key = keys.at(-1) ?? "";
   const title = cut(oneLine(message.title), MAX_TITLE);
   // Each job has its share, so one long error can't hide the others.
-  const say = (changes: Message["jobs"]) =>
-    cut(
-      lines(changes, MAX_TEXT)
-        .replace(/(?!\n)\p{Cc}/gu, " ")
-        .trim(),
-      MAX_TEXT,
-    ) || title;
+  const say = (changes: Message["jobs"]) => cut(lines(changes, MAX_TEXT).trim(), MAX_TEXT) || title;
   return {
     icon: broken ? "🔴" : "✅",
     title,
