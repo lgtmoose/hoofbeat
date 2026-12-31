@@ -4,6 +4,7 @@ import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { about, share } from "./trace-pages.ts";
 import { above, change, inSteps, nameOf, OTHER_RELEASES, type Counted } from "./traces.ts";
 import { short } from "./web.ts";
+import { hasNewName } from "./worse.ts";
 
 const HOUR = 3_600_000;
 /** The counts of an hour are read this long after it, as spans can come a little late. */
@@ -13,8 +14,6 @@ const FEWEST = 3;
 const MOST = 23;
 /** Of two deploys this close, nobody knows which one it was. In hours. */
 const APART = 3;
-/** A new version can run this many hours before its deploy is reported. */
-const EARLY = 2;
 /** The most endpoints that are told for one deploy. How many more there are is said. */
 const MAX_TOLD = 10;
 
@@ -95,6 +94,7 @@ export function spansOf(
     before: [
       [end - 23, end],
       // It can have begun before the deploy, or come every day or week at this time.
+      [end, end],
       [end - 2, end],
       [first - 24, last - 24],
       [first - 168, last - 168],
@@ -148,13 +148,12 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   if (found.length && !store.isClosing) await store.write(() => tell(store, deploy, found, now));
 }
 
-/** Reads the numbers of an endpoint from before a deploy, without those of its own version. */
-const beforeOf =
-  (store: Store, { release, time }: Pick<Deploy, "release" | "time">, id: number) =>
-  ([from, to]: Span) => {
-    const only = `(release <> ? OR hour < ${Math.floor(time / HOUR) - EARLY})`;
-    return store.traces.sum(id, from, to, only, nameOf(release));
-  };
+/** Reads the numbers of an endpoint from before a deploy. Its own version can have run on a few
+ * machines for days, unless its name is that of one before. */
+const beforeOf = (store: Store, deploy: Deploy) => {
+  const only = hasNewName(store, deploy) ? ["release <> ?", nameOf(deploy.release)] : [];
+  return (id: number, [from, to]: Span) => store.traces.sum(id, from, to, ...only);
+};
 
 /** Reads those from after it. Another version can still run somewhere, and "other" can be any. */
 const sinceOf =
@@ -183,15 +182,17 @@ async function slower(
     after[0]![0],
     service,
   ) as unknown as Pick<Found, "id" | "name" | "service">[];
+  const until = beforeOf(store, deploy);
   const all = await inSteps(endpoints, (endpoint): Found | undefined => {
     if (store.isClosing) return undefined;
     const since = sinceOf(store, release, endpoint.id);
-    const until = beforeOf(store, deploy, endpoint.id);
     const now = since([after[0]![0], after[2]![1]]);
-    const day = until(before[0]!);
+    const day = until(endpoint.id, before[0]!);
     // Most end here. The day before must have enough, or nobody knows what is usual.
     if (!worse([now], [day])) return undefined;
-    const known = [day, ...before.slice(1).map(until)].filter(isEnough);
+    const known = [day, ...before.slice(1).map((span) => until(endpoint.id, span))].filter(
+      isEnough,
+    );
     const what = worse(after.map(since), known);
     if (!what) return undefined;
     const [was = day] = known.toSorted((a, b) => valueOf(b, what) - valueOf(a, what));
@@ -268,26 +269,32 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
 
 /**
  * Closes what is over: a whole day of the release that runs now is as the one before the deploy that
- * was told. Less than a day would leave out the hours in which it is slow. What can't be judged
- * stays open.
+ * was told, or as the same day one week before, as a Monday isn't like a Sunday. Less than a day
+ * would leave out the hours in which it is slow. What can't be judged stays open.
  */
 async function close(store: Store, now: number) {
   const place = `deploys.project = issues.project AND same_env(deploys.env) = same_env(issues.env)
     AND deploys.service IN ('', endpoints.service)`;
   const open = store.rows(
-    `SELECT issues.id, endpoints.id AS endpoint, told.release, told.time,
+    `SELECT issues.id, endpoints.id AS endpoint, deploy AS told,
        (SELECT id FROM deploys WHERE ${place} ORDER BY time DESC, id DESC LIMIT 1) AS latest
      FROM issues JOIN deploys AS told ON told.id = deploy JOIN endpoints ON endpoints.id = -owner
      WHERE status = 'open' AND owner < 0`,
-  ) as { id: number; endpoint: number; release: string; time: number; latest: number }[];
+  ) as Record<"id" | "endpoint" | "told" | "latest", number>[];
   const last = Math.floor((now - LATE) / HOUR) - 1;
-  const done = await inSteps(open, ({ id, endpoint, latest, ...told }) => {
-    const [runs] = store.rows("SELECT release, time FROM deploys WHERE id = ?", latest);
-    if (!runs || last - 23 < Math.ceil(Number(runs["time"]) / HOUR)) return [];
-    const day = sinceOf(store, String(runs["release"]), endpoint)([last - 23, last]);
-    const end = Math.floor(told.time / HOUR) - 1;
-    const before = beforeOf(store, told, endpoint)([end - 23, end]);
-    return isOver(day, before) ? id : [];
+  const done = await inSteps(open, ({ id, endpoint, ...ids }) => {
+    const [told, runs] = [ids.told, ids.latest].map(
+      (one) => store.rows("SELECT * FROM deploys WHERE id = ?", one)[0] as unknown as Deploy,
+    );
+    if (!told || !runs || last - 23 < Math.ceil(runs.time / HOUR)) return [];
+    const day = sinceOf(store, runs.release, endpoint)([last - 23, last]);
+    const until = beforeOf(store, told);
+    const [first, end] = [Math.ceil(told.time / HOUR), Math.floor(told.time / HOUR) - 1];
+    const before: Span[] = [
+      [end - 23, end],
+      [first - 168, first - 145],
+    ];
+    return before.some((span) => isOver(day, until(endpoint, span))) ? id : [];
   });
   const over = done.flat();
   if (over.length)

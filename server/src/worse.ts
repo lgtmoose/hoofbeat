@@ -68,6 +68,22 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   });
 }
 
+/** Whether no deploy before had this name. One such as "latest" is that of the version before too. */
+export function hasNewName(store: Store, deploy: Deploy): boolean {
+  const { id, project, env, service, release, time } = deploy;
+  // One of another service that is an hour old at most can be from the same rollout.
+  return !store.rows(
+    `SELECT 1 FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND release = ?3 AND id < ?6
+       AND (service = ?5 OR time < ?4 AND (service = '' OR ?5 = ''))`,
+    project,
+    env,
+    release,
+    time - 2 * PART,
+    service,
+    id,
+  ).length;
+}
+
 /** Those that rose, the one with the most first. */
 async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]> {
   const { id, project, env, service, release, time } = deploy;
@@ -88,18 +104,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   const open = new Set(all.filter(({ status }) => status === "open").map((row) => row["id"]));
   const known = all.filter(({ main }) => open.has(main));
   if (!known.length) return [];
-  // A name such as "latest" is that of the version before too. One of another service that is an
-  // hour old at most can be from the same rollout.
-  const isNew = !store.rows(
-    `SELECT 1 FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND release = ?3 AND id < ?6
-       AND (service = ?5 OR time < ?4 AND (service = '' OR ?5 = ''))`,
-    project,
-    env,
-    release,
-    time - 2 * PART,
-    service,
-    id,
-  ).length;
+  const isNew = hasNewName(store, deploy);
   const names = store
     .rows("SELECT DISTINCT service FROM deploys WHERE project = ?", project)
     .map((row) => row["service"]);

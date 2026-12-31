@@ -190,8 +190,6 @@ interface Hour {
   known: Set<string>;
   /** How many more releases it may have. */
   room: number;
-  /** The release that has a row all the same, once there is no more room. */
-  deployed?: string;
 }
 
 export interface Numbers {
@@ -249,6 +247,7 @@ export class Traces {
     const known = new Map<string, number>();
     const events: Event[] = [];
     const today: Today = {};
+    let deployed: ((env: string, service: string) => string) | undefined;
     for (const { trace, time, env, service, release, requests, spans } of parts) {
       let isKept = parseInt(trace.slice(-8), 16) % SHARE === 0;
       for (const { endpoint, hasFailed, ...request } of requests) {
@@ -256,16 +255,8 @@ export class Traces {
         const current = Math.floor(now / HOUR);
         const hour = Math.max(current - 1, Math.min(Math.floor(request.time / HOUR), current));
         const key = JSON.stringify([env, service, endpoint]);
-        const id =
-          known.get(key) ??
-          this.#endpoint(
-            project,
-            sameEnv(env) || "production",
-            service ?? "",
-            endpoint,
-            now,
-            today,
-          );
+        const place = [sameEnv(env) || "production", service ?? ""] as const;
+        const id = known.get(key) ?? this.#endpoint(project, ...place, endpoint, now, today);
         known.set(key, id);
         // Two names can be one endpoint.
         const found = hours.get(`${id} ${hour}`) ?? this.#hour(id, hour);
@@ -279,7 +270,8 @@ export class Traces {
         const hasRow =
           found.known.has(given) ||
           found.room > 0 ||
-          given === (found.deployed ??= this.#deployed(id));
+          // Only without room, so few messages read them.
+          given === (deployed ??= this.#deployed(project))(...place);
         const name = hasRow ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, ms: 0, steps: STEPS.map(() => 0) };
@@ -335,15 +327,20 @@ export class Traces {
     this.#store.addEvents(project, events);
   }
 
-  /** The release that was deployed last where an endpoint is. Nobody can make that up. */
-  #deployed(endpoint: number): string {
-    const [found] = this.#store.rows(
-      `SELECT release FROM deploys JOIN endpoints ON endpoints.project = deploys.project
-         AND endpoints.env = same_env(deploys.env) AND deploys.service IN ('', endpoints.service)
-       WHERE endpoints.id = ? ORDER BY time DESC, deploys.id DESC LIMIT 1`,
-      endpoint,
+  /** Says which release was deployed last where a service is. Nobody can make that up. All deploys
+   * are read once, as a message can have a thousand services. */
+  #deployed(project: number): (env: string, service: string) => string {
+    // With max(), SQLite takes the release from the same row.
+    const rows = this.#store.rows(
+      "SELECT env, service, release, max(time) AS time FROM deploys WHERE project = ? GROUP BY env, service",
+      project,
     );
-    return nameOf(String(found?.["release"] ?? OTHER_RELEASES));
+    const last = new Map(rows.map((row) => [JSON.stringify([row["env"], row["service"]]), row]));
+    return (env, service) => {
+      const [own, all] = [service, ""].map((one) => last.get(JSON.stringify([env, one])));
+      const found = Number(own?.["time"] ?? 0) > Number(all?.["time"] ?? 0) ? own : all;
+      return nameOf(String(found?.["release"] ?? OTHER_RELEASES));
+    };
   }
 
   #hour(endpoint: number, hour: number): Hour {

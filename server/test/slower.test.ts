@@ -129,6 +129,7 @@ test("the hour of the deploy is in no time, and the current hour isn't over", ()
     ],
     before: [
       [976, 999],
+      [999, 999],
       [997, 999],
       [977, 979],
       [833, 835],
@@ -136,7 +137,7 @@ test("the hour of the deploy is in no time, and the current hour isn't over", ()
   });
   assert.deepEqual(spans(1000, 1003.1)?.after[0], [1000, 1000]);
   // The same hours of the day before never reach into the hour of the deploy.
-  assert.equal(spans(1000.5, 1024.1)?.before[2]?.[1], 999);
+  assert.equal(spans(1000.5, 1024.1)?.before[3]?.[1], 999);
   assert.equal(spans(1000.5, 1025.1), undefined);
   assert.equal(spans(1000.5, 900), undefined);
 });
@@ -255,6 +256,9 @@ test("nothing is told when a deploy may not be the cause", async (t) => {
   // It began before the deploy.
   await send("GET /before", -30, -3);
   await send("GET /before", -2, 4, slow);
+  // In the last whole hour, so the deploy may even be the fix.
+  await send("GET /incident", -30, -2, { count: 100 });
+  await send("GET /incident", -1, 4, slow);
   // It is so at this time of each day, or of each week.
   await send("GET /daily", -30, 0);
   await send("GET /daily", -23, -21, { ...slow, count: 400 });
@@ -322,10 +326,44 @@ test("one that is ignored, and a project with a rule against it, hear nothing", 
   assert.equal(alerts.open().length, 1);
 });
 
+test("a version that ran on a few machines before its deploy isn't the one before", async (t) => {
+  const { send, deploy, look } = await start(t);
+  const next = { ms: 900, count: 100, release: "1.1" };
+  await deploy("1.0", -40);
+  await send("GET /cart", -30, 0, { release: "1.0" });
+  await send("GET /cart", -12, 3, next);
+  await deploy("1.1");
+  assert.equal((await look(4)).length, 1);
+  // Nor is it what is usual when it is closed.
+  await send("GET /cart", 4, 27, next);
+  assert.equal((await look(28)).length, 1);
+});
+
+test("a day like the same one a week before closes it, as a Monday isn't like a Sunday", async (t) => {
+  const { send, deploy, look } = await start(t);
+  // It is slower on a weekday, and slowest in some hours of it.
+  await send("GET /cart", -170, -140, { ms: 400, count: 100 });
+  await send("GET /night", -164, -140, { count: 100 });
+  await send("GET /night", -167, -165, { ms: 400, count: 100 });
+  for (const one of ["GET /cart", "GET /night"]) await send(one, -30, 0);
+  await deploy("1.0");
+  for (const one of ["GET /cart", "GET /night"]) {
+    await send(one, 1, 3, { ms: 1500, count: 100 });
+    await send(one, 4, 30, { ms: 400, count: 100 });
+  }
+  assert.equal((await look(4)).length, 2);
+  assert.equal((await look(26)).length, 2);
+  const [left, ...more] = await look(28);
+  assert.deepEqual([left?.slice(0, 10), more.length], ["GET /night", 0]);
+});
+
 test("a release can have the name of the one before", async (t) => {
   const { send, deploy, look } = await start(t);
+  // Its commits say that it is another one.
+  const from = (id: string) => ({ commits: [{ id, author: "Sam", message: "Pay" }] });
+  await deploy("latest", -40, from("a"));
   await send("GET /cart", -30, 0, { release: "latest" });
-  await deploy("latest");
+  await deploy("latest", 0, from("b"));
   await send("GET /cart", 1, 3, { ms: 900, count: 100, release: "latest" });
   assert.equal((await look(4)).length, 1);
 });
@@ -352,6 +390,42 @@ test("the release that was deployed is counted, however many others are made up"
   assert.ok(rows() - before < 27 * 2 + 48, `${rows() - before} rows`);
   assert.equal((await look(4)).length, 1);
   assert.deepEqual(await look(28), []);
+});
+
+test("the deploys are read once for a message, however many endpoints have no room", async (t) => {
+  const { store, project, deploy } = await start(t);
+  await deploy("0", -2, { service: "s0" });
+  await deploy("1", -1);
+  await deploy("2", 0, { service: "s1" });
+  const time = DEPLOY * HOUR + 1000;
+  const send = (release: string) =>
+    store.write(() => {
+      const parts = Array.from({ length: 30 }, (_, n) => ({
+        env: "Production",
+        service: `s${n % 3}`,
+        release,
+        trace: "1".repeat(32),
+        time,
+        requests: [{ endpoint: `GET /${n}`, time, ms: 5, hasFailed: false }],
+        spans: [],
+      }));
+      store.traces.add(project, parts, time);
+    });
+  for (let n = 0; n < 10; n++) await send(`x${n}`);
+  const rows = t.mock.method(store, "rows");
+  const reads = () =>
+    rows.mock.calls.filter((call) => call.arguments[0].includes("FROM deploys")).length;
+  await send("1");
+  assert.equal(reads(), 1);
+  await send("2");
+  rows.mock.restore();
+  // The newest of the service, or of all of them.
+  const kept = store.rows(
+    `SELECT service, release, count(*) AS n FROM requests JOIN endpoints ON id = endpoint
+     WHERE release IN ('1', '2') GROUP BY 1, 2 ORDER BY 1`,
+  );
+  const all = kept.map((row) => [row["service"], row["release"], row["n"]]);
+  assert.deepEqual(all, [["s0", "1", 10], ["s1", "2", 10], ["s2", "1", 10]]); // prettier-ignore
 });
 
 test("a release that is called as the others are together isn't compared", async (t) => {
