@@ -1006,12 +1006,13 @@ test("loads that don't say their release count only when none of the page do", a
   await load("/before", 1, 9, 4300, next);
   // The same with so many releases that they are counted together with these.
   await deploy("1.0", -40);
-  for (let hour = -20; hour <= 9; hour++) {
-    for (const release of ["0.8", "0.9"]) await load("/many", hour, hour, 4300, { release });
-    await load("/many", hour, hour, 4300, hour > 0 ? next : old);
-    await load("/many", hour, hour, 2600, { count: 600 });
-  }
   await deploy("1.1");
+  for (let hour = -20; hour <= 9; hour++) {
+    for (const release of ["0.8", "0.9"])
+      await load("/many", hour, hour, 4300, { release, count: 5 });
+    await load("/many", hour, hour, 4300, hour > 0 ? next : old);
+    await load("/many", hour, hour, 2600, { count: 900 });
+  }
   assert.deepEqual(await look(4), [`/none ${SLOW}`]);
 });
 
