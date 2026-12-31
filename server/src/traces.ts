@@ -141,6 +141,26 @@ export function cameBefore(a: Came, b: Came): boolean {
   return Math.floor(cameAt(a) / size) < Math.floor(cameAt(b) / size);
 }
 
+/**
+ * The release before one, of those that are told, newest first. None when one that isn't told could
+ * have come in between: what got worse may be its fault. `firsts` has the first hour of them all.
+ */
+export function releaseBefore<T extends Came>(
+  here: T,
+  told: T[],
+  firsts: Map<string, number>,
+  deploys: Map<string, number>,
+): T | undefined {
+  const before = told.find((one) => cameBefore(one, here));
+  const names = new Set(["", OTHER_RELEASES, ...told.map(({ release }) => release)]);
+  for (const [release, hour] of before ? firsts : []) {
+    if (names.has(release)) continue;
+    const one = { release, hour, deploy: deploys.get(release) };
+    if (!cameBefore(one, before!) && !cameBefore(here, one)) return undefined;
+  }
+  return before;
+}
+
 /** The fewest requests whose numbers say something. */
 const MIN_REQUESTS = 50;
 /**

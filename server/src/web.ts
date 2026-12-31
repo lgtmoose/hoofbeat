@@ -52,6 +52,7 @@ import { learnSchedule, LEARNED } from "./learn.ts";
 import type { Relay } from "./relay.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
+import { speedPages } from "./speed-pages.ts";
 import { tracePages } from "./trace-pages.ts";
 import {
   STATUS_DAYS,
@@ -174,6 +175,7 @@ const SECTIONS: Record<string, string> = {
   "/": "Jobs",
   "/errors": "Errors",
   "/endpoints": "Endpoints",
+  "/speed": "Page speed",
   "/checks": "Checks",
   "/alerts": "Alerts",
   "/events": "Events",
@@ -393,6 +395,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
 
   const events = eventPages(store, clock, tags);
   const traces = tracePages(store, clock, base.origin, { ago, soon });
+  const speed = speedPages(store, clock, base, soon);
   const history = historyPages(store, alerts, clock, { ago, soon, answered, answer });
   const team = peoplePages(store, options.ways, base.origin, clock, { ago, soon }, keys);
 
@@ -1736,7 +1739,9 @@ ${rules}</textarea>
     if (pathname === "/status.xml")
       return asset("application/atom+xml; charset=utf-8", feed(store, base, clock()));
     const [, kind, id] =
-      /^\/(jobs|alerts|errors|endpoints|events|checks|incidents)\/(\d{1,15})$/.exec(pathname) ??
+      /^\/(jobs|alerts|errors|endpoints|speed|events|checks|incidents)\/(\d{1,15})$/.exec(
+        pathname,
+      ) ??
       /^\/(traces)\/([0-9a-f]{32})$/.exec(pathname) ??
       [];
     if (
@@ -1757,6 +1762,7 @@ ${rules}</textarea>
         "/account",
         "/errors",
         "/endpoints",
+        "/speed",
         "/checks",
         "/alerts",
         "/events",
@@ -1849,8 +1855,10 @@ ${rules}</textarea>
     if (pathname === "/alerts") return history.list(user, searchParams);
     if (pathname === "/releases") return releasesPage(user, searchParams);
     if (pathname === "/endpoints") return traces.list(user, searchParams);
+    if (pathname === "/speed") return speed.list(user, searchParams);
     const slow =
       (kind === "endpoints" && (await traces.one(user, Number(id), searchParams))) ||
+      (kind === "speed" && (await speed.one(user, Number(id), searchParams))) ||
       (kind === "traces" && (await traces.trace(user, id ?? "")));
     if (slow) return slow;
     if (pathname === "/events") return events.list(user, searchParams);

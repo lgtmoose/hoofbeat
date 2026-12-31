@@ -16,9 +16,9 @@ import { StoreError, type Store } from "./store.ts";
 import { queryOf, timelineOf, type Example, type Row, type Timeline } from "./timeline.ts";
 import {
   cameAt,
-  cameBefore,
   change,
   numbersOf,
+  releaseBefore,
   type Course,
   type Endpoint,
   type Numbers,
@@ -68,35 +68,57 @@ export const share = ({ failed, requests }: Numbers) => {
 const many = (count: number, one: string, more = `${one}s`) =>
   `${count.toLocaleString("en")} ${count === 1 ? one : more}`;
 
+/** One of some values in the address, or the first. */
+export const chosen = <T extends object>(
+  params: URLSearchParams,
+  name: string,
+  all: T,
+  usual: string,
+) => {
+  const given = params.get(name) ?? "";
+  return (Object.hasOwn(all, given) ? given : usual) as keyof T & string;
+};
+/** Links that set one value in the address. */
+export const choices = (
+  params: URLSearchParams,
+  path: string,
+  name: string,
+  all: Record<string, string>,
+  here: string,
+  place = "",
+): Choice[] =>
+  Object.entries(all).map(([value, words]) => {
+    const query = new URLSearchParams(params);
+    query.set(name, value);
+    return { to: `${path}?${query.toString()}${place}`, words, here: value === here };
+  });
+/** What a number was one week before. `way` is 1 when it got worse, and -1 when it got better. */
+export const wasBefore = (way: number, words: string) => {
+  const look = ["", "worse", "better"].at(way);
+  const sign = ["", "↑ ", "↓ "].at(way);
+  const title = way && `${way > 0 ? "Worse" : "Better"} than one week before`;
+  return html`<small class="sub ${look}" title="${title || "One week before"}"
+    >${sign}was ${words}</small
+  >`;
+};
+/** The part of the whole hours that is over, as those of one week before are. */
+export const elapsedOf = (now: number, hours: number) => {
+  const whole = Math.floor(now / HOUR) - Math.floor(now / HOUR - hours) + 1;
+  return (now / HOUR - Math.floor(now / HOUR - hours)) / whole;
+};
+/** `since` is the hour in which the counts begin. */
+export const sinceOf = (now: number, hours: number, since: number) => {
+  const start = Math.floor(now / HOUR - hours);
+  const iso = new Date((since < Infinity ? Math.max(start, since) : start) * HOUR).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+};
+
 export function tracePages(
   store: Store,
   clock: () => number,
   origin: string,
   { ago, soon }: { ago: (time: number) => Html; soon: (time: number) => Html },
 ) {
-  /** One of some values in the address, or the first. */
-  const chosen = <T extends object>(
-    params: URLSearchParams,
-    name: string,
-    all: T,
-    usual: string,
-  ) => {
-    const given = params.get(name) ?? "";
-    return (Object.hasOwn(all, given) ? given : usual) as keyof T & string;
-  };
-  const choices = (
-    params: URLSearchParams,
-    path: string,
-    name: string,
-    all: Record<string, string>,
-    here: string,
-    place = "",
-  ): Choice[] =>
-    Object.entries(all).map(([value, words]) => {
-      const query = new URLSearchParams(params);
-      query.set(name, value);
-      return { to: `${path}?${query.toString()}${place}`, words, here: value === here };
-    });
   /** What a number was one week before, and whether that is worth a look. */
   const was = (
     now: Numbers,
@@ -106,12 +128,7 @@ export function tracePages(
   ) => {
     if (!before?.requests) return false;
     const way = what === "requests" ? 0 : change(now, before, what);
-    const look = ["", "worse", "better"].at(way);
-    const sign = ["", "↑ ", "↓ "].at(way);
-    const title = way && `${way > 0 ? "Worse" : "Better"} than one week before`;
-    return html`<small class="sub ${look}" title="${title || "One week before"}"
-      >${sign}was ${words}</small
-    >`;
+    return wasBefore(way, words);
   };
   /** The four numbers with those of one week before. The requests then ran for whole hours. */
   const compared = (now: Numbers, before: Numbers | undefined, elapsed: number) => {
@@ -124,17 +141,6 @@ export function tracePages(
       p95: html`${about(now.p95)} ${was(now, before, "p95", before ? about(before.p95) : "")}`,
     };
   };
-  const elapsedOf = (now: number, hours: number) => {
-    const whole = Math.floor(now / HOUR) - Math.floor(now / HOUR - hours) + 1;
-    return (now / HOUR - Math.floor(now / HOUR - hours)) / whole;
-  };
-  /** `since` is the hour in which the counts begin. */
-  const sinceOf = (now: number, hours: number, since: number) => {
-    const start = Math.floor(now / HOUR - hours);
-    const iso = new Date((since < Infinity ? Math.max(start, since) : start) * HOUR).toISOString();
-    return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
-  };
-
   /** How slow an endpoint was over time. */
   function trend(course: Course | undefined, first: number, last: number) {
     const all = Array.from({ length: last - first + 1 }, (_, index) => course?.get(first + index));
@@ -298,7 +304,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
             return ms === null ? undefined : ms / 1000;
           },
           isTime,
-          say: (seconds) => about(seconds * 1000),
+          ...(isTime && { say: (seconds) => about(seconds * 1000) }),
         })}
       </section>`;
     };
@@ -314,7 +320,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const releases = byRelease.sort((a, b) => cameAt(b) - cameAt(a));
     const compare = (index: number) => {
       const here = releases[index]!;
-      const before = releases.slice(index + 1).find((one) => cameBefore(one, here));
+      const before = releaseBefore(here, releases, firsts, deploys);
       if (!before) return false;
       const than = `than ${short(before.release)}`;
       return [

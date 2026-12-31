@@ -58,8 +58,8 @@ interface Drawing<T> {
   /** What the value has to be is a dashed line, if it is near the values. */
   rules?: Rule[];
   isTime: boolean;
-  /** How a time is said. */
-  say?: (seconds: number) => string;
+  /** How a value is said, or a line of the scale. */
+  say?: (value: number, isLine: boolean) => string;
 }
 
 /** One line, with a mark for each run that went wrong. A step is a run. */
@@ -69,7 +69,7 @@ export function draw<T extends { time: number; level: string; broke?: string }>(
   valueOf,
   rules = [],
   isTime,
-  say = took,
+  say = (value) => (isTime ? took(value) : exact(value)),
 }: Drawing<T>): Html {
   const all = runs.toReversed();
   const values = all.map(valueOf);
@@ -95,7 +95,7 @@ export function draw<T extends { time: number; level: string; broke?: string }>(
       if (before === undefined && after === undefined) dots += `M${x} ${y(value)}h0`;
     }
     const isBad = level === "fail" || broke;
-    const shown = value !== undefined && (isTime ? say(value) : exact(value));
+    const shown = value !== undefined && say(value, false);
     const how = level === "fail" ? ", failed" : broke && ", broke a rule";
     const title = `${at(time)}: ${shown || "not sent"}${how || ""}`;
     return html`<g>
@@ -106,7 +106,7 @@ export function draw<T extends { time: number; level: string; broke?: string }>(
   });
   return html`<div class="plot">
     <small>
-      ${lines.toReversed().map((value) => html`<span>${isTime && value ? say(value) : label(value, lines)}</span>`)}
+      ${lines.toReversed().map((value) => html`<span>${isTime && value ? say(value, true) : label(value, lines)}</span>`)}
     </small>
     <svg
       class="chart"

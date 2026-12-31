@@ -12,6 +12,7 @@
   --link: #2445c8;
   --good: #1f7a3a;
   --bad: #b42318;
+  --fair: #8a5a00;
   --bars: #8d94a2;
   --shade: 0 8px 24px rgb(11 13 16 / 14%);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -34,6 +35,7 @@
     --link: #93a9ff;
     --good: #5fd38a;
     --bad: #ff8f86;
+    --fair: #e8b04a;
     --bars: #596170;
     --shade: 0 8px 24px rgb(0 0 0 / 60%);
   }
@@ -610,6 +612,9 @@ nav small {
 .list .was {
   width: 124px;
 }
+.list .vital {
+  width: 116px;
+}
 .list .when {
   width: 112px;
   font-variant-numeric: tabular-nums;
@@ -1007,7 +1012,8 @@ ul > li {
 /* The state of something, as a colour and a sign. */
 .good::before,
 .bad::before,
-.idle::before {
+.idle::before,
+.verdict::before {
   display: inline-block;
   width: 15px;
   height: 15px;
@@ -1034,6 +1040,20 @@ ul > li {
 }
 .mark::before {
   margin-right: 5px;
+}
+/* What Google says of the speed of a page. */
+.verdict::before {
+  margin-right: 5px;
+}
+.verdict.fair::before {
+  background: var(--fair);
+  color: var(--surface);
+  content: "!";
+}
+.verdict.poor::before {
+  background: var(--bad);
+  color: var(--surface);
+  content: "✕";
 }
 .tag {
   color: var(--muted);
@@ -1370,6 +1390,36 @@ summary {
   line-height: 18px;
 }
 
+.numbers.speeds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  border-block: 0;
+}
+.speeds > section {
+  margin: 0;
+}
+.speeds svg {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin: 8px 0 4px;
+}
+/* A gap between two colours, for who can't tell them apart. */
+.speeds rect {
+  stroke: var(--surface);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.speeds .good {
+  fill: var(--good);
+}
+.speeds .fair {
+  fill: var(--fair);
+}
+.speeds .poor {
+  fill: var(--bad);
+}
+
 /* With less room the bars are below the names. */
 @container (max-width: 700px) {
   .axis,
@@ -1641,6 +1691,7 @@ svg g:hover {
     line-height: 14px;
   }
   #pages > a[href^="/endpoints"],
+  #pages > a[href^="/speed"],
   #pages > a[href^="/releases"],
   #pages > a[href^="/events"] {
     display: none;
@@ -1880,6 +1931,16 @@ svg g:hover {
 @media (max-width: 760px) {
   .list .was {
     width: 106px;
+  }
+  .list .vital {
+    width: 82px;
+    padding-inline: 2px;
+  }
+  .vital > .sub {
+    font-size: 11px;
+  }
+  .vital > .verdict::before {
+    margin-right: 3px;
   }
 }
 
