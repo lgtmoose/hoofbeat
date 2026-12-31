@@ -131,7 +131,7 @@ test("a reader sees everything and changes nothing, on every page", async (t) =>
   await store.write(() => store.addCheck(1, check, site, time.now));
   await store.flush();
   const paths = ["/", "/jobs/1", "/jobs/2", "/alerts", "/alerts/1", "/errors", "/errors/1"];
-  paths.push("/events", "/events/1", "/checks", "/projects", "/endpoints");
+  paths.push("/events", "/events/1", "/checks", "/projects", "/endpoints", "/speed");
   for (const path of paths) {
     const [status, text] = await see(path);
     assert.equal(status, 200, path);
@@ -146,6 +146,7 @@ test("a reader sees everything and changes nothing, on every page", async (t) =>
     for (const action of ["", "pause", "add", "delete"])
       assert.equal(await act(path, { action, status: "fixed", hours: "0" }), 403, path);
   assert.match((await see("/endpoints"))[1], /Bearer%20&lt;project key&gt;/);
+  assert.match((await see("/speed"))[1], /dsn: "https:\/\/&lt;project key&gt;@/);
   assert.equal((await see("/people"))[0], 403);
   assert.equal((await ask("/checks/2", undefined, { cookie })).headers.get("location"), "/jobs/2");
   assert.equal(store.job(1)?.state.status, "failing");
