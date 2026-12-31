@@ -66,8 +66,6 @@ export const platform = {
   /** Whether a request outlives its page. */
   keepalive: false,
   stack: (text: string) => text.slice(0, 100_000),
-  /** How much of a message is sent. The server keeps this much. */
-  longest: 10_000,
   allows: (_type: string, _message: string, _stack: string) => true,
   /** The path of the page. */
   page: (): string | undefined => undefined,
@@ -364,8 +362,8 @@ export function describe(error: unknown) {
     }
     message = String(isError(error) ? error.message : error);
   } catch {} // eslint-disable-line no-empty
-  // An error may hold a whole query or response.
-  return { type, message: message.slice(0, platform.longest), stack: platform.stack(stack) };
+  // An error may hold a whole query or response. The server keeps this much of a message.
+  return { type, message: message.slice(0, 10_000), stack: platform.stack(stack) };
 }
 
 /** Reports an error, as an OpenTelemetry log record. */
@@ -390,7 +388,7 @@ export async function report(
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,
     severityText: "ERROR",
-    body: { stringValue: message },
+    // Without a `body`: the server doesn't read it, and a browser limits how much is sent.
     attributes: [
       ...pairs({
         "url.path": platform.page(),

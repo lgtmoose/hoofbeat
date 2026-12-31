@@ -17,6 +17,8 @@ const listen = (handle) =>
     const server = createServer(handle).listen(0, () => resolve([server, server.address().port]));
   });
 
+// First, as without a browser nothing else may stay open.
+const browser = await chromium.launch();
 /** What arrived at the stand-in for Hoofbeat, which is on another origin, as it usually is. */
 const got = [];
 /** The sessions that were counted. */
@@ -153,7 +155,6 @@ const slowPage = `<!doctype html>
   });
 </script>`;
 
-const browser = await chromium.launch();
 const base = `http://localhost:${port}`;
 let failed = false;
 

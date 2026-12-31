@@ -134,8 +134,7 @@ export function init(options: BrowserOptions): void {
   started = true;
   // The step that says it can be gone by then. As long as that is at most.
   const path = () => location.pathname.slice(0, 200);
-  // A report holds the message twice, and has to be short for the same reason as the stack.
-  Object.assign(platform, { keepalive: true, stack: shorten, longest: 2000, allows, page: path });
+  Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });
   session = countSession();
   addEventListener("error", (event) => {
     const { message, filename, lineno, colno } = event;
