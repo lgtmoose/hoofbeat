@@ -523,13 +523,14 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 - **When Hoofbeat can't be reached,** both try again for about 10 seconds, and then these requests aren't counted.
 - **Errors come with the logs:** an exception that is logged with pino or with Python's `logging` is an error here, with a link to its trace. So is one that nothing catches in Flask. In Express and FastAPI, one that nothing catches is only a failed request, unless you log it. One that is logged deeper and raised again then counts twice.
 
-  In Express, after the last route and your own error handlers, with pino as `log`:
+  In Express, after the last route, with pino as `log`. Before your own error handlers it also logs what those answer, such as a wrong input without a `status`. After them, it only gets what they pass on:
 
   ```js
   app.use((err, req, res, next) => {
     // Broken JSON and the like have a 4xx. If the answer has begun, Express cuts the connection.
-    const isTheirs = [err.status, err.statusCode].some((code) => code >= 400 && code < 500);
-    if (res.headersSent || !isTheirs) log.error({ err }, "request failed");
+    const isStatus = (code) => Number.isInteger(code) && code >= 400 && code < 600;
+    const status = [err.status, err.statusCode].find(isStatus) ?? 500;
+    if (res.headersSent || status >= 500) log.error({ err }, "request failed");
     next(err);
   });
   ```
