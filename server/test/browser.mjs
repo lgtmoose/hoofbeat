@@ -1,5 +1,5 @@
-// Tries the script of the pages in a real Chromium: `pnpm test:browser`. It needs Playwright, which
-// isn't a dependency because it downloads a browser, so `pnpm check` doesn't run this.
+// Tries the script of the pages in a real Chromium: `pnpm test:browser`. `pnpm check` doesn't run
+// this, as the browser is a download of its own: `pnpm exec playwright install --only-shell chromium`.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";

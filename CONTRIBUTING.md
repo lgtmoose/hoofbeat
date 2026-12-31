@@ -8,7 +8,7 @@
 
 The SDKs' tests take about a minute, because they wait for servers that hang. They and those of the command-line tool also start the real server, so run `pnpm install` first.
 
-The JavaScript SDK and the script of the pages aren't tried in a browser: `pnpm -r test:browser` does that, and needs Playwright. The BullMQ test is skipped without `redis-server`.
+`pnpm check` doesn't try the JavaScript SDK and the script of the pages in a browser, but CI does: `pnpm -r test:browser`. Before the first time, get the browser with `pnpm exec playwright install --only-shell chromium`. The BullMQ test is skipped without `redis-server`.
 
 - **Small on purpose.** Make things work with as little code as possible. Prefer deleting code to adding it, and discuss a new dependency first.
 - **Rules are pure.** `server/src/rules.ts` never reads a clock, a file or the network. Each rule has a test in plain times.
