@@ -251,7 +251,9 @@ test("a secret in the name of an endpoint isn't sent", async (t) => {
 });
 
 test("nothing is told when a deploy may not be the cause", async (t) => {
-  const { send, deploy, look } = await start(t);
+  const { send: sendAny, deploy, look } = await start(t);
+  const send: typeof sendAny = (endpoint, from, to, sent) =>
+    sendAny(endpoint, from, to, { service: "api", ...sent });
   const slow = { ms: 900, count: 100 };
   // It began before the deploy.
   await send("GET /before", -30, -3);
@@ -261,7 +263,7 @@ test("nothing is told when a deploy may not be the cause", async (t) => {
   await send("GET /incident", -1, 4, slow);
   // It is so at this time of each day, or of each week.
   await send("GET /daily", -30, 0);
-  await send("GET /daily", -23, -21, { ...slow, count: 400 });
+  await send("GET /daily", -23, -21, slow);
   await send("GET /daily", 1, 4, slow);
   await send("GET /weekly", -167, -165, slow);
   await send("GET /weekly", -30, 0);
@@ -280,10 +282,10 @@ test("nothing is told when a deploy may not be the cause", async (t) => {
     await send("GET /cart", -30, 0, elsewhere);
     await send("GET /cart", 1, 4, { ...slow, ...elsewhere });
   }
-  await send("GET /cart", -30, 0, { service: "api" });
+  await send("GET /cart", -30, 0);
   await deploy("7", 0, { service: "api" });
   assert.deepEqual(await look(4), []);
-  await send("GET /cart", 1, 4, { ...slow, service: "api" });
+  await send("GET /cart", 1, 4, slow);
   assert.equal((await look(5)).length, 1);
 });
 
