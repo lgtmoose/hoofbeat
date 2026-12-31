@@ -898,6 +898,35 @@ test("a page is told only when no other release was deployed near it", async (t)
   }
 });
 
+test("pages that can't be read hide no endpoint, and the other way round", async (t) => {
+  const { store, send, load, deploy, look } = await start(t);
+  t.mock.method(console, "error", () => {});
+  await send("GET /cart", -30, 0);
+  await load("/checkout", -30, 0, 2600);
+  await deploy("1.1");
+  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
+  await load("/checkout", 1, 9, 4300);
+  const broken = () => {
+    throw new Error("broken");
+  };
+  const vitals = t.mock.method(store.vitals, "sum", broken);
+  const [one, ...none] = await look(4);
+  assert.match(one ?? "", /^GET \/cart is slower/);
+  assert.deepEqual(none, []);
+  vitals.mock.restore();
+  // Endpoints that can't be read, when they would be told and when they would be closed.
+  await store.write(() => store.run("UPDATE deploys SET told = NULL"));
+  await store.write(() => store.run("DELETE FROM issues"));
+  const traces = t.mock.method(store.traces, "sum", broken);
+  assert.deepEqual(await look(5), [`/checkout ${SLOW}`]);
+  traces.mock.restore();
+  assert.equal((await look(6)).length, 2);
+  await deploy("1.2", 10);
+  await load("/checkout", 11, 40, 2600);
+  t.mock.method(store.traces, "sum", broken);
+  assert.match((await look(36)).join("|"), /^GET \/cart is slower[^|]+$/);
+});
+
 test("what was told of a page closes a day after the fix, also with deploys of others", async (t) => {
   const { store, load, deploy, look } = await start(t);
   for (const page of ["/fixed", "/slow", "/ignored"]) {

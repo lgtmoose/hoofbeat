@@ -220,9 +220,9 @@ function sentence(how: string, release: string, is: string, was: string): string
 export async function compareEndpoints(store: Store, now: number): Promise<void> {
   const end = endOf(now);
   if (store.meta("slower") === String(end)) return;
-  await close(store, ENDPOINTS, now)
-    .then(() => close(store, PAGES, now))
-    .catch((error: unknown) => console.error("What is slower can't be closed:", error));
+  const isLeftOpen = (error: unknown) => console.error("What is slower can't be closed:", error);
+  await close(store, ENDPOINTS, now).catch(isLeftOpen);
+  await close(store, PAGES, now).catch(isLeftOpen);
   const deploys = store.rows(
     "SELECT * FROM deploys WHERE coalesce(told, 0) < 3 AND time BETWEEN ? AND ?",
     end - (MOST + 1) * HOUR,
@@ -237,9 +237,7 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
     // There can be many in a day, so others get their turn in between.
     await setImmediate();
     if (store.isClosing) return;
-    await compare(store, deploy, now, fixed).catch((error: unknown) =>
-      console.error(`What ran before and after ${deploy.release} can't be compared:`, error),
-    );
+    await compare(store, deploy, now, fixed);
   }
   // One that failed is tried again in the next hour, and not every minute.
   if (!store.isClosing) await store.write(() => store.meta("slower", String(end)));
@@ -247,19 +245,25 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
 
 async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) {
   if (!spansOf(deploy.time, now)) return;
-  const endpoints = await slower(store, ENDPOINTS, deploy, now, fixed);
+  const failed = (error: unknown) => {
+    console.error(`What ran before and after ${deploy.release} can't be compared:`, error);
+    return [];
+  };
+  const endpoints = await slower(store, ENDPOINTS, deploy, now, fixed).catch(failed);
   // The same release can be deployed for several services, and their pages can't be told apart.
   const again = `SELECT 1 FROM deploys AS own JOIN deploys USING (project) WHERE own.id = ?
     AND deploys.id < own.id AND same_env(deploys.env) = same_env(own.env)
     AND substr(deploys.release, 1, 100) = substr(own.release, 1, 100)`;
   const isAgain = store.rows(again, deploy.id).length > 0;
-  const pages = isAgain ? [] : await slower(store, PAGES, deploy, now, fixed);
+  const pages = isAgain ? [] : await slower(store, PAGES, deploy, now, fixed).catch(failed);
   // Some weren't looked at when Hoofbeat stops. Written together, they are one message.
   if ((endpoints.length || pages.length) && !store.isClosing)
-    await store.write(() => {
-      tell(store, ENDPOINTS, deploy, endpoints, now);
-      tell(store, PAGES, deploy, pages, now);
-    });
+    await store
+      .write(() => {
+        tell(store, ENDPOINTS, deploy, endpoints, now);
+        tell(store, PAGES, deploy, pages, now);
+      })
+      .catch(failed);
 }
 
 /** Reads the numbers of one from before a deploy. Its own version can have run on a few
