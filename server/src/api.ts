@@ -379,7 +379,8 @@ export function api(
             "With device or release, a page has a row for each of them, and `limit` still counts pages. For each page, 10 releases are told: the newest, and those with the most loads",
         },
         hours: HOURS,
-        limit: LIMIT,
+        // Other lists wait for this one.
+        limit: { ...LIMIT, maximum: 100 },
       },
       run: async ({ input: { project, by, hours = 24, limit = 100, ...only } }) => {
         return store.vitals.pages(

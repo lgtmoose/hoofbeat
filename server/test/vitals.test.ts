@@ -110,6 +110,7 @@ test("each load is counted by page, device and release", async (t) => {
   assert.equal((await read("/vitals?limit=1"))["pages"].length, 1);
   assert.match((await read("/vitals?device=fridge"))["error"], /device/);
   assert.match((await read("/vitals?hours=169"))["error"], /hours/);
+  assert.match((await read("/vitals?limit=101"))["error"], /limit/);
   assert.deepEqual((await read("/endpoints"))["endpoints"], [], "a page is no endpoint");
   const { environments } = (await read("/projects"))["projects"][0];
   assert.deepEqual(environments, ["production", "staging"]);
