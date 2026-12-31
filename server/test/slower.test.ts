@@ -827,47 +827,6 @@ test("an endpoint that is told early doesn't hide a page that has its loads late
   assert.equal(told.length, 2);
 });
 
-test("only the loads of the new release count, where they say theirs", async (t) => {
-  const { load, deploy, look } = await start(t);
-  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
-  for (const page of ["/slow", "/old", "/other"]) await load(page, -30, 0, 2600, old);
-  await deploy("1.0", -40);
-  // It ran for a few of them before it was deployed for all.
-  await load("/slow", -9, 0, 4300, next);
-  await deploy("1.1");
-  // Many still have the page open, or come back to it, with what they loaded before.
-  await load("/slow", 1, 4, 2600, old);
-  await load("/slow", 1, 4, 4300, next);
-  // What is slow is the old one.
-  await load("/old", 1, 4, 9000, old);
-  await load("/old", 1, 4, 2600, next);
-  // Somebody made up many releases, but nobody can make up a deploy.
-  for (let n = 0; n < 10; n++) await load("/other", 1, 4, 9000, { release: `made-up-${n}` });
-  await load("/other", 1, 4, 9000, next);
-  const told = await look(5);
-  assert.deepEqual(told.map((one) => String(one.split(" ")[0])).toSorted(), ["/other", "/slow"]);
-});
-
-test("the release that was deployed last is told apart, however many are open", async (t) => {
-  const { load, deploy, look } = await start(t);
-  const others = async (from: number, to: number, ms: number, all: string[]) => {
-    for (const release of all) await load("/checkout", from, to, ms, { release, count: 20 });
-  };
-  await others(-30, 0, 2600, ["0.8", "0.9", "1.0"]);
-  await deploy("1.1", 0, { service: "web" });
-  await others(1, 9, 2600, ["0.8", "0.9", "1.0"]);
-  await load("/checkout", 1, 9, 4300, { release: "1.1" });
-  assert.equal((await look(4)).length, 1);
-  await deploy("1.2", 10, { service: "web" });
-  // Another service has names of its own.
-  await deploy("7", 10.1, { service: "api" });
-  for (let hour = 11; hour <= 35; hour++) {
-    await others(hour, hour, 4300, ["0.8", "1.1"]);
-    await load("/checkout", hour, hour, 2600, { release: "1.2" });
-  }
-  assert.deepEqual(await look(36), []);
-});
-
 test("a page isn't told for what nobody feels, or what isn't sure", async (t) => {
   const { load, deploy, look } = await start(t);
   const often = (slow: number) => Array.from({ length: 20 }, (_, n) => (n < slow ? 9000 : 1500));
@@ -952,24 +911,21 @@ test("pages that can't be read hide no endpoint, and the other way round", async
 
 test("what was told of a page closes a day after the fix, also with deploys of others", async (t) => {
   const { store, load, deploy, look } = await start(t);
-  // Longer than what is kept of it with the loads, and not cut in the middle of an emoji.
-  const next = `${"9".repeat(91)}${"🚀".repeat(20)}`;
   for (const page of ["/fixed", "/slow", "/ignored"]) {
-    await load(page, -30, 0, 2600, { release: "1.0" });
-    await load(page, 1, 9, 4300, { release: "1.1" });
+    await load(page, -30, 0, 2600);
+    await load(page, 1, 9, 4300);
   }
   await deploy("1.1", 0, { service: "web" });
   assert.equal((await look(4)).length, 3);
   const [ignored] = store.issues("open", { text: "/ignored" });
   await store.write(() => store.resolve(ignored!.id, "ignored", "Sam", (DEPLOY + 5) * HOUR));
-  await deploy(next, 10, { service: "web" });
+  await deploy("1.2", 10, { service: "web" });
   await deploy("7", 14, { service: "api" });
-  await load("/fixed", 11, 40, 2600, { release: next });
-  for (const page of ["/slow", "/ignored"]) await load(page, 11, 40, 4300, { release: next });
-  // Some still have the slow one open.
-  await load("/fixed", 11, 40, 9000, { release: "1.1", count: 50 });
-  assert.equal((await look(34)).length, 2);
-  assert.deepEqual(await look(36), [`/slow ${SLOW}`]);
+  await load("/fixed", 11, 40, 2600);
+  for (const page of ["/slow", "/ignored"]) await load(page, 11, 40, 4300);
+  // The last 24 hours have some from before the deploy, and then too many from before the fix.
+  for (const hour of [20, 26]) assert.equal((await look(hour)).length, 2);
+  assert.deepEqual(await look(34), [`/slow ${SLOW}`]);
 });
 
 test("a rollout is told once for pages, however many services it is for", async (t) => {
@@ -982,61 +938,25 @@ test("a rollout is told once for pages, however many services it is for", async 
   for (const hour of [4, 5]) assert.equal((await look(hour)).length, 10);
 });
 
-test("a deploy is compared for pages only when its release has a new name", async (t) => {
-  const { load, deploy, look } = await start(t);
-  await deploy("1.1", -48, { service: "web" });
-  // It was slow already since then, but most still have the version before open.
-  await load("/checkout", -47, 0, 2600, { release: "1.0", count: 200 });
-  await load("/checkout", -47, 9, 4300, { release: "1.1" });
-  await deploy("1.1", 0, { service: "api" });
-  assert.deepEqual(await look(4), []);
-});
-
-test("loads that don't say their release count only when none of the page do", async (t) => {
-  const { load, deploy, look } = await start(t);
-  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
-  await load("/none", -30, 0, 2600);
-  await load("/none", 1, 9, 4300);
-  // Of another app that has the same address, and only after the deploy.
-  await load("/after", -30, 9, 2600, old);
-  await load("/after", 1, 9, 4300);
-  // It was there before too, and hides that the app with a release was as slow.
-  await load("/before", -30, 9, 2600, { count: 200 });
-  await load("/before", -30, 0, 4300, old);
-  await load("/before", 1, 9, 4300, next);
-  // The same with so many releases that they are counted together with these.
-  await deploy("1.0", -40);
-  await deploy("1.1");
-  for (let hour = -20; hour <= 9; hour++) {
-    for (const release of ["0.8", "0.9"])
-      await load("/many", hour, hour, 4300, { release, count: 5 });
-    await load("/many", hour, hour, 4300, hour > 0 ? next : old);
-    await load("/many", hour, hour, 2600, { count: 900 });
+test("a page is compared by time, whatever release its loads or the deploy say", async (t) => {
+  const build = [{ id: "a build", author: "Sam", message: "x" }];
+  for (const [name, sent, count] of [
+    // Slow since a deploy of the web app two days ago, and some still have the version before open.
+    ["1.1", { service: "api" }, 0],
+    ["7", { service: "api" }, 1],
+    // As every build is called, or the version that somebody goes back to.
+    ["1.0", { service: "web", commits: build }, 1],
+  ] as const) {
+    const { load, deploy, look } = await start(t);
+    await deploy("1.0", -60, { service: "web" });
+    if (!count) await deploy("1.1", -48, { service: "web" });
+    await load("/checkout", -47, 9, 2600, { release: "1.0", count: 10 });
+    await load("/checkout", -47, 0, count ? 2600 : 4300, { release: "1.1" });
+    await deploy(name, 0, sent);
+    await load("/checkout", 1, 9, 4300, { release: "1.1" });
+    const told = count ? [`/checkout ${SLOW.replace("1.1", name)}`] : [];
+    assert.deepEqual(await look(4), told, name);
   }
-  assert.deepEqual(await look(4), [`/none ${SLOW}`]);
-});
-
-test("what was told of a page is closed only by the release that most visitors have", async (t) => {
-  const { store, load, deploy, look } = await start(t);
-  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
-  await deploy("1.0", -60, { service: "web" });
-  await load("/slow", -30, 0, 2600, old);
-  await deploy("1.1", 0, { service: "web" });
-  await load("/slow", 1, 4, 4300, next);
-  assert.equal((await look(4)).length, 1);
-  // Most of the last day was before the deploy.
-  assert.equal((await look(5)).length, 1);
-  // Another service gets the name that the pages had, and somebody still has them open.
-  await deploy("1.0", 8, { service: "api" });
-  await load("/slow", 5, 35, 2600, { ...old, count: 50 });
-  await load("/slow", 5, 35, 4300, next);
-  assert.equal((await look(36)).length, 1);
-  // When most have one of those that are counted together, nobody knows how it is.
-  await deploy("1.2", 37, { service: "web" });
-  await load("/slow", 38, 62, 2600, { release: "1.2" });
-  await load("/slow", 38, 62, 4300, { release: "x", count: 90 });
-  await store.write(() => store.run("UPDATE vitals SET release = 'other' WHERE release = 'x'"));
-  assert.equal((await look(63)).length, 1);
 });
 
 test("a number with few loads keeps no page open, unless it is the one that was told", async (t) => {

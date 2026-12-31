@@ -278,18 +278,6 @@ test("nobody can fill the disk with releases of one page", async (t) => {
   for (const time of more) await add(time, ...releases(30));
   assert.ok(count("vitals") <= 48 + 24, `${count("vitals")} rows`);
   assert.equal((await list(NOW, {}))[0]?.cls.count, 24 * 30, "all are counted");
-  // However many were deployed, only the last two in this environment always have a row.
-  const deploy = (name: number, env: string, minute: number) => {
-    const { release } = releases(30)[name]!;
-    const sent = { release, service: `${name}`, env, commits: [] };
-    return store.write(() => store.deploy(1, sent, NOW + minute * 60_000));
-  };
-  for (let n = 0; n < 30; n++) await deploy(n, "production", n);
-  await deploy(5, "staging", 40);
-  for (let n = 25; n < 75; n++) await add(NOW + n * HOUR, ...releases(30));
-  const last = store.rows("SELECT hour, substr(release, 1, 5) AS name FROM vitals ORDER BY hour DESC, release LIMIT 72"); // prettier-ignore
-  assert.deepEqual(new Set(last.map(({ name }) => name)), new Set(["other", "v28-x", "v29-x"]));
-  assert.equal(Number(last[0]?.["hour"]) - Number(last[71]?.["hour"]), 23);
 });
 
 test("the limit is about pages, and each has its releases, the newest one too", async (t) => {

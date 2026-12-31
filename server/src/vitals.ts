@@ -24,10 +24,6 @@ const MAX_PAGES = 1000;
 const MAX_NAME = 200;
 const MAX_RELEASES = 10;
 const MAX_ROWS = 48;
-/** Of the releases that were deployed last, this many always have a row. Nobody can make them up. */
-const MAX_DEPLOYED = 2;
-const DEPLOYED = `SELECT same_env(env) AS env, name_of(release) AS release FROM deploys
-  WHERE project = ? GROUP BY 1, 2 ORDER BY max(time) DESC`;
 /** All others beyond the most pages, from any environment, so they have none. */
 const OTHERS = "other pages";
 
@@ -77,10 +73,6 @@ const SUMS = [
   `sum(max(${LOADS})) AS loads`,
   ...COLUMNS.map((name) => `sum(${name}) AS ${name}`),
 ].join(", ");
-/** The release with the most loads in the last day of the page ?3. */
-export const MAIN_RELEASE = `SELECT release FROM vitals
-  WHERE page = ?3 AND hour > (SELECT last FROM pages WHERE id = ?3) - 24
-  GROUP BY release ORDER BY sum(max(${LOADS})) DESC LIMIT 1`;
 const FOUND = `FROM vitals WHERE page IN (SELECT value FROM json_each(?1))
   AND hour BETWEEN ?2 AND ?3 AND (?4 IS NULL OR release = ?4)`;
 /** `hour` can be from a clock that was ahead. */
@@ -140,12 +132,8 @@ function speedsOf(rows: Row[]): Speeds {
     const counts = columns.map((one) => rows.reduce((sum, row) => sum + Number(row[one]), 0));
     const sum = (from: number, to = STEPS) => counts.slice(from, to).reduce((a, b) => a + b, 0);
     const step = stepAt(counts, 0.75);
-    const speed = {
-      p75: step < 0 ? null : valueAt(vital, step),
-      count: sum(0),
-      step,
-      steps: counts,
-    };
+    const p75 = step < 0 ? null : valueAt(vital, step);
+    const speed = { p75, count: sum(0), step, steps: counts };
     return [vital, { ...speed, good: sum(0, GOOD + 1), poor: sum(lastFair(vital) + 1) }];
   });
   const loads = rows.reduce((sum, row) => sum + Number(row["loads"]), 0);
@@ -224,12 +212,10 @@ export class Vitals {
 
   add(project: number, loads: Load[], now: number) {
     const hour = Math.floor(now / HOUR);
-    let deployed: Row[] | undefined;
     for (const { env, release = "", page, device, values } of loads) {
       // The address of a page can hold a secret, and half of one couldn't be recognised.
       const name = Array.from(this.#store.redactData(page)).slice(0, MAX_NAME).join("");
-      const place = sameEnv(env) || "production";
-      const id = this.#page(project, place, name, device, now);
+      const id = this.#page(project, sameEnv(env) || "production", name, device, now);
       const rows = this.#store.rows(
         "SELECT hour, release FROM vitals WHERE page = ? AND hour > ?",
         id,
@@ -237,14 +223,7 @@ export class Vitals {
       );
       const own = rows.filter((row) => row["hour"] === hour);
       const given = nameOf(release);
-      const hasRow =
-        own.some((row) => row["release"] === given) ||
-        (own.length < MAX_RELEASES && rows.length < MAX_ROWS) ||
-        // Only without room, so few messages read them.
-        (deployed ??= this.#store.rows(DEPLOYED, project))
-          .filter((row) => row["env"] === place)
-          .slice(0, MAX_DEPLOYED)
-          .some((row) => row["release"] === given);
+      const isRoom = own.length < MAX_RELEASES && rows.length < MAX_ROWS;
       const counted = VITALS.map((vital) => {
         const value = values[vital];
         return value === undefined ? "" : vital + stepOf(vital, value);
@@ -253,7 +232,7 @@ export class Vitals {
         ADD,
         id,
         hour,
-        hasRow ? given : OTHER_RELEASES,
+        isRoom || own.some((row) => row["release"] === given) ? given : OTHER_RELEASES,
         ...COLUMNS.map((one) => Number(counted.includes(one))),
       );
     }
@@ -350,14 +329,9 @@ export class Vitals {
     });
   }
 
-  /** The numbers of a page on one device, from one hour to another. Loads without a release count only
-   * when none had one in its last day, or they can be of another app. "other" can have them too. */
-  sum(id: number, from: number, to: number, only = "1", ...values: string[]): Speeds {
-    const sql = `SELECT ${SUMS} FROM vitals WHERE page = ?1 AND hour BETWEEN ?2 AND ?3 AND ${only}
-      AND release <> '${OTHER_RELEASES}'
-      AND (release <> '' OR NOT EXISTS (SELECT 1 FROM vitals WHERE page = ?1 AND release <> ''
-        AND hour > (SELECT last FROM pages WHERE id = ?1) - 24))`;
-    return speedsOf(this.#store.rows(sql, id, from, to, ...values));
+  /** The numbers of a page on one device, from one hour to another. */
+  sum(id: number, from: number, to: number): Speeds {
+    return speedsOf(this.#store.rows(WHOLE, `[${id}]`, from, to, null));
   }
 
   /** The pages with loads since an hour, each with its number on each device, also of older ones. */
