@@ -521,7 +521,29 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 
 - **If nothing arrives,** such as with a wrong key, both say nothing by themselves. `OTEL_LOG_LEVEL=error` in Node and `OTEL_PYTHON_LOG_CORRELATION=true` in Python make them print why.
 - **When Hoofbeat can't be reached,** both try again for about 10 seconds, and then these requests aren't counted.
-- **Errors come with the logs:** an exception that is logged with pino or with Python's `logging` is an error here, with a link to its trace. So is one that nothing catches in Flask. In Express and FastAPI, one that nothing catches is only a failed request.
+- **Errors come with the logs:** an exception that is logged with pino or with Python's `logging` is an error here, with a link to its trace. So is one that nothing catches in Flask. In Express and FastAPI, one that nothing catches is only a failed request, unless you log it. One that is logged deeper and raised again then counts twice.
+
+  In Express, after the last route, with pino as `log`:
+
+  ```js
+  app.use((err, req, res, next) => {
+    log.error({ err }, "request failed");
+    next(err);
+  });
+  ```
+
+  In FastAPI, with `import logging`:
+
+  ```python
+  @app.middleware("http")
+  async def log_errors(request, call_next):
+      try:
+          return await call_next(request)
+      except Exception:
+          logging.exception("request failed")
+          raise
+  ```
+
 - **Health checks count** as any other endpoint. In Python, `OTEL_PYTHON_EXCLUDED_URLS=health` leaves out addresses with "health" in them.
 
 Tried with Node 24, `auto-instrumentations-node` 0.85, Express 5.3, Fastify 5.12, pg 8.23 and pino 10.4, and with Python 3.13, `opentelemetry-distro` 0.67b2, Flask 3.1 also in gunicorn 27, FastAPI 0.170 in uvicorn 0.58 and psycopg 3.3. Not tried: other frameworks, databases and languages.
