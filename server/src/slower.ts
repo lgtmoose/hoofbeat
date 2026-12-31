@@ -256,10 +256,9 @@ async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) 
   if ((endpoints.length || pages.length) && !store.isClosing)
     await store
       .write(() => {
-        // A message shows no more of both together.
-        const most = endpoints.length && pages.length ? MAX_TOLD / 2 : MAX_TOLD;
-        tell(store, ENDPOINTS, deploy, endpoints, now, most);
-        tell(store, PAGES, deploy, pages, now, most);
+        // A message shows no more than 10 of both together.
+        const told = tell(store, PAGES, deploy, pages, now, MAX_TOLD / 2);
+        tell(store, ENDPOINTS, deploy, endpoints, now, MAX_TOLD - told);
       })
       .catch(failed);
 }
@@ -342,10 +341,10 @@ function tell<T>(
   found: Found[],
   now: number,
   most: number,
-) {
+): number {
   const { id, project, env, release } = deploy;
   // Another server can have told it by now.
-  if (!found.length || isTold(store, subject, id)) return;
+  if (!found.length || isTold(store, subject, id)) return 0;
   const rules = store.filters(project).flatMap(({ rule, off }) => (off ? [] : rule));
   // Read once, as there can be many of both.
   const all = store.rows(
@@ -396,6 +395,7 @@ function tell<T>(
     );
     store.run("UPDATE deploys SET told = coalesce(told, 0) | ? WHERE id = ?", subject.told, id);
   }
+  return Math.min(events.length, most);
 }
 
 /**

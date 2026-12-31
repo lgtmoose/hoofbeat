@@ -935,7 +935,7 @@ test("a rollout is told once for pages, however many services it is for", async 
   for (const [n, service] of ["web", "api", "worker"].entries())
     await deploy("1.1", n / 10, { service });
   for (const page of all) await load(page, 1, 4, 4300);
-  for (const hour of [4, 5]) assert.equal((await look(hour)).length, 10);
+  for (const hour of [4, 5]) assert.equal((await look(hour)).length, 5);
 });
 
 test("the first deploy of a rollout can be reported last", async (t) => {
@@ -975,6 +975,12 @@ test("a message with many endpoints has room for pages", async (t) => {
   assert.match(said, /, and 7 more endpoints got worse/);
   assert.match(said, /, and 7 more pages got worse/);
   assert.equal(store.issues("open").filter((issue) => issue.title.includes("/page-")).length, 5);
+  // What pages don't need, or are ignored for, is left to endpoints.
+  store.run("DELETE FROM issues WHERE title NOT LIKE '/page-%'");
+  store.run("UPDATE issues SET status = 'ignored'");
+  store.run("DELETE FROM pages WHERE id NOT IN (SELECT -owner - 1099511627776 FROM issues)");
+  store.run("UPDATE deploys SET told = NULL");
+  assert.equal((await look(5)).length, 10);
 });
 
 test("a page is compared by time, whatever release its loads or the deploy say", async (t) => {
