@@ -238,6 +238,9 @@ test("a chart of times says no more than the numbers above it", async (t) => {
   assert.match(await plots(1), /UTC: &gt; 46 s</);
   assert.doesNotMatch(await plots(1), /second/);
   assert.match(await plots(2), /UTC: &lt; 1 ms</);
+  // How many came or failed isn't a time.
+  const counts = (await see("/endpoints/1")).split("<h3>Failed")[1]!.match(/<title>.*?<\/title>/g)!;
+  assert.deepEqual(new Set(counts.map((one) => one.split("UTC: ")[1])), new Set(["not sent</title>", "0</title>", "3</title>"])); // prettier-ignore
 });
 
 test("a request that took as long as a card number is still listed", async (t) => {
