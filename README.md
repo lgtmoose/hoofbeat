@@ -527,15 +527,14 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 
   ```js
   app.use((err, req, res, next) => {
-    const codes = [err.status, err.statusCode, res.statusCode];
-    // The status that Express answers with. If the answer has begun, it cuts the connection.
-    const status = codes.find((code) => Number.isInteger(code) && code >= 400 && code < 600) ?? 500;
-    if (res.headersSent || status >= 500) log.error({ err }, "request failed");
+    // Broken JSON and the like have a 4xx. If the answer has begun, Express cuts the connection.
+    const isTheirs = [err.status, err.statusCode].some((code) => code >= 400 && code < 500);
+    if (res.headersSent || !isTheirs) log.error({ err }, "request failed");
     next(err);
   });
   ```
 
-  That leaves out every error with a 4xx in its `status`, such as for broken JSON, but also one that an HTTP client took over from another service: catch that one yourself. A visitor who leaves during a streamed answer can be an error too, with the code `ERR_STREAM_PREMATURE_CLOSE`. And `pino-http` logs one of its own beside it for each answer of 500 or more.
+  That leaves out every error with a 4xx in its `status` or `statusCode`, such as for broken JSON, but also one that an HTTP client took over from another service: catch that one yourself. A visitor who leaves during a streamed answer can be an error too, with the code `ERR_STREAM_PREMATURE_CLOSE`. And `pino-http` logs one of its own beside it for each answer of 500 or more.
 
   In FastAPI:
 
