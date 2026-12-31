@@ -41,9 +41,11 @@ type receiver struct {
 func start(t *testing.T) *receiver {
 	r := &receiver{mode: "202"}
 	r.Server = httptest.NewServer(r)
+	// It keeps its port. What failed is tried again for half a minute, and must not reach the next
+	// test's server.
 	t.Cleanup(func() {
+		r.set("202")
 		r.CloseClientConnections()
-		r.Close()
 	})
 	hoofbeat.Init(hoofbeat.Options{DSN: r.dsn(), Env: "test"})
 	return r
@@ -110,8 +112,7 @@ func (r *receiver) states() []string {
 	return states
 }
 
-// count is of the errors with this message, which must be one that no other test has. An earlier test's report that is tried again can arrive
-// here too, when this server got the port of that one.
+// count is of the errors with this message.
 func (r *receiver) count(message string) int {
 	found := 0
 	for _, sent := range r.errors() {
