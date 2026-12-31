@@ -1,6 +1,5 @@
 import { describe } from "./grouping.ts";
 import type { Deploy, Event, Store } from "./store.ts";
-import { nameOf } from "./traces.ts";
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -69,9 +68,9 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   });
 }
 
-/** Whether no deploy before had this name, as it is counted. One such as "latest" is that of the
- * version before too. */
-export function hasNewName(store: Store, deploy: Deploy): boolean {
+/** Whether no deploy before had this name. One such as "latest" is that of the version before too.
+ * `nameOf` says how names are compared, as requests keep less of them than errors. */
+export function hasNewName(store: Store, deploy: Deploy, nameOf = (name: string) => name): boolean {
   const { id, project, env, service, release, time } = deploy;
   const before = store.rows(
     // One of another service that is an hour old at most can be from the same rollout.

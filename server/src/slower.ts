@@ -126,16 +126,18 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
   await close(store, now).catch((error: unknown) =>
     console.error("What is slower can't be closed:", error),
   );
+  const others = `FROM deploys AS other WHERE other.project = deploys.project AND other.id <> deploys.id
+    AND same_env(other.env) = same_env(deploys.env)
+    AND (other.service IN ('', deploys.service) OR deploys.service = '')`;
   const deploys = store.rows(
-    `SELECT * FROM deploys WHERE time BETWEEN ?1 AND ?2 AND NOT EXISTS (
-       SELECT 1 FROM deploys AS other WHERE other.project = deploys.project AND other.id <> deploys.id
-         AND same_env(other.env) = same_env(deploys.env)
-         AND (other.service IN ('', deploys.service) OR deploys.service = '')
-         AND other.time > deploys.time - ${APART * HOUR})
-       AND NOT EXISTS (SELECT 1 FROM issues WHERE deploy = deploys.id AND owner < 0)`,
+    `SELECT *, (SELECT min(time) ${others} AND other.time > deploys.time) AS until
+     FROM deploys WHERE time BETWEEN ?1 AND ?2
+       AND NOT EXISTS (SELECT 1 ${others}
+         AND other.time > deploys.time - ${APART * HOUR} AND other.time <= deploys.time)
+       AND NOT EXISTS (SELECT 1 FROM issues WHERE deploy = deploys.id AND owner < 0) ORDER BY time`,
     now - (MOST + 2) * HOUR,
     now,
-  ) as unknown as Deploy[];
+  ) as unknown as (Deploy & { until: number | null })[];
   for (const deploy of deploys) {
     if (store.isClosing) return;
     await compare(store, deploy, now).catch((error: unknown) =>
@@ -146,8 +148,9 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
   if (!store.isClosing) await store.write(() => store.meta("slower", hour));
 }
 
-async function compare(store: Store, deploy: Deploy, now: number) {
-  const spans = spansOf(deploy.time, now);
+async function compare(store: Store, deploy: Deploy & { until: number | null }, now: number) {
+  // The hour of the next deploy has some of both. What came before it is the work of this one.
+  const spans = spansOf(deploy.time, Math.min(now, (deploy.until ?? now) + LATE));
   const found = spans ? await slower(store, deploy, spans) : [];
   // Some weren't looked at when Hoofbeat stops.
   if (found.length && !store.isClosing) await store.write(() => tell(store, deploy, found, now));
@@ -156,7 +159,7 @@ async function compare(store: Store, deploy: Deploy, now: number) {
 /** Reads the numbers of an endpoint from before a deploy. Its own version can have run on a few
  * machines for days, unless its name is that of one before. */
 const beforeOf = (store: Store, deploy: Deploy) => {
-  const only = hasNewName(store, deploy) ? ["release <> ?", nameOf(deploy.release)] : [];
+  const only = hasNewName(store, deploy, nameOf) ? ["release <> ?", nameOf(deploy.release)] : [];
   return (id: number, [from, to]: Span) => store.traces.sum(id, from, to, ...only);
 };
 

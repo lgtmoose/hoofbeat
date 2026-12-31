@@ -323,6 +323,51 @@ test("without a deploy, or with two close to each other, nothing is told", async
   assert.deepEqual(await look(5), []);
 });
 
+test("a later deploy doesn't hide what the one before did, and isn't blamed for it", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  const slow = { ms: 900, count: 100 };
+  for (const one of ["GET /cart", "GET /pay"]) await send(one, -30, 0);
+  await deploy("1.0");
+  await send("GET /cart", 1, 4, slow);
+  // This is of the next one, which is there before anyone looked.
+  await send("GET /cart", 5, 9, { ...slow, ms: 5000 });
+  await send("GET /pay", 1, 4);
+  await send("GET /pay", 5, 9, slow);
+  await deploy("1.1", 4);
+  assert.deepEqual(await look(7), [
+    "GET /cart is slower since 1.0: typically about 860 ms, and at most 110 ms before",
+  ]);
+  await store.write(() =>
+    store.resolve(store.issues("open")[0]!.id, "fixed", "Sam", (DEPLOY + 7.5) * HOUR),
+  );
+  assert.deepEqual((await look(8)).toSorted(), [
+    "GET /cart is slower since 1.1: typically about 4.9 s, and at most 860 ms before",
+    "GET /pay is slower since 1.1: typically about 860 ms, and at most 110 ms before",
+  ]);
+});
+
+test("what one deploy did isn't told for the next one too", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await deploy("1.0");
+  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
+  await deploy("1.1", 4);
+  assert.match((await look(7))[0] ?? "", /since 1\.0/);
+  await store.write(() =>
+    store.resolve(store.issues("open")[0]!.id, "fixed", "Sam", (DEPLOY + 7.5) * HOUR),
+  );
+  for (const hour of [8, 9, 10]) assert.deepEqual(await look(hour), []);
+});
+
+test("two deploys are too close until the first ran for 3 whole hours", async (t) => {
+  const { send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
+  await deploy("1.0");
+  await deploy("1.1", 3);
+  for (const hour of [4, 5, 7, 9]) assert.deepEqual(await look(hour), []);
+});
+
 test("one that is ignored, and a project with a rule against it, hear nothing", async (t) => {
   const { store, project, alerts, send, deploy, look } = await start(t);
   const slower = async (at: number, release: string) => {

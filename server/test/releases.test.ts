@@ -999,6 +999,32 @@ test("what was merged into an error counts for it when releases are compared", a
   ]);
 });
 
+test("releases are told apart by their whole names", async (t) => {
+  const { store, time, fail, project } = await start(t);
+  const now = time.now;
+  const send = async (ago: number, count: number, release?: string) => {
+    time.now = now - ago;
+    for (let n = 0; n < count; n++) await fail("Refused", release);
+  };
+  const [old, next] = ["1", "2"].map((end) => "a".repeat(100) + end) as [string, string];
+  await send(22 * HOUR, 1, old);
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  for (const [release, ago] of [
+    [old, 5 * HOUR],
+    [next, 20 * MINUTE],
+  ] as const)
+    // prettier-ignore
+    await store.write(() =>
+      store.deploy(project, { release, env: "production", commits: [] }, now - ago),
+    );
+  // It ran already before its deploy was over.
+  await send(25 * MINUTE, 30, next);
+  await send(10 * MINUTE, 30, next);
+  await store.flush();
+  await compareDeploys(store, now);
+  assert.equal(store.issues("open", { text: "does worse" }).length, 1);
+});
+
 test("a release is only said to do worse when what was usual is known", async (t) => {
   // A setting can remove what the message is found by.
   const { store, time, fail, project } = await start(t, { remove: ["fingerprint"] });
