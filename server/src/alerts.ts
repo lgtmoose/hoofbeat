@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
+import { oneLine } from "./grouping.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
 import type { Filter, Store } from "./store.ts";
 
@@ -725,7 +726,7 @@ export class Alerts {
 
 export function label({ job, env, project }: Change): string {
   const where = [project, env !== "production" && env].filter(Boolean).join(", ");
-  return where ? `${job} (${where})` : job;
+  return oneLine(where ? `${job} (${where})` : job);
 }
 
 export function title(jobs: Change[]): string {

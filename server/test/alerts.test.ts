@@ -12,11 +12,13 @@ import {
   email,
   lines,
   slack,
+  title,
   webhook,
   type AlertOptions,
   type Channel,
   type Message,
 } from "../src/alerts.ts";
+import { describe } from "../src/grouping.ts";
 import { problems } from "../src/health.ts";
 import { Store } from "../src/store.ts";
 
@@ -461,4 +463,46 @@ test("what is still broken comes first, however much of it there is", async (t) 
       ?.jobs.map(({ job }) => job),
     ["b", "a"],
   );
+});
+
+test("what an app sends can't add lines to an alert, or turn its text around", async (t) => {
+  const { store, alerts, now } = await setup(t, []);
+  const bad = "\r\n\u2028\u2029\u0085\u001b\u202e\u2066";
+  const error = {
+    time: now(),
+    kind: "error" as const,
+    env: `a${bad}b`,
+    type: `E1${bad}c`,
+    message: "d\r\u2028\u202ee",
+    service: `f${bad}g`,
+    release: `h${bad}i`,
+    data: { attributes: { "exception.stacktrace": "E: x\n    at j\r\u202ek (/app/l.js:1:2)" } },
+  };
+  const told = async () => {
+    await store.write(() => alerts.group(now()));
+    return alerts.open()[0]!.jobs;
+  };
+  await store.write(() => store.addEvents(1, [error]));
+  const [first] = await told();
+  assert.equal(title([first!]), "New error: E1 c: d e (a b)");
+  assert.equal(lines([first!]), "E1 c: d e (a b): New at j k in l.js from f g h i");
+  // One that comes back says the release too, and a job can have such a name.
+  await store.write(() => {
+    store.resolve(first!.issue!, "fixed", "Sam", now() - 1);
+    store.addEvents(1, [{ ...error, release: `2${bad}0` }]);
+    store.ping(1, { job: `m${bad}n`, env: "production", state: "fail" }, now());
+  });
+  // The next errors wait to share one message.
+  await store.write(() => alerts.group(now() + 10 * MINUTE));
+  const all = alerts.open().flatMap(({ jobs }) => lines(jobs).split("\n"));
+  assert.equal(all.length, 2, all.join("|"));
+  assert.match(all.join("|"), /Came back in 2 0 after Sam/);
+  assert.match(all.join("|"), /m n: /);
+  // They are grouped as before this was cleaned.
+  const words = { time: 1, kind: "error" as const, message: "x\r\u2028y" };
+  assert.deepEqual(
+    [error, words].map((one) => describe(one).hash),
+    ["df340f235649a8860bf5ba03a82fa82a", "bd8135b58a775099342e9d70f0891753"],
+  );
+  assert.equal(describe({ ...words, message: "\u202e" }).title, "Unknown error");
 });

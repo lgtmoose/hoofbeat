@@ -137,6 +137,11 @@ function parse(text: string): Frame[] {
 }
 
 /** Some of the patterns here take far longer on a long name. */
+/** Without line breaks, control characters and marks that turn text around. Anyone with a public key
+ * could otherwise add lines to an alert, or make it read as something else. */
+export const oneLine = (text: string) =>
+  text.replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu, " ").trim();
+
 const short = (value: unknown) =>
   typeof value === "string" || typeof value === "number" ? String(value).slice(0, 500) : "";
 
@@ -270,10 +275,10 @@ export function describe(event: Event, isSplit = false): Problem {
       ? chosen.flatMap((part) => (/^{{\s*default\s*}}$/.test(short(part)) ? usual : [part]))
       : usual;
   if (isSplit) parts.push(normal());
-  const title = [event.type, message.split("\n")[0]].filter(Boolean).join(": ") || "Unknown error";
+  const title = oneLine([event.type, message.split("\n")[0]].filter(Boolean).join(": "));
   return {
     hash: createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32),
-    title: title.slice(0, 200),
-    place: place.replace(/^ in /, "").slice(0, 200),
+    title: title.slice(0, 200) || "Unknown error",
+    place: oneLine(place.replace(/^ in /, "")).slice(0, 200),
   };
 }
