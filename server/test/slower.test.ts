@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, lines, title } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { compareEndpoints, spansOf, worse } from "../src/slower.ts";
+import { compareEndpoints, isOver, spansOf, worse } from "../src/slower.ts";
 import { Store } from "../src/store.ts";
 import type { Numbers } from "../src/traces.ts";
 
@@ -93,6 +93,18 @@ test("only what is clearly worse in every part, and what people feel, is worse",
   assert.equal(worse([numbers({ failed: 40 })], [numbers({ failed: 20 })]), undefined);
 });
 
+test("it is over only when nothing is much worse than before", () => {
+  const usual = numbers({ failed: 5 });
+  assert.equal(isOver(usual, usual), true);
+  assert.equal(isOver(numbers({ p50: 199, p95: 600 }), usual), true);
+  assert.equal(isOver(numbers({ p50: 201 }), usual), false);
+  assert.equal(isOver(numbers({ p95: 601 }), usual), false);
+  // A few that fail are many of a few.
+  assert.equal(isOver(numbers({ requests: 100, failed: 4 }), usual), false);
+  assert.equal(isOver(numbers({ requests: 99 }), usual), false);
+  assert.equal(isOver(usual, numbers({ requests: 99 })), false);
+});
+
 test("the hour of the deploy is in no time, and the current hour isn't over", () => {
   const spans = (deploy: number, now: number) => spansOf(deploy * HOUR, now * HOUR);
   assert.equal(spans(1000.5, 1003.9), undefined);
@@ -155,29 +167,74 @@ test("endpoints that got worse with a deploy are told once, together, and close 
   }
   assert.equal(await events(), 2);
 
-  // One is over by itself, and the other with the next deploy.
-  await send("GET /pay", 13, 13);
-  await send("GET /cart", 13, 13, { ms: 500 });
-  assert.deepEqual(await look(14), [cart]);
+  // One is over by itself after a whole day, and the other with the next deploy.
+  await send("GET /pay", 13, 38);
+  await send("GET /cart", 13, 38, { ms: 500 });
+  assert.deepEqual((await look(32)).toSorted(), [cart, pay]);
+  assert.deepEqual(await look(33), [cart]);
   assert.equal(alerts.open().length, 1);
-  await deploy("1.2", 14);
-  await send("GET /cart", 14, 17, { release: "1.2" });
-  assert.deepEqual(await look(18), []);
+  await deploy("1.2", 38);
+  await send("GET /cart", 38, 70, { release: "1.2" });
+  assert.deepEqual(await look(62), [cart]);
+  assert.deepEqual(await look(63), []);
   assert.equal(alerts.open().length, 0);
   const [closed] = store.issues("fixed").filter((one) => one.title === cart);
   assert.equal(closed?.changed_by, "Hoofbeat");
 
   // It comes back with a later one.
-  await send("GET /cart", 18, 44, { release: "1.2" });
-  await deploy("1.3", 44);
-  await send("GET /cart", 45, 47, { ms: 2000, release: "1.3", count: 100 });
-  const [again] = await look(48);
+  await deploy("1.3", 70);
+  await send("GET /cart", 71, 73, { ms: 2000, release: "1.3", count: 100 });
+  const [again] = await look(74);
   assert.equal(
     again,
     "GET /cart is slower since 1.3: typically about 1.7 s, and at most 110 ms before",
   );
   const [back] = alerts.open();
   assert.equal(back?.jobs[0]?.reason, "Came back in 1.3 after Hoofbeat marked it as fixed");
+});
+
+test("it isn't closed by what says nothing about the release that runs", async (t) => {
+  const { send, deploy, look } = await start(t);
+  const [old, first, next] = [{ release: "1.0" }, { release: "1.1" }, { release: "1.2" }];
+  const all = ["GET /old", "GET /few", "GET /night"];
+  const web = { service: "web" };
+  for (const one of all) await send(one, -30, 0, old);
+  await send("GET /next", -30, 0, { ...old, ...web });
+  await deploy("1.1");
+  for (const one of all) await send(one, 1, 3, { ...first, ms: 900, count: 100 });
+  await send("GET /next", 1, 3, { ...first, ...web, ms: 900, count: 100 });
+  assert.equal((await look(4)).length, 4);
+  // The version before still runs, and is faster than this one.
+  await send("GET /old", 4, 60, { ...first, ms: 900 });
+  await send("GET /old", 4, 60, { ...old, count: 1000 });
+  // So few that less than 10 fail in a day.
+  await send("GET /few", 4, 60, { ...first, count: 5 });
+  await send("GET /few", 20, 20, { ...first, count: 5, failed: 5 });
+  await send("GET /few", 44, 44, { ...first, count: 5, failed: 4 });
+  // Only in some hours of the day.
+  await send("GET /night", 4, 24, first);
+  await send("GET /night", 25, 28, { ...first, ms: 900 });
+  await send("GET /night", 29, 48, first);
+  await send("GET /night", 49, 52, { ...first, ms: 900 });
+  // The next deploy of its service doesn't help, and the version before now runs without load.
+  await send("GET /next", 4, 26, { ...first, ...web, ms: 900 });
+  await send("GET /next", 27, 60, { ...first, ...web, count: 400 });
+  await send("GET /next", 27, 60, { ...next, ...web, ms: 900 });
+  for (let hour = 5; hour <= 53; hour++) {
+    if (hour === 28) await deploy("1.2", 27, web);
+    assert.equal((await look(hour)).length, 4, `after ${hour} hours`);
+  }
+});
+
+test("a secret in the name of an endpoint isn't sent", async (t) => {
+  const { alerts, send, deploy, look } = await start(t);
+  const name = `GET /${"x".repeat(40)}/kim.private.person@example.com/a`;
+  await send(name, -30, 0);
+  await deploy("1.0");
+  await send(name, 1, 3, { ms: 900, count: 100 });
+  const [said] = await look(4);
+  assert.match(said ?? "", /^GET \/x+\/\[email/);
+  assert.doesNotMatch(lines(alerts.open()[0]!.jobs), /kim/);
 });
 
 test("nothing is told when a deploy may not be the cause", async (t) => {
@@ -262,16 +319,13 @@ test("a release can have the name of the one before", async (t) => {
 });
 
 test("a quiet environment stays quiet, however it is spelled", async (t) => {
-  const { store, project, alerts, send, deploy, look } = await start(t);
-  const error = { time: Date.now(), kind: "error" as const, env: "Staging", message: "Refused" };
-  await store.write(() => store.addEvents(project, [error]));
+  const { store, alerts, send, deploy, look } = await start(t);
   await send("GET /cart", -30, 0, { env: "Staging" });
   await deploy("1.0", 0, { env: "STAGING" });
   await send("GET /cart", 1, 3, { ms: 900, count: 100, env: "Staging" });
   await look(4);
   const [issue] = store.issues("open", { text: "is slower" });
-  assert.equal(issue?.env, "Staging");
-  assert.equal(alerts.isQuiet(issue.env), true);
+  assert.equal(alerts.isQuiet(issue?.env ?? ""), true);
 });
 
 test("a flood of endpoints is one message with 10 of them", async (t) => {

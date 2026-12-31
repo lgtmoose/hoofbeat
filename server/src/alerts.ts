@@ -5,7 +5,7 @@ import nodemailer from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
-import type { Filter, Store } from "./store.ts";
+import { sameEnv, type Filter, type Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
@@ -680,7 +680,7 @@ export class Alerts {
   /** As JSON. A channel that was removed since can't take its messages any more. */
   #names = () => JSON.stringify(this.channels.map(({ name }) => name));
 
-  isQuiet = (env: string) => this.#options.quiet.includes(env);
+  isQuiet = (env: string) => this.#options.quiet.some((one) => sameEnv(one) === sameEnv(env));
 
   /** Has a message been refused at least four times (over a minute)? Or once, over five minutes
    * ago? A service that asks for a long pause isn't tried that often. */

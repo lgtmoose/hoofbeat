@@ -46,6 +46,14 @@ export function worse(after: Numbers[], before: Numbers[]): Kind | undefined {
     ),
   );
 }
+/** Whether nothing is worse any more, by less than what is told: at most half as much again. */
+export const isOver = (now: Numbers, was: Numbers) =>
+  isEnough(now) &&
+  isEnough(was) &&
+  (Object.keys(FELT) as Kind[]).every((what) => {
+    const [is, before] = [valueOf(now, what), valueOf(was, what)];
+    return is - before < FELT[what] || is <= 1.5 * before;
+  });
 const isEnough = ({ requests }: Numbers) => requests >= MIN_REQUESTS;
 
 /** The first and the last hour of a time. */
@@ -121,6 +129,12 @@ const beforeOf =
     return store.traces.sum(id, from, to, only, nameOf(release));
   };
 
+/** Reads those from after it. Another version can still run somewhere. */
+const sinceOf =
+  (store: Store, release: string, id: number) =>
+  ([from, to]: Span) =>
+    store.traces.sum(id, from, to, "release IN ('', ?)", nameOf(release));
+
 /** Those that got worse, the one with the most requests first. */
 async function slower(
   store: Store,
@@ -138,9 +152,7 @@ async function slower(
   ) as unknown as Pick<Found, "id" | "name" | "service">[];
   const all = await inSteps(endpoints, (endpoint): Found | undefined => {
     if (store.isClosing) return undefined;
-    // Another version can still run somewhere.
-    const since = ([from, to]: Span) =>
-      store.traces.sum(endpoint.id, from, to, "release IN ('', ?)", nameOf(release));
+    const since = sinceOf(store, release, endpoint.id);
     const until = beforeOf(store, deploy, endpoint.id);
     const now = since([after[0]![0], after[2]![1]]);
     const day = until(before[0]!);
@@ -176,20 +188,14 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
   if (!store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length || store.rows(isTold, id).length)
     return;
   const rules = store.filters(project).flatMap(({ rule, off }) => (off ? [] : rule));
-  // Spelled as the app does, because quiet environments go by that.
-  const [spelled] = store.rows(
-    `SELECT env FROM (SELECT env, project FROM jobs UNION ALL SELECT env, project FROM issues)
-     WHERE project = ? AND same_env(env) = same_env(?) LIMIT 1`,
-    project,
-    env,
-  );
   const events = found.flatMap((one): (Found & { event: Event; said: string })[] => {
-    const said = says(one, release);
+    // Before it is cut: half a secret can't be recognised.
+    const said = says({ ...one, name: store.redactData(one.name) }, release);
     const event: Event = {
       time: now,
       kind: "error",
       type: "Slower",
-      env: String(spelled?.["env"] ?? env),
+      env: env,
       release,
       level: "warning",
       message: said,
@@ -227,28 +233,28 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
   }
 }
 
-/** Closes what is over: in the last hours, it was as in the same hours of the day before the deploy. */
+/**
+ * Closes what is over: a whole day of the release that runs now is as the one before the deploy that
+ * was told. Less than a day would leave out the hours in which it is slow. What can't be judged
+ * stays open.
+ */
 async function close(store: Store, now: number) {
+  const place = `deploys.project = issues.project AND same_env(deploys.env) = same_env(issues.env)
+    AND deploys.service IN ('', endpoints.service)`;
   const open = store.rows(
-    `SELECT issues.id, -owner AS endpoint, deploys.release, deploys.time
-     FROM issues JOIN deploys ON deploys.id = deploy WHERE status = 'open' AND owner < 0`,
-  ) as { id: number; endpoint: number; release: string; time: number }[];
+    `SELECT issues.id, endpoints.id AS endpoint, told.release, told.time,
+       (SELECT id FROM deploys WHERE ${place} ORDER BY time DESC, id DESC LIMIT 1) AS latest
+     FROM issues JOIN deploys AS told ON told.id = deploy JOIN endpoints ON endpoints.id = -owner
+     WHERE status = 'open' AND owner < 0`,
+  ) as { id: number; endpoint: number; release: string; time: number; latest: number }[];
   const last = Math.floor((now - LATE) / HOUR) - 1;
-  const done = await inSteps(open, ({ id, endpoint, ...deploy }) => {
-    const [first, end] = [Math.ceil(deploy.time / HOUR), Math.floor(deploy.time / HOUR) - 1];
-    const back = Math.ceil((last - end) / 24) * 24;
-    // With few requests, it takes more hours to know.
-    for (const count of [FEWEST, 6, MOST]) {
-      const from = Math.max(first, last - count + 1);
-      const recent = store.traces.sum(endpoint, from, last);
-      const before: Span[] = [
-        [from - back, last - back],
-        [end - 23, end],
-      ];
-      const was = before.map(beforeOf(store, deploy, endpoint)).find(isEnough);
-      if (was && isEnough(recent)) return worse([recent], [was]) ? [] : id;
-    }
-    return [];
+  const done = await inSteps(open, ({ id, endpoint, latest, ...told }) => {
+    const [runs] = store.rows("SELECT release, time FROM deploys WHERE id = ?", latest);
+    if (!runs || last - 23 < Math.ceil(Number(runs["time"]) / HOUR)) return [];
+    const day = sinceOf(store, String(runs["release"]), endpoint)([last - 23, last]);
+    const end = Math.floor(told.time / HOUR) - 1;
+    const before = beforeOf(store, told, endpoint)([end - 23, end]);
+    return isOver(day, before) ? id : [];
   });
   const over = done.flat();
   if (over.length)
