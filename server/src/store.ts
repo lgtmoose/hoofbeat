@@ -1551,7 +1551,7 @@ export class Store {
          -- What Hoofbeat wrote itself, as a warning can name what is looked for. The rest comes
          -- first: the data of other errors is long, and reading it all would take the memory.
          SELECT seq FROM events WHERE (${which}) AND kind = 'error' AND level = 'warning'
-           AND type IS NULL AND bytes < 4000 AND (data ->> '$.format') = 'check')
+           AND (type IS NULL OR type = 'Slower') AND bytes < 4000 AND (data ->> '$.format') = 'check')
        GROUP BY place`,
       values,
     );

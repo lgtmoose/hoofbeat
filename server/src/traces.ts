@@ -56,7 +56,7 @@ const MAX_RELEASE = 100;
 export const nameOf = (release: string) => release.slice(0, MAX_RELEASE).toWellFormed();
 /**
  * The most rows of an endpoint in 24 hours, enough for 2 releases in each. After that, an hour adds
- * only one. Anyone with the public key could fill the disk otherwise.
+ * only one, and one for the release that was deployed last. Anyone with the public key could fill the disk otherwise.
  */
 const MAX_ROWS = 48;
 /** Each kind of counts: the table of what is counted, that of its hours, and what links the two. */
@@ -190,6 +190,8 @@ interface Hour {
   known: Set<string>;
   /** How many more releases it may have. */
   room: number;
+  /** The release that has a row all the same, once there is no more room. */
+  deployed?: string;
 }
 
 export interface Numbers {
@@ -274,7 +276,11 @@ export class Traces {
           (hasFailed && found.failed < FAILED) ||
           step > stepAt(found.usual, 0.99);
         const given = nameOf(release ?? "");
-        const name = found.known.has(given) || found.room > 0 ? given : OTHER_RELEASES;
+        const hasRow =
+          found.known.has(given) ||
+          found.room > 0 ||
+          given === (found.deployed ??= this.#deployed(id));
+        const name = hasRow ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, ms: 0, steps: STEPS.map(() => 0) };
         found.added.set(name, added);
@@ -327,6 +333,17 @@ export class Traces {
           ...steps,
         );
     this.#store.addEvents(project, events);
+  }
+
+  /** The release that was deployed last where an endpoint is. Nobody can make that up. */
+  #deployed(endpoint: number): string {
+    const [found] = this.#store.rows(
+      `SELECT release FROM deploys JOIN endpoints ON endpoints.project = deploys.project
+         AND endpoints.env = same_env(deploys.env) AND deploys.service IN ('', endpoints.service)
+       WHERE endpoints.id = ? ORDER BY time DESC, deploys.id DESC LIMIT 1`,
+      endpoint,
+    );
+    return nameOf(String(found?.["release"] ?? OTHER_RELEASES));
   }
 
   #hour(endpoint: number, hour: number): Hour {

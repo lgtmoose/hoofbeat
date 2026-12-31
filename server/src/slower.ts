@@ -2,7 +2,7 @@ import { describe } from "./grouping.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { about, share } from "./trace-pages.ts";
-import { above, change, inSteps, nameOf, type Counted } from "./traces.ts";
+import { above, change, inSteps, nameOf, OTHER_RELEASES, type Counted } from "./traces.ts";
 import { short } from "./web.ts";
 
 const HOUR = 3_600_000;
@@ -118,8 +118,9 @@ interface Found {
 export async function compareEndpoints(store: Store, now: number): Promise<void> {
   const hour = String(Math.floor((now - LATE) / HOUR));
   if (store.meta("slower") === hour) return;
-  await store.write(() => store.meta("slower", hour));
-  await close(store, now);
+  await close(store, now).catch((error: unknown) =>
+    console.error("What is slower can't be closed:", error),
+  );
   const deploys = store.rows(
     `SELECT * FROM deploys WHERE time BETWEEN ?1 AND ?2 AND NOT EXISTS (
        SELECT 1 FROM deploys AS other WHERE other.project = deploys.project AND other.id <> deploys.id
@@ -131,12 +132,20 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
     now,
   ) as unknown as Deploy[];
   for (const deploy of deploys) {
-    const spans = spansOf(deploy.time, now);
-    if (!spans) continue;
-    const found = await slower(store, deploy, spans);
     if (store.isClosing) return;
-    if (found.length) await store.write(() => tell(store, deploy, found, now));
+    await compare(store, deploy, now).catch((error: unknown) =>
+      console.error(`The endpoints before and after ${deploy.release} can't be compared:`, error),
+    );
   }
+  // One that failed is tried again in the next hour, and not every minute.
+  if (!store.isClosing) await store.write(() => store.meta("slower", hour));
+}
+
+async function compare(store: Store, deploy: Deploy, now: number) {
+  const spans = spansOf(deploy.time, now);
+  const found = spans ? await slower(store, deploy, spans) : [];
+  // Some weren't looked at when Hoofbeat stops.
+  if (found.length && !store.isClosing) await store.write(() => tell(store, deploy, found, now));
 }
 
 /** Reads the numbers of an endpoint from before a deploy, without those of its own version. */
@@ -147,11 +156,17 @@ const beforeOf =
     return store.traces.sum(id, from, to, only, nameOf(release));
   };
 
-/** Reads those from after it. Another version can still run somewhere. */
+/** Reads those from after it. Another version can still run somewhere, and "other" can be any. */
 const sinceOf =
   (store: Store, release: string, id: number) =>
   ([from, to]: Span) =>
-    store.traces.sum(id, from, to, "release IN ('', ?)", nameOf(release));
+    store.traces.sum(
+      id,
+      from,
+      to,
+      `release IN ('', ?) AND release <> '${OTHER_RELEASES}'`,
+      nameOf(release),
+    );
 
 /** Those that got worse, the one with the most requests first. */
 async function slower(

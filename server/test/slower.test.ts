@@ -330,6 +330,84 @@ test("a release can have the name of the one before", async (t) => {
   assert.equal((await look(4)).length, 1);
 });
 
+test("the release that was deployed is counted, however many others are made up", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  const flood = async (from: number, to: number) => {
+    for (let n = 0; n < 12; n++) await send("GET /cart", from, to, { count: 1, release: `x${n}` });
+  };
+  const rows = () => Number(store.rows("SELECT count(*) AS n FROM requests")[0]?.["n"]);
+  await send("GET /cart", -30, 0, { release: "1.0" });
+  await deploy("0.9", -10, { service: "mail" });
+  await deploy("1.1");
+  await flood(-1, 0);
+  const before = rows();
+  for (let hour = 1; hour <= 27; hour++) {
+    await flood(hour, hour);
+    const sent = { release: "1.1", count: 100, ms: hour < 4 ? 900 : 100 };
+    await send("GET /cart", hour, hour, sent);
+  }
+  // Most of the others have no row, and the one before has none of its own.
+  assert.ok(rows() - before < 27 * 2 + 48, `${rows() - before} rows`);
+  assert.equal((await look(4)).length, 1);
+  assert.deepEqual(await look(28), []);
+});
+
+test("a release that is called as the others are together isn't compared", async (t) => {
+  const { send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await deploy("other");
+  await send("GET /cart", 1, 3, { ms: 900, count: 100, release: "other" });
+  assert.deepEqual(await look(4), []);
+});
+
+test("a deploy that can't be compared holds up no other, and isn't tried every minute", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  const errors = t.mock.method(console, "error", () => {});
+  for (const service of ["api", "web"]) {
+    await send("GET /cart", -30, 0, { service });
+    await deploy(`${service}-1`, 0, { service });
+    await send("GET /cart", 1, 4, { service, ms: 900, count: 100 });
+  }
+  const { sum } = store.traces;
+  let tries = 0;
+  store.traces.sum = (...where) => {
+    if (where[4] !== "api-1") return sum(...where);
+    tries++;
+    throw new Error("broken");
+  };
+  const told = await look(4);
+  assert.deepEqual([told.length, told[0]?.includes("web-1")], [1, true]);
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /after api-1 can't be compared/);
+  await look(4);
+  assert.equal(tries, 1);
+  store.traces.sum = sum;
+  assert.equal((await look(5)).length, 2);
+
+  // The same goes for what can't be closed.
+  store.run("DELETE FROM issues");
+  store.run("DELETE FROM meta WHERE name = 'slower'");
+  const rows = store.rows.bind(store);
+  store.rows = (sql, ...values) => {
+    if (sql.includes("AS latest")) throw new Error("broken");
+    return rows(sql, ...values);
+  };
+  assert.equal((await look(5)).length, 2);
+});
+
+test("what got slower isn't counted as an error of an app", async (t) => {
+  const { store, project, send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await deploy("1.0");
+  await send("GET /cart", 1, 3, { ms: 900, count: 100 });
+  assert.equal((await look(4)).length, 1);
+  const time = (DEPLOY + 4) * HOUR;
+  const own = { time, kind: "error" as const, level: "warning", type: "Slower", message: "x" };
+  await store.write(() => store.addEvents(project, [{ ...own, data: { format: "sentry" } }]));
+  await store.flush();
+  const counted = await store.tally({ kind: "error", text: "" }, HOUR, time + HOUR, [[time - HOUR, time + HOUR]]); // prettier-ignore
+  assert.deepEqual([...counted.values()], [1]);
+});
+
 test("a quiet environment stays quiet, however it is spelled", async (t) => {
   const { store, alerts, send, deploy, look } = await start(t);
   await send("GET /cart", -30, 0, { env: "Staging" });
