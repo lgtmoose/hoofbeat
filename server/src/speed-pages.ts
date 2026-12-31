@@ -50,7 +50,7 @@ const LOADS =
   "At least this many, as a load can lack some of the numbers. Sentry's SDK can send one more than once";
 
 /** What was counted in steps says no more than it knows. */
-const say = (vital: Vital, value: number | null) => {
+export const say = (vital: Vital, value: number | null) => {
   if (value === null) return "–";
   const [low, high] = endsOf(vital);
   const words = (one: number) =>

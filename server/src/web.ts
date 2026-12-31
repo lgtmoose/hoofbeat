@@ -53,6 +53,7 @@ import type { Relay } from "./relay.ts";
 import * as setup from "./setup.ts";
 import { same, signIn } from "./sign-in.ts";
 import { speedPages } from "./speed-pages.ts";
+import { PAGE_OWNERS } from "./vitals.ts";
 import { tracePages } from "./trace-pages.ts";
 import {
   STATUS_DAYS,
@@ -1115,6 +1116,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const isPart = until >= Math.max(issue.first, since);
     const releases = JSON.parse(issue.releases) as string[];
     const [newest] = samples;
+    const owner = -Number(issue.owner);
     const code = newest && ownCode(newest.readable);
     const hit =
       typeof people === "number" && people
@@ -1160,9 +1162,12 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
               ${ago(Number(deploy["time"]))}`,
         ],
         [
-          "Endpoint",
-          Number(issue.owner) < 0 &&
-            html`<a href="/endpoints/${-Number(issue.owner)}">See its numbers</a>`,
+          owner > PAGE_OWNERS ? "Page" : "Endpoint",
+          owner > 0 &&
+            html`<a
+              href="${owner > PAGE_OWNERS ? `/speed/${owner - PAGE_OWNERS}` : `/endpoints/${owner}`}"
+              >See its numbers</a
+            >`,
         ],
         ["Trace", !!kept && html`<a href="/traces/${kept}">What happened when</a>`],
         ["Alert", !!issue.alert && html`<a href="/alerts/${issue.alert}">See its alert</a>`],

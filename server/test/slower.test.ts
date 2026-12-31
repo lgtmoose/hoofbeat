@@ -23,6 +23,12 @@ interface Sent {
   count?: number;
 }
 
+interface Loaded {
+  vital?: "lcp" | "inp" | "cls";
+  release?: string;
+  device?: "phone" | "desktop";
+}
+
 async function start(t: TestContext) {
   const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
   const store = await Store.open(folder);
@@ -48,6 +54,26 @@ async function start(t: TestContext) {
         store.traces.add(project, [{ ...place, requests, spans: [] }], time);
       }
     });
+  /** The same for loads of a page: how long each of 60 in an hour took. */
+  const load = (page: string, from: number, to: number, ms: number[] | number, more = {}) =>
+    store.write(() => {
+      const { vital = "lcp", release = "", device = "phone" as const }: Loaded = more;
+      const all = Array.from({ length: 60 }, (_, n) =>
+        Array.isArray(ms) ? ms[n % ms.length]! : ms,
+      );
+      for (let hour = DEPLOY + from; hour <= DEPLOY + to; hour++)
+        store.vitals.add(
+          project,
+          all.map((one) => ({
+            page,
+            env: "production",
+            device,
+            release,
+            values: { [vital]: one },
+          })),
+          hour * HOUR + 1000,
+        );
+    });
   const deploy = (release: string, hour = 0, more = {}) =>
     store.write(() => {
       const time = (DEPLOY + hour + 0.3) * HOUR;
@@ -60,7 +86,7 @@ async function start(t: TestContext) {
     await store.write(() => alerts.group(now));
     return store.issues("open").map((issue) => issue.title);
   };
-  return { store, project, alerts, send, deploy, look };
+  return { store, project, alerts, send, load, deploy, look };
 }
 
 /** Reads pages as somebody who is signed in. */
@@ -745,4 +771,148 @@ test("the page of what got worse leads to the numbers of the endpoint", async (t
   const [issue] = store.issues("open");
   const link = /href="(\/endpoints\/\d+[^"]*)"/.exec(await see(`/errors/${issue?.id}`))?.[1];
   assert.match(await see(link ?? ""), /<h1[^>]*>GET \/cart/);
+});
+
+const SLOW =
+  "on phones loads slower since 1.1: 1 in 4 takes over about 4.3 s, and at most 2.7 s before";
+
+test("a page that got slower for its visitors is told once, with the endpoints", async (t) => {
+  const { store, alerts, send, load, deploy, look } = await start(t);
+  await load("/checkout", -30, 0, 2600);
+  await load("/checkout", -30, 9, 2600, { device: "desktop" });
+  await load("/orders", -30, 0, 190, { vital: "inp" });
+  await send("GET /cart", -30, 0);
+  await deploy("1.1");
+  await load("/checkout", 1, 9, 4300);
+  await load("/orders", 1, 9, 450, { vital: "inp" });
+  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
+  assert.deepEqual(await look(3), []);
+  const writes = t.mock.method(store, "write");
+  const told = (await look(4)).toSorted();
+  // What is told is written together, or an alert could go out in between. Then the hour, and this
+  // test's own look.
+  assert.equal(writes.mock.callCount(), 3);
+  assert.deepEqual(
+    [told.length, told[0], told[1]?.slice(0, 13)],
+    [3, `/checkout ${SLOW}`, "/orders on ph"],
+  );
+  assert.match(
+    told[1]!,
+    /answers slower since 1\.1: 1 in 4 waits over about 4\d0 ms, and at most \d+ ms/,
+  );
+  assert.equal(alerts.open().length, 1);
+  assert.equal((await look(8)).length, 3);
+  const [issue] = store.issues("open", { text: "/checkout" });
+  assert.equal(issue?.count, 1);
+  const see = await pages(t, store, alerts);
+  const link = /href="(\/speed\/\d+)"/.exec(await see(`/errors/${issue?.id}`))?.[1];
+  assert.match(await see(link ?? ""), /<h1[^>]*>\/checkout/);
+  // As with all that Hoofbeat found itself.
+  const [other] = store.issues("open", { text: "/orders" });
+  await assert.rejects(store.write(() => store.merge([issue!.id, other!.id], Date.now())));
+  await assert.rejects(store.write(() => store.split(issue!.id)));
+});
+
+test("an endpoint that is told early doesn't hide a page that has its loads later", async (t) => {
+  const { send, load, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0);
+  await load("/checkout", -30, 0, 2600);
+  await deploy("1.1");
+  await send("GET /cart", 1, 9, { ms: 900, count: 100 });
+  await load("/checkout", 4, 13, 4300);
+  assert.equal((await look(4)).length, 1);
+  const told = await look(14);
+  assert.deepEqual(told.toSorted()[0], `/checkout ${SLOW}`);
+  assert.equal(told.length, 2);
+});
+
+test("only the loads of the new release count, where they say theirs", async (t) => {
+  const { load, deploy, look } = await start(t);
+  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
+  for (const page of ["/slow", "/old", "/other"]) await load(page, -30, 0, 2600, old);
+  await deploy("1.0", -40);
+  await deploy("1.1");
+  // Many still have the page open, or come back to it, with what they loaded before.
+  await load("/slow", 1, 4, 2600, old);
+  await load("/slow", 1, 4, 4300, next);
+  // What is slow is the old one.
+  await load("/old", 1, 4, 9000, old);
+  await load("/old", 1, 4, 2600, next);
+  // Somebody made up so many releases that nobody knows any more which one it is.
+  for (let n = 0; n < 10; n++) await load("/other", 1, 4, 9000, { release: `made-up-${n}` });
+  await load("/other", 1, 4, 9000, next);
+  assert.deepEqual(await look(5), [`/slow ${SLOW}`]);
+});
+
+test("a page isn't told for what nobody feels, or what isn't sure", async (t) => {
+  const { load, deploy, look } = await start(t);
+  const often = (slow: number) => Array.from({ length: 20 }, (_, n) => (n < slow ? 9000 : 1500));
+  const all: Record<string, [before: number[] | number, after: number[] | number, more?: Loaded]> =
+    {
+      "/still-good": [1000, 2400],
+      "/half-more": [2600, 3600],
+      "/one-more": [often(4), often(6)],
+      "/moves": [0.05, 0.9, { vital: "cls" }],
+      "/sure": [often(4), often(9)],
+    };
+  for (const [page, [before, , more]] of Object.entries(all))
+    await load(page, -30, 0, before, more);
+  await load("/part", -30, 0, 2600);
+  await load("/last-week", -167, -159, 2600);
+  // Its loads are only slow at first, and its clicks have nothing to be compared with but last week.
+  await load("/clicks", -30, 0, 2600);
+  await load("/clicks", -167, -159, 190, { vital: "inp" });
+  await load("/began", -30, -4, 2600);
+  await load("/began", -3, 0, 9000);
+  await deploy("1.1");
+  for (const [page, [, after, more]] of Object.entries(all)) await load(page, 1, 9, after, more);
+  for (const page of ["/last-week", "/began"]) await load(page, 1, 9, 9000);
+  await load("/part", 1, 6, 9000);
+  await load("/part", 7, 9, 2600);
+  await load("/clicks", 1, 6, 9000);
+  await load("/clicks", 7, 9, 2600);
+  await load("/clicks", 1, 9, 450, { vital: "inp" });
+  const told = await look(10);
+  assert.deepEqual(
+    told.map((one) => one.split(" ")[0]),
+    ["/sure"],
+  );
+});
+
+test("a page is told only when no other release was deployed near it", async (t) => {
+  for (const [release, hour, count] of [
+    ["2.0", 1, 0],
+    ["2.0", -2, 0],
+    // The same one, for another service.
+    ["1.1", 1, 1],
+    ["2.0", -4, 1],
+  ] as const) {
+    const { load, deploy, look } = await start(t);
+    await load("/checkout", -30, 0, 2600);
+    if (hour < 0) await deploy(release, hour, { service: "api" });
+    await deploy("1.1", 0, { service: "web" });
+    if (hour > 0) await deploy(release, hour, { service: "api" });
+    await load("/checkout", 1, 9, 4300);
+    assert.equal((await look(9)).length, count, `${release} at ${hour}`);
+  }
+});
+
+test("what was told of a page closes a day after the fix, also with deploys of others", async (t) => {
+  const { store, load, deploy, look } = await start(t);
+  for (const page of ["/fixed", "/slow", "/ignored"]) {
+    await load(page, -30, 0, 2600, { release: "1.0" });
+    await load(page, 1, 9, 4300, { release: "1.1" });
+  }
+  await deploy("1.1", 0, { service: "web" });
+  assert.equal((await look(4)).length, 3);
+  const [ignored] = store.issues("open", { text: "/ignored" });
+  await store.write(() => store.resolve(ignored!.id, "ignored", "Sam", (DEPLOY + 5) * HOUR));
+  await deploy("1.2", 10, { service: "web" });
+  await deploy("7", 14, { service: "api" });
+  await load("/fixed", 11, 40, 2600, { release: "1.2" });
+  for (const page of ["/slow", "/ignored"]) await load(page, 11, 40, 4300, { release: "1.2" });
+  // Some still have the slow one open.
+  await load("/fixed", 11, 40, 9000, { release: "1.1" });
+  assert.equal((await look(34)).length, 2);
+  assert.deepEqual(await look(36), [`/slow ${SLOW}`]);
 });

@@ -1,6 +1,6 @@
 // Counts how fast pages were for their visitors: one row for each page, device, hour and release.
 import { sameEnv, type Filter, type Store } from "./store.ts";
-import { inSteps, nameOf, OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
+import { above, inSteps, nameOf, OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
 
 /** What is counted, as web.dev defines it: the first two in milliseconds, the last one a score. */
 export const VITALS = ["lcp", "inp", "cls"] as const;
@@ -61,6 +61,8 @@ export const endsOf = (vital: Vital) => [topOf(vital, 0), topOf(vital, STEPS - 2
 const COLUMNS_OF = VITALS.map(
   (vital) => [vital, Array.from({ length: STEPS }, (_, step) => `${vital}${step}`)] as const,
 );
+/** The owner of an error about a page is its ID and this together, below 0. Endpoints have the rest. */
+export const PAGE_OWNERS = 2 ** 40;
 const COLUMNS = COLUMNS_OF.flatMap(([, columns]) => columns);
 /**
  * Not every load has all three numbers, so of each stored row, the one with the most counts is how
@@ -119,6 +121,8 @@ export interface Speed extends Number75 {
   /** How many of the loads were good, and how many poor. */
   good: number;
   poor: number;
+  /** How many were in each step. */
+  steps: number[];
 }
 /** `loads` is how many there were at least: see LOADS. */
 export type Speeds = Record<Vital, Speed> & { loads: number };
@@ -128,7 +132,12 @@ function speedsOf(rows: Row[]): Speeds {
     const counts = columns.map((one) => rows.reduce((sum, row) => sum + Number(row[one]), 0));
     const sum = (from: number, to = STEPS) => counts.slice(from, to).reduce((a, b) => a + b, 0);
     const step = stepAt(counts, 0.75);
-    const speed = { p75: step < 0 ? null : valueAt(vital, step), count: sum(0), step };
+    const speed = {
+      p75: step < 0 ? null : valueAt(vital, step),
+      count: sum(0),
+      step,
+      steps: counts,
+    };
     return [vital, { ...speed, good: sum(0, GOOD + 1), poor: sum(lastFair(vital) + 1) }];
   });
   const loads = rows.reduce((sum, row) => sum + Number(row["loads"]), 0);
@@ -151,6 +160,40 @@ export function changeOf(vital: Vital, now: Speeds, before: Speeds): number {
   const [a, b] = [now[vital], before[vital]];
   if (Math.min(a.count, b.count) < MIN_LOADS || Math.max(a.step, b.step) <= GOOD) return 0;
   return Math.abs(a.step - b.step) < 3 ? 0 : Math.sign(a.step - b.step);
+}
+
+/** For each load that was slower than 75% of those before, how many weren't. */
+const odds = (now: Speed, was: Speed) => {
+  const slow = above(now, was, 0.75);
+  return slow / (now.count - slow);
+};
+/** What is told of a page. When it moves by itself more, that isn't slower. */
+const TIMES = ["lcp", "inp"] as const;
+/**
+ * Which time is clearly worse in every part of the time after than in every time before, if any, and
+ * the worst one before. The first of those must have enough loads. The number alone can jump when
+ * little changed, as with 24% that always take long and then 26%, so twice as many must be slow.
+ */
+export function slowerOf(after: Speeds[], before: Speeds[]): [Vital, Speed] | undefined {
+  for (const vital of TIMES) {
+    const known = before.filter((was) => was[vital].count >= MIN_LOADS);
+    const isWorse = (now: Speeds, was: Speeds) =>
+      changeOf(vital, now, was) > 0 &&
+      odds(now[vital], was[vital]) >= 2 * odds(was[vital], was[vital]);
+    if (known[0] === before[0] && after.every((now) => known.every((was) => isWorse(now, was))))
+      return [vital, known.map((was) => was[vital]).sort((a, b) => b.step - a.step)[0]!];
+  }
+  return undefined;
+}
+/** Whether no time is worse any more, by less than what is told: at most about 1.4 times as much. */
+export function isFastAgain(now: Speeds, was: Speeds): boolean {
+  const known = TIMES.filter((vital) => was[vital].count >= MIN_LOADS);
+  const isFine = (vital: Vital) =>
+    now[vital].count >= MIN_LOADS &&
+    (now[vital].step <= GOOD ||
+      now[vital].step - was[vital].step < 2 ||
+      odds(now[vital], was[vital]) <= 1.5 * odds(was[vital], was[vital]));
+  return known.length > 0 && known.every(isFine);
 }
 
 /** A page with its numbers, and those of the same hours one week before, if all of them are known. */
@@ -288,6 +331,12 @@ export class Vitals {
       }
       return { pages, cut };
     });
+  }
+
+  /** The numbers of a page on one device, from one hour to another. */
+  sum(id: number, from: number, to: number, only = "1", ...values: string[]): Speeds {
+    const sql = `SELECT ${SUMS} FROM vitals WHERE page = ? AND hour BETWEEN ? AND ? AND ${only}`;
+    return speedsOf(this.#store.rows(sql, id, from, to, ...values));
   }
 
   /** The pages with loads since an hour, each with its number on each device, also of older ones. */
