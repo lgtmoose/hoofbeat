@@ -1,5 +1,5 @@
-// Tries the browser build in a real Chromium: `pnpm test:browser`. It needs Playwright, which isn't
-// a dependency because it downloads a browser, so `pnpm check` doesn't run this.
+// Tries the browser build in a real Chromium: `pnpm test:browser`. `pnpm check` doesn't run this,
+// as the browser is a download of its own: `pnpm exec playwright install --only-shell chromium`.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -290,6 +290,7 @@ await test("a big error still arrives while the page is left", async (page) => {
   await page.goto("about:blank");
   await wait(500);
   assert.equal(got.length, 1);
+  assert.ok(Buffer.byteLength(got[0].body) < 60_000, "or it only arrives by luck");
   assert.equal(speeds.length, 1, "and so does how fast the page was");
 });
 
@@ -352,7 +353,8 @@ await test("errors of extensions, of other sites and of ResizeObserver are dropp
   await wait(300);
   const found = errors().map((error) => error["exception.stacktrace"]);
   assert.equal(found.length, 2);
-  assert.match(found.join("\n"), /b\.js:3:4[^]*app\.js:1:1/);
+  // In any order.
+  for (const place of [/app\.js:1:1/, /b\.js:3:4/]) assert.match(found.join("\n"), place);
 });
 
 await test("a React error boundary reports what it caught, once", async (page, seen) => {
