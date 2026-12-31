@@ -982,35 +982,37 @@ test("a rollout is told once for pages, however many services it is for", async 
   for (const hour of [4, 5]) assert.equal((await look(hour)).length, 10);
 });
 
-test("a release that was deployed before is compared with itself too", async (t) => {
+test("a deploy is compared for pages only when its release has a new name", async (t) => {
   const { load, deploy, look } = await start(t);
-  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
   await deploy("1.1", -48, { service: "web" });
   // It was slow already since then, but most still have the version before open.
-  await load("/old-tabs", -47, 0, 2600, { ...old, count: 200 });
-  await load("/old-tabs", -47, 9, 4300, next);
-  // Nobody had it before, as if only the API had been deployed with this name.
-  await load("/first", -47, 0, 2600, old);
-  await load("/first", 1, 9, 4300, next);
-  // These don't say their release.
-  await load("/none", -47, 0, 2600);
-  await load("/none", 1, 9, 4300);
+  await load("/checkout", -47, 0, 2600, { release: "1.0", count: 200 });
+  await load("/checkout", -47, 9, 4300, { release: "1.1" });
   await deploy("1.1", 0, { service: "api" });
-  const told = await look(4);
-  assert.deepEqual(told.map((one) => String(one.split(" ")[0])).toSorted(), ["/first", "/none"]);
+  assert.deepEqual(await look(4), []);
 });
 
-test("a name that every build has is compared with the builds before", async (t) => {
+test("loads that don't say their release count only when none of the page do", async (t) => {
   const { load, deploy, look } = await start(t);
-  const latest = { release: "latest" };
-  const build = (hour: number) =>
-    deploy("latest", hour, { service: "web", commits: [{ id: `build ${hour}`, message: "x" }] });
-  for (const hour of [-48, -24]) await build(hour);
-  for (const page of ["/slow", "/same"]) await load(page, -47, 0, 2600, latest);
-  await build(0);
-  await load("/slow", 1, 9, 4300, latest);
-  await load("/same", 1, 9, 2600, latest);
-  assert.deepEqual(await look(4), [`/slow ${SLOW.replace("1.1", "latest")}`]);
+  const [old, next] = [{ release: "1.0" }, { release: "1.1" }];
+  await load("/none", -30, 0, 2600);
+  await load("/none", 1, 9, 4300);
+  // Of another app that has the same address, and only after the deploy.
+  await load("/after", -30, 9, 2600, old);
+  await load("/after", 1, 9, 4300);
+  // It was there before too, and hides that the app with a release was as slow.
+  await load("/before", -30, 9, 2600, { count: 200 });
+  await load("/before", -30, 0, 4300, old);
+  await load("/before", 1, 9, 4300, next);
+  // The same with so many releases that they are counted together with these.
+  await deploy("1.0", -40);
+  for (let hour = -20; hour <= 9; hour++) {
+    for (const release of ["0.8", "0.9"]) await load("/many", hour, hour, 4300, { release });
+    await load("/many", hour, hour, 4300, hour > 0 ? next : old);
+    await load("/many", hour, hour, 2600, { count: 600 });
+  }
+  await deploy("1.1");
+  assert.deepEqual(await look(4), [`/none ${SLOW}`]);
 });
 
 test("what was told of a page is closed only by the release that most visitors have", async (t) => {

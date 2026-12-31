@@ -24,6 +24,10 @@ const MAX_PAGES = 1000;
 const MAX_NAME = 200;
 const MAX_RELEASES = 10;
 const MAX_ROWS = 48;
+/** Of the releases that were deployed last, this many always have a row. Nobody can make them up. */
+const MAX_DEPLOYED = 2;
+const DEPLOYED = `SELECT same_env(env) AS env, name_of(release) AS release FROM deploys
+  WHERE project = ? GROUP BY 1, 2 ORDER BY max(time) DESC`;
 /** All others beyond the most pages, from any environment, so they have none. */
 const OTHERS = "other pages";
 
@@ -220,7 +224,7 @@ export class Vitals {
 
   add(project: number, loads: Load[], now: number) {
     const hour = Math.floor(now / HOUR);
-    let isLast: ReturnType<Store["traces"]["isLast"]> | undefined;
+    let deployed: Row[] | undefined;
     for (const { env, release = "", page, device, values } of loads) {
       // The address of a page can hold a secret, and half of one couldn't be recognised.
       const name = Array.from(this.#store.redactData(page)).slice(0, MAX_NAME).join("");
@@ -236,9 +240,11 @@ export class Vitals {
       const hasRow =
         own.some((row) => row["release"] === given) ||
         (own.length < MAX_RELEASES && rows.length < MAX_ROWS) ||
-        // Those that were deployed last, one for each service.
-        (own.length < 2 * MAX_RELEASES &&
-          (isLast ??= this.#store.traces.isLast(project))(given, place));
+        // Only without room, so few messages read them.
+        (deployed ??= this.#store.rows(DEPLOYED, project))
+          .filter((row) => row["env"] === place)
+          .slice(0, MAX_DEPLOYED)
+          .some((row) => row["release"] === given);
       const counted = VITALS.map((vital) => {
         const value = values[vital];
         return value === undefined ? "" : vital + stepOf(vital, value);
@@ -344,9 +350,13 @@ export class Vitals {
     });
   }
 
-  /** The numbers of a page on one device, from one hour to another. */
+  /** The numbers of a page on one device, from one hour to another. Loads without a release count only
+   * when none had one in its last day, or they can be of another app. "other" can have them too. */
   sum(id: number, from: number, to: number, only = "1", ...values: string[]): Speeds {
-    const sql = `SELECT ${SUMS} FROM vitals WHERE page = ? AND hour BETWEEN ? AND ? AND ${only}`;
+    const sql = `SELECT ${SUMS} FROM vitals WHERE page = ?1 AND hour BETWEEN ?2 AND ?3 AND ${only}
+      AND release <> '${OTHER_RELEASES}'
+      AND (release <> '' OR NOT EXISTS (SELECT 1 FROM vitals WHERE page = ?1 AND release <> ''
+        AND hour > (SELECT last FROM pages WHERE id = ?1) - 24))`;
     return speedsOf(this.#store.rows(sql, id, from, to, ...values));
   }
 

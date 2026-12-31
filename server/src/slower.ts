@@ -140,8 +140,6 @@ interface Subject<T> {
   owners: number;
   /** What says which deploys belong together. */
   by: "service" | "release";
-  /** Which deploys close to the one ?3 can be the cause as well. */
-  near: string;
   /** Those of a project and environment that ran since an hour, and that no deploy but this one can
    * have made worse: ?4 is its service or release, and ?5 are those of the ones close to it. */
   chosen: string;
@@ -159,7 +157,6 @@ const ENDPOINTS: Subject<Counted> = {
   told: 1,
   owners: 0,
   by: "service",
-  near: "1",
   chosen: `SELECT id, name, service FROM endpoints WHERE project = ?1 AND env = ?2 AND last >= ?3
     AND ?4 IN ('', service)
     AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value IN ('', service))`,
@@ -182,17 +179,16 @@ const ENDPOINTS: Subject<Counted> = {
   },
   isOver,
 };
-/** They don't say of which service they are, so any other deploy can be the cause, or run now. Those
- * of the same release are one rollout, and only the first of them is told. */
+/** They don't say of which service they are, so any other deploy can be the cause, or run now. One of
+ * the same release is another part of it, and only the first deploy of a name is compared. */
 const PAGES: Subject<Speeds> = {
   table: "pages",
   told: 2,
   owners: PAGE_OWNERS,
   by: "release",
-  near: "(id < ?3 OR name_of(release) <> (SELECT name_of(release) FROM deploys WHERE id = ?3))",
   chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
     WHERE project = ?1 AND env = ?2 AND last >= ?3
-      AND NOT EXISTS (SELECT 1 FROM json_each(?5))`,
+      AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value <> ?4)`,
   runs: `(${MAIN_RELEASE}) IN ('', name_of(release))`,
   sum: (store, ...where) => store.vitals.sum(...where),
   count: ({ loads }) => loads,
@@ -265,15 +261,10 @@ async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) 
       .catch(failed);
 }
 
-/** Whether no deploy before had this name: for pages, also none of another service. */
-const isNewOf = <T>(store: Store, { by }: Subject<T>, deploy: Deploy) =>
-  hasNewName(store, by === "service" ? deploy : { ...deploy, service: "" }, nameOf);
-
 /** Reads the numbers of one from before a deploy. Its own version can have run on a few
  * machines for days, unless its name is that of one before. */
-const beforeOf = <T>(store: Store, subject: Subject<T>, deploy: Deploy) => {
-  const { sum } = subject;
-  const only = isNewOf(store, subject, deploy) ? ["release <> ?", nameOf(deploy.release)] : [];
+const beforeOf = <T>(store: Store, { sum }: Subject<T>, deploy: Deploy) => {
+  const only = hasNewName(store, deploy, nameOf) ? ["release <> ?", nameOf(deploy.release)] : [];
   return (id: number, [from, to]: Span) => sum(store, id, from, to, ...only);
 };
 
@@ -300,10 +291,12 @@ async function slower<T>(
 ): Promise<Found[]> {
   const { id, project, env, release, time } = deploy;
   if (isTold(store, subject, id)) return [];
+  const anywhere = { ...deploy, service: "", time: Infinity };
+  if (subject.by === "release" && !hasNewName(store, anywhere, nameOf)) return [];
   // What is deployed later, or was shortly before, can be the cause where it runs.
   const others = store.rows(
     `SELECT DISTINCT ${subject.by} AS one FROM deploys
-     WHERE project = ?1 AND same_env(env) = ?2 AND id <> ?3 AND time > ?4 AND time < ?5 AND ${subject.near}`,
+     WHERE project = ? AND same_env(env) = ? AND id <> ? AND time > ? AND time < ?`,
     project,
     sameEnv(env),
     id,
@@ -319,8 +312,6 @@ async function slower<T>(
     JSON.stringify(others.map(({ one }) => one)),
   ) as unknown as One[];
   const sumBefore = beforeOf(store, subject, deploy);
-  // Many can still have had the version before that open, which hides that this one was slow already.
-  const hasOwn = subject.by === "release" && !isNewOf(store, subject, deploy);
   const all = await inSteps(chosen, (one): Found | undefined => {
     if (store.isClosing) return undefined;
     const spans = spansOf(time, until, fixed.get(-one.id - subject.owners));
@@ -332,7 +323,6 @@ async function slower<T>(
     // Most end here. The day before must have enough, or nobody knows what is usual.
     if (!subject.says(release, now, [now], [day])) return undefined;
     const known = [day, ...before.slice(1).map((span) => sumBefore(one.id, span))];
-    if (hasOwn) known.push(...before.map(since));
     const said = subject.says(release, now, after.map(since), known);
     return said ? { ...one, from: after[0]![0], said, count: subject.count(now) } : undefined;
   });
