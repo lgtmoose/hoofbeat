@@ -1,4 +1,3 @@
-import { describe } from "./grouping.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
 import { about, share } from "./trace-pages.ts";
@@ -41,23 +40,24 @@ function hasMore(now: Counted, was: Counted, what: Kind): boolean {
   return odds(is) >= 2 * odds(before) && (is - before) * now.requests >= MIN_MORE;
 }
 
+const isWorse = (now: Counted, was: Counted, what: Kind) =>
+  change(now, was, what) > 0 &&
+  hasMore(now, was, what) &&
+  valueOf(now, what) - valueOf(was, what) >= FELT[what];
+
 /**
  * What is clearly worse in every part of the time after than in every time before, if anything. A
  * time before with too few requests says nothing, so the caller decides which one must have enough.
+ * An endpoint that fails less than in one of them isn't slower: failures are often fast.
  */
 export function worse(after: Counted[], before: Counted[]): Kind | undefined {
   const known = before.filter(isEnough);
   if (!known.length || !after.every(isEnough)) return undefined;
-  return (Object.keys(FELT) as Kind[]).find((what) =>
-    after.every((now) =>
-      known.every(
-        (was) =>
-          change(now, was, what) > 0 &&
-          hasMore(now, was, what) &&
-          valueOf(now, what) - valueOf(was, what) >= FELT[what],
-      ),
-    ),
+  const what = (Object.keys(FELT) as Kind[]).find((kind) =>
+    after.every((now) => known.every((was) => isWorse(now, was, kind))),
   );
+  const isRepaired = known.some((was) => after.every((now) => isWorse(was, now, "failed")));
+  return isRepaired ? undefined : what;
 }
 /** Whether nothing is worse any more, by less than what is told: at most half as much again. */
 export const isOver = (now: Counted, was: Counted) =>
@@ -65,10 +65,13 @@ export const isOver = (now: Counted, was: Counted) =>
   isEnough(was) &&
   (Object.keys(FELT) as Kind[]).every((what) => {
     const [is, before] = [valueOf(now, what), valueOf(was, what)];
+    const [slow, slowBefore] = [slowOf(now, was, what), slowOf(was, was, what)];
     return (
       is - before < FELT[what] ||
       is <= 1.5 * before ||
-      odds(slowOf(now, was, what)) <= 1.5 * odds(slowOf(was, was, what))
+      odds(slow) <= 1.5 * odds(slowBefore) ||
+      // No more are slow than failed fast before, and don't fail now.
+      slow - slowBefore <= valueOf(was, "failed") - valueOf(now, "failed")
     );
   });
 const isEnough = ({ requests }: Counted) => requests >= MIN_REQUESTS;
@@ -222,6 +225,12 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
   if (!store.rows("SELECT 1 FROM deploys WHERE id = ?", id).length || store.rows(isTold, id).length)
     return;
   const rules = store.filters(project).flatMap(({ rule, off }) => (off ? [] : rule));
+  // Read once, as there can be many of both.
+  const all = store.rows(
+    "SELECT owner, env, status, releases FROM issues WHERE project = ? AND owner < 0",
+    project,
+  );
+  const issues = new Map(all.map((issue) => [issue["owner"], issue]));
   const events = found.flatMap((one): (Found & { event: Event; said: string })[] => {
     // Before it is cut: half a secret can't be recognised.
     const said = says({ ...one, name: store.redactData(one.name) }, release);
@@ -237,12 +246,7 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
       data: { format: "check", fingerprint: [store.secret(`slower ${one.id}`)] },
     };
     if (one.service) event.service = one.service;
-    const [known] = store.rows(
-      "SELECT env, status, releases FROM issues WHERE project = ? AND same_env(env) = same_env(?) AND hash = ?",
-      project,
-      env,
-      describe(event).hash,
-    );
+    const known = issues.get(-one.id);
     if (known) event.env = String(known["env"]);
     // One that is open is known, and one that somebody ignored is not wanted.
     const isNews =

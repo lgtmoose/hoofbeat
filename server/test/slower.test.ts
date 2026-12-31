@@ -105,6 +105,18 @@ test("a time that jumps because a few more are slow is not worse", () => {
   assert.equal(isOver(some(700), some(450)), false);
 });
 
+test("what was repaired isn't slower, though failures were fast", () => {
+  const broken = took([[900, 5], [100, 200]], 900); // prettier-ignore
+  const fixed = took([[1000, 200]]);
+  assert.equal(worse([fixed, fixed], [broken]), undefined);
+  // It was so in one of the times, or it goes on in a part of the time after.
+  assert.equal(worse([fixed], [took([[1000, 5]]), broken]), undefined);
+  assert.equal(worse([fixed, took([[1000, 200]], 900)], [broken]), "p50");
+  assert.equal(isOver(fixed, broken), true);
+  // Fewer that fail don't explain that all are slow.
+  assert.equal(isOver(took([[1000, 900]], 10), took([[1000, 100]], 30)), false);
+});
+
 test("it is over only when nothing is much worse than before", () => {
   const usual = took([[1000, 100]], 5);
   assert.equal(isOver(usual, usual), true);
@@ -528,7 +540,11 @@ test("a flood of endpoints is one message with 10 of them", async (t) => {
   await deploy("1.0");
   for (const one of all) await send(one, 1, 3, { ms: 900, count: 100 });
   await send(all[7]!, 1, 3, { ms: 900 });
+  const rows = t.mock.method(store, "rows");
   const told = await look(4);
+  const reads = rows.mock.calls.filter(({ arguments: [sql] }) => /releases FROM issues/.test(sql));
+  assert.equal(reads.length, 1);
+  rows.mock.restore();
   assert.equal(told.length, 10);
   const [first, ...more] = told.filter((one) => one.includes("more endpoints"));
   assert.match(first ?? "", /^GET \/7\/.* before, and 20 more endpoints got worse$/);
