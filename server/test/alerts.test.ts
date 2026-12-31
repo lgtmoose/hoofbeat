@@ -13,6 +13,7 @@ import {
   lines,
   slack,
   title,
+  why,
   webhook,
   type AlertOptions,
   type Channel,
@@ -519,6 +520,8 @@ test("what an app sends can't add lines to an alert, or turn its text around", a
   assert.doesNotMatch(lines(message!.changes), /(?!\n)[\p{Cc}\u2028\u202e]/u);
   assert.match(lines(message!.changes), /out: .*boom\n> other is failing: no\n> end\.\n/);
   assert.match(own.at(-1) ?? "", /^Deployed .*: 3 1 by Kim K\.$/);
+  // On the page of the alert, the output of a job and the deploys are one text.
+  assert.doesNotMatch(message!.changes.map(why).join(""), /[\p{Cc}\u2028\u202e]/u);
   assert.equal(own.length, message!.changes.length + 1);
   // They are grouped as before this was cleaned.
   const words = { time: 1, kind: "error" as const, message: "x\r\u2028y" };

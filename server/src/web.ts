@@ -1036,7 +1036,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     link.searchParams.set("title", issue.title);
     // GitHub and most others call it the body.
     const name = tracker.hostname === "linear.app" ? "description" : "body";
-    link.searchParams.set(name, lines.filter(Boolean).join("\n\n"));
+    link.searchParams.set(name, lines.flatMap((line) => (line ? oneLine(line) : [])).join("\n\n"));
     return link.href;
   };
 

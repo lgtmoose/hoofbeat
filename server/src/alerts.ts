@@ -767,7 +767,7 @@ export const cut = (text: string, most: number) =>
 /** Why it is broken, and what was deployed around then. */
 export const why = ({ reason, deployed = [] }: Change) =>
   [
-    deployed.length ? reason.replace(/(?<=[^.!?])$/, ".") : reason,
+    deployed.length ? oneLine(reason).replace(/(?<=[^.!?])$/, ".") : oneLine(reason),
     ...deployed.map(({ text }) => text),
   ]
     .filter(Boolean)
