@@ -938,6 +938,15 @@ test("a rollout is told once for pages, however many services it is for", async 
   for (const hour of [4, 5]) assert.equal((await look(hour)).length, 5);
 });
 
+test("of two builds with one name, neither is blamed for a page", async (t) => {
+  const { load, deploy, look } = await start(t);
+  await load("/checkout", -30, 0, 2600);
+  for (const [n, id] of ["a", "b"].entries())
+    await deploy("latest", n / 2, { commits: [{ id, author: "Sam", message: "x" }] });
+  await load("/checkout", 1, 9, 4300);
+  for (const hour of [4, 6, 9]) assert.deepEqual(await look(hour), []);
+});
+
 test("the first deploy of a rollout can be reported last", async (t) => {
   const { load, deploy, look } = await start(t);
   await load("/checkout", -30, 0, 2600);

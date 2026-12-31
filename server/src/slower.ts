@@ -180,13 +180,14 @@ const ENDPOINTS: Subject<Counted> = {
   isOver,
 };
 /** They don't say of which service they are, so any other deploy can be the cause. Those of one
- * release are one rollout. Nearly all loads after a deploy have the new files, whatever they say. */
+ * release for several services are one rollout. Nearly all loads after a deploy have the new files, whatever they say. */
 const PAGES: Subject<Speeds> = {
   table: "pages",
   told: 2,
   owners: PAGE_OWNERS,
   near: `((time, id) < (SELECT time, id FROM deploys WHERE id = ?3)
-    OR release <> (SELECT release FROM deploys WHERE id = ?3))`,
+    OR release <> (SELECT release FROM deploys WHERE id = ?3)
+    OR service = (SELECT service FROM deploys WHERE id = ?3))`,
   chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
     WHERE project = ?1 AND env = ?2 AND last >= ?3
       AND NOT EXISTS (SELECT 1 FROM json_each(?5))`,
