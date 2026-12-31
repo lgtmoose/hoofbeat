@@ -143,7 +143,7 @@ interface Subject<T> {
   /** Those of a project and environment that ran since an hour, and that no deploy but this one can
    * have made worse: ?4 is its service, and ?5 are those of the ones near it. */
   chosen: string;
-  /** Which deploys can be the one that runs now, for the endpoint or page ?3 that was told after ?4. */
+  /** Which deploys can be the one that runs now, for the endpoint or page ?3, beside the one told. */
   runs: string;
   sum: (store: Store, ...where: [number, number, number, string?, ...string[]]) => T;
   count: (of: T) => number;
@@ -190,7 +190,7 @@ const PAGES: Subject<Speeds> = {
   chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
     WHERE project = ?1 AND env = ?2 AND last >= ?3
       AND NOT EXISTS (SELECT 1 FROM json_each(?5))`,
-  runs: "id = ?4",
+  runs: "0",
   sum: (store, id, from, to) => store.vitals.sum(id, from, to),
   count: ({ loads }) => loads,
   says: (release, now, after, before) => {
@@ -256,8 +256,10 @@ async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) 
   if ((endpoints.length || pages.length) && !store.isClosing)
     await store
       .write(() => {
-        tell(store, ENDPOINTS, deploy, endpoints, now);
-        tell(store, PAGES, deploy, pages, now);
+        // A message shows no more of both together.
+        const most = endpoints.length && pages.length ? MAX_TOLD / 2 : MAX_TOLD;
+        tell(store, ENDPOINTS, deploy, endpoints, now, most);
+        tell(store, PAGES, deploy, pages, now, most);
       })
       .catch(failed);
 }
@@ -333,7 +335,14 @@ const isTold = <T>(store: Store, { told }: Subject<T>, deploy: number) =>
   !store.rows("SELECT 1 FROM deploys WHERE id = ? AND coalesce(told, 0) & ? = 0", deploy, told)
     .length;
 
-function tell<T>(store: Store, subject: Subject<T>, deploy: Deploy, found: Found[], now: number) {
+function tell<T>(
+  store: Store,
+  subject: Subject<T>,
+  deploy: Deploy,
+  found: Found[],
+  now: number,
+  most: number,
+) {
   const { id, project, env, release } = deploy;
   // Another server can have told it by now.
   if (!found.length || isTold(store, subject, id)) return;
@@ -372,8 +381,8 @@ function tell<T>(store: Store, subject: Subject<T>, deploy: Deploy, found: Found
         !(JSON.parse(String(known["releases"])) as string[]).includes(release));
     return isNews && !dropping(event, rules) ? [{ owner, event, said }] : [];
   });
-  const more = events.length - MAX_TOLD;
-  for (const [index, { owner, event, said }] of events.slice(0, MAX_TOLD).entries()) {
+  const more = events.length - most;
+  for (const [index, { owner, event, said }] of events.slice(0, most).entries()) {
     const [issue = 0] = store.addEvents(project, [event], { isOwn: true });
     // It stays closed in the moment that it was fixed. An hour later, this is tried again.
     if (store.issue(issue)?.status !== "open") continue;
@@ -406,7 +415,8 @@ async function close<T>(store: Store, subject: Subject<T>, now: number) {
     const [told] = store.rows("SELECT * FROM deploys WHERE id = ?", deploy) as unknown as Deploy[];
     if (!told) return [];
     const [runs] = store.rows(
-      `SELECT * FROM deploys WHERE project = ?1 AND same_env(env) = ?2 AND id >= ?4 AND ${subject.runs}
+      `SELECT * FROM deploys WHERE project = ?1 AND same_env(env) = ?2 
+         AND (id = ?4 OR ${subject.runs})
        ORDER BY time DESC, id DESC LIMIT 1`,
       told.project,
       sameEnv(told.env),

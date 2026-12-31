@@ -942,9 +942,39 @@ test("the first deploy of a rollout can be reported last", async (t) => {
   const { load, deploy, look } = await start(t);
   await load("/checkout", -30, 0, 2600);
   await deploy("1.1", 4, { service: "web" });
-  await deploy("1.1", 0, { service: "api" });
+  await deploy("1.1", 5, { service: "api", time: (DEPLOY + 0.3) * HOUR });
   await load("/checkout", 1, 9, 4300);
   assert.equal((await look(6)).length, 1);
+});
+
+test("an endpoint closes by what runs now, also if that was reported first", async (t) => {
+  const { send, deploy, look } = await start(t);
+  await send("GET /cart", -30, 0, { service: "web", release: "1.0" });
+  await send("GET /cart", 1, 4, { service: "web", release: "1.1", ms: 900, count: 100 });
+  await deploy("2.0", 4.1, { service: "web" });
+  await deploy("1.1", 4.2, { time: (DEPLOY + 0.3) * HOUR });
+  assert.equal((await look(4.3)).length, 1);
+  await send("GET /cart", 5, 40, { service: "web", release: "2.0" });
+  assert.deepEqual(await look(36), []);
+});
+
+test("a message with many endpoints has room for pages", async (t) => {
+  const { store, alerts, send, load, deploy, look } = await start(t);
+  const all = Array.from({ length: 12 }, (_, n) => n);
+  for (const n of all) {
+    await send(`GET /${"abcdefghijkl"[n]}`, -30, 0);
+    await load(`/page-${n}`, -30, 0, 2600);
+  }
+  await deploy("1.1");
+  for (const n of all) {
+    await send(`GET /${"abcdefghijkl"[n]}`, 1, 4, { ms: 900, count: 100 });
+    await load(`/page-${n}`, 1, 4, 4300);
+  }
+  assert.equal((await look(4)).length, 10);
+  const said = lines(alerts.changes(alerts.open()[0]!.id));
+  assert.match(said, /, and 7 more endpoints got worse/);
+  assert.match(said, /, and 7 more pages got worse/);
+  assert.equal(store.issues("open").filter((issue) => issue.title.includes("/page-")).length, 5);
 });
 
 test("a page is compared by time, whatever release its loads or the deploy say", async (t) => {
