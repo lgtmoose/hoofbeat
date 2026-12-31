@@ -523,17 +523,19 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 - **When Hoofbeat can't be reached,** both try again for about 10 seconds, and then these requests aren't counted.
 - **Errors come with the logs:** an exception that is logged with pino or with Python's `logging` is an error here, with a link to its trace. So is one that nothing catches in Flask. In Express and FastAPI, one that nothing catches is only a failed request, unless you log it. One that is logged deeper and raised again then counts twice.
 
-  In Express, after the last route, with pino as `log`:
+  In Express, after the last route and your own error handlers, with pino as `log`:
 
   ```js
   app.use((err, req, res, next) => {
     const codes = [err.status, err.statusCode, res.statusCode];
-    // The status that Express answers with.
+    // The status that Express answers with. If the answer has begun, it cuts the connection.
     const status = codes.find((code) => Number.isInteger(code) && code >= 400 && code < 600) ?? 500;
-    if (status >= 500) log.error({ err }, "request failed");
+    if (res.headersSent || status >= 500) log.error({ err }, "request failed");
     next(err);
   });
   ```
+
+  `pino-http` logs an error of its own for each 500, so the same failure would be two errors. This option of it leaves that out of its line: `customErrorObject: (req, res, err, all) => ({ ...all, err: undefined })`.
 
   In FastAPI:
 
@@ -549,7 +551,7 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 
 - **Health checks count** as any other endpoint. In Python, `OTEL_PYTHON_EXCLUDED_URLS=health` leaves out addresses with "health" in them.
 
-Tried with Node 24, `auto-instrumentations-node` 0.85, Express 5.3, Fastify 5.12, pg 8.23 and pino 10.4, and with Python 3.13, `opentelemetry-distro` 0.67b2, Flask 3.1 also in gunicorn 27, FastAPI 0.170 in uvicorn 0.58 and psycopg 3.3. Not tried: other frameworks, databases and languages.
+Tried with Node 24, `auto-instrumentations-node` 0.85, Express 5.3, Fastify 5.12, pg 8.23, pino 10.4 and pino-http 11.0, and with Python 3.13, `opentelemetry-distro` 0.67b2, Flask 3.1 also in gunicorn 27, FastAPI 0.170 in uvicorn 0.58 and psycopg 3.3. Not tried: other frameworks, databases and languages.
 
 A Sentry SDK needs only the DSN and `tracesSampleRate: 1`. With less, it leaves requests out before Hoofbeat can count them. That was tried with Express 5.
 
