@@ -404,7 +404,7 @@ export class Traces {
       starts.set(key, since);
       return since;
     };
-    return this.#inTurn(async () => {
+    return this.inTurn(async () => {
       const found = this.#store.rows(
         `SELECT * FROM endpoints WHERE project IN (SELECT id FROM projects) AND last >= ?1
            AND (?2 IS NULL OR env IN (?2, '')) AND (?3 IS NULL OR project = ?3)`,
@@ -437,7 +437,7 @@ export class Traces {
       const rows = this.#store.rows(sql, id, Math.floor(from / HOUR));
       return [id, new Map(rows.map((row) => [Number(row["part"]), numbersOf([row])]))] as const;
     };
-    return this.#inTurn(async () => new Map(await inSteps(ids, courseOf)));
+    return this.inTurn(async () => new Map(await inSteps(ids, courseOf)));
   }
 
   /**
@@ -502,8 +502,8 @@ export class Traces {
     return found as unknown as Kept[];
   }
 
-  /** One list after the other, or many at once would hold up everything together. */
-  #inTurn<T>(work: () => Promise<T>): Promise<T> {
+  /** One list after the other, or many at once would hold up everything together. Also for vitals.ts. */
+  inTurn<T>(work: () => Promise<T>): Promise<T> {
     const turn = this.#turn.then(work);
     this.#turn = turn.catch(() => undefined);
     return turn;

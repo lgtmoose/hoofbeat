@@ -26,6 +26,9 @@ export function measure(named?: (path: string) => string | undefined): void {
   let wasSeen = !isHidden();
   // A page that is prepared before somebody opens it is hidden too, and its time starts then.
   let hiddenFirst = wasSeen || (document as { prerendering?: boolean }).prerendering ? Infinity : 0;
+  // Such as in a tab in the background. What is painted then can be minutes later.
+  let wasOpenedHidden = false;
+  document.addEventListener("prerenderingchange", () => (wasOpenedHidden = isHidden()));
 
   const paints: number[] = [];
   let [cls, group, first, last] = [0, 0, 0, -Infinity];
@@ -72,7 +75,7 @@ export function measure(named?: (path: string) => string | undefined): void {
     const hidden =
       entriesOf("visibility-state").find((one) => one.name === "hidden" && one.startTime >= opened)
         ?.startTime ?? hiddenFirst;
-    const paint = paints.filter((time) => time < hidden).pop();
+    const paint = wasOpenedHidden ? undefined : paints.filter((time) => time < hidden).pop();
     // The worst, without one for every 50 interactions.
     const { interactionCount = 0 } = performance as { interactionCount?: number };
     const times = [...slow.values()].sort((a, b) => b - a);

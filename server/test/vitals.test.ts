@@ -303,6 +303,41 @@ test("the limit is about pages, and each has its releases, the newest one too", 
   );
 });
 
+test("the newest release is the one that first came last, whatever came late", async (t) => {
+  const { store, add } = await start(t);
+  const load = (release: string, times = 1) => Array(times).fill({ page: "/a", release }) as object[]; // prettier-ignore
+  await add(NOW - 50 * HOUR, ...load("bundle"));
+  await add(NOW - 40 * HOUR, ...load("new"));
+  // Since then, only these came: more than are told, and the new one has the fewest loads.
+  await add(NOW - 2 * HOUR, ...load("new"));
+  for (let n = 0; n < 10; n++) {
+    await add(NOW - 60 * HOUR, ...load(`v${n}`));
+    await add(NOW - HOUR, ...load(`v${n}`, 5));
+  }
+  await add(NOW, ...load("bundle", 2), ...load("", 2), ...load("other", 2));
+  const { pages, cut } = await store.vitals.pages(NOW - 3 * HOUR, {}, "release");
+  assert.deepEqual([pages.length, pages[9]?.release, cut], [10, "new", true]);
+});
+
+test("one list is read after the other, also with those of endpoints", async (t) => {
+  const { store, add } = await start(t);
+  await add(NOW, ...["/a", "/b", "/c"].map((page) => ({ page })));
+  const requests = ["GET /a", "GET /b"].map((endpoint) => ({ endpoint, time: NOW, ms: 1, hasFailed: false })); // prettier-ignore
+  const part = { trace: "a".repeat(32), env: "production", time: NOW, spans: [], requests };
+  await store.write(() => store.traces.add(1, [part], NOW));
+  const rows = store.rows.bind(store);
+  const order: string[] = [];
+  store.rows = (sql, ...values) => {
+    const what = /FROM (pages|vitals|endpoints|requests)/.exec(sql)?.[1] ?? "";
+    order.push(["pages", "vitals"].includes(what) ? "pages" : "endpoints");
+    for (const end = performance.now() + 11; performance.now() < end;);
+    return rows(sql, ...values);
+  };
+  await Promise.all([store.vitals.pages(NOW, {}), store.traces.endpoints(NOW, {}), store.vitals.pages(NOW, {})]); // prettier-ignore
+  const changes = order.filter((one, n) => one !== order[n - 1]);
+  assert.deepEqual(changes, ["pages", "endpoints", "pages"], order.join());
+});
+
 test("others get their turn while many pages are read", async (t) => {
   const { store, add, list } = await start(t);
   await add(NOW, ...["/a", "/b", "/c"].map((page) => ({ page })));

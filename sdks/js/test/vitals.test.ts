@@ -209,6 +209,26 @@ test("a page that was prepared before it was opened counts from then", () => {
   assert.equal(numbers()[0]?.lcp, 235);
 });
 
+test("a page that was prepared and then opened in the background has no LCP", () => {
+  for (const state of ["hidden", "visible"]) {
+    Object.assign(page, { visibilityState: "hidden", prerendering: true });
+    entries["visibility-state"] = [{ name: "hidden", startTime: 0 }];
+    measure();
+    entries["navigation"] = [{ activationStart: 1000 }];
+    Object.assign(page, { visibilityState: state, prerendering: false });
+    page.dispatchEvent(new Event("prerenderingchange"));
+    // Somebody looks at it after minutes.
+    see("visible");
+    entries["largest-contentful-paint"] = [{ startTime: 300_000 }];
+    entries["visibility-state"].push({ name: "hidden", startTime: 400_000 });
+    see("hidden");
+  }
+  assert.deepEqual(
+    numbers().map(({ lcp }) => lcp),
+    [undefined, 299_000],
+  );
+});
+
 test("the kind of device", () => {
   const of = (userAgent: string, maxTouchPoints = 5) => {
     define("navigator", { userAgent, maxTouchPoints });

@@ -364,7 +364,7 @@ export function api(
     },
     "GET /vitals": {
       summary:
-        "Lists the pages with the most loads, and how fast they were for their visitors: the value that 75% of the loads didn't go past, and how many loads it is of. LCP and INP are in milliseconds. Null when that isn't known. Beyond the most pages of a project, the others are one, of no environment. With `cut`, a page had more releases than are told",
+        "Lists the pages with the most loads, and how fast they were for their visitors: the value that 75% of the loads didn't go past, and how many loads it is of. LCP and INP are in milliseconds. Null when that isn't known. For the numbers of Sentry's SDK, it is how many reports, as a load can send several. Beyond the most pages of a project, the others are one, of no environment. With `cut`, a page had more releases than are told",
       fields: {
         env: setup.PLACE.name,
         project: setup.PLACE.project,

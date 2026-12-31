@@ -1,6 +1,6 @@
 // Counts how fast pages were for their visitors: one row for each page, device, hour and release.
 import { sameEnv, type Filter, type Store } from "./store.ts";
-import { stepAt, type Place } from "./traces.ts";
+import { OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
 
 /** What is counted, as web.dev defines it: the first two in milliseconds, the last one a score. */
 export const VITALS = ["lcp", "inp", "cls"] as const;
@@ -61,12 +61,17 @@ const FOUND = `FROM vitals
   WHERE page IN (SELECT value FROM json_each(?1)) AND hour >= ?2 AND (?3 IS NULL OR release = ?3)`;
 /** To group takes more than twice as long. */
 const WHOLE = `SELECT ${SUMS} ${FOUND}`;
-/** The releases of a page that are told: the one that came last, and those with the most loads. */
+/**
+ * The releases of a page that are told: the one that came last, as far back as counts are kept, and
+ * those with the most loads.
+ */
 const MAX_TOLD = 10;
-const SPLIT = `SELECT *, count(*) OVER () AS releases,
-    row_number() OVER (ORDER BY first DESC, loads DESC) = 1 AS isNew
-  FROM (SELECT *, max(${LOADS}) AS loads
-    FROM (SELECT release, min(hour) AS first, ${SUMS} ${FOUND} GROUP BY release))
+const SPLIT = `WITH firsts AS MATERIALIZED (SELECT release, min(hour) AS first FROM vitals
+    WHERE page IN (SELECT value FROM json_each(?1)) GROUP BY release)
+  SELECT *, count(*) OVER () AS releases, row_number() OVER (
+    ORDER BY release IN ('', '${OTHER_RELEASES}'), first DESC, loads DESC) = 1 AS isNew
+  FROM (SELECT *, max(${LOADS}) AS loads FROM (SELECT release, ${SUMS} ${FOUND} GROUP BY release))
+    JOIN firsts USING (release)
   ORDER BY isNew DESC, loads DESC LIMIT ${MAX_TOLD}`;
 /** One text for every load, as the store keeps each statement that it has seen. */
 const ADD = `INSERT INTO vitals (page, hour, release, ${COLUMNS.join(", ")})
@@ -116,7 +121,7 @@ export class Vitals {
         ADD,
         id,
         hour,
-        isRoom || own.some((row) => row["release"] === given) ? given : "other",
+        isRoom || own.some((row) => row["release"] === given) ? given : OTHER_RELEASES,
         ...COLUMNS.map((one) => Number(counted.includes(one))),
       );
     }
@@ -156,64 +161,70 @@ export class Vitals {
    * How fast pages were since a time, by whole hours, those with the most loads first. `by` gives each
    * of them a row for each device or release. `cut` says that a page had more releases than are told.
    */
-  async pages(
+  pages(
     from: number,
     only: Filter & { page?: string; device?: string; release?: string },
     by: "page" | "device" | "release" = "page",
     limit = 1000,
   ): Promise<{ pages: PageSpeed[]; cut: boolean }> {
-    const hour = Math.floor(from / HOUR);
-    const found = this.#store.rows(
-      `SELECT project, env, name, json_group_object(device, id) AS ids FROM pages
+    return this.#store.traces.inTurn(async () => {
+      const hour = Math.floor(from / HOUR);
+      const found = this.#store.rows(
+        `SELECT project, env, name, json_group_object(device, id) AS ids FROM pages
        WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, ''))
          AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5)
        GROUP BY project, env, name`,
-      hour,
-      only.env === undefined ? null : sameEnv(only.env),
-      only.project ?? null,
-      only.page ?? null,
-      only.device ?? null,
-    );
-    const release = only.release?.slice(0, MAX_RELEASE) ?? null;
-    let cut = false;
-    let end = performance.now() + 10;
-    /** The numbers of these pages together, or of each release. */
-    const read = async (sql: string, ids: string, place: object) => {
-      // It can be many, so others get their turn in between.
-      if (performance.now() > end) {
-        await new Promise((next) => setImmediate(next));
-        end = performance.now() + 10;
-      }
-      return this.#store.rows(sql, ids, hour, release).flatMap((row) => {
-        const numbers = COLUMNS_OF.map(([vital, columns]): [Vital, Number75] => {
-          const counts = columns.map((one) => Number(row[one]));
-          const count = counts.reduce((sum, n) => sum + n, 0);
-          return [vital, { p75: count ? valueAt(vital, stepAt(counts, 0.75)) : null, count }];
+        hour,
+        only.env === undefined ? null : sameEnv(only.env),
+        only.project ?? null,
+        only.page ?? null,
+        only.device ?? null,
+      );
+      const release = only.release?.slice(0, MAX_RELEASE) ?? null;
+      let cut = false;
+      let end = performance.now() + 10;
+      /** The numbers of these pages together, or of each release. */
+      const read = async (sql: string, ids: string, place: object) => {
+        // It can be many, so others get their turn in between.
+        if (performance.now() > end) {
+          await new Promise((next) => setImmediate(next));
+          end = performance.now() + 10;
+        }
+        return this.#store.rows(sql, ids, hour, release).flatMap((row) => {
+          const numbers = COLUMNS_OF.map(([vital, columns]): [Vital, Number75] => {
+            const counts = columns.map((one) => Number(row[one]));
+            const count = counts.reduce((sum, n) => sum + n, 0);
+            return [vital, { p75: count ? valueAt(vital, stepAt(counts, 0.75)) : null, count }];
+          });
+          const loads = Math.max(...numbers.map(([, { count }]) => count));
+          cut ||= Number(row["releases"]) > MAX_TOLD;
+          const own = sql === SPLIT && { release: row["release"] || null };
+          const speed = {
+            ...place,
+            ...own,
+            ...Object.fromEntries(numbers),
+          } as unknown as PageSpeed;
+          return loads ? [{ speed, loads, place, ids }] : [];
         });
-        const loads = Math.max(...numbers.map(([, { count }]) => count));
-        cut ||= Number(row["releases"]) > MAX_TOLD;
-        const own = sql === SPLIT && { release: row["release"] || null };
-        const speed = { ...place, ...own, ...Object.fromEntries(numbers) } as unknown as PageSpeed;
-        return loads ? [{ speed, loads, place, ids }] : [];
-      });
-    };
-    type Row = Awaited<ReturnType<typeof read>>[number];
-    const byLoads = (a: Row, b: Row) => b.loads - a.loads;
+      };
+      type Row = Awaited<ReturnType<typeof read>>[number];
+      const byLoads = (a: Row, b: Row) => b.loads - a.loads;
 
-    const all: Row[] = [];
-    for (const { project, env, name, ids } of found)
-      all.push(...(await read(WHOLE, ids as string, { project, env: env || null, page: name })));
-    const most = all.sort(byLoads).slice(0, limit);
-    if (by === "page") return { pages: most.map(({ speed }) => speed), cut };
+      const all: Row[] = [];
+      for (const { project, env, name, ids } of found)
+        all.push(...(await read(WHOLE, ids as string, { project, env: env || null, page: name })));
+      const most = all.sort(byLoads).slice(0, limit);
+      if (by === "page") return { pages: most.map(({ speed }) => speed), cut };
 
-    const pages: PageSpeed[] = [];
-    for (const { ids, place } of most) {
-      const rows = by === "release" ? await read(SPLIT, ids, place) : [];
-      if (by === "device")
-        for (const [device, id] of Object.entries(JSON.parse(ids) as Record<string, number>))
-          rows.push(...(await read(WHOLE, `[${id}]`, { ...place, device })));
-      pages.push(...rows.sort(byLoads).map(({ speed }) => speed));
-    }
-    return { pages, cut };
+      const pages: PageSpeed[] = [];
+      for (const { ids, place } of most) {
+        const rows = by === "release" ? await read(SPLIT, ids, place) : [];
+        if (by === "device")
+          for (const [device, id] of Object.entries(JSON.parse(ids) as Record<string, number>))
+            rows.push(...(await read(WHOLE, `[${id}]`, { ...place, device })));
+        pages.push(...rows.sort(byLoads).map(({ speed }) => speed));
+      }
+      return { pages, cut };
+    });
   }
 }
