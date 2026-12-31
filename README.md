@@ -535,7 +535,7 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
   });
   ```
 
-  A visitor who leaves during a streamed answer can be an error too, with the code `ERR_STREAM_PREMATURE_CLOSE`. If you use `pino-http`, that also logs an error of its own for each 500, "failed with status code 500". You can ignore both here.
+  That leaves out every error with a 4xx in its `status`, such as for broken JSON, but also one that an HTTP client took over from another service: catch that one yourself. A visitor who leaves during a streamed answer can be an error too, with the code `ERR_STREAM_PREMATURE_CLOSE`. And `pino-http` logs one of its own beside it for each answer of 500 or more.
 
   In FastAPI:
 
