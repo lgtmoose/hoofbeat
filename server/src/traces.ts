@@ -52,9 +52,11 @@ const MAX_ENDPOINTS = 1000;
 /** The most releases of an endpoint in an hour, and the most characters of one. */
 const MAX_RELEASES = 10;
 const MAX_RELEASE = 100;
+/** The name of a release, as it is counted. */
+export const nameOf = (release: string) => release.slice(0, MAX_RELEASE).toWellFormed();
 /**
  * The most rows of an endpoint in 24 hours, enough for 2 releases in each. After that, an hour adds
- * only one. Anyone with the public key could fill the disk otherwise.
+ * only one, and one for the release that was deployed last. Anyone with the public key could fill the disk otherwise.
  */
 const MAX_ROWS = 48;
 /** Each kind of counts: the table of what is counted, that of its hours, and what links the two. */
@@ -110,6 +112,15 @@ export function numbersOf(rows: Row[]): Numbers {
     total: Math.round(sum("total")),
   };
 }
+
+export const counted = (rows: Row[]): Counted => ({
+  ...numbersOf(rows),
+  steps: STEPS.map((name) => rows.reduce((all, row) => all + Number(row[name]), 0)),
+});
+
+/** The requests above the step in which this share of the requests ended before. */
+export const above = (now: Counted, before: Counted, share: number) =>
+  now.steps.slice(stepAt(before.steps, share) + 1).reduce((all, n) => all + n, 0);
 
 /** When a release came: the hour it was first counted in, and its first deploy, if that is known. */
 export interface Came {
@@ -210,6 +221,10 @@ export interface Numbers {
   /** Of all requests together. */
   total: number;
 }
+/** Also how many requests each step had. */
+export interface Counted extends Numbers {
+  steps: number[];
+}
 /** The numbers of some hours, by their place in time. */
 export type Course = Map<number, Numbers>;
 
@@ -252,6 +267,7 @@ export class Traces {
     const known = new Map<string, number>();
     const events: Event[] = [];
     const today: Today = {};
+    let deployed: ((env: string, service: string) => string) | undefined;
     for (const { trace, time, env, service, release, requests, spans } of parts) {
       let isKept = parseInt(trace.slice(-8), 16) % SHARE === 0;
       for (const { endpoint, hasFailed, ...request } of requests) {
@@ -259,16 +275,8 @@ export class Traces {
         const current = Math.floor(now / HOUR);
         const hour = Math.max(current - 1, Math.min(Math.floor(request.time / HOUR), current));
         const key = JSON.stringify([env, service, endpoint]);
-        const id =
-          known.get(key) ??
-          this.#endpoint(
-            project,
-            sameEnv(env) || "production",
-            service ?? "",
-            endpoint,
-            now,
-            today,
-          );
+        const place = [sameEnv(env) || "production", service ?? ""] as const;
+        const id = known.get(key) ?? this.#endpoint(project, ...place, endpoint, now, today);
         known.set(key, id);
         // Two names can be one endpoint.
         const found = hours.get(`${id} ${hour}`) ?? this.#hour(id, hour);
@@ -278,8 +286,13 @@ export class Traces {
           found.requests < FIRST ||
           (hasFailed && found.failed < FAILED) ||
           step > stepAt(found.usual, 0.99);
-        const given = release?.slice(0, MAX_RELEASE).toWellFormed() ?? "";
-        const name = found.known.has(given) || found.room > 0 ? given : OTHER_RELEASES;
+        const given = nameOf(release ?? "");
+        const hasRow =
+          found.known.has(given) ||
+          found.room > 0 ||
+          // Only without room, so few messages read them.
+          given === (deployed ??= this.#deployed(project))(...place);
+        const name = hasRow ? given : OTHER_RELEASES;
         if (!found.known.has(name)) found.room--;
         const added = found.added.get(name) ?? { failed: 0, ms: 0, steps: STEPS.map(() => 0) };
         found.added.set(name, added);
@@ -332,6 +345,22 @@ export class Traces {
           ...steps,
         );
     this.#store.addEvents(project, events);
+  }
+
+  /** Says which release was deployed last where a service is. Nobody can make that up. All deploys
+   * are read once, as a message can have a thousand services. */
+  #deployed(project: number): (env: string, service: string) => string {
+    // With max(), SQLite takes the release from the same row.
+    const rows = this.#store.rows(
+      "SELECT same_env(env) AS env, service, release, max(time) AS time FROM deploys WHERE project = ? GROUP BY 1, 2",
+      project,
+    );
+    const last = new Map(rows.map((row) => [JSON.stringify([row["env"], row["service"]]), row]));
+    return (env, service) => {
+      const [own, all] = [service, ""].map((one) => last.get(JSON.stringify([env, one])));
+      const found = Number(own?.["time"] ?? 0) > Number(all?.["time"] ?? 0) ? own : all;
+      return nameOf(String(found?.["release"] ?? OTHER_RELEASES));
+    };
   }
 
   #hour(endpoint: number, hour: number): Hour {
@@ -401,6 +430,14 @@ export class Traces {
     return Number(this.#store.run(sql, ...place, hour).lastInsertRowid);
   }
 
+  /** The numbers of an endpoint from one hour to another, or only those of some releases. */
+  sum = (...where: Parameters<Traces["sums"]>) => counted(this.sums(...where));
+
+  sums(id: number, from: number, to: number, only = "", ...values: string[]): Row[] {
+    const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ?`;
+    return this.#store.rows(`${sql}${only && ` AND ${only}`}`, id, from, to, ...values);
+  }
+
   /**
    * The endpoints that had requests since a time, by whole hours, those with the most first. With
    * `now`, also how each was in the same hours one week before.
@@ -411,12 +448,9 @@ export class Traces {
     now?: number,
   ): Promise<Endpoint[]> {
     const first = Math.floor(from / HOUR);
-    const only = release === undefined ? "" : "AND release = ?";
-    const values = release === undefined ? [] : [release.slice(0, MAX_RELEASE)];
-    const sum = (id: number, start: number, end: number) => {
-      const sql = `SELECT ${SUMS} FROM requests WHERE endpoint = ? AND hour BETWEEN ? AND ? ${only}`;
-      return numbersOf(this.#store.rows(sql, id, start, end, ...values));
-    };
+    const only = release === undefined ? [] : ["release = ?", nameOf(release)];
+    const sum = (id: number, start: number, end: number) =>
+      numbersOf(this.sums(id, start, end, ...only));
     const starts = new Map<string, number>();
     const sinceOf = ({ project, env, service }: Row) => {
       const key = JSON.stringify([project, env, service]);

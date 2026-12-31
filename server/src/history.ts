@@ -1,6 +1,7 @@
 // The page of open and past alerts, and what became of each message about them.
 import { title, why, type Alert, type Alerts, type Change, type Sent } from "./alerts.ts";
 import { filterOf, pages, placesOf, table } from "./frame.ts";
+import { oneLine } from "./grouping.ts";
 import { may, type User } from "./people.ts";
 import { duration, isBroken } from "./rules.ts";
 import type { Filter, Store } from "./store.ts";
@@ -90,7 +91,7 @@ export function historyPages(store: Store, alerts: Alerts, clock: () => number, 
           <span class="mark ${look}" role="img" title="${over(alert)}"></span>
           <a href="/alerts/${id}">${title(jobs)}</a> <small>${places(alert)}</small>
           <small class="sub"
-            >${broken.length > 1 ? broken.map(({ job }) => job).join(", ") : only && why(only)}</small
+            >${broken.length > 1 ? broken.map(({ job }) => oneLine(job)).join(", ") : only && why(only)}</small
           >
           ${answered(alert) || (!closed && !may(user, "member") && html`<p>Nobody has answered yet.</p>`)}
           ${lost[0] && html`<p>${fate(lost[0])}${lost.length > 1 && ` Messages not sent: ${lost.length}.`}</p>`}

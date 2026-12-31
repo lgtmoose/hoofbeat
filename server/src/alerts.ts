@@ -6,7 +6,7 @@ import addressparser from "nodemailer/lib/addressparser/index.js";
 import { ask, Refused, servicesFrom, type Send } from "./channels.ts";
 import { oneLine } from "./grouping.ts";
 import { clock, duration, isBroken, type JobConfig, type Status } from "./rules.ts";
-import type { Filter, Store } from "./store.ts";
+import { sameEnv, type Filter, type Store } from "./store.ts";
 
 /** Jobs that break this soon after each other share one alert. */
 const JOIN_MS = 5 * 60_000;
@@ -359,7 +359,7 @@ export class Alerts {
       `SELECT name, env FROM jobs AS place WHERE NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS}
            AND (jobs IS NULL OR ${trimmed("place.name")} IN (SELECT value FROM json_each(channels.jobs))))
-       UNION SELECT 'errors', env FROM issues AS place WHERE coalesce(owner, 0) = 0 AND NOT EXISTS (
+       UNION SELECT 'errors', env FROM issues AS place WHERE coalesce(owner, 0) <= 0 AND NOT EXISTS (
          SELECT 1 FROM channels WHERE ${isUsed} AND ${HEARS} AND jobs IS NULL)
        ORDER BY name, env`,
       JSON.stringify(this.channels.filter((one) => !one.isBroken).map(({ name }) => name)),
@@ -375,7 +375,8 @@ export class Alerts {
    * Somebody is on it: no reminders, or none for some hours. Errors never have any, so there the
    * hours don't count. Runs inside `write()`.
    */
-  acknowledge(id: number, by: string, hours: number | undefined, now: number) {
+  acknowledge(id: number, name: string, hours: number | undefined, now: number) {
+    const by = oneLine(name) || "Someone";
     const alert = this.get(id);
     const until = hours && alert?.kind !== "error" ? now + hours * 3_600_000 : null;
     if (!alert || alert.closed || (alert.acked_by === by && !until && !alert.remind)) return;
@@ -681,7 +682,7 @@ export class Alerts {
   /** As JSON. A channel that was removed since can't take its messages any more. */
   #names = () => JSON.stringify(this.channels.map(({ name }) => name));
 
-  isQuiet = (env: string) => this.#options.quiet.includes(env);
+  isQuiet = (env: string) => this.#options.quiet.some((one) => sameEnv(one) === sameEnv(env));
 
   /** Has a message been refused at least four times (over a minute)? Or once, over five minutes
    * ago? A service that asks for a long pause isn't tried that often. */

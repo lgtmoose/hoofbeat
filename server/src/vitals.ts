@@ -1,6 +1,6 @@
 // Counts how fast pages were for their visitors: one row for each page, device, hour and release.
 import { sameEnv, type Filter, type Store } from "./store.ts";
-import { inSteps, OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
+import { inSteps, nameOf, OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
 
 /** What is counted, as web.dev defines it: the first two in milliseconds, the last one a score. */
 export const VITALS = ["lcp", "inp", "cls"] as const;
@@ -23,7 +23,6 @@ const WEEK = 168;
 const MAX_PAGES = 1000;
 const MAX_NAME = 200;
 const MAX_RELEASES = 10;
-const MAX_RELEASE = 100;
 const MAX_ROWS = 48;
 /** All others beyond the most pages, from any environment, so they have none. */
 const OTHERS = "other pages";
@@ -184,7 +183,7 @@ export class Vitals {
         hour - 24,
       );
       const own = rows.filter((row) => row["hour"] === hour);
-      const given = release.slice(0, MAX_RELEASE).toWellFormed();
+      const given = nameOf(release);
       const isRoom = own.length < MAX_RELEASES && rows.length < MAX_ROWS;
       const counted = VITALS.map((vital) => {
         const value = values[vital];
@@ -243,7 +242,7 @@ export class Vitals {
     return this.#store.traces.inTurn(async () => {
       const hour = Math.floor(from / HOUR);
       const found = this.#found(hour, only);
-      const release = only.release?.slice(0, MAX_RELEASE) ?? null;
+      const release = only.release === undefined ? null : nameOf(only.release);
       let cut = false;
       let end = performance.now() + 10;
       /** The numbers of these pages together, or of each release. */

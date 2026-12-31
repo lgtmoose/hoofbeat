@@ -68,6 +68,23 @@ async function compare(store: Store, deploy: Deploy, now: number) {
   });
 }
 
+/** Whether no deploy before had this name. One such as "latest" is that of the version before too.
+ * `nameOf` says how names are compared, as requests keep less of them than errors. */
+export function hasNewName(store: Store, deploy: Deploy, nameOf = (name: string) => name): boolean {
+  const { id, project, env, service, release, time } = deploy;
+  const before = store.rows(
+    // One of another service that is an hour old at most can be from the same rollout.
+    `SELECT DISTINCT release FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND id < ?5
+       AND (service = ?4 OR time < ?3 AND (service = '' OR ?4 = ''))`,
+    project,
+    env,
+    time - 2 * PART,
+    service,
+    id,
+  );
+  return before.every((one) => nameOf(String(one["release"])) !== nameOf(release));
+}
+
 /** Those that rose, the one with the most first. */
 async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]> {
   const { id, project, env, service, release, time } = deploy;
@@ -88,18 +105,7 @@ async function risen(store: Store, deploy: Deploy, now: number): Promise<Risen[]
   const open = new Set(all.filter(({ status }) => status === "open").map((row) => row["id"]));
   const known = all.filter(({ main }) => open.has(main));
   if (!known.length) return [];
-  // A name such as "latest" is that of the version before too. One of another service that is an
-  // hour old at most can be from the same rollout.
-  const isNew = !store.rows(
-    `SELECT 1 FROM deploys WHERE project = ?1 AND same_env(env) = same_env(?2) AND release = ?3 AND id < ?6
-       AND (service = ?5 OR time < ?4 AND (service = '' OR ?5 = ''))`,
-    project,
-    env,
-    release,
-    time - 2 * PART,
-    service,
-    id,
-  ).length;
+  const isNew = hasNewName(store, deploy);
   const names = store
     .rows("SELECT DISTINCT service FROM deploys WHERE project = ?", project)
     .map((row) => row["service"]);

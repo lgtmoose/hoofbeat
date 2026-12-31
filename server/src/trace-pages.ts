@@ -54,12 +54,12 @@ export const lasted = (ms: number) => {
     : took(ms / 1000);
 };
 /** What was counted in steps says no more than it knows. */
-const about = (ms: number | null) => {
+export const about = (ms: number | null) => {
   if (ms === null) return "–";
   if (ms < 1) return "< 1 ms";
   return ms > 47_000 ? "> 46 s" : lasted(Number(ms.toPrecision(2)));
 };
-const share = ({ failed, requests }: Numbers) => {
+export const share = ({ failed, requests }: Numbers) => {
   if (!requests) return "–";
   const percent = (100 * failed) / requests;
   if (percent > 0 && percent < 0.1) return "< 0.1%";

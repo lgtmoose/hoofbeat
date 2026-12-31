@@ -253,16 +253,30 @@ test("a password with an @ in an address is removed, and nothing after it", () =
 });
 
 test("a list with a very long name doesn't hold up the server", () => {
-  const started = performance.now();
+  // The time of the processor, as another program can hold up this one.
+  const took = (sent: object) => {
+    const before = process.threadCpuUsage();
+    assert.ok(clean(sent));
+    const { user, system } = process.threadCpuUsage(before);
+    return user + system;
+  };
+  const shapes: Record<string, (length: number) => object> = {
+    items: (n) => ({ ["k".repeat(n)]: Array.from({ length: n / 10 }, () => 1) }),
+    csrf: (n) => ({ [`a${"[b]".repeat(n / 5)}[${"csrf".repeat(n / 5)}]`]: 1 }),
+    pin: (n) => ({ [`a${"[pin]".repeat(n / 5)}[${"k".repeat(n)}]`]: 1 }),
+    pass: (n) => ({ [`a${"[pass]".repeat(n / 5)}[${"k".repeat(n)}]`]: 1 }),
+  };
+  // One that is 8 times as long takes about 8 times as long, and not 64 times. This time is counted in
+  // steps of some milliseconds, so a short one can be 0.
+  for (const [name, shape] of Object.entries(shapes)) {
+    const least = (length: number) =>
+      Math.min(...Array.from({ length: 3 }, () => took(shape(length))));
+    const [short, long] = [least(10_000), least(80_000)];
+    assert.ok(long < 24 * short + 100_000, `${name}: ${short} and ${long} µs`);
+  }
   const long = "k".repeat(1_000_000);
   const items = Array.from({ length: 100_000 }, () => 1);
   assert.deepEqual(clean({ [long]: items }), { [long]: items });
-  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
-  clean({ [`a${"[b]".repeat(200_000)}[${"csrf".repeat(200_000)}]`]: 1 });
-  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
-  clean({ [`a${"[pin]".repeat(200_000)}[${"k".repeat(1_000_000)}]`]: 1 });
-  clean({ [`a${"[pass]".repeat(200_000)}[${"k".repeat(1_000_000)}]`]: 1 });
-  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
   // It is still a secret.
   for (const name of [`${long}_password`, `password_${long}`, `${long}_password_${long}`])
     assert.doesNotMatch(JSON.stringify(clean({ [name]: ["Hunter2"] })), /Hunter2/);

@@ -1048,7 +1048,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     const whole = new Set([issue, ...parts].flatMap(({ split, hash }) => (split ? [] : hash)));
     // As they are grouped when they arrive, and only those that a split would change.
     const all =
-      canChange && isMixed && issue.status === "open"
+      canChange && isMixed && issue.status === "open" && !isOwn(issue)
         ? samples
             .map((one) => store.maps.resolve(issue.project, one).event)
             .filter((one) => whole.has(describe(one).hash))
@@ -1158,6 +1158,11 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
             html`<a href="/releases">${short(String(deploy["release"]))}</a
               >${deploy["by"] !== null && ` by ${String(deploy["by"])}`},
               ${ago(Number(deploy["time"]))}`,
+        ],
+        [
+          "Endpoint",
+          Number(issue.owner) < 0 &&
+            html`<a href="/endpoints/${-Number(issue.owner)}">See its numbers</a>`,
         ],
         ["Trace", !!kept && html`<a href="/traces/${kept}">What happened when</a>`],
         ["Alert", !!issue.alert && html`<a href="/alerts/${issue.alert}">See its alert</a>`],

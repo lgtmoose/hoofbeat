@@ -6,6 +6,7 @@ import { Checker, safeFetch } from "./checks.ts";
 import { heartbeat, VERSION } from "./health.ts";
 import { serve } from "./http.ts";
 import { waysFrom } from "./people.ts";
+import { compareEndpoints } from "./slower.ts";
 import { compareDeploys } from "./worse.ts";
 import { dsnOf } from "./setup.ts";
 import { alertKey } from "./web.ts";
@@ -115,6 +116,8 @@ let comparing: Promise<void> | undefined;
 const comparer = setInterval(() => {
   comparing ??= compareDeploys(store, Date.now())
     .catch((error: unknown) => console.error("The last deploys can't be compared:", error))
+    .then(() => compareEndpoints(store, Date.now()))
+    .catch((error: unknown) => console.error("The endpoints can't be compared:", error))
     .finally(() => (comparing = undefined));
 }, 60_000);
 const watcher = setting("HOOFBEAT_HEARTBEAT_URL");
