@@ -8,7 +8,7 @@ import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
 import { patternOf } from "../src/ingest.ts";
 import { Store } from "../src/store.ts";
-import type { Load } from "../src/vitals.ts";
+import type { Load, Speeds, Vital } from "../src/vitals.ts";
 
 const HOUR = 3_600_000;
 /** In the middle of an hour, so that no test runs over the end of one. */
@@ -451,4 +451,44 @@ test("the spans that Sentry's browser SDK sends for these numbers count too", as
   assert.equal(parts.callCount(), 0);
   await envelope(Array.from({ length: 500 }, () => span("inp", 90, long)));
   assert.ok(parts.callCount() < 6000, String(parts.callCount()));
+});
+
+test("the list, the page, its devices, releases and hours have the same numbers", async (t) => {
+  const { store, add } = await start(t);
+  const from = NOW - 24 * HOUR;
+  await add(NOW - 300 * HOUR, { page: "/a" });
+  const values = [{ lcp: 3000 }, { cls: 0.2 }, { inp: 900 }, { lcp: 900, cls: 0 }];
+  for (let n = 0; n < 200; n++) {
+    // Tablets came only one week before, and each load has other numbers.
+    const [device, hours] = ([["tablet", 168], ["phone", 168], ["phone", 0], ["desktop", 0]] as const)[n % 4]!; // prettier-ignore
+    const load = { device, release: `${n % 3}`, values: values[(n >> 2) % 4]! };
+    await add(NOW - (hours + (n % 7)) * HOUR, { page: "/a", ...load }, { page: "/b", ...load });
+  }
+  // One device alone, whose numbers are never those of the same loads.
+  await add(NOW, ...Array.from({ length: 120 }, (_, n) => ({ page: "/c", device: n % 2 ? "phone" as const : "desktop" as const, values: values[n % 2]! }))); // prettier-ignore
+
+  const countsOf = (one: Pick<Speeds, Vital>) => one.lcp.count + one.inp.count + one.cls.count;
+  const all = await store.vitals.list(from, NOW, {});
+  assert.deepEqual(all.map(({ page }) => page).sort(), ["/a", "/b", "/c"]);
+  for (const { id, project, env, page, since, before, ...numbers } of all) {
+    const one = (await store.vitals.one(id, from, NOW, 1))!;
+    assert.deepEqual([one.project, one.env, one.page, one.since], [project, env, page, since]);
+    assert.deepEqual(one.numbers, numbers);
+    assert.deepEqual(one.before, before);
+    // Each of 100 loads, of which 24 had two numbers. None is missing in either week.
+    if (page !== "/c") assert.deepEqual([numbers, before!].map(countsOf), [124, 124]);
+    for (const parts of [one.devices, one.releases, [...one.course.values()]]) {
+      const sum = (of: (part: (typeof parts)[number]) => number) =>
+        parts.reduce((total, part) => total + of(part), 0);
+      assert.equal(sum((part) => part.loads), numbers.loads); // prettier-ignore
+      for (const vital of ["lcp", "inp", "cls"] as const)
+        for (const what of ["count", "good", "poor"] as const)
+          assert.equal(sum((part) => part[vital][what]), numbers[vital][what]); // prettier-ignore
+    }
+  }
+  assert.equal(all.find(({ page }) => page === "/c")?.loads, 120);
+  // Only of one device: what others had one week before isn't in it.
+  const phones = await store.vitals.list(from, NOW, { device: "phone" });
+  assert.equal(countsOf(phones.find(({ page }) => page === "/a")!.before!), 62);
+  assert.deepEqual(await store.vitals.list(from, NOW, { device: "tablet" }), []);
 });

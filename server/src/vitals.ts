@@ -63,8 +63,15 @@ const COLUMNS_OF = VITALS.map(
   (vital) => [vital, Array.from({ length: STEPS }, (_, step) => `${vital}${step}`)] as const,
 );
 const COLUMNS = COLUMNS_OF.flatMap(([, columns]) => columns);
-const SUMS = COLUMNS.map((name) => `sum(${name}) AS ${name}`).join(", ");
+/**
+ * Not every load has all three numbers, so of each stored row, the one with the most counts is how
+ * many loads there were at least. That is taken before adding up, so all sums of rows agree.
+ */
 const LOADS = COLUMNS_OF.map(([, columns]) => columns.join(" + ")).join(", ");
+const SUMS = [
+  `sum(max(${LOADS})) AS loads`,
+  ...COLUMNS.map((name) => `sum(${name}) AS ${name}`),
+].join(", ");
 const FOUND = `FROM vitals WHERE page IN (SELECT value FROM json_each(?1))
   AND hour BETWEEN ?2 AND ?3 AND (?4 IS NULL OR release = ?4)`;
 /** `hour` can be from a clock that was ahead. */
@@ -81,7 +88,7 @@ const SPLIT = `WITH firsts AS MATERIALIZED (SELECT release, min(hour) AS first F
     WHERE page IN (SELECT value FROM json_each(?1)) GROUP BY release)
   SELECT *, count(*) OVER () AS releases, row_number() OVER (
     ORDER BY release IN ('', '${OTHER_RELEASES}'), first DESC, loads DESC) = 1 AS isNew
-  FROM (SELECT *, max(${LOADS}) AS loads FROM (SELECT release, ${SUMS} ${FOUND} GROUP BY release))
+  FROM (SELECT release, ${SUMS} ${FOUND} GROUP BY release)
     JOIN firsts USING (release)
   ORDER BY isNew DESC, loads DESC LIMIT ${MAX_TOLD}`;
 /** One text for every load, as the store keeps each statement that it has seen. */
@@ -113,7 +120,7 @@ export interface Speed extends Number75 {
   good: number;
   poor: number;
 }
-/** `loads` is how many had one of the numbers at least. A load can lack some. */
+/** `loads` is how many there were at least: see LOADS. */
 export type Speeds = Record<Vital, Speed> & { loads: number };
 /** Of some rows with counts, together. */
 function speedsOf(rows: Row[]): Speeds {
@@ -124,7 +131,7 @@ function speedsOf(rows: Row[]): Speeds {
     const speed = { p75: step < 0 ? null : valueAt(vital, step), count: sum(0), step };
     return [vital, { ...speed, good: sum(0, GOOD + 1), poor: sum(lastFair(vital) + 1) }];
   });
-  const loads = Math.max(...all.map(([, { count }]) => count));
+  const loads = rows.reduce((sum, row) => sum + Number(row["loads"]), 0);
   return { ...(Object.fromEntries(all) as Record<Vital, Speed>), loads };
 }
 const lastFair = (vital: Vital) => GOOD + SCALES[vital].between;
@@ -283,12 +290,15 @@ export class Vitals {
     });
   }
 
-  /** The pages with loads since an hour, each with its number on each device. */
+  /** The pages with loads since an hour, each with its number on each device, also of older ones. */
   #found(hour: number, only: Filter & { page?: string; device?: string }) {
     return this.#store.rows(
-      `SELECT project, env, name, min(id) AS id, json_group_object(device, id) AS ids FROM pages
-       WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, ''))
-         AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5)
+      `SELECT project, env, name, min(id) AS id,
+         json_group_object(device, id ORDER BY device) AS ids FROM pages
+       WHERE (project, env, name) IN (SELECT project, env, name FROM pages
+           WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, '')) AND (?3 IS NULL OR project = ?3)
+             AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5))
+         AND (?5 IS NULL OR device = ?5)
        GROUP BY project, env, name`,
       hour,
       only.env === undefined ? null : sameEnv(only.env),

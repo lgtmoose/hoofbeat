@@ -46,7 +46,8 @@ const WORDS: Record<Vital, { name: string; about: string; more: string; less: st
   },
 };
 const P75 = "About 75% of the loads were at this or better";
-const LOADS = "Sentry's SDK can send one load more than once";
+const LOADS =
+  "At least this many, as a load can lack some of the numbers. Sentry's SDK can send one more than once";
 
 /** What was counted in steps says no more than it knows. */
 const say = (vital: Vital, value: number | null) => {
