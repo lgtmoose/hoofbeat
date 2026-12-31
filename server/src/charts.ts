@@ -48,20 +48,29 @@ function label(value: number, all: number[]): string {
   });
 }
 
-interface Drawing {
+interface Drawing<T> {
   /** What it shows, for who can't see it. */
   words: string;
   /** Newest first, as the store gives them. */
-  runs: Run[];
+  runs: T[];
   /** Nothing leaves a gap. */
-  valueOf: (run: Run) => number | undefined;
+  valueOf: (run: T) => number | undefined;
   /** What the value has to be is a dashed line, if it is near the values. */
   rules?: Rule[];
   isTime: boolean;
+  /** How a time is said. */
+  say?: (seconds: number) => string;
 }
 
 /** One line, with a mark for each run that went wrong. A step is a run. */
-function draw({ words, runs, valueOf, rules = [], isTime }: Drawing): Html {
+export function draw<T extends { time: number; level: string; broke?: string }>({
+  words,
+  runs,
+  valueOf,
+  rules = [],
+  isTime,
+  say = took,
+}: Drawing<T>): Html {
   const all = runs.toReversed();
   const values = all.map(valueOf);
   const known = values.filter((value) => value !== undefined);
@@ -86,7 +95,7 @@ function draw({ words, runs, valueOf, rules = [], isTime }: Drawing): Html {
       if (before === undefined && after === undefined) dots += `M${x} ${y(value)}h0`;
     }
     const isBad = level === "fail" || broke;
-    const shown = isTime ? took(value ?? null) : value !== undefined && exact(value);
+    const shown = value !== undefined && (isTime ? say(value) : exact(value));
     const how = level === "fail" ? ", failed" : broke && ", broke a rule";
     const title = `${at(time)}: ${shown || "not sent"}${how || ""}`;
     return html`<g>
@@ -97,7 +106,7 @@ function draw({ words, runs, valueOf, rules = [], isTime }: Drawing): Html {
   });
   return html`<div class="plot">
     <small>
-      ${lines.toReversed().map((value) => html`<span>${isTime && value ? took(value) : label(value, lines)}</span>`)}
+      ${lines.toReversed().map((value) => html`<span>${isTime && value ? say(value) : label(value, lines)}</span>`)}
     </small>
     <svg
       class="chart"

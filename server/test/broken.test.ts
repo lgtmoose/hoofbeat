@@ -537,9 +537,9 @@ test("nothing that is sent costs what comes with it, whatever is in it", async (
     add(...given);
     throw new Error("a fault");
   });
-  const counted = () =>
-    store.traces.endpoints(0, {}, 1000).reduce((sum, { requests }) => sum + requests, 0);
-  const before = counted();
+  const counted = async () =>
+    (await store.traces.endpoints(0, {})).reduce((sum, { requests }) => sum + requests, 0);
+  const before = await counted();
   assert.ok(before > 0);
   const spans = JSON.stringify(SPANS);
   assert.deepEqual(JSON.parse(await envelope('{"type":"span"}', spans)), {
@@ -553,7 +553,7 @@ test("nothing that is sent costs what comes with it, whatever is in it", async (
   const bad = '{"type":"check_in"}\n{"monitor_slug":"a","status":"what"}';
   assert.deepEqual(await answerOf(to, `{}\n${bad}\n{"type":"span"}\n${spans}`), fault);
   assert.equal(counts(), errors);
-  assert.equal(counted(), before);
+  assert.equal(await counted(), before);
   assert.equal(printed.length, 4);
 
   // A project can have 50 environments, and new jobs in those.

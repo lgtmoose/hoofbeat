@@ -240,6 +240,7 @@ export function eventPages(
     } catch (error) {
       if (!(error instanceof StoreError)) throw error;
     }
+    const kept = await store.keptTrace([event]);
     const everything = new URLSearchParams({
       project: String(project),
       env: env ?? "",
@@ -257,6 +258,7 @@ export function eventPages(
         ["Service", service ?? ""],
         ["Release", release ?? ""],
         ["Part of", owner(event) ?? ""],
+        ["Trace", !!kept && html`<a href="/traces/${kept}">What happened when</a>`],
       ],
     );
     const first = !!message && !isSaid(message, heading) && html`<pre>${message}</pre>`;

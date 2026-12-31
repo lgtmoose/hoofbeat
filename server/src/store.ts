@@ -16,6 +16,7 @@ import { firstMoment, hear, trim, type Moment } from "./late.ts";
 import { BUILT_IN, dropping, type Filter as Dropped } from "./noise.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
+import type { TraceSpan } from "./timeline.ts";
 import { Traces, type Span } from "./traces.ts";
 import { Vitals } from "./vitals.ts";
 import {
@@ -233,6 +234,9 @@ const SAME_PLACE = `visits.project = deploys.project AND visits.env = same_env(d
   AND visits.release = deploys.release`;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
+/** An error can come so long before and after a part of its trace, as a job can run for hours. */
+const ERROR_BEFORE_MS = 3_600_000;
+const ERROR_AFTER_MS = 86_400_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
 const MAX_ISSUES = 5000; // each day
 const MAX_RELEASES = 100;
@@ -259,6 +263,8 @@ const BATCH = 5000;
 const BATCH_SIZE = 20_000_000;
 /** The bytes of one event. DuckDB takes 2,048 of them into its memory at once, or stops working. */
 export const MAX_DATA = 100_000;
+/** The most spans of a trace that are read. More would hold up everything else. */
+const MAX_SPANS = 10_000;
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */
@@ -582,6 +588,8 @@ const MIGRATIONS = [
      release TEXT NOT NULL, failed INTEGER NOT NULL,
      ${Array.from({ length: 33 }, (_, step) => `d${step} INTEGER NOT NULL`).join(", ")},
      PRIMARY KEY (endpoint, hour, release)) WITHOUT ROWID;`,
+  // How long they took together. Nothing for what was counted before.
+  "ALTER TABLE requests ADD COLUMN ms REAL;",
   // The same for how fast each page was on each device. See vitals.ts.
   `CREATE TABLE pages (
      id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
@@ -1416,8 +1424,8 @@ export class Store {
   /** The latest errors of an issue, newest first. */
   async samples(issue: number, limit: number) {
     const rows = await this.query(
-      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, type, message, release, service, data,
-         project FROM events WHERE issue IN (${this.family(issue)}) ORDER BY seq DESC LIMIT $1`,
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, type, message, release, service, trace,
+         data, project FROM events WHERE issue IN (${this.family(issue)}) ORDER BY seq DESC LIMIT $1`,
       [limit],
     );
     return rows.map((row, index) => {
@@ -1590,31 +1598,60 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
+  /** The first of the traces of these events that has details that were kept. */
+  async keptTrace(events: Pick<Event, "trace" | "time">[]): Promise<string | undefined> {
+    const ids = [...new Set(events.flatMap(({ trace }) => trace?.toLowerCase() ?? []))];
+    if (!ids.length) return undefined;
+    const times = events.map(({ time }) => time);
+    const found = await this.query(
+      `SELECT DISTINCT trace FROM events WHERE kind = 'trace'
+         AND time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)
+         AND trace IN (${ids.map((_, index) => `$${index + 3}`).join(", ")})`,
+      [Math.min(...times) - ERROR_AFTER_MS, Math.max(...times) + ERROR_BEFORE_MS, ...ids],
+    );
+    const kept = new Set(found.map(({ trace }) => trace));
+    return ids.find((id) => kept.has(id));
+  }
+
+  /** The first 20 errors that came with a trace, around these times. Merged ones are one here, so
+   * `isCut` says whether there were more. */
+  async errorsOf(trace: string, from: number, to: number) {
+    const found = await this.query(
+      `SELECT DISTINCT issue FROM events WHERE kind = 'error' AND lower(trace) = $1
+         AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT) ORDER BY issue LIMIT 21`,
+      [trace, from - ERROR_BEFORE_MS, to + ERROR_AFTER_MS],
+    );
+    const all = found.slice(0, 20).flatMap(({ issue }) => this.issue(Number(issue)) ?? []);
+    const errors = [...new Map(all.map((issue) => [issue.id, issue])).values()];
+    return { errors, isCut: found.length > 20 };
+  }
+
   /** The spans of a trace that were kept, by time. `cut` says that some of them are left out. */
-  async trace(id: string) {
+  async trace(id: string): Promise<{ spans: TraceSpan[]; cut?: true }> {
     const parts = await this.#read(
       `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
        WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT 201`,
       [id],
     );
     let isCut = parts.length > 200;
-    const spans = parts
-      .slice(0, 200)
-      .flatMap(({ time, data, ...place }) => {
-        const { spans } = JSON.parse(String(data)) as { spans: (Span | string)[] };
-        // One that was too large says in between how many were cut.
-        return spans.flatMap((span) => {
-          if (typeof span === "string") {
-            isCut = true;
-            return [];
-          }
-          const { ids, at, ...rest } = span;
-          const [own, parent] = ids.split("-");
-          return [{ id: own, parent: parent || null, ...place, time: time + at, ...rest }];
-        });
-      })
-      .sort((a, b) => a.time - b.time);
-    return { spans, ...(isCut && { cut: true }) };
+    const spans: object[] = [];
+    for (const { time, data, ...place } of parts.slice(0, 200)) {
+      if (spans.length >= MAX_SPANS) {
+        isCut = true;
+        break;
+      }
+      // One that was too large says in between how many were cut.
+      for (const span of (JSON.parse(String(data)) as { spans: (Span | string)[] }).spans) {
+        isCut ||= typeof span === "string" || spans.length >= MAX_SPANS;
+        if (typeof span === "string") continue;
+        if (spans.length >= MAX_SPANS) break;
+        const { ids, at, ...rest } = span;
+        const [own, parent] = ids.split("-");
+        spans.push({ id: own, parent: parent || null, ...place, time: time + at, ...rest });
+      }
+    }
+    const all = (spans as TraceSpan[]).sort((a, b) => a.time - b.time);
+    return { spans: all, ...(isCut && { cut: true }) };
   }
 
   /** For what nobody waits for. No page and no event waits for it either. */
@@ -1793,9 +1830,11 @@ export class Store {
 
   /** Everything that is stored comes through here. The name of a job or a release is kept. */
   #clean<T extends Event>(event: T): T {
-    // The numbers that a job reports are its own, and spans are cleaned before they are cut.
-    const isDone = event.kind === "ping" || event.kind === "trace";
-    const data = isDone ? event.data : this.#redact.clean(event.data);
+    // Spans are cleaned before they are cut. The message is how long a request took, and one that
+    // took very long could look like a card number.
+    if (event.kind === "trace") return { ...event };
+    // The numbers that a job reports are its own.
+    const data = event.kind === "ping" ? event.data : this.#redact.clean(event.data);
     const body = (data as { body?: unknown } | undefined)?.body;
     const message = event.message
       ? this.#redact.text(event.message)
