@@ -2,8 +2,10 @@ import { setImmediate } from "node:timers/promises";
 import { oneLine } from "./grouping.ts";
 import { dropping } from "./noise.ts";
 import { sameEnv, type Deploy, type Event, type Store } from "./store.ts";
+import { say } from "./speed-pages.ts";
 import { about, share } from "./trace-pages.ts";
 import { above, change, inSteps, nameOf, OTHER_RELEASES, type Counted } from "./traces.ts";
+import { isFastAgain, PAGE_OWNERS, slowerOf, type Speeds } from "./vitals.ts";
 import { short } from "./web.ts";
 import { hasNewName } from "./worse.ts";
 
@@ -15,7 +17,7 @@ const FEWEST = 3;
 const MOST = 23;
 /** Of two deploys this close, nobody knows which one it was. In hours. */
 const APART = 3;
-/** The most endpoints that are told for one deploy. How many more there are is said. */
+/** The most endpoints, and pages, that are told for one deploy. How many more there are is said. */
 const MAX_TOLD = 10;
 
 /** What a time needs to say something: with fewer, a few slow ones by chance would be an alert. */
@@ -112,72 +114,169 @@ export function spansOf(
   };
 }
 
-/** When the error of an endpoint was marked as fixed. */
+/** When the error with this owner was marked as fixed. */
 type Fixed = Map<number, number>;
 
-interface Found {
+interface One {
   id: number;
   name: string;
-  service: string;
+  service?: string;
+  /** The device of a page. */
+  place?: string;
+}
+interface Found extends One {
   /** The first hour that was judged. */
   from: number;
-  what: Kind;
-  now: Counted;
-  was: Counted;
+  said: string;
+  count: number;
+}
+
+/** What is compared: endpoints, or pages on one device each. */
+interface Subject<T> {
+  table: "endpoints" | "pages";
+  /** Its bit in the column `told` of a deploy. Pages can have enough loads long after endpoints. */
+  told: 1 | 2;
+  /** The owner of its errors is minus the sum of this and its ID. */
+  owners: number;
+  /** Which deploys close to the one ?3 can be the cause as well. */
+  near: string;
+  /** Those of a project and environment that ran since an hour, and that no deploy but this one can
+   * have made worse: ?4 is its service, and ?5 are those of the ones near it. */
+  chosen: string;
+  /** Which deploys can be the one that runs now, for the endpoint or page ?3, beside the one told. */
+  runs: string;
+  sum: (store: Store, ...where: [number, number, number, string?, ...string[]]) => T;
+  count: (of: T) => number;
+  /** What is worse since a release, if anything. */
+  says: (release: string, now: T, after: T[], before: T[]) => string | undefined;
+  /** Whether that is over. The title says what was told. */
+  isOver: (now: T, was: T, title: string) => boolean;
+}
+const ENDPOINTS: Subject<Counted> = {
+  table: "endpoints",
+  told: 1,
+  owners: 0,
+  near: "1",
+  chosen: `SELECT id, name, service FROM endpoints WHERE project = ?1 AND env = ?2 AND last >= ?3
+    AND ?4 IN ('', service)
+    AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value IN ('', service))`,
+  runs: "service IN ('', (SELECT service FROM endpoints WHERE id = ?3))",
+  sum: (store, ...where) => store.traces.sum(...where),
+  count: ({ requests }) => requests,
+  says: (release, now, after, before) => {
+    const what = worse(after, before);
+    if (!what) return undefined;
+    const [was = now] = before
+      .filter(isEnough)
+      .toSorted((a, b) => valueOf(b, what) - valueOf(a, what));
+    const words = (of: Counted) => (what === "failed" ? share(of) : about(of[what]));
+    const [how, is] = {
+      failed: ["fails more often", `about ${words(now)} of its requests`],
+      p50: ["is slower", `typically about ${words(now)}`],
+      p95: ["is slower", `1 in 20 takes over about ${words(now)}`],
+    }[what] as [string, string];
+    return sentence(how, release, is, words(was));
+  },
+  isOver,
+};
+/** They don't say of which service they are, so any other deploy can be the cause. Those of one
+ * commit, or of one release without commits, are one rollout. Nearly all loads after a deploy have
+ * the new files, whatever they say. */
+const PAGES: Subject<Speeds> = {
+  table: "pages",
+  told: 2,
+  owners: PAGE_OWNERS,
+  near: `((time, id) < (SELECT time, id FROM deploys WHERE id = ?3)
+    OR head <> (SELECT head FROM deploys WHERE id = ?3))`,
+  chosen: `SELECT id, name, ' on ' || device || 's' AS place FROM pages
+    WHERE project = ?1 AND env = ?2 AND last >= ?3
+      AND NOT EXISTS (SELECT 1 FROM json_each(?5))`,
+  runs: "0",
+  sum: (store, id, from, to) => store.vitals.sum(id, from, to),
+  count: ({ loads }) => loads,
+  says: (release, now, after, before) => {
+    const [vital, was] = slowerOf(after, before) ?? [];
+    if (!vital || !was) return undefined;
+    const [how, is] = vital === "lcp" ? ["loads slower", "takes"] : ["answers slower", "waits"];
+    const over = `1 in 4 ${is} over about ${say(vital, now[vital].p75)}`;
+    return sentence(how!, release, over, say(vital, was.p75));
+  },
+  isOver: (now, was, title) =>
+    isFastAgain(now, was, title.includes(" answers slower since ") ? "inp" : "lcp"),
+};
+
+/** Such as "is slower since 1.4.2: typically about 510 ms, and at most 120 ms before". */
+function sentence(how: string, release: string, is: string, was: string): string {
+  // The longest that is told apart is "> 46 s", and the shortest "< 1 ms".
+  const since = is.replace(/(over )?about > /, "over ");
+  const before = was === "0%" ? "none" : `at most ${was.replace("< ", "")}`;
+  return `${how} since ${short(release).slice(0, 50)}: ${since}, and ${before} before`;
 }
 
 /**
- * Tells once when endpoints are clearly slower, or fail clearly more often, since a deploy, and
- * closes that when it is over. Once an hour is enough, as requests are counted by the hour. All is
- * judged as it was when the last whole hour ended, so a deploy is always seen before the next one
- * takes its place.
+ * Tells once when endpoints are clearly slower, or fail clearly more often, since a deploy, or
+ * pages load or answer slower for their visitors, and closes that when it is over. Once an hour is
+ * enough, as all is counted by the hour. It is judged as it was when the last whole hour ended, so a
+ * deploy is always seen before the next one takes its place.
  */
 export async function compareEndpoints(store: Store, now: number): Promise<void> {
   const end = endOf(now);
   if (store.meta("slower") === String(end)) return;
-  await close(store, now).catch((error: unknown) =>
-    console.error("What is slower can't be closed:", error),
-  );
+  const isLeftOpen = (error: unknown) => console.error("What is slower can't be closed:", error);
+  await close(store, ENDPOINTS, now).catch(isLeftOpen);
+  await close(store, PAGES, now).catch(isLeftOpen);
   const deploys = store.rows(
-    "SELECT * FROM deploys WHERE told IS NULL AND time BETWEEN ? AND ?",
+    "SELECT * FROM deploys WHERE coalesce(told, 0) < 3 AND time BETWEEN ? AND ?",
     end - (MOST + 1) * HOUR,
     end,
   ) as unknown as Deploy[];
   const marked = store.rows(
-    "SELECT -owner AS id, changed FROM issues WHERE owner < 0 AND status = 'fixed' AND changed > ?",
+    "SELECT owner, changed FROM issues WHERE owner < 0 AND status = 'fixed' AND changed > ?",
     end - (MOST + 1) * HOUR,
-  ) as { id: number; changed: number }[];
-  const fixed: Fixed = new Map(marked.map(({ id, changed }) => [id, changed]));
+  ) as { owner: number; changed: number }[];
+  const fixed: Fixed = new Map(marked.map(({ owner, changed }) => [owner, changed]));
   for (const deploy of deploys) {
     // There can be many in a day, so others get their turn in between.
     await setImmediate();
     if (store.isClosing) return;
-    await compare(store, deploy, now, fixed).catch((error: unknown) =>
-      console.error(`The endpoints before and after ${deploy.release} can't be compared:`, error),
-    );
+    await compare(store, deploy, now, fixed);
   }
   // One that failed is tried again in the next hour, and not every minute.
   if (!store.isClosing) await store.write(() => store.meta("slower", String(end)));
 }
 
 async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) {
-  const found = spansOf(deploy.time, now) ? await slower(store, deploy, now, fixed) : [];
-  // Some weren't looked at when Hoofbeat stops.
-  if (found.length && !store.isClosing) await store.write(() => tell(store, deploy, found, now));
+  if (!spansOf(deploy.time, now)) return;
+  const failed = (error: unknown) => {
+    console.error(`What ran before and after ${deploy.release} can't be compared:`, error);
+    return [];
+  };
+  const endpoints = await slower(store, ENDPOINTS, deploy, now, fixed).catch(failed);
+  const pages = await slower(store, PAGES, deploy, now, fixed).catch(failed);
+  // Some weren't looked at when Hoofbeat stops. Written together, they are one message.
+  if ((endpoints.length || pages.length) && !store.isClosing)
+    await store
+      .write(() => {
+        // A message shows no more than 10 of both together.
+        const told = tell(store, PAGES, deploy, pages, now, MAX_TOLD / 2);
+        tell(store, ENDPOINTS, deploy, endpoints, now, MAX_TOLD - told);
+      })
+      .catch(failed);
 }
 
-/** Reads the numbers of an endpoint from before a deploy. Its own version can have run on a few
+/** Reads the numbers of one from before a deploy. Its own version can have run on a few
  * machines for days, unless its name is that of one before. */
-const beforeOf = (store: Store, deploy: Deploy) => {
+const beforeOf = <T>(store: Store, { sum }: Subject<T>, deploy: Deploy) => {
   const only = hasNewName(store, deploy, nameOf) ? ["release <> ?", nameOf(deploy.release)] : [];
-  return (id: number, [from, to]: Span) => store.traces.sum(id, from, to, ...only);
+  return (id: number, [from, to]: Span) => sum(store, id, from, to, ...only);
 };
 
 /** Reads those from after it. Another version can still run somewhere, and "other" can be any. */
 const sinceOf =
-  (store: Store, release: string, id: number) =>
+  <T>(store: Store, { sum }: Subject<T>, release: string, id: number) =>
   ([from, to]: Span) =>
-    store.traces.sum(
+    sum(
+      store,
       id,
       from,
       to,
@@ -185,69 +284,68 @@ const sinceOf =
       nameOf(release),
     );
 
-/** Those that got worse, the one with the most requests first. */
-async function slower(store: Store, deploy: Deploy, until: number, fixed: Fixed): Promise<Found[]> {
+/** Those that got worse, the most used one first. */
+async function slower<T>(
+  store: Store,
+  subject: Subject<T>,
+  deploy: Deploy,
+  until: number,
+  fixed: Fixed,
+): Promise<Found[]> {
   const { id, project, env, service, release, time } = deploy;
+  if (isTold(store, subject, id)) return [];
   // What is deployed later, or was shortly before, can be the cause where it runs.
   const others = store.rows(
     `SELECT DISTINCT service FROM deploys
-     WHERE project = ? AND same_env(env) = ? AND id <> ? AND time > ? AND time < ?`,
+     WHERE project = ?1 AND same_env(env) = ?2 AND id <> ?3 AND time > ?4 AND time < ?5 AND ${subject.near}`,
     project,
     sameEnv(env),
     id,
     time - APART * HOUR,
     endOf(until),
   );
-  const endpoints = store.rows(
-    `SELECT id, name, service FROM endpoints
-     WHERE project = ?1 AND env = ?2 AND last >= ?3 AND ?4 IN ('', service)
-       AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value IN ('', service))`,
+  const chosen = store.rows(
+    subject.chosen,
     project,
     sameEnv(env),
     Math.ceil(time / HOUR),
     service,
     JSON.stringify(others.map((one) => one["service"])),
-  ) as unknown as Pick<Found, "id" | "name" | "service">[];
-  const sumBefore = beforeOf(store, deploy);
-  const all = await inSteps(endpoints, (endpoint): Found | undefined => {
+  ) as unknown as One[];
+  const sumBefore = beforeOf(store, subject, deploy);
+  const all = await inSteps(chosen, (one): Found | undefined => {
     if (store.isClosing) return undefined;
-    const spans = spansOf(time, until, fixed.get(endpoint.id));
+    const spans = spansOf(time, until, fixed.get(-one.id - subject.owners));
     if (!spans) return undefined;
     const { after, before } = spans;
-    const since = sinceOf(store, release, endpoint.id);
+    const since = sinceOf(store, subject, release, one.id);
     const now = since([after[0]![0], after[2]![1]]);
-    const day = sumBefore(endpoint.id, before[0]!);
+    const day = sumBefore(one.id, before[0]!);
     // Most end here. The day before must have enough, or nobody knows what is usual.
-    if (!worse([now], [day])) return undefined;
-    const known = [day, ...before.slice(1).map((span) => sumBefore(endpoint.id, span))].filter(
-      isEnough,
-    );
-    const what = worse(after.map(since), known);
-    if (!what) return undefined;
-    const [was = day] = known.toSorted((a, b) => valueOf(b, what) - valueOf(a, what));
-    return { ...endpoint, from: after[0]![0], what, now, was };
+    if (!subject.says(release, now, [now], [day])) return undefined;
+    const known = [day, ...before.slice(1).map((span) => sumBefore(one.id, span))];
+    const said = subject.says(release, now, after.map(since), known);
+    return said ? { ...one, from: after[0]![0], said, count: subject.count(now) } : undefined;
   });
-  return all.flatMap((one) => one ?? []).sort((a, b) => b.now.requests - a.now.requests);
+  return all.flatMap((one) => one ?? []).sort((a, b) => b.count - a.count);
 }
 
-/** Such as "GET /cart is slower since 1.4.2: typically about 510 ms, and at most 120 ms before". */
-function says({ name, what, now, was }: Found, release: string): string {
-  const words = (of: Counted) => (what === "failed" ? share(of) : about(of[what]));
-  const [how, is] = {
-    failed: ["fails more often", `about ${words(now)} of its requests`],
-    p50: ["is slower", `typically about ${words(now)}`],
-    p95: ["is slower", `1 in 20 takes over about ${words(now)}`],
-  }[what];
-  // The longest that is told apart is "> 46 s", and the shortest "< 1 ms".
-  const since = is!.replace(/(over )?about > /, "over ");
-  const before = words(was) === "0%" ? "none" : `at most ${words(was).replace("< ", "")}`;
-  return `${name.slice(0, 70)} ${how} since ${short(release).slice(0, 50)}: ${since}, and ${before} before`;
-}
+/** Whether it was told what got worse with a deploy, or the deploy is gone. */
+const isTold = <T>(store: Store, { told }: Subject<T>, deploy: number) =>
+  !store.rows("SELECT 1 FROM deploys WHERE id = ? AND coalesce(told, 0) & ? = 0", deploy, told)
+    .length;
 
-function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
+function tell<T>(
+  store: Store,
+  subject: Subject<T>,
+  deploy: Deploy,
+  found: Found[],
+  now: number,
+  most: number,
+): number {
   const { id, project, env, release } = deploy;
-  // It can be gone by now, and another server can have told it.
-  if (!store.rows("SELECT 1 FROM deploys WHERE id = ? AND told IS NULL", id).length) return;
+  // Another server can have told it by now.
+  if (!found.length || isTold(store, subject, id)) return 0;
   const rules = store.filters(project).flatMap(({ rule, off }) => (off ? [] : rule));
   // Read once, as there can be many of both.
   const all = store.rows(
@@ -255,9 +353,11 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
     project,
   );
   const issues = new Map(all.map((issue) => [issue["owner"], issue]));
-  const events = found.flatMap((one): (Found & { event: Event; said: string })[] => {
+  const events = found.flatMap((one): { owner: number; event: Event; said: string }[] => {
+    const owner = -one.id - subject.owners;
     // Before it is cut: half a secret can't be recognised. Anyone with the public key can choose it.
-    const said = says({ ...one, name: store.redactData(oneLine(one.name)) }, release);
+    const name = store.redactData(oneLine(one.name)).slice(0, 70);
+    const said = `${name}${one.place ?? ""} ${one.said}`;
     const event: Event = {
       time: now,
       kind: "error",
@@ -267,10 +367,10 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
       level: "warning",
       message: said,
       // Nobody else can know it, and send an error that this one would be counted under.
-      data: { format: "check", fingerprint: [store.secret(`slower ${one.id}`)] },
+      data: { format: "check", fingerprint: [store.secret(`slower ${-owner}`)] },
     };
     if (one.service) event.service = one.service;
-    const known = issues.get(-one.id);
+    const known = issues.get(owner);
     if (known) event.env = String(known["env"]);
     // One that is open is known, and one that somebody ignored is not wanted. It can have been marked
     // as fixed since it was compared.
@@ -279,23 +379,24 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
       (known["status"] === "fixed" &&
         Number(known["changed"]) <= one.from * HOUR &&
         !(JSON.parse(String(known["releases"])) as string[]).includes(release));
-    return isNews && !dropping(event, rules) ? [{ ...one, event, said }] : [];
+    return isNews && !dropping(event, rules) ? [{ owner, event, said }] : [];
   });
-  const more = events.length - MAX_TOLD;
-  for (const [index, { id: endpoint, event, said }] of events.slice(0, MAX_TOLD).entries()) {
+  const more = events.length - most;
+  for (const [index, { owner, event, said }] of events.slice(0, most).entries()) {
     const [issue = 0] = store.addEvents(project, [event], { isOwn: true });
     // It stays closed in the moment that it was fixed. An hour later, this is tried again.
     if (store.issue(issue)?.status !== "open") continue;
-    const others = !index && more > 0 ? `, and ${more} more endpoints got worse` : "";
+    const others = !index && more > 0 ? `, and ${more} more ${subject.table} got worse` : "";
     store.run(
       "UPDATE issues SET title = ?, deploy = ?, sure = 1, owner = ? WHERE id = ?",
       said + others,
       id,
-      -endpoint,
+      owner,
       issue,
     );
-    store.run("UPDATE deploys SET told = 1 WHERE id = ?", id);
+    store.run("UPDATE deploys SET told = coalesce(told, 0) | ? WHERE id = ?", subject.told, id);
   }
+  return Math.min(events.length, most);
 }
 
 /**
@@ -303,24 +404,32 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
  * was told. Less than a day would leave out the hours in which it is slow. What can't be judged stays
  * open, and so does what a person opened again.
  */
-async function close(store: Store, now: number) {
-  const place = `deploys.project = issues.project AND same_env(deploys.env) = same_env(issues.env)
-    AND deploys.service IN ('', endpoints.service)`;
+async function close<T>(store: Store, subject: Subject<T>, now: number) {
+  const { table, owners } = subject;
   const open = store.rows(
-    `SELECT issues.id, endpoints.id AS endpoint, deploy AS told,
-       (SELECT id FROM deploys WHERE ${place} ORDER BY time DESC, id DESC LIMIT 1) AS latest
-     FROM issues JOIN deploys AS told ON told.id = deploy JOIN endpoints ON endpoints.id = -owner
+    `SELECT issues.id, title, ${table}.id AS one, deploy
+     FROM issues JOIN ${table} ON ${table}.id = -owner - ${owners}
      WHERE status = 'open' AND owner < 0 AND (changed IS NULL OR changed < back)`,
-  ) as Record<"id" | "endpoint" | "told" | "latest", number>[];
+  ) as { id: number; title: string; one: number; deploy: number }[];
   const last = endOf(now) / HOUR - 1;
-  const done = await inSteps(open, ({ id, endpoint, ...ids }) => {
-    const [told, runs] = [ids.told, ids.latest].map(
-      (one) => store.rows("SELECT * FROM deploys WHERE id = ?", one)[0] as unknown as Deploy,
-    );
-    if (!told || !runs || last - 23 < Math.ceil(runs.time / HOUR)) return [];
-    const day = sinceOf(store, runs.release, endpoint)([last - 23, last]);
+  const done = await inSteps(open, ({ id, title, one, deploy }) => {
+    const [told] = store.rows("SELECT * FROM deploys WHERE id = ?", deploy) as unknown as Deploy[];
+    if (!told) return [];
+    const [runs] = store.rows(
+      `SELECT * FROM deploys WHERE project = ?1 AND same_env(env) = ?2 
+         AND (id = ?4 OR ${subject.runs})
+       ORDER BY time DESC, id DESC LIMIT 1`,
+      told.project,
+      sameEnv(told.env),
+      one,
+      deploy,
+    ) as unknown as Deploy[];
+    if (!runs || last - 23 < Math.ceil(runs.time / HOUR)) return [];
+    const day = sinceOf(store, subject, runs.release, one)([last - 23, last]);
     const end = Math.floor(told.time / HOUR) - 1;
-    return isOver(day, beforeOf(store, told)(endpoint, [end - 23, end])) ? id : [];
+    return subject.isOver(day, beforeOf(store, subject, told)(one, [end - 23, end]), title)
+      ? id
+      : [];
   });
   const over = done.flat();
   if (over.length)

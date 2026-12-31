@@ -119,7 +119,8 @@ export const counted = (rows: Row[]): Counted => ({
 });
 
 /** The requests above the step in which this share of the requests ended before. */
-export const above = (now: Counted, before: Counted, share: number) =>
+type Steps = Pick<Counted, "steps">;
+export const above = (now: Steps, before: Steps, share: number) =>
   now.steps.slice(stepAt(before.steps, share) + 1).reduce((all, n) => all + n, 0);
 
 /** When a release came: the hour it was first counted in, and its first deploy, if that is known. */

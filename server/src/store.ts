@@ -604,7 +604,7 @@ const MIGRATIONS = [
        .map((name) => `${name} INTEGER NOT NULL DEFAULT 0`)
        .join(", ")},
      PRIMARY KEY (page, hour, release)) WITHOUT ROWID;`,
-  // Whether it was told which endpoints got worse with a deploy. See slower.ts.
+  // Whether it was told which endpoints (1) and pages (2) got worse with a deploy. See slower.ts.
   "ALTER TABLE deploys ADD COLUMN told INTEGER;",
 ];
 
