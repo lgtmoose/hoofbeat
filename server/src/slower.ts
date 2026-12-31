@@ -28,6 +28,10 @@ const valueOf = (of: Counted, what: Kind) =>
 /** The share that failed, or that took longer than half of them, or 95%, did before. */
 const slowOf = (of: Counted, was: Counted, what: Kind) =>
   (what === "failed" ? of.failed : above(of, was, what === "p50" ? 0.5 : 0.95)) / of.requests;
+/** Whether no more got slow than stopped failing. Failures are often fast, so that can be a repair. */
+const isRepair = (now: Counted, was: Counted, what: Kind) =>
+  slowOf(now, was, what) - slowOf(was, was, what) <=
+  valueOf(was, "failed") - valueOf(now, "failed");
 /** How many of these there are for each other one. */
 const odds = (share: number) => share / (1 - share);
 
@@ -40,24 +44,24 @@ function hasMore(now: Counted, was: Counted, what: Kind): boolean {
   return odds(is) >= 2 * odds(before) && (is - before) * now.requests >= MIN_MORE;
 }
 
-const isWorse = (now: Counted, was: Counted, what: Kind) =>
-  change(now, was, what) > 0 &&
-  hasMore(now, was, what) &&
-  valueOf(now, what) - valueOf(was, what) >= FELT[what];
-
 /**
  * What is clearly worse in every part of the time after than in every time before, if anything. A
  * time before with too few requests says nothing, so the caller decides which one must have enough.
- * An endpoint that fails less than in one of them isn't slower: failures are often fast.
  */
 export function worse(after: Counted[], before: Counted[]): Kind | undefined {
   const known = before.filter(isEnough);
   if (!known.length || !after.every(isEnough)) return undefined;
-  const what = (Object.keys(FELT) as Kind[]).find((kind) =>
-    after.every((now) => known.every((was) => isWorse(now, was, kind))),
+  return (Object.keys(FELT) as Kind[]).find((what) =>
+    after.every((now) =>
+      known.every(
+        (was) =>
+          change(now, was, what) > 0 &&
+          hasMore(now, was, what) &&
+          !isRepair(now, was, what) &&
+          valueOf(now, what) - valueOf(was, what) >= FELT[what],
+      ),
+    ),
   );
-  const isRepaired = known.some((was) => after.every((now) => isWorse(was, now, "failed")));
-  return isRepaired ? undefined : what;
 }
 /** Whether nothing is worse any more, by less than what is told: at most half as much again. */
 export const isOver = (now: Counted, was: Counted) =>
@@ -65,13 +69,11 @@ export const isOver = (now: Counted, was: Counted) =>
   isEnough(was) &&
   (Object.keys(FELT) as Kind[]).every((what) => {
     const [is, before] = [valueOf(now, what), valueOf(was, what)];
-    const [slow, slowBefore] = [slowOf(now, was, what), slowOf(was, was, what)];
     return (
       is - before < FELT[what] ||
       is <= 1.5 * before ||
-      odds(slow) <= 1.5 * odds(slowBefore) ||
-      // No more are slow than failed fast before, and don't fail now.
-      slow - slowBefore <= valueOf(was, "failed") - valueOf(now, "failed")
+      odds(slowOf(now, was, what)) <= 1.5 * odds(slowOf(was, was, what)) ||
+      isRepair(now, was, what)
     );
   });
 const isEnough = ({ requests }: Counted) => requests >= MIN_REQUESTS;

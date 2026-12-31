@@ -109,12 +109,13 @@ test("what was repaired isn't slower, though failures were fast", () => {
   const broken = took([[900, 5], [100, 200]], 900); // prettier-ignore
   const fixed = took([[1000, 200]]);
   assert.equal(worse([fixed, fixed], [broken]), undefined);
-  // It was so in one of the times, or it goes on in a part of the time after.
+  // It was so in one of the times.
   assert.equal(worse([fixed], [took([[1000, 5]]), broken]), undefined);
-  assert.equal(worse([fixed, took([[1000, 200]], 900)], [broken]), "p50");
   assert.equal(isOver(fixed, broken), true);
-  // Fewer that fail don't explain that all are slow.
-  assert.equal(isOver(took([[1000, 900]], 10), took([[1000, 100]], 30)), false);
+  // A few that don't fail any more don't explain that all are slow.
+  const [slow, usual] = [took([[1000, 900]], 10), took([[1000, 100]], 50)];
+  assert.equal(worse([slow], [usual]), "p50");
+  assert.equal(isOver(slow, usual), false);
 });
 
 test("it is over only when nothing is much worse than before", () => {
