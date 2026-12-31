@@ -136,12 +136,16 @@ function parse(text: string): Frame[] {
   return /^Traceback \(most recent/m.test(stack) ? frames.reverse() : frames;
 }
 
-/** Some of the patterns here take far longer on a long name. */
 /** Without line breaks, control characters and marks that turn text around. Anyone with a public key
- * could otherwise add lines to an alert, or make it read as something else. */
+ * could otherwise add lines to an alert, or make it read as something else. The marks leave no space,
+ * as they can be inside a word. */
 export const oneLine = (text: string) =>
-  text.replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu, " ").trim();
+  text
+    .replace(/\p{Bidi_Control}/gu, "")
+    .replace(/[\s\p{Cc}]+/gu, " ")
+    .trim();
 
+/** Some of the patterns here take far longer on a long name. */
 const short = (value: unknown) =>
   typeof value === "string" || typeof value === "number" ? String(value).slice(0, 500) : "";
 

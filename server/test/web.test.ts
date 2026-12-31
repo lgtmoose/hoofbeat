@@ -1692,6 +1692,13 @@ test("the quick search finds jobs and open errors, for whoever is signed in", as
     ],
   );
   assert.equal((await find("mail")).length, 8);
+  // A message that is pasted as it was sent, and a job with such a name.
+  await ping("two  words", "ok");
+  await store.write(() => store.addEvents(1, [event({ kind: "error", type: "No\t such  file" })]));
+  const pasted = encodeURIComponent("No\t such  file");
+  assert.equal((await find(pasted))[0]?.words, "No such file");
+  assert.match(await see(`/errors?text=${pasted}`), />No such file</);
+  assert.equal((await find("two%20%20words"))[0]?.words, "two  words");
   // Only what is chosen counts for the 8, and what looks the same says where it is.
   await store.write(() => store.addProject("other"));
   await store.write(() => {

@@ -527,4 +527,7 @@ test("what an app sends can't add lines to an alert, or turn its text around", a
     ["df340f235649a8860bf5ba03a82fa82a", "bd8135b58a775099342e9d70f0891753"],
   );
   assert.equal(describe({ ...words, message: "\u202e" }).title, "Unknown error");
+  // These marks are inside of words in Arabic and Hebrew, which stay whole.
+  const marked = "\u05d0\u200f\u05d1\u200e! \u0627\u061c\u0628";
+  assert.equal(describe({ ...words, message: marked }).title, "\u05d0\u05d1! \u0627\u0628");
 });

@@ -1279,7 +1279,8 @@ export class Store {
       env ?? null,
       project ?? null,
       limit,
-      text,
+      // As the titles are.
+      oneLine(text),
       JSON.stringify(also),
     ) as unknown as Issue[];
   }
