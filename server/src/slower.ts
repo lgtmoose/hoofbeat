@@ -85,15 +85,17 @@ const endOf = (now: number) => Math.floor((now - LATE) / HOUR) * HOUR;
 type Span = [from: number, to: number];
 
 /** Which hours are compared with which, after a deploy and until `now`. Nothing when it is too
- * early or too late to say something. */
+ * early or too late to say something. What was marked as fixed since then is judged from there. */
 export function spansOf(
   deploy: number,
   now: number,
+  fixed = 0,
 ): { after: Span[]; before: Span[] } | undefined {
   // The hour of the deploy has some of both, so it is in none.
-  const [first, last] = [Math.ceil(deploy / HOUR), endOf(now) / HOUR - 1];
+  const first = Math.ceil(Math.max(deploy, fixed) / HOUR);
+  const last = endOf(now) / HOUR - 1;
   const count = last - first + 1;
-  if (count < FEWEST || count > MOST) return undefined;
+  if (count < FEWEST || last - Math.ceil(deploy / HOUR) >= MOST) return undefined;
   const at = (part: number) => first + Math.floor((part * count) / 3);
   const end = Math.floor(deploy / HOUR) - 1;
   return {
@@ -110,10 +112,15 @@ export function spansOf(
   };
 }
 
+/** When the error of an endpoint was marked as fixed. */
+type Fixed = Map<number, number>;
+
 interface Found {
   id: number;
   name: string;
   service: string;
+  /** The first hour that was judged. */
+  from: number;
   what: Kind;
   now: Counted;
   was: Counted;
@@ -136,11 +143,16 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
     end - (MOST + 1) * HOUR,
     end,
   ) as unknown as Deploy[];
+  const marked = store.rows(
+    "SELECT -owner AS id, changed FROM issues WHERE owner < 0 AND status = 'fixed' AND changed > ?",
+    end - (MOST + 1) * HOUR,
+  ) as { id: number; changed: number }[];
+  const fixed: Fixed = new Map(marked.map(({ id, changed }) => [id, changed]));
   for (const deploy of deploys) {
     // There can be many in a day, so others get their turn in between.
     await setImmediate();
     if (store.isClosing) return;
-    await compare(store, deploy, now).catch((error: unknown) =>
+    await compare(store, deploy, now, fixed).catch((error: unknown) =>
       console.error(`The endpoints before and after ${deploy.release} can't be compared:`, error),
     );
   }
@@ -148,9 +160,8 @@ export async function compareEndpoints(store: Store, now: number): Promise<void>
   if (!store.isClosing) await store.write(() => store.meta("slower", String(end)));
 }
 
-async function compare(store: Store, deploy: Deploy, now: number) {
-  const spans = spansOf(deploy.time, now);
-  const found = spans ? await slower(store, deploy, spans, endOf(now)) : [];
+async function compare(store: Store, deploy: Deploy, now: number, fixed: Fixed) {
+  const found = spansOf(deploy.time, now) ? await slower(store, deploy, now, fixed) : [];
   // Some weren't looked at when Hoofbeat stops.
   if (found.length && !store.isClosing) await store.write(() => tell(store, deploy, found, now));
 }
@@ -175,12 +186,7 @@ const sinceOf =
     );
 
 /** Those that got worse, the one with the most requests first. */
-async function slower(
-  store: Store,
-  deploy: Deploy,
-  { after, before }: { after: Span[]; before: Span[] },
-  end: number,
-): Promise<Found[]> {
+async function slower(store: Store, deploy: Deploy, until: number, fixed: Fixed): Promise<Found[]> {
   const { id, project, env, service, release, time } = deploy;
   // What is deployed later, or was shortly before, can be the cause where it runs.
   const others = store.rows(
@@ -190,7 +196,7 @@ async function slower(
     sameEnv(env),
     id,
     time - APART * HOUR,
-    end,
+    endOf(until),
   );
   const endpoints = store.rows(
     `SELECT id, name, service FROM endpoints
@@ -198,25 +204,28 @@ async function slower(
        AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value IN ('', service))`,
     project,
     sameEnv(env),
-    after[0]![0],
+    Math.ceil(time / HOUR),
     service,
     JSON.stringify(others.map((one) => one["service"])),
   ) as unknown as Pick<Found, "id" | "name" | "service">[];
-  const until = beforeOf(store, deploy);
+  const sumBefore = beforeOf(store, deploy);
   const all = await inSteps(endpoints, (endpoint): Found | undefined => {
     if (store.isClosing) return undefined;
+    const spans = spansOf(time, until, fixed.get(endpoint.id));
+    if (!spans) return undefined;
+    const { after, before } = spans;
     const since = sinceOf(store, release, endpoint.id);
     const now = since([after[0]![0], after[2]![1]]);
-    const day = until(endpoint.id, before[0]!);
+    const day = sumBefore(endpoint.id, before[0]!);
     // Most end here. The day before must have enough, or nobody knows what is usual.
     if (!worse([now], [day])) return undefined;
-    const known = [day, ...before.slice(1).map((span) => until(endpoint.id, span))].filter(
+    const known = [day, ...before.slice(1).map((span) => sumBefore(endpoint.id, span))].filter(
       isEnough,
     );
     const what = worse(after.map(since), known);
     if (!what) return undefined;
     const [was = day] = known.toSorted((a, b) => valueOf(b, what) - valueOf(a, what));
-    return { ...endpoint, what, now, was };
+    return { ...endpoint, from: after[0]![0], what, now, was };
   });
   return all.flatMap((one) => one ?? []).sort((a, b) => b.now.requests - a.now.requests);
 }
@@ -263,12 +272,12 @@ function tell(store: Store, deploy: Deploy, found: Found[], now: number) {
     if (one.service) event.service = one.service;
     const known = issues.get(-one.id);
     if (known) event.env = String(known["env"]);
-    // One that is open is known, and one that somebody ignored is not wanted. Whoever marked it as
-    // fixed knew what was there until then.
+    // One that is open is known, and one that somebody ignored is not wanted. It can have been marked
+    // as fixed since it was compared.
     const isNews =
       !known ||
       (known["status"] === "fixed" &&
-        Number(known["changed"]) < endOf(now) &&
+        Number(known["changed"]) <= one.from * HOUR &&
         !(JSON.parse(String(known["releases"])) as string[]).includes(release));
     return isNews && !dropping(event, rules) ? [{ ...one, event, said }] : [];
   });

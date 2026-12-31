@@ -63,6 +63,23 @@ async function start(t: TestContext) {
   return { store, project, alerts, send, deploy, look };
 }
 
+/** Reads pages as somebody who is signed in. */
+async function pages(t: TestContext, store: Store, alerts: Alerts) {
+  const url = new URL("http://localhost");
+  const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ name: "Sam", token: "admin" }),
+  });
+  const cookie = String(login.headers.get("set-cookie")).split(";")[0]!;
+  return async (path: string) =>
+    (await fetch(origin + path, { headers: { cookie, connection: "close" } })).text();
+}
+
 /** This many requests that took so many milliseconds, and so on. */
 const took = (groups: [count: number, ms: number][], failed = 0) => {
   const row: Record<string, number> = { failed, total: 0 };
@@ -359,6 +376,63 @@ test("what was marked as fixed isn't opened for a deploy that was over by then",
   const [cart] = store.issues("open");
   await store.write(() => store.resolve(cart!.id, "fixed", "Sam", (DEPLOY + 4.15) * HOUR));
   for (const hour of [4, 5, 8]) assert.deepEqual(await look(hour), []);
+});
+
+test("what was marked as fixed opens again only for 3 whole hours after that", async (t) => {
+  const { store, send, deploy, look } = await start(t);
+  const slow = { ms: 900, count: 100 };
+  const fix = (hour: number) => {
+    const [issue] = store.issues("open");
+    store.resolve(issue!.id, "fixed", "Sam", (DEPLOY + hour) * HOUR);
+  };
+  await send("GET /cart", -30, 0);
+  await deploy("1.0");
+  await send("GET /cart", 1, 3, slow);
+  assert.equal((await look(4)).length, 1);
+  await send("GET /cart", 4, 30);
+  await deploy("1.1", 30);
+  await send("GET /cart", 31, 45, slow);
+  assert.match((await look(34))[0] ?? "", /since 1\.0/);
+  await store.write(() => fix(34.5));
+  for (const hour of [35, 36, 37]) assert.deepEqual(await look(hour), []);
+  // Somebody marks it while it is compared.
+  const sum = store.traces.sum.bind(store.traces);
+  const mock = t.mock.method(store.traces, "sum", (...args: Parameters<typeof sum>) => {
+    store.run("UPDATE issues SET changed = ?", (DEPLOY + 38.1) * HOUR);
+    return sum(...args);
+  });
+  assert.deepEqual(await look(38), []);
+  assert.ok(mock.mock.callCount() > 5);
+  mock.mock.restore();
+  for (const hour of [39, 40, 41]) assert.deepEqual(await look(hour), []);
+  assert.match((await look(42))[0] ?? "", /since 1\.1/);
+});
+
+test("what was told can't be split, and its page doesn't offer it", async (t) => {
+  const { store, alerts, send, deploy, look } = await start(t);
+  const slow = { ms: 900, count: 100 };
+  await send("GET /cart", -30, 0);
+  await deploy("1.0");
+  await send("GET /cart", 1, 3, slow);
+  await look(4);
+  await store.write(() =>
+    store.resolve(store.issues("open")[0]!.id, "fixed", "Sam", (DEPLOY + 5) * HOUR),
+  );
+  await send("GET /cart", 4, 30);
+  await deploy("1.1", 30);
+  await send("GET /cart", 31, 33, { ...slow, ms: 5000 });
+  await look(34);
+  const [issue] = store.issues("open");
+  assert.equal(issue?.count, 2);
+  await store.flush();
+  const see = await pages(t, store, alerts);
+  const text = await see(`/errors/${issue!.id}`);
+  assert.match(text, /since 1\.1/);
+  assert.doesNotMatch(text, /Split by message/);
+  await assert.rejects(
+    store.write(() => store.split(issue!.id)),
+    /can't be split/,
+  );
 });
 
 test("a deploy of everything is compared where no other one is near", async (t) => {
@@ -667,19 +741,7 @@ test("the page of what got worse leads to the numbers of the endpoint", async (t
   await deploy("1.0");
   await send("GET /cart", 1, 3, { ms: 900, count: 100 });
   await look(4);
-  const url = new URL("http://localhost");
-  const server = serve(store, alerts, "admin", url).listen(0, "127.0.0.1");
-  await new Promise((resolve) => server.once("listening", resolve));
-  t.after(() => server.close());
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const login = await fetch(`${origin}/login`, {
-    method: "POST",
-    redirect: "manual",
-    body: new URLSearchParams({ name: "Sam", token: "admin" }),
-  });
-  const cookie = String(login.headers.get("set-cookie")).split(";")[0]!;
-  const see = async (path: string) =>
-    (await fetch(origin + path, { headers: { cookie, connection: "close" } })).text();
+  const see = await pages(t, store, alerts);
   const [issue] = store.issues("open");
   const link = /href="(\/endpoints\/\d+[^"]*)"/.exec(await see(`/errors/${issue?.id}`))?.[1];
   assert.match(await see(link ?? ""), /<h1[^>]*>GET \/cart/);

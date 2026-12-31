@@ -1802,6 +1802,9 @@ export class Store {
     // The messages of another would be told as new ones, though somebody has dealt with them.
     if (this.issue(issue)?.status !== "open")
       throw new StoreError("Only open errors can be split. Open it again first.");
+    // It finds its own again, and would have two.
+    if (isOwn(this.issue(issue)!))
+      throw new StoreError("What Hoofbeat itself found can't be split.");
     this.run("UPDATE issues SET split = 1 WHERE id = ?1 OR part = ?1", issue);
   }
 
