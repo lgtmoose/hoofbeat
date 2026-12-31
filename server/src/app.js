@@ -157,11 +157,13 @@ async function show(text) {
         return item;
       }),
     );
+  // As in the names: a pasted text can have a tab or two spaces.
+  const wanted = text.replace(/\s+/g, " ").trim().toLowerCase();
   const pages = all(".side nav > a")
     .map((link) => ({ to: link.href, words: $("span", link).textContent, note: "Page" }))
-    .filter(({ words }) => words.toLowerCase().includes(text.trim().toLowerCase()));
+    .filter(({ words }) => words.toLowerCase().includes(wanted));
   draw(pages);
-  if (!text.trim()) return;
+  if (!wanted) return;
   await new Promise((done) => setTimeout(done, 120));
   if (turn !== asked) return;
   // The project and environment of the page go along.

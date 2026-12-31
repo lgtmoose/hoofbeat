@@ -804,6 +804,24 @@ test("errors that come much more often after a deploy are told once", async (t) 
   assert.deepEqual(await compare(), [said]);
 });
 
+test("the name of a release can't add a line to the title that says it does worse", async (t) => {
+  const { store, time, fail, project } = await start(t);
+  const now = time.now;
+  time.now = now - 2 * HOUR;
+  await fail("Refused");
+  store.run("UPDATE issues SET created = created - ?", 2 * DAY);
+  const release = "1\r\n\u202e2";
+  await store.write(() =>
+    store.deploy(project, { release, env: "production", commits: [] }, now - 20 * MINUTE),
+  );
+  time.now = now - 10 * MINUTE;
+  for (let n = 0; n < 30; n++) await fail("Refused");
+  await store.flush();
+  await compareDeploys(store, now);
+  const titles = store.issues("open").map((issue) => issue.title);
+  assert.match(titles.find((title) => title.includes("does worse")) ?? "", /^1 2 does worse: /);
+});
+
 test("an ignored error that opens again names no deploy from long ago", async (t) => {
   const { store, time, fail, project, alerts } = await start(t);
   const sent = { release: "1.0", service: "", env: "production", commits: [], by: "Kim" };

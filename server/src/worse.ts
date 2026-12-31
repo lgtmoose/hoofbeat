@@ -1,4 +1,4 @@
-import { describe } from "./grouping.ts";
+import { describe, oneLine } from "./grouping.ts";
 import type { Deploy, Event, Store } from "./store.ts";
 
 const MINUTE = 60_000;
@@ -63,7 +63,7 @@ async function compare(store: Store, deploy: Deploy, now: number) {
     const [issue = 0] = store.addEvents(project, [{ ...event, env: known.env, message }], {
       isOwn: true,
     });
-    const said = `${name} does worse: ${message}`;
+    const said = oneLine(`${name} does worse: ${message}`);
     store.run("UPDATE issues SET title = ?, deploy = ?, sure = 1 WHERE id = ?", said, id, issue);
   });
 }
