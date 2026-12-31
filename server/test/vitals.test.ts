@@ -332,14 +332,15 @@ test("one list is read after the other, also with those of endpoints", async (t)
   const rows = store.rows.bind(store);
   const order: string[] = [];
   store.rows = (sql, ...values) => {
-    const what = /FROM (pages|vitals|endpoints|requests)/.exec(sql)?.[1] ?? "";
-    order.push(["pages", "vitals"].includes(what) ? "pages" : "endpoints");
+    const what = /FROM (pages|vitals|deploys|endpoints|requests)/.exec(sql)?.[1] ?? "";
+    order.push(["pages", "vitals", "deploys"].includes(what) ? "pages" : "endpoints");
     for (const end = performance.now() + 11; performance.now() < end;);
     return rows(sql, ...values);
   };
   await Promise.all([store.vitals.pages(NOW, {}), store.traces.endpoints(NOW, {}), store.vitals.pages(NOW, {})]); // prettier-ignore
+  await Promise.all([store.vitals.list(NOW, NOW, {}), store.traces.endpoints(NOW, {}), store.vitals.one(1, NOW, NOW, 1)]); // prettier-ignore
   const changes = order.filter((one, n) => one !== order[n - 1]);
-  assert.deepEqual(changes, ["pages", "endpoints", "pages"], order.join());
+  assert.deepEqual(changes, ["pages", "endpoints", "pages", "endpoints", "pages"], order.join());
 });
 
 test("others get their turn while many pages are read", async (t) => {
@@ -357,6 +358,12 @@ test("others get their turn while many pages are read", async (t) => {
   };
   await list(NOW, {}, "release");
   assert.equal(turns, 5, "between the pages, and between their releases");
+  turns = 0;
+  await store.vitals.list(NOW, NOW, {});
+  assert.equal(turns, 2, "between the pages of the list");
+  turns = 0;
+  await store.vitals.one(1, NOW, NOW, 1);
+  assert.ok(turns >= 4, "between the parts of one page");
 });
 
 test("what is old, deleted or in the future goes", async (t) => {

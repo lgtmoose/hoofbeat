@@ -8,6 +8,7 @@ const ICONS = {
   jobs: "M1.5 8.5h3l2-5 3 9 2-4h3",
   errors: "M8 1.8 14.6 13.4H1.4zM8 6.3v3.2M8 11.4v.2",
   endpoints: "M1.8 3.5h7M4.8 8h6.5M8.2 12.5h6",
+  speed: "M2.6 12.6a6.3 6.3 0 1 1 10.8 0M8 9.5l2.8-3.6",
   checks:
     "M8 1.7a6.3 6.3 0 1 0 0 12.6A6.3 6.3 0 0 0 8 1.7M1.8 8h12.4M8 1.7c-4 4-4 8.6 0 12.6 4-4 4-8.6 0-12.6",
   alerts:
@@ -161,16 +162,17 @@ export const search = (params: URLSearchParams, hint: string, more?: Html) =>
     }
   </form>`;
 
-/** The most environments that only endpoints have. Anyone with a public key can make some up. */
+/** The most environments that only endpoints and pages have. Anyone with a public key can make some up. */
 const MAX_ENVS = 20;
-/** Every environment once, as checks spell it, or else errors. Deploys and endpoints have it in
- * lower case. */
+/** Every environment once, as checks spell it, or else errors. Deploys, endpoints and pages have
+ * it in lower case. */
 function envsOf(store: Store) {
-  // Those of endpoints are the latest of the last 7 days, as the pages don't go further back.
+  // Those of the last two are the latest of the last 7 days, as the pages don't go further back.
   const found = store.rows(
     `SELECT env, 4 AS place FROM jobs UNION SELECT env, 3 FROM issues UNION
      SELECT env, 2 FROM deploys UNION
-     SELECT env, 1 FROM (SELECT env FROM endpoints
+     SELECT env, 1 FROM (SELECT env FROM
+       (SELECT project, env, last FROM endpoints UNION ALL SELECT project, env, last FROM pages)
        WHERE project IN (SELECT id FROM projects) AND last >= ? AND env <> ''
        GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS}) ORDER BY place, env`,
     Math.floor(Date.now() / 3_600_000) - 168,
@@ -271,7 +273,7 @@ const choiceIn = (params: URLSearchParams) =>
   );
 
 const OWN =
-  /^(\/(?:(?:jobs|errors|endpoints|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?|traces\/\w+)?)(?:\?([^#]*))?(#\w+)?$/;
+  /^(\/(?:(?:jobs|errors|endpoints|speed|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?|traces\/\w+)?)(?:\?([^#]*))?(#\w+)?$/;
 /** An address inside Hoofbeat with the project and environment that are chosen in `params`, unless
  * it names one itself. */
 export function keep(to: string, params: URLSearchParams): string {
@@ -300,7 +302,8 @@ export function sideBar(store: Store, user: User, at: string, url: URL): Html {
         count > 0 && html`<b title="${count} ${what}">${count > 999 ? "999+" : count}</b>`
       }</a
     >`;
-  const endpoints = link("/endpoints", "endpoints", "Endpoints");
+  const endpoints = html`${link("/endpoints", "endpoints", "Endpoints")}
+  ${link("/speed", "speed", "Page speed")}`;
   const later = html`${link("/releases", "releases", "Releases")}
   ${link("/events", "events", "Events")}`;
   return html`<header class="side">

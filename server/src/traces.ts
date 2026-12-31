@@ -154,7 +154,7 @@ const placeOf = (row: Row) => ({
 });
 
 /** Does something with each, and lets others get their turn after every 10 ms. */
-async function inSteps<T, R>(all: T[], work: (one: T) => R): Promise<R[]> {
+export async function inSteps<T, R>(all: T[], work: (one: T) => R): Promise<R[]> {
   const done: R[] = [];
   let end = performance.now() + 10;
   for (const one of all) {

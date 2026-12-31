@@ -1,6 +1,6 @@
 // Counts how fast pages were for their visitors: one row for each page, device, hour and release.
 import { sameEnv, type Filter, type Store } from "./store.ts";
-import { OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
+import { inSteps, OTHER_RELEASES, stepAt, type Place } from "./traces.ts";
 
 /** What is counted, as web.dev defines it: the first two in milliseconds, the last one a score. */
 export const VITALS = ["lcp", "inp", "cls"] as const;
@@ -17,6 +17,8 @@ export interface Load extends Pick<Place, "env" | "release"> {
 }
 
 const HOUR = 3_600_000;
+/** In hours. */
+const WEEK = 168;
 /** As for endpoints in traces.ts: anyone with the public key could fill the disk otherwise. */
 const MAX_PAGES = 1000;
 const MAX_NAME = 200;
@@ -44,12 +46,18 @@ function stepOf(vital: Vital, value: number): number {
   const step = GOOD + (between * Math.log(value / good)) / Math.log(poor / good);
   return Math.max(0, Math.min(Math.ceil(step), STEPS - 1));
 }
+/** The highest value of a step. */
+function topOf(vital: Vital, step: number): number {
+  const { good, poor, between } = SCALES[vital];
+  return good * (poor / good) ** ((step - GOOD) / between);
+}
 function valueAt(vital: Vital, step: number): number {
   // Most pages without a shift are here.
   if (vital === "cls" && !step) return 0;
-  const { good, poor, between } = SCALES[vital];
-  return Number((good * (poor / good) ** ((step - 0.5 - GOOD) / between)).toPrecision(3));
+  return Number(topOf(vital, step - 0.5).toPrecision(3));
 }
+/** Values below the first of these, and above the second, aren't told apart. */
+export const endsOf = (vital: Vital) => [topOf(vital, 0), topOf(vital, STEPS - 2)] as const;
 /** The columns of each vital, made once, as they are read for every row. */
 const COLUMNS_OF = VITALS.map(
   (vital) => [vital, Array.from({ length: STEPS }, (_, step) => `${vital}${step}`)] as const,
@@ -57,10 +65,13 @@ const COLUMNS_OF = VITALS.map(
 const COLUMNS = COLUMNS_OF.flatMap(([, columns]) => columns);
 const SUMS = COLUMNS.map((name) => `sum(${name}) AS ${name}`).join(", ");
 const LOADS = COLUMNS_OF.map(([, columns]) => columns.join(" + ")).join(", ");
-const FOUND = `FROM vitals
-  WHERE page IN (SELECT value FROM json_each(?1)) AND hour >= ?2 AND (?3 IS NULL OR release = ?3)`;
+const FOUND = `FROM vitals WHERE page IN (SELECT value FROM json_each(?1))
+  AND hour BETWEEN ?2 AND ?3 AND (?4 IS NULL OR release = ?4)`;
+/** `hour` can be from a clock that was ahead. */
+const LATEST = Number.MAX_SAFE_INTEGER;
 /** To group takes more than twice as long. */
 const WHOLE = `SELECT ${SUMS} ${FOUND}`;
+const partsBy = (part: string) => `SELECT ${part} AS part, ${SUMS} ${FOUND} GROUP BY part`;
 /**
  * The releases of a page that are told: the one that came last, as far back as counts are kept, and
  * those with the most loads.
@@ -91,6 +102,60 @@ export interface PageSpeed extends Record<Vital, Number75> {
   /** Only when they are told apart. */
   device?: string;
   release?: string | null;
+}
+
+type Row = Record<string, unknown>;
+/** One number of some loads. */
+export interface Speed extends Number75 {
+  /** The step of `p75`, or -1 without any. */
+  step: number;
+  /** How many of the loads were good, and how many poor. */
+  good: number;
+  poor: number;
+}
+/** `loads` is how many had one of the numbers at least. A load can lack some. */
+export type Speeds = Record<Vital, Speed> & { loads: number };
+/** Of some rows with counts, together. */
+function speedsOf(rows: Row[]): Speeds {
+  const all = COLUMNS_OF.map(([vital, columns]): [Vital, Speed] => {
+    const counts = columns.map((one) => rows.reduce((sum, row) => sum + Number(row[one]), 0));
+    const sum = (from: number, to = STEPS) => counts.slice(from, to).reduce((a, b) => a + b, 0);
+    const step = stepAt(counts, 0.75);
+    const speed = { p75: step < 0 ? null : valueAt(vital, step), count: sum(0), step };
+    return [vital, { ...speed, good: sum(0, GOOD + 1), poor: sum(lastFair(vital) + 1) }];
+  });
+  const loads = Math.max(...all.map(([, { count }]) => count));
+  return { ...(Object.fromEntries(all) as Record<Vital, Speed>), loads };
+}
+const lastFair = (vital: Vital) => GOOD + SCALES[vital].between;
+/** What Google says of a number that at least one load had. */
+export function verdictOf(vital: Vital, { step }: Speed): "good" | "fair" | "poor" {
+  if (step <= GOOD) return "good";
+  return step <= lastFair(vital) ? "fair" : "poor";
+}
+
+/** The fewest loads whose numbers say something about another time or release. */
+const MIN_LOADS = 50;
+/**
+ * Whether a number got worse (1) or better (-1). It has to be three steps away, which is about 1.6
+ * times as much, and one of the two not good: nobody feels the rest.
+ */
+export function changeOf(vital: Vital, now: Speeds, before: Speeds): number {
+  const [a, b] = [now[vital], before[vital]];
+  if (Math.min(a.count, b.count) < MIN_LOADS || Math.max(a.step, b.step) <= GOOD) return 0;
+  return Math.abs(a.step - b.step) < 3 ? 0 : Math.sign(a.step - b.step);
+}
+
+/** A page with its numbers, and those of the same hours one week before, if all of them are known. */
+export interface Listed extends Speeds {
+  /** That of one of its devices. */
+  id: number;
+  project: number;
+  env: string | null;
+  page: string;
+  before?: Speeds;
+  /** The hour in which the counts of its project and environment begin. */
+  since: number;
 }
 
 export class Vitals {
@@ -169,17 +234,7 @@ export class Vitals {
   ): Promise<{ pages: PageSpeed[]; cut: boolean }> {
     return this.#store.traces.inTurn(async () => {
       const hour = Math.floor(from / HOUR);
-      const found = this.#store.rows(
-        `SELECT project, env, name, json_group_object(device, id) AS ids FROM pages
-       WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, ''))
-         AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5)
-       GROUP BY project, env, name`,
-        hour,
-        only.env === undefined ? null : sameEnv(only.env),
-        only.project ?? null,
-        only.page ?? null,
-        only.device ?? null,
-      );
+      const found = this.#found(hour, only);
       const release = only.release?.slice(0, MAX_RELEASE) ?? null;
       let cut = false;
       let end = performance.now() + 10;
@@ -190,13 +245,13 @@ export class Vitals {
           await new Promise((next) => setImmediate(next));
           end = performance.now() + 10;
         }
-        return this.#store.rows(sql, ids, hour, release).flatMap((row) => {
-          const numbers = COLUMNS_OF.map(([vital, columns]): [Vital, Number75] => {
-            const counts = columns.map((one) => Number(row[one]));
-            const count = counts.reduce((sum, n) => sum + n, 0);
-            return [vital, { p75: count ? valueAt(vital, stepAt(counts, 0.75)) : null, count }];
+        return this.#store.rows(sql, ids, hour, LATEST, release).flatMap((row) => {
+          const all = speedsOf([row]);
+          const { loads } = all;
+          const numbers = VITALS.map((vital): [Vital, Number75] => {
+            const { p75, count } = all[vital];
+            return [vital, { p75, count }];
           });
-          const loads = Math.max(...numbers.map(([, { count }]) => count));
           cut ||= Number(row["releases"]) > MAX_TOLD;
           const own = sql === SPLIT && { release: row["release"] || null };
           const speed = {
@@ -226,5 +281,113 @@ export class Vitals {
       }
       return { pages, cut };
     });
+  }
+
+  /** The pages with loads since an hour, each with its number on each device. */
+  #found(hour: number, only: Filter & { page?: string; device?: string }) {
+    return this.#store.rows(
+      `SELECT project, env, name, min(id) AS id, json_group_object(device, id) AS ids FROM pages
+       WHERE last >= ?1 AND (?2 IS NULL OR env IN (?2, ''))
+         AND (?3 IS NULL OR project = ?3) AND (?4 IS NULL OR name = ?4) AND (?5 IS NULL OR device = ?5)
+       GROUP BY project, env, name`,
+      hour,
+      only.env === undefined ? null : sameEnv(only.env),
+      only.project ?? null,
+      only.page ?? null,
+      only.device ?? null,
+    );
+  }
+
+  /** The pages that were loaded since a time, by whole hours, and how each was one week before. */
+  list(from: number, now: number, only: Filter & { device?: string }): Promise<Listed[]> {
+    return this.#store.traces.inTurn(async () => {
+      const first = Math.floor(from / HOUR);
+      const starts = new Map<string, number>();
+      const all = await inSteps(this.#found(first, only), (row): Listed => {
+        const { id, project, env, name, ids } = row;
+        const key = JSON.stringify([project, env]);
+        const since = starts.get(key) ?? this.#since(project, env);
+        starts.set(key, since);
+        const sum = (start: number, end: number) =>
+          speedsOf(this.#store.rows(WHOLE, ids as string, start, end, null));
+        return {
+          id: Number(id),
+          project: Number(project),
+          env: String(env) || null,
+          page: String(name),
+          since,
+          ...sum(first, LATEST),
+          ...(since < first - WEEK && {
+            before: sum(first - WEEK, Math.floor(now / HOUR) - WEEK),
+          }),
+        };
+      });
+      return all.filter(({ loads }) => loads);
+    });
+  }
+
+  /**
+   * One page since a time: on each device, with each release, and in each part of `size` hours. A
+   * release came in the first hour that it was counted in, as far back as counts are kept.
+   */
+  one(id: number, from: number, now: number, size: number) {
+    return this.#store.traces.inTurn(async () => {
+      const [found] = this.#store.rows(
+        `SELECT project, env, name, json_group_object(id, device) AS devices,
+           json_group_array(id) AS ids FROM pages
+         WHERE (project, env, name) = (SELECT project, env, name FROM pages WHERE id = ?)
+         GROUP BY project, env, name`,
+        id,
+      );
+      if (!found) return undefined;
+      const { project, env, name, ids } = found;
+      const [first, last] = [from, now].map((time) => Math.floor(time / HOUR)) as [number, number];
+      const reads: [sql: string, from: number, to: number][] = [
+        [partsBy("page"), first, LATEST],
+        [WHOLE, first - WEEK, last - WEEK],
+        [SPLIT, first, LATEST],
+        [partsBy(`hour / ${size}`), Math.floor(first / size) * size, LATEST],
+      ];
+      const [own, before, releases, course] = (await inSteps(reads, ([sql, start, end]) =>
+        this.#store.rows(sql, ids as string, start, end, null),
+      )) as [Row[], Row[], Row[], Row[]];
+      // A page doesn't say of which service it is, and two of them can have the same release.
+      const deploys = this.#store.rows(
+        `SELECT release, min(time) AS time FROM deploys WHERE project = ? AND same_env(env) = ?
+         GROUP BY release HAVING count(DISTINCT service) = 1`,
+        ...([project, env] as string[]),
+      );
+      const deployed = new Map(deploys.map((one) => [String(one["release"]), Number(one["time"])]));
+      const devices = JSON.parse(String(found["devices"])) as Record<string, string>;
+      const since = this.#since(project, env);
+      return {
+        project: Number(project),
+        env: String(env) || null,
+        page: String(name),
+        since,
+        numbers: speedsOf(own),
+        before: since < first - WEEK ? speedsOf(before) : undefined,
+        devices: own.map((row) => ({ device: devices[String(row["part"])]!, ...speedsOf([row]) })),
+        releases: releases.map((row) => ({
+          release: String(row["release"]),
+          hour: Number(row["first"]),
+          deploy: deployed.get(String(row["release"])),
+          ...speedsOf([row]),
+        })),
+        /** How many there were. Only some of them are told. */
+        count: Number(releases[0]?.["releases"] ?? 0),
+        course: new Map(course.map((row) => [Number(row["part"]), speedsOf([row])])),
+      };
+    });
+  }
+
+  /** The first hour with counts. As in traces.ts, it can be too late, but never too early. */
+  #since(project: unknown, env: unknown): number {
+    const [found] = this.#store.rows(
+      `SELECT min((SELECT min(hour) FROM vitals WHERE page = oldest.id)) AS hour
+       FROM (SELECT id FROM pages WHERE project = ? AND env = ? ORDER BY id LIMIT 100) AS oldest`,
+      ...([project, env] as string[]),
+    );
+    return Number(found?.["hour"] ?? Infinity);
   }
 }
