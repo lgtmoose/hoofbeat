@@ -527,7 +527,10 @@ This exporter is OpenTelemetry's own, and still a beta. Without those two, Pytho
 
   ```js
   app.use((err, req, res, next) => {
-    if ((err.status ?? err.statusCode ?? 500) >= 500) log.error({ err }, "request failed");
+    const codes = [err.status, err.statusCode, res.statusCode];
+    // The status that Express answers with.
+    const status = codes.find((code) => Number.isInteger(code) && code >= 400 && code < 600) ?? 500;
+    if (status >= 500) log.error({ err }, "request failed");
     next(err);
   });
   ```
