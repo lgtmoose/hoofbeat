@@ -450,7 +450,7 @@ export class Alerts {
       id: String(id),
       event,
       alert,
-      title: note ? `${note}: ${title(jobs)}` : title(jobs),
+      title: oneLine(note ? `${note}: ${title(jobs)}` : title(jobs)),
       url: this.#options.link(alert),
       changes: note
         ? broken
@@ -581,7 +581,7 @@ export class Alerts {
       if (!near.length) return change;
       const zone = JSON.parse(config) as JobConfig;
       const deployed = near.map(({ id, time, name }) => {
-        return { id, text: `Deployed ${clock(zone, time)}: ${name}.` };
+        return { id, text: oneLine(`Deployed ${clock(zone, time)}: ${name}.`) };
       });
       return { ...change, deployed };
     });
@@ -782,12 +782,16 @@ function deploysOf(changes: Change[]): string[] {
   return [...found.values()];
 }
 
+/** The output of a job can have several lines. Those after the first are marked, so that none of them
+ * looks like that of another job. */
+const quoted = (text: string) => text.split("\n").map(oneLine).filter(Boolean).join("\n> ");
+
 /** One line for each change, or for the first ones, with no more than `most` characters in all.
  * What was deployed is said once, because one deploy can break them all. */
 export function lines(changes: Change[], most = Infinity): string {
   const some = changes.slice(0, MAX_LINES);
   const more = changes.length > some.length ? [`And ${changes.length - some.length} more.`] : [];
-  const about = some.map((change) => `${label(change)}: ${change.reason}`);
+  const about = some.map((change) => `${label(change)}: ${quoted(change.reason)}`);
   const all = deploysOf(some).join(" ");
   const whole = [...about, ...more, all].join("\n").trimEnd();
   if (whole.length <= most) return whole;

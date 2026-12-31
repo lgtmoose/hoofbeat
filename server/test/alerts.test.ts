@@ -498,6 +498,28 @@ test("what an app sends can't add lines to an alert, or turn its text around", a
   assert.equal(all.length, 2, all.join("|"));
   assert.match(all.join("|"), /Came back in 2 0 after Sam/);
   assert.match(all.join("|"), /m n: /);
+  // Nor can who answers without signing in, a deploy, or the output of a job. That one has lines.
+  const seen: Message[] = [];
+  alerts.channels = [{ name: "x", send: async (message) => void seen.push(message) }];
+  const fake = "\r\nother is failing: \u202eno\n\n\u2028 end";
+  await store.write(() => {
+    const deploy = { release: `3${bad}1`, by: `Kim${bad}K`, env: "production", commits: [] };
+    store.deploy(1, deploy, now() + 11 * MINUTE);
+    store.ping(1, { job: "out", env: "production", state: "fail", message: `boom${fake}` }, now() + 12 * MINUTE); // prettier-ignore
+    alerts.group(now() + 12 * MINUTE);
+  });
+  const out = alerts.open().find(({ jobs }) => jobs.some(({ job }) => job === "out"))!;
+  await store.write(() => alerts.acknowledge(out.id, `Sam${bad}S`, undefined, now() + 13 * MINUTE));
+  // One message of an alert at a time.
+  await alerts.deliver(now() + 13 * MINUTE);
+  await alerts.deliver(now() + 13 * MINUTE);
+  const message = seen.find(({ title: said }) => said.includes("is on it"));
+  assert.match(message?.title ?? "", /^Sam S is on it: [ -~]+$/);
+  const own = lines(message!.changes).split("\n").filter((line) => !line.startsWith("> ")); // prettier-ignore
+  assert.doesNotMatch(lines(message!.changes), /(?!\n)[\p{Cc}\u2028\u202e]/u);
+  assert.match(lines(message!.changes), /out: .*boom\n> other is failing: no\n> end\.\n/);
+  assert.match(own.at(-1) ?? "", /^Deployed .*: 3 1 by Kim K\.$/);
+  assert.equal(own.length, message!.changes.length + 1);
   // They are grouped as before this was cleaned.
   const words = { time: 1, kind: "error" as const, message: "x\r\u2028y" };
   assert.deepEqual(

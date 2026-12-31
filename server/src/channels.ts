@@ -300,13 +300,7 @@ function factsOf(message: Message, keys: string[], thread: string | undefined): 
   const key = keys.at(-1) ?? "";
   const title = cut(oneLine(message.title), MAX_TITLE);
   // Each job has its share, so one long error can't hide the others.
-  const say = (changes: Message["jobs"]) =>
-    cut(
-      lines(changes, MAX_TEXT)
-        .replace(/(?!\n)\p{Cc}/gu, " ")
-        .trim(),
-      MAX_TEXT,
-    ) || title;
+  const say = (changes: Message["jobs"]) => cut(lines(changes, MAX_TEXT).trim(), MAX_TEXT) || title;
   return {
     icon: broken ? "🔴" : "✅",
     title,
