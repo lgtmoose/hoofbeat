@@ -11,6 +11,7 @@ import {
   channelsFrom,
   email,
   lines,
+  mailer,
   slack,
   title,
   why,
@@ -316,6 +317,17 @@ test("email: replies stay in the first message's thread", async (t) => {
   assert.match(mails[1] ?? "", /^Subject: Re: a is failing/m);
   assert.ok(mails[1]?.includes(`In-Reply-To: ${id}`));
   assert.match(mails[1] ?? "", /a recovered/);
+  for (const [sender, from] of [
+    ['"Hoofbeat" <h@example.com>', "Hoofbeat <h@example.com>"],
+    ["h@localhost", "h@localhost"],
+    ["'\"Hoofbeat\" <h@example.com>'", "h@example.com"],
+    ["help@example.com <h@example.com>", "h@example.com"],
+    ["<h@example.com> Hoofbeat", "h@example.com"],
+  ] as const) {
+    await mailer(`smtp://127.0.0.1:${port}`, sender).sendMail({ to: "a@example.com", text: "x" });
+    assert.equal(/^From: (.*?)\r/m.exec(mails.at(-1) ?? "")?.[1], from, sender);
+  }
+  assert.throws(() => mailer("smtp://x", "Hoofbeat"), /HOOFBEAT_EMAIL_FROM has no address/);
 });
 
 test("a recovery is told even when alerts are tidied up before it is grouped", async (t) => {
@@ -406,7 +418,7 @@ test("half a setup stops the start and names what is missing", () => {
     to('"Ops, Team" <ops@example.com>').map(({ name }) => name),
     ["email ops@example.com"],
   );
-  assert.throws(() => to("a@example.com, b"), /no address, or lacks a comma: "b"/);
+  assert.throws(() => to("a@example.com, b"), /no address: "b"/);
   for (const list of [
     "ops@example.com <ops@example.com>",
     '"ops@night" <ops@example.com>',
@@ -417,6 +429,8 @@ test("half a setup stops the start and names what is missing", () => {
     '"Ops <ops@example.com>"',
     "Ops @ Example <ops@example.com>",
     "ops@night <ops@example.com>",
+    "<ops@example.com> Ops",
+    "ops@example.com,",
     '"a@example.com" <b@example.com>',
     '"Kim (a@example.com)" <b@example.com>',
     "b@example.com (Kim)",
@@ -427,16 +441,8 @@ test("half a setup stops the start and names what is missing", () => {
   assert.throws(() => to("a@example.com <b@example.com>"), /comma/);
   assert.throws(() => to("devops@example.com <ops@example.com>"), /comma/);
   assert.throws(() => to('"a@example.com" b@example.com'), /comma/);
-  const by = (sender: string) => () =>
-    channelsFrom({ ...mail, HOOFBEAT_EMAIL_FROM: sender, HOOFBEAT_EMAIL_TO: "a@example.com" });
-  for (const sender of [
-    '"h@example.com"',
-    "help@example.com <h@example.com>",
-    "Hoofbeat <h@localhost>",
-  ])
-    assert.equal(by(sender)().length, 1);
-  assert.throws(by("Hoofbeat"), /HOOFBEAT_EMAIL_FROM has a part that is no address.*"Hoofbeat"/);
-  assert.throws(by("h@example.com, a <b@example.com>"), /must be one address/);
+  assert.deepEqual(to(" , "), []);
+  assert.throws(() => to("@".repeat(100_000)), /no address/);
   const env = { HOOFBEAT_WEBHOOK_URL: "https://example.com", HOOFBEAT_WEBHOOK_SECRET: "x" };
   assert.deepEqual(
     channelsFrom(env).map(({ name }) => name),
