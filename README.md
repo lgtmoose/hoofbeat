@@ -816,7 +816,7 @@ Set `HOOFBEAT_HEARTBEAT_URL` to a ping address on another monitor. Hoofbeat call
 
 Run one process per data folder, on a local disk, not a network folder, and put HTTPS in front of it. The log and `/health` show the version.
 
-**Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back. A `HOOFBEAT_TOKEN` with fewer than 16 characters stops the start, before anything is changed. The same goes for mail addresses that can be read in two ways, since 0.5: write `a@example.com` or `Name <a@example.com>`, with a comma between two and quotes around a name that has an @. An email channel from the **Channels** page with such an address says so there, and sends nothing until you correct it.
+**Upgrade** by starting a newer image. It changes the database by itself. An older version refuses data from a newer one, so make a backup first if you may want to go back. A `HOOFBEAT_TOKEN` with fewer than 16 characters stops the start, before anything is changed.
 
 ### How much it can take
 
