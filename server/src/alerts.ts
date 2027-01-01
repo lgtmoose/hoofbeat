@@ -896,7 +896,7 @@ export function webhook(url: string, secret: string, fetch: Send = globalThis.fe
   };
 }
 
-/** What looks like an address. Env files can leave quotes around it. */
+/** The addresses in what nodemailer refuses, such as in the quotes that an env file leaves. */
 const addressesIn = (text: string) =>
   text
     .split(/[\s<>"()]+/)
@@ -906,8 +906,10 @@ const addressesIn = (text: string) =>
 /** Sends mail, for alerts and to sign people in. */
 export function mailer(smtp: string, sender: string) {
   // nodemailer sends nothing for one that it can't read, so it then gets the address without a name.
-  const [read, other] = addressparser(sender, { flatten: true });
-  const from = read?.address && !other ? sender : addressesIn(sender).at(-1);
+  const read = addressparser(sender, { flatten: true });
+  const isRead = read.length && read.every(({ address }) => address);
+  const known = read.find(({ address }) => address)?.address;
+  const from = isRead ? sender : (known ?? addressesIn(sender).at(-1));
   if (!from) throw new Error(`HOOFBEAT_EMAIL_FROM has no address: "${sender}".`);
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   return nodemailer.createTransport({ url: smtp, ...limits }, { from });
@@ -960,17 +962,17 @@ export function channelsFrom(
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", ...to);
   if (forEmail && to.length) {
     const [smtp = "", from = "", list = ""] = forEmail;
-    // A name in quotes and a comment in brackets can hold anything.
-    const bare = list.replace(/"[^"]*"(?=\s*<)|\([^()]*\)/g, " ");
-    const people = bare.split(/[,;]/).flatMap((part) => {
-      if (!part.trim()) return [];
-      const all = addressesIn(part);
+    const lacks = new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
+    // The parser takes the first one of these for a name: "a@b.com" c@d.com
+    if (/"[^"@]*@[^"@]*"\s+[^\s<,;(]/.test(list)) throw lacks;
+    const people = addressparser(list, { flatten: true }).map(({ address, name }) => {
+      if (address) return address;
+      const all = addressesIn(name);
       const to = all.at(-1);
-      if (!to)
-        throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${part.trim()}".`);
+      if (!to) throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${name}".`);
       // Somebody who is left out would never hear of anything.
-      if (all.some((one) => /@.+\./.test(one) && one.toLowerCase() !== to.toLowerCase()))
-        throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
+      const isOther = (one: string) => /@.+\./.test(one) && one.toLowerCase() !== to.toLowerCase();
+      if (name.split("<").length > 2 || all.some(isOther)) throw lacks;
       return to;
     });
     // Each on its own, so an address that is refused is tried again and holds up no other.

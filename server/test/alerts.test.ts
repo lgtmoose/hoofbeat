@@ -323,6 +323,8 @@ test("email: replies stay in the first message's thread", async (t) => {
     ["'\"Hoofbeat\" <h@example.com>'", "h@example.com"],
     ["help@example.com <h@example.com>", "h@example.com"],
     ["<h@example.com> Hoofbeat", "h@example.com"],
+    ["h@example.com,ops@example.com", "h@example.com, ops@example.com"],
+    ["h@example.com, a@example.com <ops@example.com>", "h@example.com"],
   ] as const) {
     await mailer(`smtp://127.0.0.1:${port}`, sender).sendMail({ to: "a@example.com", text: "x" });
     assert.equal(/^From: (.*?)\r/m.exec(mails.at(-1) ?? "")?.[1], from, sender);
@@ -431,6 +433,7 @@ test("half a setup stops the start and names what is missing", () => {
     "ops@night <ops@example.com>",
     "<ops@example.com> Ops",
     "ops@example.com,",
+    "Ops, Team <ops@example.com>",
     '"a@example.com" <b@example.com>',
     '"Kim (a@example.com)" <b@example.com>',
     "b@example.com (Kim)",
@@ -438,6 +441,7 @@ test("half a setup stops the start and names what is missing", () => {
     assert.equal(to(list).length, 1);
   assert.throws(() => to("a@example.com B <b@example.com>"), /comma/);
   assert.throws(() => to("A <a@example.com>\nB <b@example.com>"), /comma/);
+  assert.throws(() => to("A <a@mailhost>\nB <b@mailhost>"), /comma/);
   assert.throws(() => to("a@example.com <b@example.com>"), /comma/);
   assert.throws(() => to("devops@example.com <ops@example.com>"), /comma/);
   assert.throws(() => to('"a@example.com" b@example.com'), /comma/);
