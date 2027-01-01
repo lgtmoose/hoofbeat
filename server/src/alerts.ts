@@ -896,13 +896,21 @@ export function webhook(url: string, secret: string, fetch: Send = globalThis.fe
   };
 }
 
-/** The addresses in a setting. One that is left out would be a person who never hears of anything. */
-function addressesIn(setting: string, text: string) {
-  // Since version 11, nodemailer refuses these two, which were always fine here: an address in quotes,
-  // as some env files leave it, and one that is repeated in other capitals, as in A@b.com <a@b.com>.
+/**
+ * The addresses in a setting. nodemailer refuses some that always worked here: in quotes, as env files
+ * leave them, or after a name with an @ that has no quotes. In a list, such a name can be somebody who
+ * would never hear of anything, because a comma is missing.
+ */
+function addressesIn(setting: string, text: string, isSender = false) {
   const plain = text
+    .trim()
+    .replace(/^(["'])([^"']*)\1$/, "$2")
     .replace(/"([^\s"<>,;@]+@[^\s"<>,;@]+)"(?!\s*<)/g, "$1 ")
-    .replace(/([^\s"<>,;@]+@[^\s"<>,;@]+)\s*<(\1)>/gi, "<$2>");
+    .replace(/([^"<>,;]*@[^"<>,;]*)<([^<>]*)>/g, (all, name: string, address: string) => {
+      const other = /[^\s@]+@[^\s@]+\.[^\s@]+/.exec(name)?.[0].toLowerCase();
+      const isSame = !other || other === address.trim().toLowerCase();
+      return isSender || isSame ? `"${name.trim()}" <${address}>` : all;
+    });
   const all = addressparser(plain, { flatten: true });
   const bad = all.find(({ address }) => !address);
   if (bad || !all.length)
@@ -914,7 +922,7 @@ function addressesIn(setting: string, text: string) {
 
 /** Sends mail, for alerts and to sign people in. */
 export function mailer(smtp: string, sender: string) {
-  const [from, other] = addressesIn("HOOFBEAT_EMAIL_FROM", sender);
+  const [from, other] = addressesIn("HOOFBEAT_EMAIL_FROM", sender, true);
   if (!from || other) throw new Error("HOOFBEAT_EMAIL_FROM must be one address.");
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   return nodemailer.createTransport({ url: smtp, ...limits }, { from });
