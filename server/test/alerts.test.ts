@@ -413,6 +413,10 @@ test("half a setup stops the start and names what is missing", () => {
     '"Ops@Example.com" <ops@example.com>',
     "Ops@Example.com <ops@example.com>",
     '"ops@example.com"',
+    "'ops@example.com'",
+    '"Ops <ops@example.com>"',
+    "Ops @ Example <ops@example.com>",
+    "ops@night <ops@example.com>",
     '"a@example.com" <b@example.com>',
     '"Kim (a@example.com)" <b@example.com>',
     "b@example.com (Kim)",
@@ -421,12 +425,13 @@ test("half a setup stops the start and names what is missing", () => {
   assert.throws(() => to("a@example.com B <b@example.com>"), /comma/);
   assert.throws(() => to("A <a@example.com>\nB <b@example.com>"), /comma/);
   assert.throws(() => to("a@example.com <b@example.com>"), /comma/);
+  assert.throws(() => to("devops@example.com <ops@example.com>"), /comma/);
   assert.throws(() => to('"a@example.com" b@example.com'), /comma/);
   const by = (sender: string) => () =>
     channelsFrom({ ...mail, HOOFBEAT_EMAIL_FROM: sender, HOOFBEAT_EMAIL_TO: "a@example.com" });
   for (const sender of [
     '"h@example.com"',
-    "H@Example.com <h@example.com>",
+    "help@example.com <h@example.com>",
     "Hoofbeat <h@localhost>",
   ])
     assert.equal(by(sender)().length, 1);
