@@ -896,11 +896,26 @@ export function webhook(url: string, secret: string, fetch: Send = globalThis.fe
   };
 }
 
+/** The addresses in a setting. One that is left out would be a person who never hears of anything. */
+function addressesIn(setting: string, text: string) {
+  // Since version 11, nodemailer refuses these two, which were always fine here: an address in quotes,
+  // as some env files leave it, and one that is repeated in other capitals, as in A@b.com <a@b.com>.
+  const plain = text
+    .replace(/"([^\s"<>,;@]+@[^\s"<>,;@]+)"(?!\s*<)/g, "$1 ")
+    .replace(/([^\s"<>,;@]+@[^\s"<>,;@]+)\s*<(\1)>/gi, "<$2>");
+  const all = addressparser(plain, { flatten: true });
+  const bad = all.find(({ address }) => !address);
+  if (bad || !all.length)
+    throw new Error(
+      `${setting} has a part that is no address, or lacks a comma: "${bad?.name ?? text}".`,
+    );
+  return all;
+}
+
 /** Sends mail, for alerts and to sign people in. */
-export function mailer(smtp: string, from: string) {
-  // Without one, each mail would fail, and nobody hears of it.
-  const [sender] = addressparser(from, { flatten: true });
-  if (!sender?.address) throw new Error(`HOOFBEAT_EMAIL_FROM is no address: "${from}".`);
+export function mailer(smtp: string, sender: string) {
+  const [from, other] = addressesIn("HOOFBEAT_EMAIL_FROM", sender);
+  if (!from || other) throw new Error("HOOFBEAT_EMAIL_FROM must be one address.");
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   return nodemailer.createTransport({ url: smtp, ...limits }, { from });
 }
@@ -952,12 +967,7 @@ export function channelsFrom(
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", ...to);
   if (forEmail && to.length) {
     const [smtp = "", from = "", list = ""] = forEmail;
-    const people = addressparser(list, { flatten: true });
-    const bad = people.find(({ address }) => !address);
-    if (bad)
-      throw new Error(
-        `HOOFBEAT_EMAIL_TO has a part that is no address, or lacks a comma: "${bad.name}".`,
-      );
+    const people = addressesIn("HOOFBEAT_EMAIL_TO", list);
     // Each on its own, so an address that is refused is tried again and holds up no other.
     for (const to of new Set(people.map(({ address }) => address)))
       channels.push(email(smtp, from, to));

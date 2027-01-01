@@ -27,11 +27,13 @@ const tracker = setting("HOOFBEAT_TRACKER");
 if (tracker && !/^https?:$/.test(URL.parse(tracker)?.protocol ?? ""))
   throw new Error("HOOFBEAT_TRACKER must be an address that starts with https:// or http://.");
 const names = (name: string) => setting(name)?.split(",") ?? [];
-// Anybody can try tokens at the sign-in page, so a short one would be found. Checked before the data
-// is changed, so the version before can still run.
+// Anybody can try tokens at the sign-in page, so a short one would be found. This and what follows is
+// checked before the data is changed, so the version before can still run.
 const given = setting("HOOFBEAT_TOKEN");
 if (given && given.length < 16)
   throw new Error("HOOFBEAT_TOKEN must have 16 characters or more, and be random.");
+const configured = channelsFrom(process.env);
+const ways = waysFrom(process.env);
 const store = await Store.open(join(setting("HOOFBEAT_DATA") ?? "data", "default"), {
   remove: names("HOOFBEAT_REMOVE_FIELDS"),
   keep: names("HOOFBEAT_KEEP_FIELDS"),
@@ -51,7 +53,7 @@ const token = await store.write(() => {
   return created;
 });
 
-const alerts = new Alerts(store, channelsFrom(process.env), {
+const alerts = new Alerts(store, configured, {
   link: (id) => `${url.origin}/alerts/${id}?key=${alertKey(token, id)}`,
   quiet: (process.env["HOOFBEAT_QUIET_ENVS"] ?? "development,test")
     .split(",")
@@ -63,7 +65,6 @@ const report = (error: unknown) => console.error("The job check failed:", error)
 await store.write(() => store.tick(Date.now())).catch(report);
 const allowPrivate = setting("HOOFBEAT_CHECK_PRIVATE") === "true";
 const checker = new Checker(store, { allowPrivate });
-const ways = waysFrom(process.env);
 const channels = channelSetup(store, alerts, process.env, safeFetch(allowPrivate));
 const page = tracker ? new URL(tracker) : undefined;
 const server = serve(
