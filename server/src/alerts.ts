@@ -898,6 +898,9 @@ export function webhook(url: string, secret: string, fetch: Send = globalThis.fe
 
 /** Sends mail, for alerts and to sign people in. */
 export function mailer(smtp: string, from: string) {
+  // Without one, each mail would fail, and nobody hears of it.
+  const [sender] = addressparser(from, { flatten: true });
+  if (!sender?.address) throw new Error(`HOOFBEAT_EMAIL_FROM is no address: "${from}".`);
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   return nodemailer.createTransport({ url: smtp, ...limits }, { from });
 }
@@ -953,16 +956,11 @@ export function channelsFrom(
     // Each on its own, so an address that is refused is tried again and holds up no other.
     for (const to of new Set(people)) {
       if (!/^[^\s@]+@[^\s@]+$/.test(to))
-        throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${to}".`);
+        throw new Error(
+          `HOOFBEAT_EMAIL_TO has a part that is no address, or lacks a comma: "${to}".`,
+        );
       channels.push(email(smtp, from, to));
     }
-    // Without a comma, the parser leaves out what follows a <...>, or takes an address for a name.
-    // A name in quotes and a comment in brackets can hold anything.
-    const bare = list.toLowerCase().replace(/"[^"]*"(?=\s*<)|\([^)]*\)/g, "x");
-    const isOther = ({ address, name }: { address: string; name: string }) =>
-      ![undefined, address].includes(/[^\s@]+@[^\s@]+\.[^\s@]+/.exec(name)?.[0]);
-    if (/>\s*[^\s,;]/.test(bare) || addressparser(bare, { flatten: true }).some(isOther))
-      throw new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string, fetch));
