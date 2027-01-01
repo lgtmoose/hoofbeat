@@ -419,6 +419,7 @@ test("half a setup stops the start and names what is missing", () => {
   assert.throws(() => to("a@example.com B <b@example.com>"), /comma/);
   assert.throws(() => to("A <a@example.com>\nB <b@example.com>"), /comma/);
   assert.throws(() => to("a@example.com <b@example.com>"), /comma/);
+  assert.throws(() => to('"a@example.com"'), /no address/);
   const nobody = { ...mail, HOOFBEAT_EMAIL_FROM: "Hoofbeat", HOOFBEAT_EMAIL_TO: "a@example.com" };
   assert.throws(() => channelsFrom(nobody), /HOOFBEAT_EMAIL_FROM is no address: "Hoofbeat"/);
   const env = { HOOFBEAT_WEBHOOK_URL: "https://example.com", HOOFBEAT_WEBHOOK_SECRET: "x" };
