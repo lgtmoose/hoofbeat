@@ -896,21 +896,33 @@ export function webhook(url: string, secret: string, fetch: Send = globalThis.fe
   };
 }
 
-/** The addresses in what nodemailer refuses, such as in the quotes that an env file leaves. */
-const addressesIn = (text: string) =>
-  text
-    .split(/[\s<>"()]+/)
-    .map((word) => word.replace(/^'|'$/g, ""))
-    .filter((word) => /^[^@]+@[^@]+$/.test(word));
+/**
+ * The addresses in a setting. What isn't clearly one is refused and not guessed: somebody who is left
+ * out would never hear of anything, and mail with a bad sender is never sent.
+ */
+function addressesIn(setting: string, text: string) {
+  const read = addressparser(text, { flatten: true });
+  // The parser takes the quotes here for a name: "a@b.com" c@d.com
+  const quoted = text.split('"');
+  const lacks = quoted.some(
+    (part, n) => n % 2 && part.includes("@") && /^\s+[^\s<,;(]+@/.test(quoted[n + 1] ?? ""),
+  );
+  const isClear = read.length && !lacks;
+  const bad = isClear ? read.find(({ address }) => !address)?.name : text;
+  if (bad !== undefined)
+    throw new Error(
+      `${setting} has a part that is no address, or lacks a comma: ${bad}. ` +
+        "Write a@example.com or Name <a@example.com>, with quotes around a name that has an @.",
+    );
+  return read.map(({ address }) => address);
+}
+/** Env files can leave quotes around the whole of a setting. */
+const unquoted = (text: string) => text.trim().replace(/^(["'])([^"']*)\1$/, "$2");
 
 /** Sends mail, for alerts and to sign people in. */
 export function mailer(smtp: string, sender: string) {
-  // nodemailer sends nothing for one that it can't read, so it then gets the address without a name.
-  const read = addressparser(sender, { flatten: true });
-  const isRead = read.length && read.every(({ address }) => address);
-  const known = read.find(({ address }) => address)?.address;
-  const from = isRead ? sender : (known ?? addressesIn(sender).at(-1));
-  if (!from) throw new Error(`HOOFBEAT_EMAIL_FROM has no address: "${sender}".`);
+  const from = unquoted(sender);
+  addressesIn("HOOFBEAT_EMAIL_FROM", from);
   const limits = { connectionTimeout: TIMEOUT, greetingTimeout: TIMEOUT, socketTimeout: TIMEOUT };
   return nodemailer.createTransport({ url: smtp, ...limits }, { from });
 }
@@ -962,21 +974,9 @@ export function channelsFrom(
   const forEmail = all("HOOFBEAT_SMTP_URL", "HOOFBEAT_EMAIL_FROM", ...to);
   if (forEmail && to.length) {
     const [smtp = "", from = "", list = ""] = forEmail;
-    const lacks = new Error("HOOFBEAT_EMAIL_TO needs a comma between addresses.");
-    // The parser takes the first one of these for a name: "a@b.com" c@d.com
-    if (/"[^"@]*@[^"@]*"\s+[^\s<,;(]/.test(list)) throw lacks;
-    const people = addressparser(list, { flatten: true }).map(({ address, name }) => {
-      if (address) return address;
-      const all = addressesIn(name);
-      const to = all.at(-1);
-      if (!to) throw new Error(`HOOFBEAT_EMAIL_TO has a part that is no address: "${name}".`);
-      // Somebody who is left out would never hear of anything.
-      const isOther = (one: string) => /@.+\./.test(one) && one.toLowerCase() !== to.toLowerCase();
-      if (name.split("<").length > 2 || all.some(isOther)) throw lacks;
-      return to;
-    });
     // Each on its own, so an address that is refused is tried again and holds up no other.
-    for (const to of new Set(people)) channels.push(email(smtp, from, to));
+    for (const to of new Set(addressesIn("HOOFBEAT_EMAIL_TO", unquoted(list))))
+      channels.push(email(smtp, from, to));
   }
   const forWebhook = all("HOOFBEAT_WEBHOOK_URL", "HOOFBEAT_WEBHOOK_SECRET");
   if (forWebhook) channels.push(webhook(forWebhook[0] as string, forWebhook[1] as string, fetch));
