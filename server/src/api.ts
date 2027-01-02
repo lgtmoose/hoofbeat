@@ -11,7 +11,16 @@ import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
 import type { Fields, Kind, Shape, Who } from "./setup.ts";
 import { sameEnv, type IssueStatus, type Project, type Store } from "./store.ts";
-import { firstOf, merge, numbersOf, PART, splitBy, labelsIn } from "./metrics.ts";
+import {
+  firstOf,
+  labelsIn,
+  MAX_VALUES,
+  merge,
+  numbersOf,
+  PART,
+  sizeOf,
+  splitBy,
+} from "./metrics.ts";
 import { DEVICES } from "./vitals.ts";
 import type { Page } from "./web.ts";
 
@@ -397,7 +406,7 @@ export function api(
     },
     "GET /metrics": {
       summary:
-        "Lists the metrics that apps sent, by name, with their numbers of all that time together: the sum of a counter, avg, max and min of a gauge, and p95, p50, avg and count of a histogram. Null when that isn't known. p95 is the boundary that 95% didn't go past, or the highest one there is. With a name, also `points`, their numbers in each 5 minutes, or in each hour of more than 24. `leftOut` are labels with too many values",
+        "Lists the metrics that apps sent, by name, with their numbers of all that time together: the sum of a counter, avg, max and min of a gauge, and p95, p50, avg and count of a histogram. Null when that isn't known. p95 is the boundary that 95% didn't go past, or the highest one there is. With a name, also `points`, their numbers in each 5 minutes, or in each hour of more than 24. `leftOut` are labels with too many values, where `*` is every other one. By a label, the 100 largest values are listed, and `cut` says that there are more",
       fields: {
         env: setup.PLACE.name,
         project: setup.PLACE.project,
@@ -426,14 +435,19 @@ export function api(
         const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
         const all = store.metrics.list(first * PART, { ...only, project: owner }, now);
         const metrics = [];
+        let isCut = false;
         for (const { kind, sets, project, env, service, name, unit, leftOut } of all.slice(
           0,
           Number(limit),
-        ))
-          for (const [value, some] of by
-            ? splitBy(sets, by as string).slice(0, 100)
-            : [["", sets]]) {
-            const course = await store.metrics.course(some as typeof sets, first, last, size);
+        )) {
+          const parts = [];
+          for (const [value, some] of by ? splitBy(sets, by as string) : [["", sets] as const]) {
+            const course = await store.metrics.course(some, first, last, size);
+            parts.push({ value, course, whole: course.size ? merge(course.values()) : undefined });
+          }
+          parts.sort((a, b) => sizeOf(kind, b.whole) - sizeOf(kind, a.whole));
+          isCut ||= parts.length > MAX_VALUES;
+          for (const { value, course, whole } of parts.slice(0, MAX_VALUES)) {
             const points = [...course]
               .sort(([a], [b]) => a - b)
               .map(([part, point]) => ({
@@ -450,11 +464,12 @@ export function api(
               leftOut,
               labels: labelsIn(sets),
               ...(by !== undefined && { value: value || null }),
-              ...numbersOf(kind, course.size ? merge(course.values()) : undefined),
+              ...numbersOf(kind, whole),
               ...(only["name"] !== undefined && { points }),
             });
           }
-        return { metrics };
+        }
+        return { metrics, ...(isCut && { cut: true }) };
       },
     },
     "GET /traces/{trace}": {

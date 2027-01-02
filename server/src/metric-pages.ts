@@ -2,12 +2,15 @@
 import { draw } from "./charts.ts";
 import { filterOf, menu, placesOf, search, table, tabs } from "./frame.ts";
 import {
+  EVERY,
   firstOf,
   isOver,
   labelsIn,
+  MAX_VALUES,
   merge,
   numbersOf,
   PART,
+  sizeOf,
   splitBy,
   STATS,
   type Kind,
@@ -23,7 +26,6 @@ import { html, page, spark, type Html, type Page } from "./web.ts";
 const RANGES: Record<string, string> = { 1: "1 hour", 24: "24 hours", 168: "7 days" };
 const MAX_LISTED = 100;
 /** The most values of a label that are told, and the most that get a chart. */
-const MAX_VALUES = 100;
 const MAX_CHARTS = 12;
 
 /** Milliseconds in what OpenTelemetry calls these units. */
@@ -212,11 +214,7 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
       const course = await courseOf(some);
       parts.push({ value, course, all: sumOf(course) });
     }
-    const sizeOf = ({ all }: (typeof parts)[0]) =>
-      (kind === "gauge"
-        ? numbersOf(kind, all)[stat]
-        : all?.[kind === "counter" ? "sum" : "count"]) ?? -Infinity;
-    parts.sort((a, b) => sizeOf(b) - sizeOf(a));
+    parts.sort((a, b) => sizeOf(kind, b.all, stat) - sizeOf(kind, a.all, stat));
     // A phone has room for one.
     const look = (one: string) => (one === stat ? "num amount" : "num amount more");
     // There is room for one label only, and another one would show other numbers.
@@ -303,8 +301,9 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
       ${
         metric.leftOut.length > 0 &&
         html`<p class="note">
-          ${metric.leftOut.join(", ")} had too many values, so
-          ${metric.leftOut.length > 1 ? "these labels are" : "this label is"} left out for a week.
+          ${metric.leftOut.map((one) => (one === EVERY ? "every other label" : one)).join(", ")} had
+          too many values, so ${metric.leftOut.length > 1 ? "these labels are" : "this label is"}
+          left out for a week.
         </p>`
       }
       ${

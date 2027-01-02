@@ -85,7 +85,7 @@ async function start(t: TestContext) {
     assert.equal(response.status, 200, path);
     return response.text();
   };
-  return { store, time, send, read, see };
+  return { store, time, send, read, see, origin };
 }
 
 test("counters, gauges and histograms are stored, and can be split by a label", async (t) => {
@@ -138,8 +138,8 @@ test("counters, gauges and histograms are stored, and can be split by a label", 
   assert.deepEqual(
     split.map(({ value, avg }) => [value, avg]),
     [
-      ["mail", 4],
       ["jobs", 10],
+      ["mail", 4],
     ],
   );
   assert.equal(split[0]!["points"].length, 1);
@@ -289,6 +289,39 @@ test("the version and the attributes of a library tell its counters apart", asyn
   assert.equal((await read("?name=orders"))[0]!["sum"], 123);
 });
 
+test("labels with ever new names are all left out, and quickly", async (t) => {
+  const { send, read, store, see } = await start(t);
+  const points = Array.from({ length: 2500 }, (_, index) =>
+    point(NOW, 1, { [`user-${index}-${"x".repeat(80)}`]: "1" }),
+  );
+  const before = performance.now();
+  assert.deepEqual(await send(from([gauge(...points)])), [200, {}]);
+  assert.ok(performance.now() - before < 10_000);
+  const [one] = await read("?name=queue.size");
+  assert.equal(one!["leftOut"].length, 11);
+  assert.equal(one!["leftOut"].at(-1), "*");
+  assert.match(await see("/metrics/1"), /every\s+other\s+label\s+had\s+too\s+many\s+values/);
+  const sets = Number(store.rows("SELECT count(*) AS n FROM series")[0]!["n"]);
+  assert.ok(sets < 520, String(sets));
+});
+
+test("the API lists the largest values of a label, and says that there are more", async (t) => {
+  const { send, origin } = await start(t);
+  const points = Array.from({ length: 150 }, (_, index) => point(NOW, index, { id: `v${index}` }));
+  await send(from([gauge(...points)]));
+  const ask = async (query: string) => {
+    const headers = { authorization: "Bearer admin" };
+    const response = await fetch(`${origin}/api/v1/metrics?${query}`, { headers });
+    return (await response.json()) as { metrics: { value: string }[]; cut?: true };
+  };
+  const { metrics, cut } = await ask("by=id");
+  assert.deepEqual(
+    [metrics.length, metrics[0]!.value, metrics[99]!.value, cut],
+    [100, "v149", "v50", true],
+  );
+  assert.equal((await ask("")).cut, undefined);
+});
+
 test("names that objects have too are labels as any other", async (t) => {
   const { send, read, see, store, time } = await start(t);
   for (const name of ["__proto__", "constructor", "toString"]) {
@@ -300,7 +333,10 @@ test("names that objects have too are labels as any other", async (t) => {
     const [one] = await read(`?name=m.${name}&by=${name}`);
     assert.deepEqual(one!["leftOut"], [name]);
     const { id } = store.metrics.list(0, { name: `m.${name}` }, NOW)[0]!;
-    assert.match(await see(`/metrics/${id}?by=${name}&label=${name}=v1`), /had too many values/);
+    assert.match(
+      await see(`/metrics/${id}?by=${name}&label=${name}=v1`),
+      /had\s+too\s+many\s+values/,
+    );
   }
   // A clock that was ahead doesn't leave them out for longer.
   await store.write(() => store.run(`UPDATE series SET dropped = '{"constructor":9999999}'`));
@@ -543,7 +579,10 @@ test("a label with too many values is left out, and named", async (t) => {
   assert.equal(sets(), 502);
   await send(many(600));
   assert.equal(sets(), 502);
-  assert.match(await see("/metrics/1"), /user had too many values, so\s+this label is left out/);
+  assert.match(
+    await see("/metrics/1"),
+    /user\s+had\s+too\s+many\s+values,\s+so\s+this\s+label\s+is\s+left\s+out/,
+  );
   const warnings = store.rows("SELECT title FROM issues");
   assert.match(
     JSON.stringify(warnings),
@@ -602,6 +641,8 @@ test("secrets in labels are removed, and labels are short", async (t) => {
   assert.equal(set!.labels["long"]!.length, 100);
   assert.deepEqual(Object.keys(set!.labels), ["address", "long", "password"]);
   await send(from([{ ...gauge(point(NOW, 1)), name: "login.jane@shop.example.count" }]));
+  const crossing = `${"x ".repeat(95)}jane@shop.example`;
+  await send(from([{ ...gauge(point(NOW, 1)), name: crossing }]));
   assert.doesNotMatch(JSON.stringify(store.metrics.list(0, {}, NOW)), /jane/);
 });
 
@@ -766,6 +807,9 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   time.now = Date.now() - 30 * HOUR;
   await send(from([{ ...gauge(point(time.now, 1)), name: "nightly" }]));
   assert.deepEqual(await look(nightly), ["ok", ""]);
+  // It is silent now, and was of another kind before.
+  const was = { name: "another kind", most: 9, url: "metric:?name=nightly&stat=p95" };
+  assert.deepEqual(await look(await add(was)), ["ok", ""]);
   // Nothing now is never too high, and always too low.
   time.now = Date.now() - 2 * HOUR;
   const labels = { queue: "mail", ip: "10.1.2.3" };

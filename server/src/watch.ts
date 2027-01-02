@@ -1,7 +1,7 @@
 // Checks that count events: tells when they stop, or when there are more or fewer than usual. Also
 // those of a metric, which tell when it is too high or too low.
 import type { Result, Site } from "./checks.ts";
-import { isOver, numbersOf, merge, PART, STATS } from "./metrics.ts";
+import { EVERY, isOver, numbersOf, merge, PART, STATS } from "./metrics.ts";
 import { duration, maintenanceOf, nextDue, type JobConfig } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
@@ -216,11 +216,10 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   // Some are sent once a day, and one of those can be late or get lost.
   const week = now - 7 * DAY;
   const fail = (problem: string) => ({ ...none, problem });
-  const isGone = (one: string) => label?.startsWith(`${one}=`);
-  const [gone] = store.metrics.list(week, where, now).flatMap((one) => one.leftOut.filter(isGone));
-  if (gone)
+  const isGone = (one: string) => one === EVERY || label!.startsWith(`${one}=`);
+  if (label && store.metrics.list(week, where, now).some(({ leftOut }) => leftOut.some(isGone)))
     return fail(
-      `The label ${gone} had too many values, so it is left out for a week and can't be checked`,
+      `The label ${label.split("=")[0]} had too many values, so it is left out for a week and can't be checked`,
     );
   const [known] = store.metrics.list(week, { ...where, label }, now);
   const outage = outageOf(store);
@@ -241,8 +240,8 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const point = merge(course.values());
   const exact = numbersOf(kind, point)[stat];
   // Three times 0.1 is a little more than 0.3.
-  const value = exact && Number(exact.toPrecision(12));
-  if (value === undefined) return fail(`${name} is a ${kind}, which has no ${stat}`);
+  const value = exact ? Number(exact.toPrecision(12)) : (exact ?? null);
+  if (exact === undefined && all.length) return fail(`${name} is a ${kind}, which has no ${stat}`);
   if (value === null && point.count)
     return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
   const time = `in ${duration(minutes * 60)}`;

@@ -55,6 +55,12 @@ const MAX_CLEAN = 10_000;
 const MAX_KNOWN = 2000;
 /** The most characters of a label or a unit. */
 export const MAX_LABEL = 100;
+/** The most values of a label that are listed. */
+export const MAX_VALUES = 100;
+/** One more, and every label is left out. IDs can be the names of labels too, and have no end. */
+const MAX_LEFT_OUT = 10;
+/** Says that every label is left out. */
+export const EVERY = "*";
 
 /** Some numbers of a metric, together. */
 export interface Point {
@@ -112,6 +118,12 @@ export function numbersOf(kind: Kind, point: Point | undefined): Record<string, 
   if (kind === "gauge") return { avg, max: count ? max : null, min: count ? min : null };
   return { p95: within(point ?? none(), "p95"), p50: within(point ?? none(), "p50"), avg, count };
 }
+
+/** What puts the largest first. */
+export const sizeOf = (kind: Kind, point: Point | undefined, stat = "avg"): number =>
+  (kind === "gauge"
+    ? numbersOf(kind, point)[stat]
+    : point?.[kind === "counter" ? "sum" : "count"]) ?? -Infinity;
 
 type Row = Record<string, unknown>;
 type Labels = Record<string, string>;
@@ -193,7 +205,9 @@ export class Metrics {
       return clean;
     };
     for (const sent of readings) {
-      const reading = { ...sent, name: cleaned(sent.name), unit: cleaned(sent.unit) };
+      // Cut only then, as with labels.
+      const name = text(cleaned(sent.name)) ?? "";
+      const reading = { ...sent, name, unit: text(cleaned(sent.unit), MAX_LABEL) ?? "" };
       const { kind, bounds, time, stream, sender } = reading;
       const set = this.#set(project, reading, known, now);
       // Also without room for its labels: what it counts now isn't new once there is some.
@@ -327,7 +341,7 @@ export class Metrics {
       ),
     };
     known.metrics.set(key, metric);
-    const isKept = (one: string) => !metric.leftOut.has(one);
+    const isKept = (one: string) => !metric.leftOut.has(one) && !metric.leftOut.has(EVERY);
     const all = Object.entries(this.#cleaned(reading.labels));
     const labels = Object.fromEntries(all.filter(([one]) => isKept(one)));
     const own = [...place, JSON.stringify(reading.bounds), JSON.stringify(labels)];
@@ -345,14 +359,15 @@ export class Metrics {
       if (metric.sets.length >= MAX_SETS) {
         const label = widest([...metric.sets, labels]);
         if (label === undefined) return undefined;
-        metric.leftOut.set(label, hour);
+        const isEvery = metric.leftOut.size >= MAX_LEFT_OUT;
+        metric.leftOut.set(isEvery ? EVERY : label, hour);
         metric.sets = metric.sets.filter(isWhole);
         const dropped = droppedOf(metric.leftOut);
         this.#store.run(`UPDATE series SET dropped = ? WHERE ${PLACE}`, dropped, ...place);
         this.#store.tellOnce(
           project,
           "labels",
-          `The metric ${name} had more than ${MAX_SETS} sets of labels in a day, most of them because of the label ${label}. So this label is left out for a week, and its numbers count together. Is it an ID?`,
+          `The metric ${name} had more than ${MAX_SETS} sets of labels in a day, most of them because of ${isEvery ? "ever new names of labels" : `the label ${label}`}. So ${isEvery ? "every label" : "this label"} is left out for a week, and its numbers count together. Is it an ID?`,
           now,
         );
         return this.#set(project, reading, known, now);

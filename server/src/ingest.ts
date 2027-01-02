@@ -20,7 +20,7 @@ import {
 } from "./rules.ts";
 import type { DeployInput, Event, Ping, Visits } from "./store.ts";
 import type { Place, Span, TracePart } from "./traces.ts";
-import { MAX_LABEL, type Kind, type Reading } from "./metrics.ts";
+import { type Kind, type Reading } from "./metrics.ts";
 import { DEVICES, VITALS, type Device, type Load, type Vital } from "./vitals.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
@@ -1200,7 +1200,9 @@ export function parseOtlpMetrics(input: Fields) {
         const data = fields(metric[type ?? "exponentialHistogram"] ?? metric["summary"]);
         const points = list(data["dataPoints"]).map(fields);
         count += points.length;
-        const [name, unit = ""] = [text(metric["name"]), text(metric["unit"], MAX_LABEL)];
+        const [name, unit = ""] = [metric["name"], metric["unit"]].map((one) =>
+          text(one, MAX_BODY),
+        );
         // Each number keeps its own copy of these.
         size += points.length * ((name?.length ?? 0) + unit.length);
         if (count > MAX_POINTS || size > MAX_BODY) throw tooMany();
