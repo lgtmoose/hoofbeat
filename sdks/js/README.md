@@ -167,8 +167,15 @@ It also measures [how fast each page was](https://github.com/lgtmoose/hoofbeat#p
 | -------------------- | ------------------------------------------------------------------------------------ |
 | `vitals`             | The share of page loads that is measured, from 0 to 1 (1). `0` turns it off          |
 | `page`               | Names the page from its path: `(path) => path.replace(/^\/blog\/.+/, "/blog/:post")` |
+| `path`               | Changes each path before anything is sent, see below                                 |
 
-**If an address of your site has a secret in its path,** such as `/reset/<token>`, leave it out with `page`, or it is in the errors of that page: `(path) => path.replace(/^\/reset\/.+/, "/reset/:token")`. Errors say that name for the page and in their steps, where the paths of failed `fetch` requests go through `page` too. Not covered: an address inside the text or the stack trace of an error, such as that of a script in the page itself.
+**If an address of your site has a secret in its path,** such as `/reset/<token>`, leave it out with `path`, or errors on that page say it:
+
+```ts
+init({ dsn, path: (path) => path.replace(/^\/reset\/.+/, "/reset/:token") });
+```
+
+It changes each path before anything is sent: that of the page, also for its speed and for `page`, and those of failed `fetch` requests, also to other hosts. It is first called inside `init()`. When it throws or returns no text, `/(hidden)` is sent. [Rules](https://github.com/lgtmoose/hoofbeat#errors-you-dont-want) for an `address` see what it returns. Not covered: an address inside the text or the stack trace of an error, such as that of a script in the page itself.
 
 Without `page`, or when it throws or returns nothing or the path as it was, the server names the page: [each part of the path that doesn't read like a name becomes `:id`](https://github.com/lgtmoose/hoofbeat#page-speed).
 

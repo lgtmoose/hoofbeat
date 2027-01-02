@@ -16,9 +16,11 @@ function deviceOf({ userAgent, maxTouchPoints }: Navigator): string {
   return /Mobi/i.test(userAgent) ? "phone" : "desktop";
 }
 
-export function measure(named?: (path: string) => string | undefined): void {
+export function measure(
+  named?: (path: string) => string | undefined,
   // Of the page that was loaded, whatever a single-page app shows by the time it is left.
-  const { pathname: path } = location;
+  path = location.pathname,
+): void {
   const { target, settings } = current();
   const device = deviceOf(navigator);
   if (!target) return;

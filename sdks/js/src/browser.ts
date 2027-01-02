@@ -60,13 +60,15 @@ function report(error: unknown): void {
   void capture(error, { "hoofbeat.uncaught": true });
 }
 
-/** What the app calls a path, so that the secret of a private link stays out of errors. */
-let nameOf = (path: string) => path;
+/** What is sent of a path. See the option `path`. */
+let clean = (path: string) => path;
 
 /** An address without its query, and without the host if it is the page's own. */
 function place(address: string): string {
-  const { origin, host, pathname } = new URL(address, location.href);
-  return (origin === location.origin ? "" : host) + nameOf(pathname);
+  const { origin, host, pathname, protocol } = new URL(address, location.href);
+  // The whole content is in the path of a data: address.
+  if (!protocol.startsWith("http")) return protocol;
+  return (origin === location.origin ? "" : host) + clean(pathname);
 }
 
 /** `button#pay`. Never its text or value, which can be personal. */
@@ -80,7 +82,7 @@ const click = quietly((event: Event) => {
 
 let page = "";
 const visit = quietly(() => {
-  if (page !== location.pathname) addStep(`page ${nameOf(location.pathname)}`);
+  if (page !== location.pathname) addStep(`page ${clean(location.pathname)}`);
   page = location.pathname;
 });
 
@@ -123,30 +125,29 @@ function watchFetch(): void {
 export interface BrowserOptions extends Omit<Options, "uncaught"> {
   /** The share of page loads whose speed is measured, from 0 to 1. All of them by default. */
   vitals?: number;
-  /**
-   * Names a page from its path, for its speed and in errors. By default, IDs in the path become
-   * `:id` for its speed, and errors say the path as it is.
-   */
+  /** Names the page for that, from its path. By default, IDs in the path become `:id`. */
   page?: (path: string) => string | undefined;
+  /** Changes each path before anything is sent, to leave out the secret of a private link. */
+  path?: (path: string) => string;
 }
 
 /** Call it once, before the rest of the page starts. */
 export function init(options: BrowserOptions): void {
   // A server that renders the page may load this too, and has settings of its own.
   if (typeof window === "undefined") return;
-  const { vitals = 1, page: named, ...rest } = options ?? {};
+  const { vitals = 1, page: named, path: change, ...rest } = options ?? {};
   start({ ...rest, uncaught: false });
   if (started) return;
   started = true;
-  nameOf = (path) => {
-    try {
-      return named?.(path) || path;
-    } catch {
-      return "/(no name)"; // The path can have the secret that the name leaves out.
-    }
-  };
+  if (change)
+    clean = (path) => {
+      let changed: unknown;
+      // Without an answer, the path as it is can have the secret in it.
+      quietly(() => (changed = change(path)))();
+      return typeof changed === "string" ? changed : "/(hidden)";
+    };
   // The step that says it can be gone by then. As long as that is at most.
-  const path = () => nameOf(location.pathname).slice(0, 200);
+  const path = () => clean(location.pathname).slice(0, 200);
   Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });
   session = countSession();
   addEventListener("error", (event) => {
@@ -162,7 +163,7 @@ export function init(options: BrowserOptions): void {
   document.addEventListener("click", click, { capture: true, passive: true });
   quietly(watchPages)();
   quietly(watchFetch)();
-  if (Math.random() < vitals) quietly(measure)(named);
+  if (Math.random() < vitals) quietly(measure)(named, clean(location.pathname));
 }
 
 /**
