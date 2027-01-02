@@ -64,10 +64,10 @@ function report(error: unknown): void {
 let clean = (path: string) => path;
 
 /** An address without its query, and without the host if it is the page's own. */
-function place(address: string): string {
-  const { origin, host, pathname, protocol } = new URL(address, location.href);
-  // The whole content is in the path of a data: address.
-  if (!protocol.startsWith("http")) return protocol;
+function place(address: string, base: string): string {
+  const { origin, host, pathname, protocol } = new URL(address, base);
+  // The path is the whole content there, or another address.
+  if (/^(data|blob):/.test(protocol)) return protocol;
   return (origin === location.origin ? "" : host) + clean(pathname);
 }
 
@@ -100,22 +100,26 @@ function watchPages(): void {
 
 function watchFetch(): void {
   const original = window.fetch;
-  platform.fetch = (url, options) => original(url, options);
-  const failed = quietly((input: RequestInfo | URL, method: string | undefined, how: string) => {
-    const [address, own] = input instanceof Request ? [input.url, input.method] : [String(input)];
-    addStep(`fetch ${(method ?? own ?? "GET").toUpperCase()} ${place(address)} ${how}`);
-  });
+  // Or the browser may send the address of the page along.
+  platform.fetch = (url, options) => original(url, { referrerPolicy: "origin", ...options });
+  const failed = quietly(
+    (input: RequestInfo | URL, base: string, method: string | undefined, how: string) => {
+      const [address, own] = input instanceof Request ? [input.url, input.method] : [String(input)];
+      addStep(`fetch ${(method ?? own ?? "GET").toUpperCase()} ${place(address, base)} ${how}`);
+    },
+  );
   window.fetch = function (this: unknown, ...input) {
     const [address, options] = input;
+    const base = document.baseURI;
     // The page gets this promise and not the first one, or an error it forgot would go unseen.
     return original.apply(this as Window, input).then(
       (response) => {
-        if (response.status >= 400) failed(address, options?.method, String(response.status));
+        if (response.status >= 400) failed(address, base, options?.method, String(response.status));
         return response;
       },
       (error: unknown) => {
         if ((error as Error | undefined)?.name !== "AbortError")
-          failed(address, options?.method, "failed");
+          failed(address, base, options?.method, "failed");
         throw error;
       },
     );
@@ -137,8 +141,6 @@ export function init(options: BrowserOptions): void {
   if (typeof window === "undefined") return;
   const { vitals = 1, page: named, path: change, ...rest } = options ?? {};
   start({ ...rest, uncaught: false });
-  if (started) return;
-  started = true;
   if (change)
     clean = (path) => {
       let changed: unknown;
@@ -146,6 +148,8 @@ export function init(options: BrowserOptions): void {
       quietly(() => (changed = change(path)))();
       return typeof changed === "string" ? changed : "/(hidden)";
     };
+  if (started) return;
+  started = true;
   // The step that says it can be gone by then. As long as that is at most.
   const path = () => clean(location.pathname).slice(0, 200);
   Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });

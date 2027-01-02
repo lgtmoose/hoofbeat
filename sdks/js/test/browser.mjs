@@ -226,7 +226,8 @@ await test("the secret of a private link stays out of errors", async (page) => {
   await page.goto(`${base}/reset/hidden-first`);
   await page.waitForFunction(() => window.hoofbeat);
   await page.evaluate(async () => {
-    await fetch("/fail/hidden-fetch");
+    document.head.append(Object.assign(document.createElement("base"), { href: "/" }));
+    await fetch("fail/hidden-fetch");
     await fetch("http://localhost:1/reset/hidden-host").catch(() => {});
     await hoofbeat.capture(new Error("named"));
     history.pushState({}, "", "/odd/hidden-odd");
