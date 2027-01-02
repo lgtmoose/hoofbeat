@@ -69,10 +69,12 @@ export function addressOf(kind: keyof typeof KINDS, given?: string): string {
     const isRight = ([name, value]: [string, string]) =>
       name === "stat"
         ? ALL_STATS.includes(value)
-        : ["name", "service", "label"].includes(name) && value && value.length <= 201;
+        : (["service", "unit"].includes(name) ||
+            (["name", "label", "kind"].includes(name) && value)) &&
+          value.length <= 201;
     if (!found.get("name") || ![...found].every(isRight))
       throw new BadInput(
-        `A metric has a name, and can have service, label and stat, such as metric:?name=queue.size&label=queue=mail&stat=max. The stat is one of ${ALL_STATS.join(", ")}.`,
+        `A metric has a name, and can have service, label, kind, unit and stat, such as metric:?name=queue.size&label=queue=mail&stat=max. The stat is one of ${ALL_STATS.join(", ")}.`,
       );
     return `metric:?${new URLSearchParams(Object.fromEntries(found)).toString()}`;
   }

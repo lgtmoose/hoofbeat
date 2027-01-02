@@ -20,7 +20,7 @@ import {
 } from "./rules.ts";
 import type { DeployInput, Event, Ping, Visits } from "./store.ts";
 import type { Place, Span, TracePart } from "./traces.ts";
-import type { Kind, Reading } from "./metrics.ts";
+import { MAX_LABEL, type Kind, type Reading } from "./metrics.ts";
 import { DEVICES, VITALS, type Device, type Load, type Vital } from "./vitals.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
@@ -1150,10 +1150,9 @@ export function parseOtlpTraces(input: Fields, now: number) {
 
 /** The most numbers in a message. Each takes as long as many spans, and a project has fewer sets. */
 const MAX_POINTS = 5000;
-/** The most boundaries of a histogram, labels of a number, and characters of each. */
+/** The most boundaries of a histogram, and labels of a number. */
 const MAX_BOUNDS = 30;
 const MAX_LABELS = 10;
-const MAX_LABEL = 100;
 /** The highest number that is taken. Any more and a sum of them wouldn't be one. */
 const MAX_NUMBER = 1e100;
 const nanos = (value: unknown) => numberOf(value) / 1e6;
@@ -1244,8 +1243,8 @@ export function parseOtlpMetrics(input: Fields) {
             bounds,
             values: [value, ...counts],
             labels: labels
-              .map(([key, one]) => [text(key, MAX_LABEL) ?? "", text(plain(one), MAX_LABEL) ?? ""])
-              .filter((one): one is [string, string] => Boolean(one[0] && one[1]))
+              .map(([key, one]): [string, string] => [key, plain(one)])
+              .filter(([key, one]) => key && one)
               .slice(0, MAX_LABELS),
             ...(isTotal && !isLevel && { stream: { id: id(), sender, start } }),
           });

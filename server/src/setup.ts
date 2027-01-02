@@ -125,7 +125,7 @@ export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
     type: "string",
     maxLength: 2000,
     description:
-      "Needed for a new check. A TCP port is host:port, a DNS record a name, events a text or events:?text=checkout&kind=log&service=web&level=info, and a metric its name or metric:?name=queue.size&service=web&label=queue=mail&stat=max",
+      "Needed for a new check. A TCP port is host:port, a DNS record a name, events a text or events:?text=checkout&kind=log&service=web&level=info, and a metric its name or metric:?name=queue.size&service=web&label=queue=mail&stat=max, also with kind and unit",
   },
   kind: choice(
     Object.keys(fields.KINDS),

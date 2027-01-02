@@ -163,16 +163,21 @@ function tell(
   job: Job,
   now: number,
   start: number,
-  found: { reason: string; broke: number; metrics?: Record<string, number> },
+  found: { reason: string; broke: number; metrics?: Record<string, number>; isSum?: boolean },
 ): Result {
-  const { reason: problem, broke, metrics } = found;
+  const { reason: problem, broke, metrics, isSum } = found;
   const before = reasonOf(job);
   // Hoofbeat was down, or has deleted some to make room.
   const { calm = 0, quiet } = job.state;
   const over = quiet ? Math.min(quiet, now) : calm;
-  const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
+  const outage = Number(store.meta("outage") ?? 0);
+  // What was counted during it comes with the first message after it.
+  const lump = isSum && !isStop(problem) ? outage + PART : 0;
+  const lost = Math.max(outage, store.cutUntil(job.project, job.env), lump);
   const isExplained =
-    (lost > start && isStop(problem)) || over > start || isPlanned(job.config, start, now);
+    (lost > start && (isStop(problem) || lump > start)) ||
+    over > start ||
+    isPlanned(job.config, start, now);
   const all = { ...none, ...(metrics && { metrics }) };
   // Too many are over when they stop. It counts again soon, and that alerts, as it is another trouble.
   if (!isExplained && before && kindOf(before) !== kindOf(problem))
@@ -192,11 +197,16 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const { project, env } = job;
   const all = store.metrics.list(first * PART, { ...only, project, env }, now);
   const kind = all[0]?.kind ?? "gauge";
+  const name = only["name"] as string;
+  if (all.some((one) => one.kind !== kind || one.unit !== all[0]?.unit))
+    return {
+      ...none,
+      problem: `${name} is sent with several kinds or units, so add both to its address, such as &kind=gauge&unit=ms`,
+    };
   const stat = given ?? (Object.keys(STATS[kind])[0] as string);
-  const sets = all.filter((one) => one.kind === kind).flatMap((one) => one.sets);
+  const sets = all.flatMap((one) => one.sets);
   const course = await store.metrics.course(sets, first, last, 1);
   const value = all[0] && numbersOf(kind, course.size ? merge(course.values()) : undefined)[stat];
-  const name = only["name"] as string;
   const time = `in ${duration(minutes * 60)}`;
   if (all[0] && value === undefined)
     return { ...none, problem: `${name} is a ${kind}, which has no ${stat}` };
@@ -210,8 +220,14 @@ export async function measure(store: Store, job: Job): Promise<Result> {
       ? `${few} of ${name} ${time}, expected at least ${least}`
       : Number(value ?? -Infinity) > most &&
         `${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
+  const isSum = stat === "sum" || stat === "count";
   if (reason)
-    return tell(store, job, now, start, { reason, broke: start, ...(metrics && { metrics }) });
+    return tell(store, job, now, start, {
+      reason,
+      broke: start,
+      isSum,
+      ...(metrics && { metrics }),
+    });
   return { ...none, ...(metrics && { metrics }) };
 }
 

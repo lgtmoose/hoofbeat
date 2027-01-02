@@ -165,7 +165,8 @@ test("a counter that counts from a start on is stored as what came since", async
   assert.equal(await at(1, 8), 8);
   // The same again, and one that was overtaken.
   assert.equal(await at(1, 8), 8);
-  assert.equal(await at(0.5, 6), 8);
+  await send(from([sum(point(NOW + MINUTE / 2, 6, {}, began))]));
+  assert.equal(await total(), 8);
   // A restart that says so, and one that doesn't.
   assert.equal(await at(3, 2, NOW + 2 * MINUTE), 10);
   assert.equal(await at(4, 1, NOW + 2 * MINUTE), 11);
@@ -176,6 +177,88 @@ test("a counter that counts from a start on is stored as what came since", async
   const old = { "service.instance.id": "c" };
   assert.equal(await at(7, 9000, NOW - 24 * HOUR, old), 112);
   assert.equal(await at(8, 9001, NOW - 24 * HOUR, old), 113);
+});
+
+test("what was counted before it was heard of isn't counted now", async (t) => {
+  const { send, read, time } = await start(t);
+  const day = 24 * HOUR;
+  const named = (name: string, value: number, start: number) => ({
+    ...sum(point(time.now, value, {}, start)),
+    name,
+  });
+  const total = async (name: string) => (await read(`?name=${name}`))[0]?.["sum"] ?? 0;
+  // A Collector can split what one app sent into several messages.
+  await send(from([named("a", 5, NOW - 30 * day)]));
+  await send(from([named("b", 9_000_000, NOW - 30 * day)]));
+  assert.equal(await total("b"), 0);
+  time.now += MINUTE;
+  await send(from([named("b", 9_000_002, NOW - 30 * day)]));
+  assert.equal(await total("b"), 2);
+  // Python says the start of the app also for what happens for the first time much later.
+  const app = { "service.name": "py" };
+  await send(from([named("c", 1, NOW)], app));
+  time.now += 5 * HOUR;
+  await send(from([named("c", 1, NOW), named("d", 3, NOW)], app));
+  assert.equal(await total("d"), 3);
+});
+
+test("a counter goes on when there is room for its labels again, or its clock is right", async (t) => {
+  const { send, read, time, store } = await start(t);
+  const full = Array.from({ length: 20 }, (_, index) => ({
+    ...gauge(...Array.from({ length: 100 }, (_, n) => point(NOW, 1, { a: `${n}` }))),
+    name: `full${index}`,
+  }));
+  await send(from(full));
+  const at = async (value: number, ahead = 0) => {
+    await send(from([sum(point(time.now + ahead, value, {}, NOW - MINUTE))]));
+    return (await read("?name=orders"))[0]?.["sum"];
+  };
+  assert.equal(await at(1000), undefined);
+  await store.write(() => store.run("UPDATE series SET last = last - 30"));
+  time.now += MINUTE;
+  assert.equal(await at(1001), 1);
+  time.now += MINUTE;
+  assert.equal(await at(1002, 3 * HOUR), 2);
+  time.now += MINUTE;
+  assert.equal(await at(1005), 5);
+  // Here the clock of Hoofbeat itself was ahead.
+  await store.write(() => store.run("UPDATE streams SET time = time + 1e7"));
+  time.now += MINUTE;
+  assert.equal(await at(1006), 6);
+});
+
+test("too many streams are told, and those of short processes are forgotten soon", async (t) => {
+  const { send, read, store, time } = await start(t);
+  const count = () => Number(store.rows("SELECT count(*) AS n FROM streams")[0]?.["n"]);
+  const fill = (hour: number, start: number) =>
+    store.write(() =>
+      store.run(
+        `INSERT INTO streams SELECT 1, 'x' || value, ?, ?, 0, '[1]' FROM (
+           WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 20000)
+           SELECT value FROM n)`,
+        hour,
+        start,
+      ),
+    );
+  const began = NOW + HOUR;
+  await send(from([{ ...sum(point(NOW, 1)), name: "known" }]));
+  time.now += 5 * HOUR;
+  await fill(Math.floor(time.now / HOUR), time.now);
+  const [, answer] = await send(from([sum(point(time.now, 700, {}, began))]));
+  assert.equal(answer.rejectedDataPoints, "1");
+  const told = JSON.stringify(store.rows("SELECT title FROM issues"));
+  assert.match(told, /More than 20000 counters and histograms.*such as orders of web/);
+  // Nobody sent anything since, so they may all be late, apart from the first one.
+  time.now += 3 * HOUR;
+  await store.flush();
+  await store.prune(90, time.now);
+  assert.equal(count(), 20_001);
+  await store.write(() => store.run("DELETE FROM streams WHERE id LIKE 'x1%'"));
+  await send(from([sum(point(time.now, 5000, {}, began))]));
+  // What was refused isn't new.
+  assert.equal((await read("?name=orders"))[0]!["sum"], 0);
+  await store.prune(90, time.now);
+  assert.equal(count(), 2);
 });
 
 test("what can't be read is refused, and the rest is stored", async (t) => {
@@ -303,12 +386,13 @@ test("a project has room for 2,000 sets of labels", async (t) => {
 
 test("secrets in labels are removed, and labels are short", async (t) => {
   const { send, store } = await start(t);
-  const labels = { password: "hunter2hunter2", long: "x".repeat(300), "": "y", none: "" };
+  const address = `https://${"u".repeat(60)}:hunter2${"x".repeat(60)}@shop.example/`;
+  const labels = { password: "hunter2hunter2", address, long: "x".repeat(300), "": "y", none: "" };
   await send(from([gauge(point(NOW, 1, labels))]));
   const [set] = store.metrics.list(0, {}, NOW)[0]!.sets;
   assert.doesNotMatch(JSON.stringify(set), /hunter2/);
   assert.equal(set!.labels["long"]!.length, 100);
-  assert.deepEqual(Object.keys(set!.labels), ["long", "password"]);
+  assert.deepEqual(Object.keys(set!.labels), ["address", "long", "password"]);
 });
 
 test("5 minutes are kept two days, and hours as long as other counts", async (t) => {
@@ -357,6 +441,9 @@ test("the pages show a metric over time, by a label and in another place", async
   assert.ok(!split.includes(evil));
   assert.match(await see(`/metrics/1?label=${encodeURIComponent(`queue=${evil}`)}`), /2\.05 kB/);
   assert.match(await see("/metrics/1?label=queue=none"), /Nothing came in this time/);
+  const link = /href="(\/checks\?kind=metric[^"#]*)/.exec(one)![1]!.replaceAll("&amp;", "&");
+  const address = new URLSearchParams(link.split("?")[1]).get("url");
+  assert.equal(address, "metric:?name=queue.size&service=web&kind=gauge&unit=By&stat=avg");
   // What nobody knows is ignored.
   await see("/metrics/2?by=toString&stat=constructor&hours=x");
 });
@@ -391,6 +478,9 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   ] as const)
     await assert.rejects(add({ name: "wrong", ...wrong }), why);
 
+  const own = "metric:?name=queue.size&service=&kind=gauge&unit=&stat=avg";
+  const exact = await add({ name: "exact", most: 9.5, url: own });
+  const sold = await add({ name: "sold", most: 9.5, url: "orders" });
   const high = await add({ name: "high", most: 9.5 });
   const mail = await add({
     name: "mail",
@@ -422,4 +512,21 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
     "Only -3 for the min of queue.size in 10 minutes, expected at least -2.5",
   ]);
   assert.deepEqual(await look(high), ["ok", ""]);
+
+  // Only what its page shows, and never two units together.
+  assert.deepEqual(await look(exact), ["ok", ""]);
+  const none = { "service.name": "" };
+  await send(from([gauge(point(then, 11))], none));
+  assert.match((await look(exact))[1]!, /^11 for the avg/);
+  await send(from([{ ...gauge(point(then, 11)), unit: "ms" }]));
+  assert.match((await look(exact))[1]!, /^11 for the avg/);
+  assert.match((await look(high))[1]!, /queue\.size is sent with several kinds or units/);
+
+  // What was counted while Hoofbeat was down comes at once.
+  await send(from([sum(point(then, 500, {}, then - 1000))]));
+  const outage = (time: number) => store.write(() => store.meta("outage", String(time)));
+  await outage(then - MINUTE);
+  assert.deepEqual(await look(sold), ["ok", ""]);
+  await outage(then - 30 * MINUTE);
+  assert.match((await look(sold))[1]!, /^500 for the sum of orders/);
 });

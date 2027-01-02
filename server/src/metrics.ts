@@ -1,5 +1,6 @@
 // Counts what apps measure themselves, such as orders or the size of a queue: one row for each set of
 // labels in every 5 minutes, and one for the whole hour, as the first ones are deleted after two days.
+import { text } from "./ingest.ts";
 import { sameEnv, type Filter, type Store } from "./store.ts";
 import { inSteps, stepAt, type Place } from "./traces.ts";
 
@@ -42,8 +43,11 @@ const MAX_ALL = 2000;
 const MAX_STREAMS = 20_000;
 /** For how many hours a label is left out that had too many values. */
 const LEFT_OUT = 168;
-/** The most texts whose secrets are known to be removed. */
+/** The most labels whose secrets are known to be removed, and the longest of them. */
 const MAX_CLEAN = 10_000;
+const MAX_KNOWN = 2000;
+/** The most characters of a label or a unit. */
+export const MAX_LABEL = 100;
 
 /** Some numbers of a metric, together. */
 export interface Point {
@@ -113,6 +117,8 @@ export interface Only extends Filter {
   name?: string | undefined;
   /** One label and its value, such as "queue=mail". */
   label?: string | undefined;
+  kind?: string | undefined;
+  unit?: string | undefined;
 }
 
 const PLACE = "project = ? AND env = ? AND service = ? AND name = ? AND kind = ? AND unit = ?";
@@ -136,7 +142,8 @@ function widest(sets: Labels[]): string | undefined {
 /** What is known while one message is stored. */
 interface Known {
   metrics: Map<string, { leftOut: Record<string, number>; sets?: Labels[] }>;
-  senders: Map<string, boolean>;
+  /** Since when all that they count is known here. */
+  senders: Map<string, number>;
   /** How many sets and streams the project used in the last 24 hours. */
   sets?: number;
   streams?: number;
@@ -158,7 +165,8 @@ export class Metrics {
     for (const reading of readings) {
       const { kind, bounds, time, stream } = reading;
       const set = this.#set(project, reading, known, now);
-      const values = set && stream ? this.#added(project, reading, known, now) : reading.values;
+      // Also without room for its labels: what it counts now isn't new once there is some.
+      const values = stream ? this.#added(project, reading, known, now) : reading.values;
       if (!set || !values) {
         const why = `are of more than ${MAX_ALL} sets of labels or ${MAX_STREAMS} series in a day`;
         refused.set(why, (refused.get(why) ?? 0) + 1);
@@ -207,29 +215,32 @@ export class Metrics {
 
   /** What came to a value that counts from a start on, since it was last sent. Nothing beyond the most. */
   #added(project: number, reading: Reading, known: Known, now: number): number[] | undefined {
-    const { stream, time, values } = reading;
+    const { stream, time, values, name, service } = reading;
     const { id, sender, start } = stream!;
     const hour = Math.floor(now / HOUR);
     const read = (key: string) =>
       this.#store.rows("SELECT * FROM streams WHERE project = ? AND id = ?", project, key)[0];
-    const write = (key: string, time: number, values: number[]) =>
+    const write = (key: string, start: number, values: number[]) =>
       this.#store.run(
-        "INSERT OR REPLACE INTO streams VALUES (?, ?, ?, ?, ?)",
-        ...([project, key, hour, time, JSON.stringify(values)] as const),
+        "INSERT OR REPLACE INTO streams VALUES (?, ?, ?, ?, ?, ?)",
+        ...([project, key, hour, start, time, JSON.stringify(values)] as const),
       );
     const meet = () => {
       if (known.senders.has(sender)) return;
       const before = read(sender);
-      known.senders.set(sender, Boolean(before));
-      if (before?.["hour"] !== hour) write(sender, 0, []);
+      const since = Math.min(Number(before?.["start"] ?? now), now);
+      known.senders.set(sender, since);
+      if (before?.["hour"] !== hour) write(sender, since, []);
     };
     const nothing = values.map(() => 0);
     const before = read(id);
     if (before) {
       meet();
-      // Sent twice, or overtaken by a later one, which has all of it.
-      if (time <= Number(before["time"])) return nothing;
-      write(id, time, values);
+      // Sent twice, or overtaken by a later one, which has all of it. When that one is from the
+      // future, a clock was ahead and is right again.
+      const last = Number(before["time"]);
+      if (time <= last && last <= now) return nothing;
+      write(id, start, values);
       const old = JSON.parse(String(before["value"])) as number[];
       // It began again without saying so.
       if (values.some((value, index) => value < old[index]!)) return values;
@@ -242,13 +253,24 @@ export class Metrics {
         hour - 24,
       )[0]?.["n"],
     );
-    if (known.streams >= MAX_STREAMS) return undefined;
+    if (known.streams >= MAX_STREAMS) {
+      // When there is room again, what it counted until then isn't new.
+      if (read(sender)) write(sender, now, []);
+      known.senders.set(sender, now);
+      this.#store.tellOnce(
+        project,
+        "streams",
+        `More than ${MAX_STREAMS} counters and histograms were sent in a day, where each set of labels counts again for each start of an app. So new ones are refused, such as ${name} of ${service ?? "an app without a name"}. An app that starts often can send only what is new: see OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta.`,
+        now,
+      );
+      return undefined;
+    }
     known.streams++;
     meet();
-    write(id, time, values);
-    // All of it is new when its start is, or when its sender was here before without it. Otherwise
+    write(id, start, values);
+    // All of it is new when it began about when its sender was first heard of, or later. Otherwise
     // it may have counted for weeks. OpenTelemetry says "the start isn't known" with equal times.
-    const isNew = start < time && (start > now - HOUR || known.senders.get(sender));
+    const isNew = start < time && start > known.senders.get(sender)! - HOUR;
     return isNew ? values : nothing;
   }
 
@@ -342,24 +364,39 @@ export class Metrics {
   /** Without secrets. The same labels come again and again, and looking for some takes long. */
   #cleaned(labels: Reading["labels"]): Labels {
     const key = JSON.stringify(labels);
-    const clean = this.#clean.get(key) ?? this.#store.redactData(Object.fromEntries(labels));
+    const known = this.#clean.get(key);
+    if (known) return known;
+    // Cut only then, or half a secret could be left that doesn't look like one.
+    const all = Object.entries(this.#store.redactData(Object.fromEntries(labels)));
+    const clean = Object.fromEntries(
+      all
+        .map(([name, value]) => [text(name, MAX_LABEL), text(value, MAX_LABEL)])
+        .filter(([name, value]) => name && value),
+    ) as Labels;
     if (this.#clean.size >= MAX_CLEAN) this.#clean.clear();
-    this.#clean.set(key, clean);
+    if (key.length <= MAX_KNOWN) this.#clean.set(key, clean);
     return clean;
   }
 
   /** The metrics that were sent since a time, by name. */
-  list(from: number, { project, env, service, name, label }: Only, now: number): Metric[] {
+  list(
+    from: number,
+    { project, env, service, name, label, kind, unit }: Only,
+    now: number,
+  ): Metric[] {
     const rows = this.#store.rows(
       `SELECT * FROM series WHERE project IN (SELECT id FROM projects) AND last >= ?1
          AND (?2 IS NULL OR project = ?2) AND (?3 IS NULL OR env = ?3)
          AND (?4 IS NULL OR service = ?4) AND (?5 IS NULL OR name = ?5)
+         AND (?6 IS NULL OR kind = ?6) AND (?7 IS NULL OR unit = ?7)
        ORDER BY name, project, env, service, id`,
       Math.floor(from / HOUR),
       project ?? null,
       env === undefined ? null : sameEnv(env),
       service ?? null,
       name ?? null,
+      kind ?? null,
+      unit ?? null,
     );
     const [, only = "", value] = /^([^=]+)=(.*)$/s.exec(label ?? "") ?? [];
     const all = new Map<string, Metric>();

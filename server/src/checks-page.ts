@@ -45,7 +45,7 @@ export const asks = ({ project, env, site }: Job): [string, Html | string][] => 
 /** What a check asks for, in a list. */
 const wordsOf = ({ kind, url, minutes = 60 }: Site) =>
   isWatched(kind)
-    ? `${Object.values(searchOf(url)).join(", ") || "all"} in ${duration(minutes * 60)}`
+    ? `${Object.values(searchOf(url)).filter(Boolean).join(", ") || "all"} in ${duration(minutes * 60)}`
     : url;
 
 export const restricted = ({ site }: Job) =>

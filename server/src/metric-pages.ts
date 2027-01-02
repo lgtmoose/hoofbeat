@@ -216,8 +216,10 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
       [all({ project, env }), service].filter(Boolean).join(" · ");
     const watched = new URLSearchParams({
       name,
-      ...(service && { service }),
+      service,
       ...(label && { label }),
+      kind,
+      unit,
       stat,
     });
     const check = new URLSearchParams({

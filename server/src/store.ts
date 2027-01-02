@@ -621,7 +621,8 @@ const MIGRATIONS = [
      PRIMARY KEY (series, hour, part)) WITHOUT ROWID;
    CREATE TABLE streams (
      project INTEGER NOT NULL REFERENCES projects, id TEXT NOT NULL, hour INTEGER NOT NULL,
-     time REAL NOT NULL, value TEXT NOT NULL, PRIMARY KEY (project, id)) WITHOUT ROWID;
+     start REAL NOT NULL, time REAL NOT NULL, value TEXT NOT NULL,
+     PRIMARY KEY (project, id)) WITHOUT ROWID;
    CREATE INDEX streams_hour ON streams (project, hour);`,
 ];
 
@@ -2485,7 +2486,13 @@ export class Store {
       );
       this.run("DELETE FROM visits WHERE last < ?", before);
       this.run("DELETE FROM crashes WHERE time < ?", before);
-      this.run("DELETE FROM streams WHERE hour < ?", Math.floor(now / 3_600_000) - 24);
+      // Those of a process that lived less than 2 hours go sooner, as it may run every minute. That
+      // needs a later one in the project, as after an outage they are only late.
+      this.run(
+        `DELETE FROM streams WHERE hour < ?1 - 24 OR (hour * 3600000 - start < 7200000
+           AND hour < (SELECT max(hour) FROM streams AS other WHERE project = streams.project) - 2)`,
+        Math.floor(now / 3_600_000),
+      );
       this.maps.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
@@ -2679,7 +2686,7 @@ export class Store {
   /** Warns with an error of Hoofbeat's own, once a day for each project. */
   tellOnce(
     project: number,
-    what: "full" | "endpoints" | "pages" | "labels" | "metrics",
+    what: "full" | "endpoints" | "pages" | "labels" | "metrics" | "streams",
     message: string,
     now: number,
   ) {
