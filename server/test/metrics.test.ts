@@ -760,7 +760,12 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   const odd = await add({ name: "odd", most: 1, url: "metric:?name=queue.size&stat=sum" });
   // It was never heard of.
   for (const id of [high, low])
-    assert.deepEqual(await look(id), ["failing", "No numbers of queue.size came in a day"]);
+    assert.deepEqual(await look(id), ["failing", "No numbers of queue.size came in a week"]);
+  // One of those that are sent once a day got lost.
+  const nightly = await add({ name: "nightly", most: 9, url: "nightly" });
+  time.now = Date.now() - 30 * HOUR;
+  await send(from([{ ...gauge(point(time.now, 1)), name: "nightly" }]));
+  assert.deepEqual(await look(nightly), ["ok", ""]);
   // Nothing now is never too high, and always too low.
   time.now = Date.now() - 2 * HOUR;
   const labels = { queue: "mail", ip: "10.1.2.3" };
@@ -782,7 +787,7 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
     const url = `metric:?name=queue.size&${more}`;
     const [status, why] = await look(await add({ name: more, most: 1, url }));
     assert.equal(status, isKnown ? "ok" : "failing", more);
-    if (!isKnown) assert.match(why!, /^No numbers of queue\.size, .* came in a day/);
+    if (!isKnown) assert.match(why!, /^No numbers of queue\.size, .* came in a week/);
   }
   time.now = Date.now();
   // The last whole 5 minutes that are over for a minute.

@@ -213,20 +213,21 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const { project, env } = job;
   const where = { ...only, project, env };
   const start = first * PART;
-  const day = Math.min(start, now - DAY);
+  // Some are sent once a day, and one of those can be late or get lost.
+  const week = now - 7 * DAY;
   const fail = (problem: string) => ({ ...none, problem });
   const isGone = (one: string) => label?.startsWith(`${one}=`);
-  const [gone] = store.metrics.list(day, where, now).flatMap((one) => one.leftOut.filter(isGone));
+  const [gone] = store.metrics.list(week, where, now).flatMap((one) => one.leftOut.filter(isGone));
   if (gone)
     return fail(
       `The label ${gone} had too many values, so it is left out for a week and can't be checked`,
     );
-  const [known] = store.metrics.list(day, { ...where, label }, now);
+  const [known] = store.metrics.list(week, { ...where, label }, now);
   const outage = outageOf(store);
   if (!known) {
     // Also when its address is wrong, and what is right would never be found out.
-    const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a day`;
-    return tell(job, now, start, { reason, broke: day }, outage);
+    const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a week`;
+    return tell(job, now, start, { reason, broke: week }, outage);
   }
   const all = store.metrics.list(start, { ...where, label }, now);
   const { name, kind, unit } = all[0] ?? known;
