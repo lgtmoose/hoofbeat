@@ -72,9 +72,10 @@ export function addressOf(kind: keyof typeof KINDS, given?: string): string {
         : (["service", "unit"].includes(name) ||
             (["name", "label", "kind"].includes(name) && value)) &&
           value.length <= 201;
-    if (!found.get("name") || ![...found].every(isRight))
+    const isTwice = new Set(found.keys()).size < found.size;
+    if (!found.get("name") || isTwice || ![...found].every(isRight))
       throw new BadInput(
-        `A metric has a name, and can have service, label, kind, unit and stat, such as metric:?name=queue.size&label=queue=mail&stat=max. The stat is one of ${ALL_STATS.join(", ")}.`,
+        `A metric has a name, and can have service, label, kind, unit and stat, each once, such as metric:?name=queue.size&label=queue=mail&stat=max. The stat is one of ${ALL_STATS.join(", ")}.`,
       );
     return `metric:?${new URLSearchParams(Object.fromEntries(found)).toString()}`;
   }

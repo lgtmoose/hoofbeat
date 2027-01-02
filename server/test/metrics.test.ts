@@ -663,6 +663,12 @@ test("the pages show a metric over time, by a label and in another place", async
   assert.match(still, /: 0/);
   assert.doesNotMatch(still, /not sent|Nothing came/);
   assert.match(still, /Tell me when it is too high/);
+  // One service can send it in two units.
+  await send(from([{ ...sum(point(time.now, 3)), unit: "{cart}" }]));
+  const both = await see("/metrics/3");
+  assert.match(both, /aria-current="true"\s*>production · web · counter in \{order\}</);
+  assert.match(both, /<a[^>]*metrics\/\d[^>]*>production · web · counter in \{cart\}</);
+  assert.doesNotMatch(both, /aria-current="true"\s*>[^<]*cart/);
   // What nobody knows is ignored.
   await see("/metrics/2?by=toString&stat=constructor&hours=x");
 });
@@ -737,6 +743,7 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
     [{ most: 5, expect: "usual" }, /needs limits/],
     [{ most: 5, url: "metric:?name=a&stat=p99" }, /The stat is one of/],
     [{ most: 5, url: "metric:?label=a" }, /A metric has a name/],
+    [{ most: 5, url: "metric:?name=a&label=b=1&label=c=2" }, /each once/],
     [{ most: 1, least: 2 }, /Give the least/],
   ] as const)
     await assert.rejects(add({ name: "wrong", ...wrong }), why);

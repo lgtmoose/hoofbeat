@@ -79,6 +79,8 @@ function fields(
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
   // Not type="number": a browser can't show what is wrong with a field that is folded away.
   const whole = html`inputmode="decimal"`;
+  // The keypad for decimals on an iPhone has no minus.
+  const signed = html`inputmode="text"`;
   // A browser drops the first new line.
   const area = (name: string, words: string, hint: string) =>
     html`<label class="all"
@@ -132,8 +134,8 @@ ${value(name)}</textarea>
       </div>
       ${!job && input("name", "Name (empty is that of the metric)", html`maxlength="100"`)} ${where}
       ${env} ${input("minutes", "Minutes that count (empty is 10)", whole)}
-      ${input("least", "The lowest that is right (optional)", whole)}
-      ${input("most", "The highest that is right (optional)", whole)}
+      ${input("least", "The lowest that is right (optional)", signed)}
+      ${input("most", "The highest that is right (optional)", signed)}
       ${select("schedule", "How often it looks", every)}
       ${input("failures", "Failures in a row before an alert", whole)} ${button}
     </form>`;

@@ -226,8 +226,13 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
         : value || "Not said";
 
     const all = placesOf(store, {}, false);
-    const placeName = ({ project, env, service }: Pick<Metric, "project" | "env" | "service">) =>
-      [all({ project, env }), service].filter(Boolean).join(" · ");
+    // With its kind and unit when it was sent there with several.
+    const placeName = ({ project, env, service, kind, unit }: Metric) => {
+      const isSame = (one: Metric) =>
+        one.project === project && one.env === env && one.service === service;
+      const own = places.filter(isSame).length > 1 && `${kind}${unit && ` in ${unit}`}`;
+      return [all({ project, env }), service, own].filter(Boolean).join(" · ");
+    };
     const watched = new URLSearchParams({
       name,
       service,
