@@ -421,7 +421,8 @@ test("what can't be read is refused, and the rest is stored", async (t) => {
   );
   assert.equal(status, 200);
   assert.equal(answer.rejectedDataPoints, "11");
-  assert.match(answer.errorMessage, /6 have no valid time, number or boundaries\./);
+  assert.match(answer.errorMessage, /5 have no valid time, number or boundaries\./);
+  assert.match(answer.errorMessage, /1 are of histograms without a sum/);
   assert.match(answer.errorMessage, /3 are of exponential histograms or summaries/);
   assert.match(answer.errorMessage, /1 have more than 30 boundaries/);
   assert.match(answer.errorMessage, /1 are of metrics without a name or a temporality/);
@@ -807,6 +808,24 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   const full = await add({ name: "disk", most: 3e12, url: "disk" });
   const tooFull = "4.11111e+15 for the avg of disk in 10 minutes, expected at most 3e+12";
   for (let run = 0; run < 2; run++) assert.deepEqual(await look(full), ["failing", tooFull]);
+
+  // What is said is on the same side of the limit, and a label can have any name.
+  await send(
+    from([
+      named("memory", 1_000_003.4),
+      { ...gauge(point(then, 5, { "a=b": "c=d" })), name: "odd" },
+    ]),
+  );
+  assert.deepEqual(await look(await add({ name: "memory", most: 1_000_003, url: "memory" })), [
+    "failing",
+    "1000003.4 for the avg of memory in 10 minutes, expected at most 1000003",
+  ]);
+  const url = "metric:?name=odd&label=a=b=c=d";
+  assert.match((await look(await add({ name: "odd label", most: 1, url })))[1]!, /^5 for the avg/);
+  // No run says how long the counting took.
+  await store.flush();
+  for (const id of [high, exact])
+    for (const { seconds } of await store.runs(store.job(id)!, 9)) assert.equal(seconds, null);
 
   // Only what its page shows, and never two units together.
   assert.match((await look(exact))[1]!, /^No numbers of queue\.size, gauge came/);

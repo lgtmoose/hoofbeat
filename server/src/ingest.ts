@@ -1230,6 +1230,10 @@ export function parseOtlpMetrics(input: Fields) {
           const bounds = isMany ? list(point["explicitBounds"]).map(numberOf) : [];
           // One without any values can lack its sum.
           const sum = point["sum"] ?? (counts.some(Boolean) ? undefined : 0);
+          if (sum === undefined && isMany) {
+            refuse(1, "are of histograms without a sum");
+            continue;
+          }
           const value = number(isMany ? sum : (point["asInt"] ?? point["asDouble"])) ?? NaN;
           const time = nanos(point["timeUnixNano"]);
           const isRight =

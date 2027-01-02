@@ -53,7 +53,7 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
 
 /** As a person reads it, and never long enough to be taken for the number of a card. */
 const show = (value: number) =>
-  Math.abs(value) < 1e12 ? String(value) : Number(value.toPrecision(6)).toExponential();
+  Math.abs(value) < 1e12 ? String(value) : Number(value.toPrecision(12)).toExponential();
 
 /** What a reason told about: too few, too many, or something else. */
 function kindOf(reason = "") {
@@ -166,7 +166,8 @@ export function nextRoom(
   return undefined;
 }
 
-const none = { seconds: 0, certificates: [], hasSent: false };
+/** How long the counting took says nothing, so a run without a number has none. */
+const none = { seconds: 0, certificates: [], hasSent: false, metrics: {} };
 /** What is wrong until now. */
 const reasonOf = ({ state: { status, reason } }: Job) =>
   status === "failing" ? reason : undefined;
@@ -214,8 +215,9 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const start = first * PART;
   const day = Math.min(start, now - DAY);
   const fail = (problem: string) => ({ ...none, problem });
-  const gone = label?.split("=")[0] ?? "";
-  if (store.metrics.list(day, where, now).some(({ leftOut }) => leftOut.includes(gone)))
+  const isGone = (one: string) => label?.startsWith(`${one}=`);
+  const [gone] = store.metrics.list(day, where, now).flatMap((one) => one.leftOut.filter(isGone));
+  if (gone)
     return fail(
       `The label ${gone} had too many values, so it is left out for a week and can't be checked`,
     );
@@ -224,7 +226,7 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   if (!known) {
     // Also when its address is wrong, and what is right would never be found out.
     const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a day`;
-    return tell(job, now, start, { reason, broke: start }, outage);
+    return tell(job, now, start, { reason, broke: day }, outage);
   }
   const all = store.metrics.list(start, { ...where, label }, now);
   const { name, kind, unit } = all[0] ?? known;
@@ -243,7 +245,10 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   if (value === null && point.count)
     return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
   const time = `in ${duration(minutes * 60)}`;
-  const shown = show(Number.isInteger(value) ? value! : Number((value ?? 0).toPrecision(6)));
+  // Short, but on the same side of the limits.
+  const sideOf = (one: number) => [one < least, one > most].join();
+  const short = Array.from({ length: 7 }, (_, n) => Number((value ?? 0).toPrecision(6 + n)));
+  const shown = show(short.find((one) => sideOf(one) === sideOf(value ?? 0)) ?? 0);
   const metrics = value === null ? undefined : { [stat]: value };
   // Nobody knows how high it is then, so it is never too low.
   const over = isOver(point, stat);

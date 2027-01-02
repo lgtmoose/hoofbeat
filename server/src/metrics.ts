@@ -441,11 +441,13 @@ export class Metrics {
     );
     const [, asked = "", given = ""] = /^([^=]+)=(.*)$/s.exec(label ?? "") ?? [];
     // As it is stored.
-    const [only = "", value] = Object.entries(this.#cleaned([[asked, given]]))[0] ?? [];
+    const clean = Object.entries(this.#cleaned([[asked, given]])).map((one) => one.join("="));
     const all = new Map<string, Metric>();
     for (const row of rows) {
       const labels = labelsOf(row);
-      if (label !== undefined && (!Object.hasOwn(labels, only) || labels[only] !== value)) continue;
+      // A name can have a "=" too.
+      const own = Object.entries(labels).map((one) => one.join("="));
+      if (label !== undefined && !own.some((one) => one === label || clean.includes(one))) continue;
       const { id, project, env, service, name, kind, unit } = row as unknown as Metric;
       const place = { project, env, service, name, kind, unit };
       const key = JSON.stringify(place);
