@@ -856,6 +856,9 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   assert.ok(since % (5 * MINUTE) === 0 && since > then);
   await outage(then - 30 * MINUTE);
   assert.match((await look(sold))[1]!, /^500 for the sum of orders/);
+  // What came long after it isn't from then, also when its minutes began before.
+  const daily = await add({ name: "daily", most: 9.5, minutes: 1440, url: "orders" });
+  assert.match((await look(daily))[1]!, /^500 for the sum of orders/);
 
   // Deleted events say nothing about metrics.
   const gone = await add({ name: "gone", least: 1, url: "nothing" });

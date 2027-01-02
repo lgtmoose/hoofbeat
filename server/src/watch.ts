@@ -261,7 +261,11 @@ export async function measure(store: Store, job: Job): Promise<Result> {
       (over || (value ?? -Infinity) > most) &&
       `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${show(most)}`;
   if (reason) {
-    const isSum = stat === "sum" || stat === "count";
+    // What apps counted while Hoofbeat was down came right after it. Is it too high without that too?
+    const back = Math.floor(outage / PART);
+    const rest = [...course].filter(([part]) => part !== back && part !== back + 1);
+    const own = numbersOf(kind, merge(rest.map(([, one]) => one)))[stat] ?? 0;
+    const isSum = (stat === "sum" || stat === "count") && !(own > most);
     const lost = outage + (isSum ? PART : 0);
     // Too many are over when they stop, and what caused it is mostly near the end.
     const broke = isFew ? start : (last + 1) * PART;
