@@ -215,17 +215,18 @@ test("a trace with an error or a job run in it is kept, up to a limit", async (t
   // The failed ones have a limit of their own.
   await send([request("/a", { status: 500 })]);
   const [{ requests, failed: count }] = (await read("/endpoints"))["endpoints"];
-  assert.equal(await traces(), 3 + 1 + 2 + 500);
+  assert.equal(await traces(), 3 + 1 + 2 + 500 + 11, "with a note for each of the others");
+  const [kept, left] = [loop[0]!, loop.at(-1)!];
+  const linked = await store.keptTraces([kept, left].map((trace) => ({ trace, time: NOW })));
+  assert.deepEqual(linked, [kept], "a note alone is no trace");
   assert.deepEqual([requests, count], [3 + 4 + 1 + 510 + 1, 2]);
 });
 
 /** A job that runs for long in one trace, which comes in many parts. */
 async function startJobs(t: Parameters<typeof start>[0]) {
   const { store, send, read } = await start(t);
-  const tell = (kind: "error" | "ping", trace: string, level: string) =>
-    store.write(() =>
-      store.addEvents(1, [{ time: NOW, kind, level, message: "x", data: {}, trace }]),
-    );
+  const tell = (kind: "error" | "ping", trace: string, level: string, data = {}) =>
+    store.write(() => store.addEvents(1, [{ time: NOW, kind, level, message: "x", data, trace }]));
   const part = (trace: string, name = "step") =>
     send([{ ...request("/a", { trace }), name, kind: 1, attributes: [] }]);
   const run = async (count: number) => {
@@ -239,7 +240,7 @@ async function startJobs(t: Parameters<typeof start>[0]) {
     const { spans = [], cut } = await read(`/traces/${trace}`);
     return { names: spans.map((span: { name: string }) => span.name) as string[], cut };
   };
-  return { tell, part, run, see };
+  return { store, tell, part, run, see };
 }
 
 test("long job runs don't take the place of errors", async (t) => {
@@ -254,28 +255,79 @@ test("long job runs don't take the place of errors", async (t) => {
   assert.deepEqual(await see(error), { names: ["step"], cut: undefined });
 });
 
+test("a job with an error has the room of a job when errors used up theirs", async (t) => {
+  const { tell, part, see } = await startJobs(t);
+  for (let n = 0; n < 3; n++) {
+    const trace = newTrace();
+    await tell("error", trace, "error");
+    for (let count = 0; count < 170; count++) await part(trace);
+  }
+  const [job, error] = [newTrace(), newTrace()];
+  await tell("ping", job, "run");
+  for (const trace of [job, error]) {
+    await tell("error", trace, "error");
+    await part(trace);
+  }
+  assert.deepEqual((await see(job)).names, ["step"]);
+  assert.deepEqual((await see(error)).names, []);
+});
+
 test("the end of a long job that fails is kept, and its trace says that it is cut", async (t) => {
-  const { tell, part, run, see } = await startJobs(t);
-  for (const [kind, level] of [
+  for (const [kind, level, data] of [
     ["error", "error"],
     ["ping", "fail"],
+    ["ping", "ok", { broke: "rows > 0" }],
   ] as const) {
+    const { tell, part, run, see } = await startJobs(t);
     const trace = await run(199);
     assert.equal((await see(trace)).cut, undefined);
     for (let n = 0; n < 5; n++) await part(trace, "late");
     assert.equal((await see(trace)).cut, true);
-    await tell(kind, trace, level);
+    await tell(kind, trace, level, data);
     await part(trace, "the job");
     const { names, cut } = await see(trace);
     assert.ok(names.includes("the job"));
     assert.equal(names.filter((name) => name === "late").length, 1);
-    assert.deepEqual([names.length, cut], [199, true]);
+    assert.deepEqual([names.length, cut], [200, true]);
     // It did that before the end too.
     for (let n = 0; n < 205; n++) await part(trace);
-    await tell(kind, trace, level);
+    await tell(kind, trace, level, data);
     await part(trace, "the end");
     assert.ok((await see(trace)).names.includes("the end"));
   }
+});
+
+test("a trace that is too long to read whole still has what came at its beginning", async (t) => {
+  const { store, tell } = await startJobs(t);
+  const trace = newTrace();
+  const day = (n: number) => NOW - 3 * 86_400_000 + n * 60_000;
+  await store.write(() =>
+    store.addEvents(1, [
+      { time: day(0), kind: "log", level: "info", message: "it began", data: {}, trace },
+      ...Array.from({ length: 205 }, (_, n) => ({
+        time: day(n < 5 ? 0 : 2000),
+        kind: "trace" as const,
+        trace,
+        data: { format: "trace", spans: [{ ids: `${ID}-`, at: 0, ms: 1, name: "step" }] },
+      })),
+      // Where more was left out.
+      ...Array.from({ length: 30 }, (_, n) => ({
+        time: day(2000 + n * 60),
+        kind: "trace" as const,
+        level: "cut",
+        trace,
+      })),
+    ]),
+  );
+  await tell("ping", trace, "ok");
+  await store.flush();
+  const { spans, cut } = await store.trace(trace);
+  assert.deepEqual([spans.length, cut], [200, true]);
+  const { events } = await store.belongingTo(trace, spans);
+  assert.deepEqual(
+    events.map((event) => event.message),
+    ["it began", "x"],
+  );
 });
 
 test("the traces of the latest 10,000 errors of a project are remembered", async (t) => {

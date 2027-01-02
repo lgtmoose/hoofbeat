@@ -269,6 +269,8 @@ const BATCH_SIZE = 20_000_000;
 export const MAX_DATA = 100_000;
 /** The most spans of a trace that are read. More would hold up everything else. */
 const MAX_SPANS = 10_000;
+/** A part of a trace, and not only the note that some were left out. */
+const IS_PART = "kind = 'trace' AND level IS DISTINCT FROM 'cut'";
 /** The status page shows this many days, so that much history of the jobs is always kept. */
 export const STATUS_DAYS = 90;
 /** How long somebody stays signed in, at most and without a visit. */
@@ -1113,7 +1115,10 @@ export class Store {
       }
       // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
       if (counts.isOwn) event.data = sent.data;
-      const isError = event.kind === "error" || (event.kind === "ping" && event.level === "fail");
+      // A run that broke a rule failed too.
+      const { broke } = (event.data ?? {}) as { broke?: string };
+      const isError =
+        event.kind === "error" || (event.kind === "ping" && (event.level === "fail" || !!broke));
       if (event.trace && (isError || event.kind === "ping"))
         this.traces.name(project, event.trace, isError);
       const issue =
@@ -1614,7 +1619,7 @@ export class Store {
     if (!ids.length) return [];
     const times = events.map(({ time }) => time);
     const found = await this.query(
-      `SELECT DISTINCT trace FROM events WHERE kind = 'trace'
+      `SELECT DISTINCT trace FROM events WHERE ${IS_PART}
          AND time BETWEEN epoch_ms($1::BIGINT) AND epoch_ms($2::BIGINT)
          AND trace IN (${ids.map((_, index) => `$${index + 3}`).join(", ")})`,
       [Math.min(...times) - ERROR_AFTER_MS, Math.max(...times) + ERROR_BEFORE_MS, ...ids],
@@ -1623,11 +1628,17 @@ export class Store {
     return ids.filter((id) => kept.has(id));
   }
 
-  /** What came with a trace, around the time of these spans: the first 20 errors, where merged ones
-   * are one, and the first 100 job runs and logs, by time. */
+  /** What came with a trace, around the time of these spans and of all that was kept: the first 20
+   * errors, where merged ones are one, and the first 100 job runs and logs, by time. */
   async belongingTo(trace: string, spans: TraceSpan[]) {
-    const from = spans.reduce((least, { time }) => Math.min(least, time), Infinity);
-    const to = spans.reduce((most, { time, ms }) => Math.max(most, time + ms), from);
+    const [whole] = await this.query(
+      `SELECT epoch_ms(min(time))::DOUBLE AS first, epoch_ms(max(time))::DOUBLE AS last
+       FROM events WHERE kind = 'trace' AND trace = $1`,
+      [trace],
+    );
+    const [first, last] = [Number(whole?.["first"]), Number(whole?.["last"])];
+    const from = spans.reduce((least, { time }) => Math.min(least, time), first);
+    const to = spans.reduce((most, { time, ms }) => Math.max(most, time + ms), last);
     const where = `lower(trace) = $1 AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT)`;
     const values = [trace, from - ERROR_BEFORE_MS, to + ERROR_AFTER_MS];
     const [found, events] = await Promise.all([
@@ -1656,10 +1667,14 @@ export class Store {
   async trace(id: string): Promise<{ spans: TraceSpan[]; cut?: true }> {
     const parts = await this.#read(
       `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
-       WHERE kind = 'trace' AND trace = $1 ORDER BY seq DESC LIMIT ${MAX_PARTS + 1}`,
+       WHERE ${IS_PART} AND trace = $1 ORDER BY seq DESC LIMIT ${MAX_PARTS + 1}`,
       [id],
     );
-    let isCut = parts.length > MAX_PARTS;
+    const said = await this.query(
+      "SELECT 1 FROM events WHERE kind = 'trace' AND level = 'cut' AND trace = $1 LIMIT 1",
+      [id],
+    );
+    let isCut = parts.length > MAX_PARTS || said.length > 0;
     const spans: object[] = [];
     for (const { time, data, ...place } of parts.slice(0, MAX_PARTS)) {
       if (spans.length >= MAX_SPANS) {

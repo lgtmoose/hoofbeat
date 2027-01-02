@@ -265,9 +265,9 @@ interface Today {
 
 /** The traces of a project's latest errors, or of its latest job runs. */
 interface Named {
-  /** How many parts of each were kept for that since its last error, and once there are some, whether
-   * the trace says that it is cut. */
-  traces: Map<string, { parts: number; isCut?: boolean }>;
+  /** How many parts of each were kept for that since its last error, and the hour in which the trace
+   * last said that it is cut. */
+  traces: Map<string, { parts: number; cut?: number }>;
   /** How many of all were, in this hour. */
   hour: number;
   parts: number;
@@ -298,8 +298,8 @@ export class Traces {
     if (traces.size > MAX_NAMED) traces.delete(oldest);
   }
 
-  /** Counts another part of a trace that was named, if there is room. When a part is the first
-   * without, the trace has to say that it is cut. */
+  /** Finds room for another part of a trace that was named. Without, the trace has to say that it is
+   * cut: once an hour, as what it said can be lost when a write fails. */
   #roomFor(project: number, trace: string, now: number) {
     const hour = Math.floor(now / HOUR);
     const all = [true, false].flatMap((isError) => {
@@ -309,12 +309,11 @@ export class Traces {
       if (named.hour !== hour) Object.assign(named, { hour, parts: 0 });
       return { named, one };
     });
-    // One with an error counts only for that.
-    const [first] = all;
-    if (first && first.named.parts < NAMED && first.one.parts < MAX_PARTS) return first;
-    const said = all.map(({ one }) => one.isCut);
-    if (said.includes(true) || !said.includes(false)) return undefined;
-    for (const { one } of all) one.isCut = true;
+    // One with both counts for its error, as long as there is room for that.
+    const free = all.find(({ named, one }) => named.parts < NAMED && one.parts < MAX_PARTS);
+    if (free) return free;
+    if (!all.length || all.some(({ one }) => one.cut === hour)) return undefined;
+    for (const { one } of all) one.cut = hour;
     return "cut";
   }
 
@@ -369,7 +368,7 @@ export class Traces {
       // As it is counted, or the page of the endpoint wouldn't find it.
       const place = { time, env: env.trim() || "production", service, release, trace };
       if (room === "cut") {
-        events.push({ ...place, kind: "trace", data: { format: "trace", spans: ["… (cut) …"] } });
+        events.push({ ...place, kind: "trace", level: "cut" });
         continue;
       }
       let says = main && {
@@ -388,7 +387,6 @@ export class Traces {
           if (room) {
             room.named.parts++;
             room.one.parts++;
-            room.one.isCut ??= false;
           }
           // Only the first of several, or it would be listed twice.
           says = undefined;
