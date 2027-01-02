@@ -157,25 +157,25 @@ const none = { seconds: 0, certificates: [], hasSent: false };
 const reasonOf = ({ state: { status, reason } }: Job) =>
   status === "failing" ? reason : undefined;
 
+/** When Hoofbeat was last back after it was down. */
+const outageOf = (store: Store) => Number(store.meta("outage") ?? 0);
+
 /** Says what is wrong since `start`, unless something else explains it. */
 function tell(
-  store: Store,
   job: Job,
   now: number,
   start: number,
-  found: { reason: string; broke: number; metrics?: Record<string, number>; isSum?: boolean },
+  found: { reason: string; broke: number; metrics?: Record<string, number> },
+  /** Until when some can be missing. With `isSum`, they came later, all at once. */
+  lost: number,
+  isSum = false,
 ): Result {
-  const { reason: problem, broke, metrics, isSum } = found;
+  const { reason: problem, broke, metrics } = found;
   const before = reasonOf(job);
-  // Hoofbeat was down, or has deleted some to make room.
   const { calm = 0, quiet } = job.state;
   const over = quiet ? Math.min(quiet, now) : calm;
-  const outage = Number(store.meta("outage") ?? 0);
-  // What was counted during it comes with the first message after it.
-  const lump = isSum && !isStop(problem) ? outage + PART : 0;
-  const lost = Math.max(outage, store.cutUntil(job.project, job.env), lump);
   const isExplained =
-    (lost > start && (isStop(problem) || lump > start)) ||
+    (lost > start && (isStop(problem) || isSum)) ||
     over > start ||
     isPlanned(job.config, start, now);
   const all = { ...none, ...(metrics && { metrics }) };
@@ -193,9 +193,16 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const now = Date.now();
   const last = Math.floor((now - DELAY) / PART) - 1;
   const first = last + 1 - (minutes * MINUTE) / PART;
-  const { stat: given, ...only } = searchOf(url);
+  const { stat: given, label, ...only } = searchOf(url);
   const { project, env } = job;
-  const all = store.metrics.list(first * PART, { ...only, project, env }, now);
+  const where = { ...only, project, env };
+  const gone = label?.split("=")[0] ?? "";
+  if (store.metrics.list(first * PART, where, now).some(({ leftOut }) => leftOut.includes(gone)))
+    return {
+      ...none,
+      problem: `The label ${gone} had too many values, so it is left out for a week and can't be checked`,
+    };
+  const all = store.metrics.list(first * PART, { ...where, label }, now);
   const kind = all[0]?.kind ?? "gauge";
   const name = only["name"] as string;
   if (all.some((one) => one.kind !== kind || one.unit !== all[0]?.unit))
@@ -220,14 +227,12 @@ export async function measure(store: Store, job: Job): Promise<Result> {
       ? `${few} of ${name} ${time}, expected at least ${least}`
       : Number(value ?? -Infinity) > most &&
         `${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
-  const isSum = stat === "sum" || stat === "count";
-  if (reason)
-    return tell(store, job, now, start, {
-      reason,
-      broke: start,
-      isSum,
-      ...(metrics && { metrics }),
-    });
+  if (reason) {
+    const isSum = stat === "sum" || stat === "count";
+    const lost = outageOf(store) + (isSum ? PART : 0);
+    const found = { reason, broke: start, ...(metrics && { metrics }) };
+    return tell(job, now, start, found, lost, isSum);
+  }
   return { ...none, ...(metrics && { metrics }) };
 }
 
@@ -273,7 +278,9 @@ export async function countEvents(
     if (!found.reason) return { ...none, again: null };
     const start = end - counted.size;
     const broke = start + (found.part ?? 1) * counted.size;
-    return tell(store, job, now, start, { reason: found.reason, broke, metrics });
+    // Or some were deleted to make room.
+    const lost = Math.max(outageOf(store), store.cutUntil(job.project, job.env));
+    return tell(job, now, start, { reason: found.reason, broke, metrics }, lost);
   } catch (error) {
     if (!isTooMuch(error)) throw error;
     return wait("Counting the events took too long. Choose fewer minutes");

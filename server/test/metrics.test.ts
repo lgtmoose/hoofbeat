@@ -227,6 +227,71 @@ test("a counter goes on when there is room for its labels again, or its clock is
   assert.equal(await at(1006), 6);
 });
 
+test("only a count that falls is a restart, and not in a message that was overtaken", async (t) => {
+  const { send, read, time } = await start(t);
+  const began = NOW - MINUTE;
+  const at = async (metric: object) => {
+    await send(from([metric]));
+    const [one] = await read(`?name=${(metric as { name: string }).name}`);
+    return [one?.["sum"] ?? Math.round(one?.["avg"] * one?.["count"]), one?.["count"]];
+  };
+  const change = (when: number, total: number, ...bucketCounts: number[]) => ({
+    name: "change",
+    histogram: {
+      aggregationTemporality: 2,
+      dataPoints: [{ ...point(when, 0, {}, began), sum: total, bucketCounts, explicitBounds: [0] }],
+    },
+  });
+  assert.deepEqual(await at(change(NOW, 10, 0, 2)), [10, 2]);
+  assert.deepEqual(await at(change(NOW + 1000, -20, 1, 2)), [-20, 3]);
+  assert.deepEqual(await at(change(NOW + 2000, 5, 0, 1)), [-15, 4]);
+  // The sender's clock is a little ahead.
+  time.now += MINUTE;
+  const ahead = time.now + 5000;
+  const count = (when: number, value: number) => at(sum(point(when, value, {}, began)));
+  assert.deepEqual((await count(ahead, 50))[0], 50);
+  assert.deepEqual((await count(ahead - 2000, 40))[0], 50);
+  assert.deepEqual((await count(ahead + 1000, 51))[0], 51);
+});
+
+test("the version and the attributes of a library tell its counters apart", async (t) => {
+  const { send, read } = await start(t);
+  const scope = (value: number, more: object) => ({
+    scope: { name: "shop", ...more },
+    metrics: [sum(point(NOW, value))],
+  });
+  const scopeMetrics = [
+    scope(100, {}),
+    scope(20, { version: "2" }),
+    scope(3, { version: "2", attributes: attributes({ part: "a" }) }),
+  ];
+  await send({ resourceMetrics: [{ scopeMetrics }] });
+  assert.equal((await read("?name=orders"))[0]!["sum"], 123);
+});
+
+test("names that objects have too are labels as any other", async (t) => {
+  const { send, read, see, store, time } = await start(t);
+  for (const name of ["__proto__", "constructor", "toString"]) {
+    const points = Array.from({ length: 501 }, (_, index) =>
+      point(NOW, 1, Object.fromEntries([[name, `v${index}`]])),
+    );
+    const metric = { ...gauge(...points), name: `m.${name}` };
+    assert.deepEqual(await send(from([metric])), [200, {}]);
+    const [one] = await read(`?name=m.${name}&by=${name}`);
+    assert.deepEqual(one!["leftOut"], [name]);
+    const { id } = store.metrics.list(0, { name: `m.${name}` }, NOW)[0]!;
+    assert.match(await see(`/metrics/${id}?by=${name}&label=${name}=v1`), /had too many values/);
+  }
+  // A clock that was ahead doesn't leave them out for longer.
+  await store.write(() => store.run(`UPDATE series SET dropped = '{"constructor":9999999}'`));
+  assert.deepEqual((await read("?name=m.constructor"))[0]!["leftOut"], []);
+  time.now += MINUTE;
+  await send(
+    from([{ ...gauge(point(time.now, 1, { constructor: "v1" })), name: "m.constructor" }]),
+  );
+  assert.equal(store.metrics.list(0, { label: "constructor=v1" }, NOW)[0]!.sets.length, 1);
+});
+
 test("too many streams are told, and those of short processes are forgotten soon", async (t) => {
   const { send, read, store, time } = await start(t);
   const count = () => Number(store.rows("SELECT count(*) AS n FROM streams")[0]?.["n"]);
@@ -529,4 +594,15 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   assert.deepEqual(await look(sold), ["ok", ""]);
   await outage(then - 30 * MINUTE);
   assert.match((await look(sold))[1]!, /^500 for the sum of orders/);
+
+  // Deleted events say nothing about metrics.
+  const gone = await add({ name: "gone", least: 1, url: "nothing" });
+  await outage(0);
+  await store.write(() => store.meta("cut 1", String(Date.now())));
+  assert.match((await look(gone))[1]!, /^No value of nothing/);
+
+  // A label that is left out can't be looked at.
+  const many = Array.from({ length: 501 }, (_, index) => point(then, 1, { queue: `q${index}` }));
+  await send(from([gauge(...many)]));
+  assert.match((await look(mail))[1]!, /^The label queue had too many values/);
 });

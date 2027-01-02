@@ -1175,7 +1175,10 @@ export function parseOtlpMetrics(input: Fields) {
     const sent = fields(group["resource"])["attributes"];
     const { env, service } = placeOf(attributes(sent, plainValue));
     const sender = digest(labelsOf(sent));
-    for (const scope of list(group["scopeMetrics"]).map(fields))
+    for (const scope of list(group["scopeMetrics"]).map(fields)) {
+      const { name: library, version, attributes: about } = fields(scope["scope"]);
+      // Once for all of its numbers, as it can be long.
+      const origin = digest(sender, library, version, labelsOf(about));
       for (const metric of list(scope["metrics"]).map(fields)) {
         const type = ["gauge", "sum", "histogram"].find((one) => metric[one]);
         const data = fields(metric[type ?? "exponentialHistogram"] ?? metric["summary"]);
@@ -1231,8 +1234,7 @@ export function parseOtlpMetrics(input: Fields) {
           }
           const labels = labelsOf(point["attributes"]);
           const start = nanos(point["startTimeUnixNano"] ?? 0);
-          const id = () =>
-            digest(sender, fields(scope["scope"])["name"], name, unit, kind, labels, bounds, start);
+          const id = () => digest(origin, name, unit, kind, labels, bounds, start);
           readings.push({
             env,
             service,
@@ -1250,6 +1252,7 @@ export function parseOtlpMetrics(input: Fields) {
           });
         }
       }
+    }
   }
   return { metrics: { readings, refused }, refused };
 }

@@ -122,13 +122,15 @@ export interface Only extends Filter {
 }
 
 const PLACE = "project = ? AND env = ? AND service = ? AND name = ? AND kind = ? AND unit = ?";
-/** The labels that are left out now, and since when. */
-const leftOutOf = (row: Row | undefined, hour: number): Record<string, number> =>
-  Object.fromEntries(
+/** The labels that are left out now, and since when. No clock can have said so for later. */
+const leftOutOf = (row: Row | undefined, hour: number) =>
+  new Map(
     Object.entries(
       JSON.parse((row?.["dropped"] as string | undefined) ?? "{}") as Record<string, number>,
-    ).filter(([, since]) => since > hour - LEFT_OUT),
+    ).filter(([, since]) => since > hour - LEFT_OUT && since <= hour),
   );
+/** The names come from the sender, and a plain object ignores it when `__proto__` is set. */
+const droppedOf = (leftOut: Map<string, number>) => JSON.stringify(Object.fromEntries(leftOut));
 const labelsOf = (row: Row) => JSON.parse(String(row["labels"])) as Labels;
 
 /** The label with the most values, if there is any. */
@@ -141,7 +143,7 @@ function widest(sets: Labels[]): string | undefined {
 
 /** What is known while one message is stored. */
 interface Known {
-  metrics: Map<string, { leftOut: Record<string, number>; sets?: Labels[] }>;
+  metrics: Map<string, { leftOut: Map<string, number>; sets?: Labels[] }>;
   /** Since when all that they count is known here. */
   senders: Map<string, number>;
   /** How many sets and streams the project used in the last 24 hours. */
@@ -236,15 +238,15 @@ export class Metrics {
     const before = read(id);
     if (before) {
       meet();
-      // Sent twice, or overtaken by a later one, which has all of it. When that one is from the
-      // future, a clock was ahead and is right again.
-      const last = Number(before["time"]);
-      if (time <= last && last <= now) return nothing;
-      write(id, start, values);
+      // The same start, so it can only have grown. The sum of a histogram can also fall. What was
+      // overtaken has less than the later one, which has all of it, and isn't counted. Any other
+      // with less began again without saying so.
       const old = JSON.parse(String(before["value"])) as number[];
-      // It began again without saying so.
-      if (values.some((value, index) => value < old[index]!)) return values;
-      return values.map((value, index) => value - old[index]!);
+      const from = reading.kind === "histogram" ? 1 : 0;
+      const hasLess = values.some((value, index) => index >= from && value < old[index]!);
+      if (hasLess && time <= Number(before["time"])) return nothing;
+      write(id, start, values);
+      return hasLess ? values : values.map((value, index) => value - old[index]!);
     }
     known.streams ??= Number(
       this.#store.rows(
@@ -287,7 +289,7 @@ export class Metrics {
       ),
     };
     known.metrics.set(key, metric);
-    const isKept = (one: string) => !Object.hasOwn(metric.leftOut, one);
+    const isKept = (one: string) => !metric.leftOut.has(one);
     const all = Object.entries(this.#cleaned(reading.labels));
     const labels = Object.fromEntries(all.filter(([one]) => isKept(one)));
     const own = [...place, JSON.stringify(reading.bounds), JSON.stringify(labels)];
@@ -305,9 +307,9 @@ export class Metrics {
       if (metric.sets.length >= MAX_SETS) {
         const label = widest([...metric.sets, labels]);
         if (label === undefined) return undefined;
-        metric.leftOut[label] = hour;
+        metric.leftOut.set(label, hour);
         metric.sets = metric.sets.filter(isWhole);
-        const dropped = JSON.stringify(metric.leftOut);
+        const dropped = droppedOf(metric.leftOut);
         this.#store.run(`UPDATE series SET dropped = ? WHERE ${PLACE}`, dropped, ...place);
         this.#store.tellOnce(
           project,
@@ -337,7 +339,7 @@ export class Metrics {
         `INSERT INTO series (project, env, service, name, kind, unit, bounds, labels, dropped, last)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ...own,
-        JSON.stringify(metric.leftOut),
+        droppedOf(metric.leftOut),
         hour,
       ).lastInsertRowid,
     );
@@ -406,7 +408,7 @@ export class Metrics {
       const { id, project, env, service, name, kind, unit } = row as unknown as Metric;
       const place = { project, env, service, name, kind, unit };
       const key = JSON.stringify(place);
-      const leftOut = Object.keys(leftOutOf(row, Math.floor(now / HOUR)));
+      const leftOut = [...leftOutOf(row, Math.floor(now / HOUR)).keys()];
       const metric = all.get(key) ?? { ...place, id, leftOut, sets: [] };
       all.set(key, metric);
       metric.sets.push({ id, labels, bounds: JSON.parse(row["bounds"] as string) as number[] });
