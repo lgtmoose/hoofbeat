@@ -71,6 +71,8 @@ export interface Ping extends PingInput {
   env: string;
   /** What the job printed: text, or JSON. */
   output?: unknown;
+  /** The trace that it ran in. */
+  trace?: string;
   config?: Partial<JobConfig>;
   /** When it was sent, as far as that is known. */
   made?: number;
@@ -158,6 +160,7 @@ export interface Run {
   time: number;
   level: "ok" | "fail";
   message: string | null;
+  trace: string | null;
   seconds: number | null;
   /** What was wrong with its numbers, by the rules of that time. */
   broke?: string;
@@ -235,7 +238,7 @@ const SAME_PLACE = `visits.project = deploys.project AND visits.env = same_env(d
   AND visits.release = deploys.release`;
 /** How long a new version may run before its deploy is reported. */
 const EARLY_MS = 3_600_000;
-/** An error can come so long before and after a part of its trace, as a job can run for hours. */
+/** What belongs to a trace can come so long before and after a part of it, as a job can run for hours. */
 const ERROR_BEFORE_MS = 3_600_000;
 const ERROR_AFTER_MS = 86_400_000;
 /** Beyond this, new errors share one issue. Anyone with the public key can invent more. */
@@ -247,7 +250,7 @@ const MAX_SEARCHES = 5;
 /** Node takes one new connection between two commits, so a long one keeps a ping waiting. */
 const TURN_MS = 5;
 const LISTED = `seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, project, kind, env, service, release,
-  level, type, left(message, 500) AS message, issue`;
+  level, type, left(message, 500) AS message, trace, issue`;
 /** Where our SDKs and those of Sentry say who was affected. The first that is there counts. */
 const PERSON = ["/attributes/user.id", "/user/id", "/user/email", "/user/username"];
 /**
@@ -1482,7 +1485,7 @@ export class Store {
   /** The latest finished runs of a job, newest first. */
   async runs(job: Job, limit: number): Promise<Run[]> {
     const rows = await this.query(
-      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message, data
+      `SELECT seq::DOUBLE AS seq, epoch_ms(time)::DOUBLE AS time, level, message, trace, data
        FROM events WHERE kind = 'ping' AND project = $1 AND type = $2 AND env = $3
          AND level IN ('ok', 'fail')
        -- Not first when the clock was ahead for a while.
@@ -1602,10 +1605,10 @@ export class Store {
     return { ...(row as unknown as Found), data };
   }
 
-  /** The first of the traces of these events that has details that were kept. */
-  async keptTrace(events: Pick<Event, "trace" | "time">[]): Promise<string | undefined> {
+  /** Those of the traces of these events that have details that were kept, in the same order. */
+  async keptTraces(events: Pick<Event, "trace" | "time">[]): Promise<string[]> {
     const ids = [...new Set(events.flatMap(({ trace }) => trace?.toLowerCase() ?? []))];
-    if (!ids.length) return undefined;
+    if (!ids.length) return [];
     const times = events.map(({ time }) => time);
     const found = await this.query(
       `SELECT DISTINCT trace FROM events WHERE kind = 'trace'
@@ -1614,20 +1617,35 @@ export class Store {
       [Math.min(...times) - ERROR_AFTER_MS, Math.max(...times) + ERROR_BEFORE_MS, ...ids],
     );
     const kept = new Set(found.map(({ trace }) => trace));
-    return ids.find((id) => kept.has(id));
+    return ids.filter((id) => kept.has(id));
   }
 
-  /** The first 20 errors that came with a trace, around these times. Merged ones are one here, so
-   * `isCut` says whether there were more. */
-  async errorsOf(trace: string, from: number, to: number) {
-    const found = await this.query(
-      `SELECT DISTINCT issue FROM events WHERE kind = 'error' AND lower(trace) = $1
-         AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT) ORDER BY issue LIMIT 21`,
-      [trace, from - ERROR_BEFORE_MS, to + ERROR_AFTER_MS],
-    );
+  /** What came with a trace, around the time of these spans: the first 20 errors, where merged ones
+   * are one, and the first 100 job runs and logs, by time. */
+  async belongingTo(trace: string, spans: TraceSpan[]) {
+    const from = spans.reduce((least, { time }) => Math.min(least, time), Infinity);
+    const to = spans.reduce((most, { time, ms }) => Math.max(most, time + ms), from);
+    const where = `lower(trace) = $1 AND time BETWEEN epoch_ms($2::BIGINT) AND epoch_ms($3::BIGINT)`;
+    const values = [trace, from - ERROR_BEFORE_MS, to + ERROR_AFTER_MS];
+    const [found, events] = await Promise.all([
+      this.query(
+        `SELECT DISTINCT issue FROM events WHERE kind = 'error' AND ${where} ORDER BY issue LIMIT 21`,
+        values,
+      ),
+      this.query(
+        `SELECT ${LISTED} FROM events WHERE kind IN ('ping', 'log') AND ${where}
+         ORDER BY kind = 'log', events.time, events.seq LIMIT 101`,
+        values,
+      ) as Promise<unknown> as Promise<Found[]>,
+    ]);
     const all = found.slice(0, 20).flatMap(({ issue }) => this.issue(Number(issue)) ?? []);
     const errors = [...new Map(all.map((issue) => [issue.id, issue])).values()];
-    return { errors, isCut: found.length > 20 };
+    return {
+      errors,
+      hasMoreErrors: found.length > 20,
+      events: events.slice(0, 100).sort((a, b) => a.time - b.time || a.seq - b.seq),
+      hasMoreEvents: events.length > 100,
+    };
   }
 
   /** The spans of a trace that were kept, by time. `cut` says that some of them are left out. */
@@ -1897,6 +1915,7 @@ export class Store {
         level: ping.state,
         type: ping.job,
         message: ping.message,
+        trace: ping.trace,
         data: {
           ...ping.metrics,
           run: run && this.#redact.text(run),

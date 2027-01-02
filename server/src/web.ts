@@ -395,7 +395,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     </p>`;
 
   const events = eventPages(store, clock, tags);
-  const traces = tracePages(store, clock, base.origin, { ago, soon });
+  const traces = tracePages(store, clock, base.origin, { ago, soon, rows: events.rows });
   const speed = speedPages(store, clock, base, soon);
   const history = historyPages(store, alerts, clock, { ago, soon, answered, answer });
   const team = peoplePages(store, options.ways, base.origin, clock, { ago, soon }, keys);
@@ -1103,7 +1103,7 @@ export function web(store: Store, alerts: Alerts, options: WebOptions) {
     ]);
     // Not at the same time: together they could take more memory than there is.
     const people = await store.people(issue.id, month);
-    const kept = await store.keptTrace(samples);
+    const [kept] = await store.keptTraces(samples);
     const perBar = new Map(counts.map((row) => [Number(row["bar"]), Number(row["n"])]));
     const most = Math.max(1, ...perBar.values());
     const marked = Array.from({ length: bars }, (_, index) => {

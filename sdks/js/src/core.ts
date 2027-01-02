@@ -244,6 +244,20 @@ export async function flush(): Promise<void> {
   await Promise.all(sending);
 }
 
+/**
+ * The span of OpenTelemetry that this runs in, if the app uses that. Its API keeps itself under these
+ * two symbols, so that several copies of it work together. So they are the same in every 1.x.
+ */
+function currentSpan(): { traceId: string; spanId: string } | undefined {
+  try {
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("opentelemetry.js.api.1")];
+    const key = Symbol.for("OpenTelemetry Context Key SPAN");
+    return api?.context?.active().getValue(key)?.spanContext();
+  } catch {
+    return undefined;
+  }
+}
+
 /** Next.js doesn't say when a request starts, so there the program's would be everybody's. */
 export const currentContext = (): Context =>
   platform.storage?.getStore() ?? (node?.env?.["NEXT_RUNTIME"] ? newContext() : program);
@@ -288,7 +302,11 @@ async function sendPing(job: string, options: PingOptions, time?: number): Promi
   if (!ready) init();
   // A start that comes later could come after its end.
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run", time);
+  const trace = currentSpan()?.traceId;
+  // Not in the body, as older servers take a field that they don't know for what the job printed.
+  const query = trace ? `?trace=${trace}` : "";
+  const path = (key: string) => `/p/${key}/${encodeURIComponent(job)}${query}`;
+  await send(path, body, body.state !== "run", time);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -384,10 +402,13 @@ export async function report(
     Object.entries(values)
       .filter(([, value]) => value !== undefined)
       .map(([key, value]) => ({ key, value: { stringValue: print(value) } }));
+  const span = currentSpan();
   const record = {
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,
     severityText: "ERROR",
+    traceId: span?.traceId,
+    spanId: span?.spanId,
     // Without a `body`: the server doesn't read it, and a browser limits how much is sent.
     attributes: [
       ...pairs({

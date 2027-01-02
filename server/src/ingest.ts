@@ -349,6 +349,9 @@ export function parsePing(
   const run = text(input["run"] ?? input["series"] ?? input["rid"] ?? input["check_in_id"]);
   // Sentry's "the latest check-in" is an ID of zeros.
   if (run && !/^[0-]+$/.test(run)) ping.run = run;
+  // Sentry's SDKs say it in the same place as with an error.
+  const trace = text(input["trace"] ?? fields(fields(input["contexts"])["trace"])["trace_id"]);
+  if (trace && TRACE_ID.test(trace)) ping.trace = trace.toLowerCase();
   const message = text(input["message"], MAX_MESSAGE) ?? text(input["msg"], MAX_MESSAGE);
   if (output !== undefined) ping.output = output;
   if (message) ping.message = message;

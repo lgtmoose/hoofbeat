@@ -235,8 +235,9 @@ export function mcp(
           ...issueOf(Number(id)),
           ...(people && { people }),
           releases: JSON.parse(issue?.releases ?? "[]") as string[],
-          latest: latest.map(({ time, message, release, stack, missing }) => ({
+          latest: latest.map(({ time, message, release, trace, stack, missing }) => ({
             time: iso(time),
+            trace: trace ?? undefined,
             release,
             message: cut(message),
             stack: cut(stack),
@@ -268,8 +269,9 @@ export function mcp(
         const runs = await store.runs(job, 10);
         return {
           ...full(job),
-          runs: runs.map(({ time, level, message, seconds, numbers, broke }) => ({
+          runs: runs.map(({ time, level, message, trace, seconds, numbers, broke }) => ({
             time: iso(time),
+            trace: trace ?? undefined,
             state: level,
             seconds,
             ...(numbers.size && { numbers: Object.fromEntries(numbers) }),
@@ -339,6 +341,7 @@ export function mcp(
             [event.kind === "ping" ? "job" : "type"]: event.type ?? undefined,
             message: event.message?.slice(0, MAX_SHORT),
             issue: event.issue ? store.issue(event.issue)?.id : undefined,
+            trace: event.trace ?? undefined,
             link: link("events", event.seq),
           })),
           next_before: found.length > limit ? shown.at(-1)?.seq : undefined,

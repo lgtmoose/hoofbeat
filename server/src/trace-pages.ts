@@ -1,5 +1,6 @@
 // The pages that say what is slow and why: the endpoints, one of them, and one trace as a timeline.
 import { draw } from "./charts.ts";
+import type { eventPages } from "./events.ts";
 import {
   facts,
   filterOf,
@@ -117,7 +118,15 @@ export function tracePages(
   store: Store,
   clock: () => number,
   origin: string,
-  { ago, soon }: { ago: (time: number) => Html; soon: (time: number) => Html },
+  {
+    ago,
+    soon,
+    rows,
+  }: {
+    ago: (time: number) => Html;
+    soon: (time: number) => Html;
+    rows: ReturnType<typeof eventPages>["rows"];
+  },
 ) {
   /** What a number was one week before, and whether that is worth a look. */
   const was = (
@@ -448,7 +457,7 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     const { spans, cut } = found;
     if (!spans.length) return undefined;
     const all = timelineOf(spans);
-    const { errors, isCut } = await store.errorsOf(id, all.from, all.to);
+    const came = await store.belongingTo(id, spans);
     const [root] = all.rows;
     const servicesOf = (what: "service" | "release" | "env") =>
       someOf(spans.flatMap((span) => span[what] ?? []));
@@ -487,12 +496,12 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
     );
     const first = html`${findings(all, length)}
     ${
-      errors.length > 0 &&
+      came.errors.length > 0 &&
       html`<h2>Errors in it</h2>
         ${table(
           "Errors",
           ["Error", ["Last seen", "when"]],
-          errors.map(
+          came.errors.map(
             (issue) =>
               html`<tr>
                 <td class="full"><a href="/errors/${issue.id}">${issue.title}</a></td>
@@ -500,10 +509,19 @@ node --require @opentelemetry/auto-instrumentations-node/register app.js</pre>
               </tr>`,
           ),
         )}
-        ${isCut && html`<p class="muted">There can be more.</p>`}`
+        ${came.hasMoreErrors && html`<p class="muted">There can be more.</p>`}`
     }`;
     const rest = html`<h2>Timeline</h2>
-      ${missing(all, !!cut)} ${timeline(all)}`;
+      ${missing(all, !!cut)} ${timeline(all)}
+      ${
+        came.events.length > 0 &&
+        html`<h2>Logs and job runs in it</h2>
+          ${await rows(
+            came.events.map(({ trace: _, ...one }) => one),
+            {},
+          )}
+          ${came.hasMoreEvents && html`<p class="muted">There are more.</p>`}`
+      }`;
     const named = begins.length ? begins : outermost;
     const others = named.length - 1;
     const heading = `${(named[0] ?? root?.span)?.name.slice(0, 200) || "A trace"}${others > 0 ? ` and ${others} more` : ""}`;

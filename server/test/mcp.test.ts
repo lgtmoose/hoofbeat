@@ -323,6 +323,31 @@ test("an agent searches events and sees what changed, in short answers", async (
   assert.deepEqual([elsewhere.jobs, elsewhere.issues], [[], []]);
 });
 
+test("an agent reads which trace an error and a run were in", async (t) => {
+  const { store, call } = await start(t);
+  const trace = "a".repeat(32);
+  const event = {
+    time: Date.now(),
+    kind: "error",
+    type: "E",
+    message: "x",
+    data: {},
+    trace,
+  } as const;
+  await store.write(() => {
+    store.addEvents(1, [event]);
+    store.ping(1, { job: "import", env: "production", state: "ok", trace }, Date.now());
+  });
+  await store.flush();
+  assert.equal((await call("get_issue", { id: 1 })).latest[0].trace, trace);
+  assert.equal((await call("get_job", { id: 1 })).runs[0].trace, trace);
+  const { events } = await call("search_events");
+  assert.deepEqual(
+    events.map((one: { trace: string }) => one.trace),
+    [trace, trace],
+  );
+});
+
 test("an issue that came back is a recent change", async (t) => {
   const { store, alerts } = await start(t);
   const now = Date.now();

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { parseOtlpTraces } from "../src/ingest.ts";
+import { parseOtlpTraces, parsePing } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
 import { cameBefore, change, releaseBefore, type Came, type Numbers } from "../src/traces.ts";
@@ -37,7 +37,8 @@ async function start(t: TestContext) {
     body: new URLSearchParams({ name: "Sam", token: "admin" }),
   });
   const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
-  const ask = (path: string) => fetch(origin + path, { headers: { cookie } });
+  const headers = { cookie, authorization: "Bearer admin" };
+  const ask = (path: string) => fetch(origin + path, { headers });
   const see = async (path: string) => {
     await store.flush();
     return (await ask(path)).text();
@@ -546,7 +547,8 @@ test("a trace and its errors lead to each other", async (t) => {
 
   await store.flush();
   // An error at the end of a long job is hours after what its trace began with.
-  const at = async (hours: number) => store.keptTrace([{ trace, time: NOW + hours * HOUR }]);
+  const at = async (hours: number) =>
+    (await store.keptTraces([{ trace, time: NOW + hours * HOUR }]))[0];
   assert.deepEqual([await at(20), await at(30), await at(-3)], [trace, undefined, undefined]);
 
   const page = await see(`/traces/${trace}`);
@@ -564,6 +566,46 @@ test("a trace and its errors lead to each other", async (t) => {
   )[0]!;
   assert.ok((await see(`/events/${Number(seq)}`)).includes(link));
   assert.ok(!(await see("/errors/2")).includes("/traces/"), "no link to one that wasn't kept");
+});
+
+test("a trace, its logs and the job run in it lead to each other", async (t) => {
+  const { store, see, ask, send } = await start(t);
+  const [trace, lost] = [newId(32), newId(32)];
+  await send([request("/import", { ms: 90, trace })]);
+  const log = { kind: "log", level: "info", data: {} } as const;
+  const { ping } = parsePing("import", { state: "ok", trace: trace.toUpperCase() });
+  const isOfSentry = { status: "ok", contexts: { trace: { trace_id: trace } } };
+  await store.write(() => {
+    store.addEvents(1, [
+      { ...log, time: NOW, message: "<b>read</b> 5 rows", trace: trace.toUpperCase() },
+      { ...log, time: NOW - 2 * HOUR, message: "too early", trace },
+      { ...log, time: NOW, message: "of another", trace: lost },
+    ]);
+    store.ping(1, ping, NOW - 1000);
+    store.ping(1, parsePing("of Sentry", isOfSentry).ping, NOW - 2000);
+    store.ping(1, parsePing("without", { trace: "<script>" }).ping, NOW);
+    for (let n = 0; n < 120; n++)
+      store.addEvents(1, [{ ...log, time: NOW + n, message: `n ${n}`, trace }]);
+  });
+
+  const page = await see(`/traces/${trace}`);
+  const rows = rowsOf(page, "Events");
+  assert.equal(rows.length, 100);
+  assert.match(rows[0]!, / finished of Sentry .* The job$/);
+  assert.match(rows[1]!, / finished import .* The job$/);
+  assert.match(rows[2]!, / info &lt;b&gt;read&lt;\/b&gt; 5 rows/);
+  assert.match(page, /There are more\./);
+  assert.doesNotMatch(page, /too early|of another|without|Its trace/);
+
+  const answer = (await (await ask(`/api/v1/traces/${trace}`)).json()) as Record<string, any>;
+  assert.deepEqual([answer["events"].length, answer["events"][1].type], [100, "import"]);
+
+  const all = rowsOf(await see("/events?text=rows"), "Events");
+  assert.match(all[0]!, /Its trace$/);
+  assert.doesNotMatch(rowsOf(await see("/events?text=another"), "Events")[0]!, /Its trace/);
+  const [run] = await store.runs(store.find(1, "import", "production")!, 1);
+  assert.equal(run?.trace, trace);
+  assert.ok((await see(`/events/${run?.seq}`)).includes(`href="/traces/${trace}"`));
 });
 
 test("a trace says when it has more errors than are listed, also with merged ones", async (t) => {
