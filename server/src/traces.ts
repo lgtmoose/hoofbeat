@@ -73,6 +73,13 @@ const FIRST = 3;
 const FAILED = 100;
 /** One trace in so many is kept as well, by its ID, so every service keeps the same ones. */
 const SHARE = 100;
+/** The most parts of a trace that are read. */
+export const MAX_PARTS = 200;
+/** In an hour, this many more parts are kept in a project because an error was in their trace, and as
+ * many because a job run was. */
+const NAMED = 500;
+/** The most traces of errors and job runs that a project's spans are waited for. */
+const MAX_NAMED = 10_000;
 
 /**
  * Durations are counted in 33 steps, each √2 times the one before: up to 1 ms, 1.4 ms, 2 ms and so
@@ -256,11 +263,58 @@ interface Today {
   used?: number;
 }
 
+/** The traces of a project's latest errors, or of its latest job runs. */
+interface Named {
+  /** How many parts of each were kept for that since its last error, and the hour in which the trace
+   * last said that it is cut. */
+  traces: Map<string, { parts: number; cut?: number }>;
+  /** How many of all were, in this hour. */
+  hour: number;
+  parts: number;
+}
+
 export class Traces {
   #store: Store;
   #turn: Promise<unknown> = Promise.resolve();
+  #named = new Map<string, Named>();
   constructor(store: Store) {
     this.#store = store;
+  }
+
+  /** An error or a job run was in this trace, so what comes of it from now on is worth keeping. */
+  name(project: number, trace: string, isError: boolean) {
+    const id = trace.toLowerCase();
+    if (id.length !== 32) return;
+    const key = `${project} ${isError}`;
+    const named = this.#named.get(key) ?? { traces: new Map(), hour: 0, parts: 0 };
+    this.#named.set(key, named);
+    const { traces } = named;
+    // After an error comes the end of what failed, so there has to be room for it.
+    const one = traces.get(id) ?? { parts: 0 };
+    if (isError) one.parts = 0;
+    traces.delete(id); // It is the latest again.
+    traces.set(id, one);
+    const [oldest = ""] = traces.keys();
+    if (traces.size > MAX_NAMED) traces.delete(oldest);
+  }
+
+  /** Finds room for another part of a trace that was named. Without, the trace has to say that it is
+   * cut: once an hour, as what it said can be lost when a write fails. */
+  #roomFor(project: number, trace: string, now: number) {
+    const hour = Math.floor(now / HOUR);
+    const all = [true, false].flatMap((isError) => {
+      const named = this.#named.get(`${project} ${isError}`);
+      const one = named?.traces.get(trace);
+      if (!named || !one) return [];
+      if (named.hour !== hour) Object.assign(named, { hour, parts: 0 });
+      return { named, one };
+    });
+    // One with both counts for its error, as long as there is room for that.
+    const free = all.find(({ named, one }) => named.parts < NAMED && one.parts < MAX_PARTS);
+    if (free) return free;
+    if (!all.length || all.some(({ one }) => one.cut === hour)) return undefined;
+    for (const { one } of all) one.cut = hour;
+    return "cut";
   }
 
   add(project: number, parts: TracePart[], now: number) {
@@ -303,7 +357,9 @@ export class Traces {
         found.requests++;
         if (hasFailed) for (const one of [added, found]) one.failed++;
       }
-      if (!isKept) continue;
+      // Last, so that one that is kept anyway leaves room for others.
+      const room = isKept ? undefined : this.#roomFor(project, trace, now);
+      if (!isKept && !room) continue;
       // One request says in which list of kept ones it is, and where: the longest that failed, or else
       // the longest. Its time is a number, so there is no secret in it.
       const [main] = requests.toSorted(
@@ -311,24 +367,32 @@ export class Traces {
       );
       // As it is counted, or the page of the endpoint wouldn't find it.
       const place = { time, env: env.trim() || "production", service, release, trace };
+      if (room === "cut") {
+        events.push({ ...place, kind: "trace", level: "cut" });
+        continue;
+      }
       let says = main && {
         type: main.endpoint,
         level: main.hasFailed ? "fail" : "ok",
         message: String(Math.round(main.ms * 1000) / 1000),
       };
-      let [some, room]: [Span[], number] = [[], 0];
+      let [some, left]: [Span[], number] = [[], 0];
       for (const details of spans) {
         const span = details((value) => this.#store.redactData(value));
         const size = Buffer.byteLength(JSON.stringify(span)) + 1;
         // An event that is larger would lose some of its text.
-        if (size > room) {
-          [some, room] = [[], MAX_DATA - 100];
+        if (size > left) {
+          [some, left] = [[], MAX_DATA - 100];
           events.push({ ...place, ...says, kind: "trace", data: { format: "trace", spans: some } });
+          if (room) {
+            room.named.parts++;
+            room.one.parts++;
+          }
           // Only the first of several, or it would be listed twice.
           says = undefined;
         }
         some.push(span);
-        room -= size;
+        left -= size;
       }
     }
     const names = ["endpoint", "hour", "release", "failed", "ms", ...STEPS];

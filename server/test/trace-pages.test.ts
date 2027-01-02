@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { parseOtlpTraces } from "../src/ingest.ts";
+import { parseBody, parseOtlpTraces, parseOtlpLogs, parsePing } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
 import { cameBefore, change, releaseBefore, type Came, type Numbers } from "../src/traces.ts";
@@ -37,7 +37,8 @@ async function start(t: TestContext) {
     body: new URLSearchParams({ name: "Sam", token: "admin" }),
   });
   const cookie = String(login.headers.get("set-cookie")).split(";")[0] as string;
-  const ask = (path: string) => fetch(origin + path, { headers: { cookie } });
+  const headers = { cookie, authorization: "Bearer admin" };
+  const ask = (path: string) => fetch(origin + path, { headers });
   const see = async (path: string) => {
     await store.flush();
     return (await ask(path)).text();
@@ -409,7 +410,7 @@ test("a release is compared with the latest that surely came before it", async (
   assert.equal(rows.filter((row) => /(?:slower|faster) than/.test(row)).length, 1);
 });
 
-test("of a huge trace, the first 10,000 spans are read, and the page says so", async (t) => {
+test("of a huge trace, the last 10,000 spans are read, and the page says so", async (t) => {
   const { store, see, send } = await start(t);
   // Its number is a multiple of 100, so all of it is kept.
   const trace = "a".repeat(24) + "00000064";
@@ -433,7 +434,7 @@ test("of a huge trace, the first 10,000 spans are read, and the page says so", a
 
   await add(1);
   assert.deepEqual(await read(), [10_000, true]);
-  assert.match(await see(`/traces/${trace}`), /more spans than Hoofbeat reads at once/);
+  assert.match(await see(`/traces/${trace}`), /more spans than Hoofbeat keeps or reads at once/);
 });
 
 test("a trace with several requests failed when one of them did", async (t) => {
@@ -546,7 +547,8 @@ test("a trace and its errors lead to each other", async (t) => {
 
   await store.flush();
   // An error at the end of a long job is hours after what its trace began with.
-  const at = async (hours: number) => store.keptTrace([{ trace, time: NOW + hours * HOUR }]);
+  const at = async (hours: number) =>
+    (await store.keptTraces([{ trace, time: NOW + hours * HOUR }]))[0];
   assert.deepEqual([await at(20), await at(30), await at(-3)], [trace, undefined, undefined]);
 
   const page = await see(`/traces/${trace}`);
@@ -564,6 +566,64 @@ test("a trace and its errors lead to each other", async (t) => {
   )[0]!;
   assert.ok((await see(`/events/${Number(seq)}`)).includes(link));
   assert.ok(!(await see("/errors/2")).includes("/traces/"), "no link to one that wasn't kept");
+});
+
+test("a trace, its logs and the job run in it lead to each other", async (t) => {
+  const { store, see, ask, send } = await start(t);
+  const [trace, lost] = [newId(32), newId(32)];
+  await send([request("/import", { ms: 90, trace })]);
+  const log = { kind: "log", level: "info", data: {} } as const;
+  // An ID in capitals is the same trace, and only small letters are found by its address.
+  const record = { traceId: trace.toUpperCase(), body: { stringValue: "one" } };
+  const logs = { resourceLogs: [{ scopeLogs: [{ logRecords: [record] }] }] };
+  assert.equal(parseOtlpLogs(logs, NOW)[0]?.trace, trace);
+  const { ping } = parsePing("import", { state: "ok", trace: trace.toUpperCase() });
+  const isOfSentry = { status: "ok", contexts: { trace: { trace_id: trace } } };
+  await store.write(() => {
+    store.addEvents(1, [
+      { ...log, time: NOW, message: "<b>read</b> 5 rows", trace: trace.toUpperCase() },
+      { ...log, time: NOW - 2 * HOUR, message: "too early", trace },
+      { ...log, time: NOW, message: "of another", trace: lost },
+    ]);
+    store.ping(1, ping, NOW - 1000);
+    store.ping(1, parsePing("of Sentry", isOfSentry).ping, NOW - 2000);
+    store.ping(1, parsePing("without", { trace: "<script>" }).ping, NOW);
+    for (let n = 0; n < 120; n++)
+      store.addEvents(1, [{ ...log, time: NOW + n, message: `n ${n}`, trace }]);
+  });
+
+  const page = await see(`/traces/${trace}`);
+  const rows = rowsOf(page, "Events");
+  assert.equal(rows.length, 100);
+  assert.match(rows[0]!, / finished of Sentry .* The job$/);
+  assert.match(rows[1]!, / finished import .* The job$/);
+  assert.match(rows[2]!, / info &lt;b&gt;read&lt;\/b&gt; 5 rows/);
+  assert.match(page, /There are more\./);
+  assert.doesNotMatch(page, /too early|of another|without|Its trace/);
+
+  const answer = (await (await ask(`/api/v1/traces/${trace}`)).json()) as Record<string, any>;
+  assert.deepEqual([answer["events"].length, answer["events"][1].type], [100, "import"]);
+
+  const all = rowsOf(await see("/events?text=rows"), "Events");
+  assert.match(all[0]!, /Its trace$/);
+  assert.doesNotMatch(rowsOf(await see("/events?text=another"), "Events")[0]!, /Its trace/);
+  const [run] = await store.runs(store.find(1, "import", "production")!, 1);
+  assert.equal(run?.trace, trace);
+  assert.ok((await see(`/events/${run?.seq}`)).includes(`href="/traces/${trace}"`));
+});
+
+test("the trace of a ping isn't what the job printed, but a stack trace is", async () => {
+  const read = (body: string, type: string) => parseBody(Buffer.from(body), type, "state", false);
+  const sent = { state: "fail", trace: "a".repeat(32), message: "no" };
+  const form = new URLSearchParams(sent).toString();
+  for (const [body, type] of [
+    [JSON.stringify(sent), "application/json"],
+    [form, "application/x-www-form-urlencoded"],
+  ] as const)
+    assert.deepEqual(await read(body, type), { sent });
+  const printed = { state: "fail", trace: "Error: no\n  at pay (pay.js:4:2)" };
+  const { output } = await read(JSON.stringify(printed), "application/json");
+  assert.deepEqual(output, printed);
 });
 
 test("a trace says when it has more errors than are listed, also with merged ones", async (t) => {

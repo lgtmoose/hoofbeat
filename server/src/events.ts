@@ -87,10 +87,12 @@ export function eventPages(
     return job && html`<a href="/jobs/${Number(job["id"])}">The job</a>`;
   }
 
-  function rows(all: Found[], chosen: Filter, here = 0) {
+  async function rows(all: Found[], chosen: Filter, here = 0) {
+    const kept = await store.keptTraces(all.filter(({ kind }) => kind === "log"));
     const places = placesOf(store, chosen, false);
     const row = (event: Found) => {
-      const { seq, time, level, service, project, env } = event;
+      const { seq, time, kind, level, service, project, env } = event;
+      const trace = kind === "log" && kept.find((id) => id === event.trace?.toLowerCase());
       return html`<tr ${seq === here && html`aria-current="true"`}>
         <td class="time">${at(time)}</td>
         <td class="what"><span class="mark ${look(level)}"></span>${wordOf(event)}</td>
@@ -100,7 +102,9 @@ export function eventPages(
             >${[service, places({ project, env: env ?? "" })].filter(Boolean).join(" · ")}</small
           >
         </td>
-        <td class="link more">${owner(event)}</td>
+        <td class="link more">
+          ${trace ? html`<a href="/traces/${trace}">Its trace</a>` : owner(event)}
+        </td>
       </tr>`;
     };
     const heads: Parameters<typeof table>[1] = [["Time (UTC)", "time"], ["What", "what"], "Event"];
@@ -225,7 +229,7 @@ export function eventPages(
           ${watched.size > 0 && canWatch && watch}
         </p>`
       }
-      ${shown.length > 0 && rows(shown, filterOf(params))}
+      ${shown.length > 0 && (await rows(shown, filterOf(params)))}
       ${pages([before && [`/events?${changed({ before: undefined }).toString()}`, "Newest"], found.length > PAGE && [`/events?${changed({ before: String(shown.at(-1)?.seq) }).toString()}`, "Older"]])}`;
     return page({ heading: "Events", body, user, at: "/events", status: problem ? 503 : 200 });
   }
@@ -240,7 +244,7 @@ export function eventPages(
     } catch (error) {
       if (!(error instanceof StoreError)) throw error;
     }
-    const kept = await store.keptTrace([event]);
+    const [kept] = await store.keptTraces([event]);
     const everything = new URLSearchParams({
       project: String(project),
       env: env ?? "",
@@ -269,10 +273,10 @@ export function eventPages(
         sent in the 5 minutes before and after, newest first. At most the 40 closest.
         <a href="/events?${everything.toString()}">Everything in ${env}</a>
       </p>
-      ${near ? rows(near, { project, env: env ?? undefined }, seq) : html`<p role="alert" class="bad">This took too long. Try again.</p>`}
+      ${near ? await rows(near, { project, env: env ?? undefined }, seq) : html`<p role="alert" class="bad">This took too long. Try again.</p>`}
       <h2>Everything that was sent</h2>
       ${sentWith(data)}`;
     return page({ heading, body: split(first, about, rest), user, at: "/events" });
   }
-  return { list, one };
+  return { list, one, rows };
 }

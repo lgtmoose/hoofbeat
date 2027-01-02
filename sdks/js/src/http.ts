@@ -1,5 +1,5 @@
 // What the web frameworks share: which errors are reported, and what is said about the request.
-import { currentContext, failures, isError, report, reported, warn } from "./core.ts";
+import { failures, isError, keepContext, report, reported, warn } from "./core.ts";
 import type { Attributes, Context } from "./core.ts";
 
 /** The part of Node's response that is used here. */
@@ -55,7 +55,7 @@ export function reportAnswer(
 ): void {
   try {
     if (isAgain(answer, error)) return;
-    const [context, given] = [currentContext(), statusOf(error)];
+    const [context, given] = [keepContext(), statusOf(error)];
     let done = false;
     const finish = () => {
       if (done) return;
