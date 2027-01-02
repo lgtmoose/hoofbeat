@@ -175,7 +175,7 @@ It also measures [how fast each page was](https://github.com/lgtmoose/hoofbeat#p
 init({ dsn, path: (path) => path.replace(/^\/reset\/.+/, "/reset/:token") });
 ```
 
-It changes each path before anything is sent: that of the page, also for its speed and for `page`, and those of failed `fetch` requests, also to other hosts. It is first called inside `init()`. When it throws or returns no text, `/(hidden)` is sent. [Rules](https://github.com/lgtmoose/hoofbeat#errors-you-dont-want) for an `address` see what it returns. Not covered: an address inside the text or the stack trace of an error, such as that of a script in the page itself.
+It changes each path before anything is sent: that of the page, also for its speed and for `page`, and those of failed `fetch` requests, also to other hosts. Set it in the first call of `init()`, which calls it at once. When it throws or returns no text, `/(hidden)` is sent. [Rules](https://github.com/lgtmoose/hoofbeat#errors-you-dont-want) for an `address` see what it returns. Not covered: an address inside the text or the stack trace of an error, such as that of a script in the page itself.
 
 Without `page`, or when it throws or returns nothing or the path as it was, the server names the page: [each part of the path that doesn't read like a name becomes `:id`](https://github.com/lgtmoose/hoofbeat#page-speed).
 

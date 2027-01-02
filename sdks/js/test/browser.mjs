@@ -23,10 +23,13 @@ const browser = await chromium.launch();
 const got = [];
 /** The sessions that were counted. */
 const sessions = [];
+/** The addresses that the browser sent along. */
+const referers = new Set();
 /** How fast the pages were. */
 const speeds = [];
 const [hoofbeat, sendPort] = await listen((request, response) => {
   response.setHeader("access-control-allow-origin", "*");
+  if (request.headers.referer) referers.add(request.headers.referer);
   response.setHeader("access-control-allow-headers", "*, authorization");
   let body = "";
   request.on("data", (chunk) => (body += chunk));
@@ -104,6 +107,7 @@ const [site, port] = await listen((request, response) => {
     return response.end(slowPage);
   }
   if (folder === "fail") return response.writeHead(503).end();
+  if (folder === "reset") response.setHeader("referrer-policy", "unsafe-url");
   response.setHeader("content-type", "text/html");
   response.end(html);
 });
@@ -253,7 +257,8 @@ await test("the secret of a private link stays out of errors", async (page) => {
   await page.goto("about:blank");
   await wait(300);
   assert.deepEqual(speeds.map((one) => one.path).sort(), ["/reset/:token", "/shop"]);
-  assert.doesNotMatch(JSON.stringify([got, speeds]), /hidden-/);
+  assert.ok(referers.size > 0);
+  assert.doesNotMatch(JSON.stringify([got, speeds, ...referers]), /hidden-/);
 });
 
 await test("a promise that nothing catches arrives, also from fetch", async (page, seen) => {

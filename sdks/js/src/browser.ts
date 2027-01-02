@@ -100,8 +100,6 @@ function watchPages(): void {
 
 function watchFetch(): void {
   const original = window.fetch;
-  // Or the browser may send the address of the page along.
-  platform.fetch = (url, options) => original(url, { referrerPolicy: "origin", ...options });
   const failed = quietly(
     (input: RequestInfo | URL, base: string, method: string | undefined, how: string) => {
       const [address, own] = input instanceof Request ? [input.url, input.method] : [String(input)];
@@ -152,6 +150,9 @@ export function init(options: BrowserOptions): void {
   started = true;
   // The step that says it can be gone by then. As long as that is at most.
   const path = () => clean(location.pathname).slice(0, 200);
+  const { fetch: send } = window;
+  // Or the browser may send the address of the page along.
+  platform.fetch = (url, options) => send(url, { referrerPolicy: "origin", ...options });
   Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });
   session = countSession();
   addEventListener("error", (event) => {
