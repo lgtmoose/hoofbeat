@@ -207,6 +207,19 @@ test("what was counted before it was heard of isn't counted now", async (t) => {
   assert.equal(await total("d"), 3);
 });
 
+test("an old total isn't new because the clock of its sender is ahead", async (t) => {
+  const { send, read } = await start(t);
+  const ahead = NOW + 2 * HOUR;
+  for (const [service, age, counted] of [
+    ["old", 2.5 * HOUR, 0],
+    ["new", 0.5 * HOUR, 9],
+  ] as const) {
+    await send(from([sum(point(ahead, 9, {}, ahead - age))], { "service.name": service }));
+    const [found] = await read(`?name=orders&service=${service}`);
+    assert.equal(found?.["sum"] ?? 0, counted);
+  }
+});
+
 test("a counter goes on when there is room for its labels again, or its clock is right", async (t) => {
   const { send, read, time, store } = await start(t);
   const full = Array.from({ length: 20 }, (_, index) => ({

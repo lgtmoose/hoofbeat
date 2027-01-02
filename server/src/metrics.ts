@@ -299,8 +299,9 @@ export class Metrics {
       if (!known.since.has(""))
         known.since.set("", Number(this.#stream(project, "")?.["start"] ?? 0));
       // OpenTelemetry says "the start isn't known" with equal times.
-      const isNew =
-        start < time && start > Math.max(...[sender!, ""].map((id) => known.since.get(id)!));
+      const since = Math.max(...[sender!, ""].map((id) => known.since.get(id)!));
+      // By the clock here, when that of the sender is ahead.
+      const isNew = start < time && start - Math.max(0, time - now) > since;
       return isNew ? values : values.map(() => 0);
     }
     // The sum of a histogram can also fall. Any other with less was overtaken, or is of another copy
