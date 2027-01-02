@@ -1,7 +1,7 @@
 // Checks that count events: tells when they stop, or when there are more or fewer than usual. Also
 // those of a metric, which tell when it is too high or too low.
 import type { Result, Site } from "./checks.ts";
-import { numbersOf, merge, PART, STATS } from "./metrics.ts";
+import { isOver, numbersOf, merge, PART, STATS } from "./metrics.ts";
 import { duration, maintenanceOf, nextDue, type JobConfig } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
@@ -54,7 +54,7 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
 /** What a reason told about: too few, too many, or something else. */
 function kindOf(reason = "") {
   if (/^(No|Only) /.test(reason)) return "few";
-  return /^-?\d/.test(reason) ? "many" : "other";
+  return /^(Over )?-?\d/.test(reason) ? "many" : "other";
 }
 const isStop = (reason?: string) => kindOf(reason) === "few";
 
@@ -196,40 +196,51 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const { stat: given, label, ...only } = searchOf(url);
   const { project, env } = job;
   const where = { ...only, project, env };
+  const start = first * PART;
+  const day = Math.min(start, now - DAY);
+  const fail = (problem: string) => ({ ...none, problem });
   const gone = label?.split("=")[0] ?? "";
-  if (store.metrics.list(first * PART, where, now).some(({ leftOut }) => leftOut.includes(gone)))
-    return {
-      ...none,
-      problem: `The label ${gone} had too many values, so it is left out for a week and can't be checked`,
-    };
-  const all = store.metrics.list(first * PART, { ...where, label }, now);
-  const kind = all[0]?.kind ?? "gauge";
-  const name = only["name"] as string;
-  if (all.some((one) => one.kind !== kind || one.unit !== all[0]?.unit))
-    return {
-      ...none,
-      problem: `${name} is sent with several kinds or units, so add both to its address, such as &kind=gauge&unit=ms`,
-    };
+  if (store.metrics.list(day, where, now).some(({ leftOut }) => leftOut.includes(gone)))
+    return fail(
+      `The label ${gone} had too many values, so it is left out for a week and can't be checked`,
+    );
+  const [known] = store.metrics.list(day, { ...where, label }, now);
+  const outage = outageOf(store);
+  if (!known) {
+    // Also when its address is wrong, and what is right would never be found out.
+    const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a day`;
+    return tell(job, now, start, { reason, broke: start }, outage);
+  }
+  const all = store.metrics.list(start, { ...where, label }, now);
+  const { name, kind, unit } = all[0] ?? known;
+  if (all.some((one) => one.kind !== kind || one.unit !== unit))
+    return fail(
+      `${name} is sent with several kinds or units, so add both to its address, such as &kind=gauge&unit=ms`,
+    );
   const stat = given ?? (Object.keys(STATS[kind])[0] as string);
   const sets = all.flatMap((one) => one.sets);
   const course = await store.metrics.course(sets, first, last, 1);
-  const value = all[0] && numbersOf(kind, course.size ? merge(course.values()) : undefined)[stat];
+  const point = merge(course.values());
+  const value = numbersOf(kind, point)[stat];
+  if (value === undefined) return fail(`${name} is a ${kind}, which has no ${stat}`);
+  if (value === null && point.count)
+    return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
   const time = `in ${duration(minutes * 60)}`;
-  if (all[0] && value === undefined)
-    return { ...none, problem: `${name} is a ${kind}, which has no ${stat}` };
   const shown = Number((value ?? 0).toPrecision(6));
-  const metrics = typeof value === "number" ? { [stat]: value } : undefined;
-  const start = first * PART;
+  const metrics = value === null ? undefined : { [stat]: value };
+  // Nobody knows how high it is then, so it is never too low.
+  const over = isOver(point, stat);
   // Nothing at all is never too high.
-  const few = typeof value === "number" ? `Only ${shown} for the ${stat}` : "No value";
+  const few = value === null ? "No value" : `Only ${shown} for the ${stat}`;
   const reason =
-    least > -Infinity && (value ?? -Infinity) < least
+    least > -Infinity && !over && (value ?? -Infinity) < least
       ? `${few} of ${name} ${time}, expected at least ${least}`
-      : Number(value ?? -Infinity) > most &&
-        `${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
+      : most < Infinity &&
+        (over || (value ?? -Infinity) > most) &&
+        `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
   if (reason) {
     const isSum = stat === "sum" || stat === "count";
-    const lost = outageOf(store) + (isSum ? PART : 0);
+    const lost = outage + (isSum ? PART : 0);
     const found = { reason, broke: start, ...(metrics && { metrics }) };
     return tell(job, now, start, found, lost, isSum);
   }

@@ -2,6 +2,7 @@
 import { draw } from "./charts.ts";
 import { filterOf, menu, placesOf, search, table, tabs } from "./frame.ts";
 import {
+  isOver,
   labelsIn,
   merge,
   numbersOf,
@@ -47,6 +48,11 @@ const wordsOf = (kind: Kind): Record<string, string> => STATS[kind];
 /** What nobody sent of these is 0. Of the others, nobody knows it. */
 const isCount = (kind: Kind, stat: string) => kind === "counter" || stat === "count";
 const sumOf = (course: Map<number, Point>) => (course.size ? merge(course.values()) : undefined);
+/** One number of all that came in a time. */
+function told({ kind, unit }: Pick<Metric, "kind" | "unit">, all: Point | undefined, stat: string) {
+  const over = all && isOver(all, stat) ? "over " : "";
+  return `${over}${say(numbersOf(kind, all)[stat], stat === "count" ? "" : unit)}`;
+}
 const many = (count: number, one: string) =>
   `${count.toLocaleString("en")} ${one}${count === 1 ? "" : "s"}`;
 
@@ -73,10 +79,11 @@ export function metricPages(store: Store, clock: () => number, origin: string) {
         const point = course.get(first / size + index);
         return point && numbersOf(kind, point)[stat];
       });
-      const most = Math.max(...values.map((value) => value ?? 0)) || 1;
+      const known = values.filter((value) => typeof value === "number");
+      const [low, high] = [Math.min(0, ...known), Math.max(0, ...known)];
       const marks = values.map((value) =>
         typeof value === "number"
-          ? { look: "ok" as const, height: Math.max(0, value / most) }
+          ? { look: "ok" as const, height: (value - low) / (high - low || 1) }
           : { look: "none" as const, height: 0 },
       );
       return html`<tr>
@@ -86,9 +93,11 @@ export function metricPages(store: Store, clock: () => number, origin: string) {
         </td>
         <td class="num more">${many(sets.length, "set")}</td>
         <td class="num amount">
-          ${say(numbersOf(kind, sumOf(course))[stat], unit)} <small class="sub">${words}</small>
+          ${told({ kind, unit }, sumOf(course), stat)} <small class="sub">${words}</small>
         </td>
-        <td class="chart more">${spark(`${words}, up to ${say(most, unit)} at a time`, marks)}</td>
+        <td class="chart more">
+          ${spark(known.length ? `${words}, up to ${say(Math.max(...known), unit)} at a time` : "Nothing to show", marks)}
+        </td>
       </tr>`;
     };
     const rows: Html[] = [];
@@ -180,7 +189,7 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
       return html`<section>
         <h3>${title}</h3>
         <small
-          >${by && `${words[stat]}: `}${say(numbersOf(kind, sumOf(course))[stat], shown)} in
+          >${by && `${words[stat]}: `}${told(metric, sumOf(course), stat)} in
           ${RANGES[range]}</small
         >
         ${draw({
@@ -206,10 +215,11 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
     parts.sort((a, b) => sizeOf(b) - sizeOf(a));
     // A phone has room for one.
     const look = (one: string) => (one === stat ? "num amount" : "num amount more");
+    // There is room for one label only, and another one would show other numbers.
     const link = (value: string) =>
-      value
+      value && label === undefined
         ? html`<a href="${to({ label: `${by}=${value}`, by: undefined })}">${value}</a>`
-        : "Not said";
+        : value || "Not said";
 
     const all = placesOf(store, {}, false);
     const placeName = ({ project, env, service }: Pick<Metric, "project" | "env" | "service">) =>
@@ -298,10 +308,9 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
             ...Object.entries(words).map(([one, title]): [string, string] => [title, look(one)]),
           ],
           parts.slice(0, MAX_VALUES).map(({ value, all }) => {
-            const numbers = numbersOf(kind, all);
             return html`<tr>
               <td>${link(value)}</td>
-              ${Object.keys(words).map((one) => html`<td class="${look(one)}">${say(numbers[one], one === "count" ? "" : unit)}</td>`)}
+              ${Object.keys(words).map((one) => html`<td class="${look(one)}">${told(metric, all, one)}</td>`)}
             </tr>`;
           }),
         )}

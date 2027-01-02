@@ -313,6 +313,12 @@ test("too many streams are told, and those of short processes are forgotten soon
   assert.equal(answer.rejectedDataPoints, "1");
   const told = JSON.stringify(store.rows("SELECT title FROM issues"));
   assert.match(told, /More than 20000 counters and histograms.*such as orders of web/);
+  // After a long outage they are late too.
+  const all = count();
+  await store.write(() => store.run("UPDATE streams SET start = 0, hour = hour - 50"));
+  await store.prune(90, time.now);
+  assert.equal(count(), all);
+  await store.write(() => store.run("UPDATE streams SET start = ?, hour = hour + 50", time.now));
   // Nobody sent anything since, so they may all be late, apart from the first one.
   time.now += 3 * HOUR;
   await store.flush();
@@ -513,6 +519,26 @@ test("the pages show a metric over time, by a label and in another place", async
   await see("/metrics/2?by=toString&stat=constructor&hours=x");
 });
 
+test("the pages are right about negative numbers, gaps and what is above the last step", async (t) => {
+  const { send, see, time } = await start(t);
+  const at = (hours: number, value: number) => point(NOW + hours * HOUR, value, { a: "x", b: "y" });
+  await send(from([gauge(at(0, -10))]));
+  time.now = NOW + 2 * HOUR;
+  const dataPoints = [{ ...at(2, 0), sum: 90, bucketCounts: [1, 9], explicitBounds: [5] }];
+  const histogram = { name: "time", histogram: { aggregationTemporality: 1, dataPoints } };
+  await send(from([gauge(at(2, -5)), histogram]));
+  const list = await see("/metrics");
+  assert.match(list, /Average, up to -5 at a time/);
+  // The lowest is the shortest, and the higher one goes up half way.
+  assert.match(list, /class="ok" d="[^"]*v-8h[^"]*v-28h/);
+  assert.match(list, /over 5 <small class="sub">95% within/);
+  time.now += 65 * MINUTE;
+  assert.match(await see("/metrics?hours=1"), /aria-label="Nothing to show"/);
+  // With a label chosen, a link on another one would show other numbers.
+  assert.match(await see("/metrics/1?by=b"), /label=b%3Dy">y</);
+  assert.doesNotMatch(await see("/metrics/1?by=b&label=a%3Dx"), /label=b%3Dy/);
+});
+
 test("a check alerts when a metric is too high, too low or gone", async (t) => {
   const { store, send, time } = await start(t);
   const checker = new Checker(store);
@@ -545,7 +571,6 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
 
   const own = "metric:?name=queue.size&service=&kind=gauge&unit=&stat=avg";
   const exact = await add({ name: "exact", most: 9.5, url: own });
-  const sold = await add({ name: "sold", most: 9.5, url: "orders" });
   const high = await add({ name: "high", most: 9.5 });
   const mail = await add({
     name: "mail",
@@ -554,12 +579,32 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   });
   const low = await add({ name: "low", least: -2.5, url: "metric:?name=queue.size&stat=min" });
   const odd = await add({ name: "odd", most: 1, url: "metric:?name=queue.size&stat=sum" });
-  // Nothing is never too high, and always too low.
+  // It was never heard of.
+  for (const id of [high, low])
+    assert.deepEqual(await look(id), ["failing", "No numbers of queue.size came in a day"]);
+  // Nothing now is never too high, and always too low.
+  time.now = Date.now() - 2 * HOUR;
+  const labels = { queue: "mail", ip: "10.1.2.3" };
+  await send(from([gauge(point(time.now, 99, labels))]));
   assert.deepEqual(await look(high), ["ok", ""]);
   assert.deepEqual(await look(low), [
     "failing",
     "No value of queue.size in 10 minutes, expected at least -2.5",
   ]);
+  for (const [more, isKnown] of [
+    ["label=queue=mail", true],
+    ["label=queue=male", false],
+    ["label=queue", false],
+    ["kind=gaugee", false],
+    ["service=shop", false],
+    // It is stored without its last part.
+    ["label=ip=10.1.2.3", true],
+  ] as const) {
+    const url = `metric:?name=queue.size&${more}`;
+    const [status, why] = await look(await add({ name: more, most: 1, url }));
+    assert.equal(status, isKnown ? "ok" : "failing", more);
+    if (!isKnown) assert.match(why!, /^No numbers of queue\.size, .* came in a day/);
+  }
   time.now = Date.now();
   // The last whole 5 minutes that are over for a minute.
   const then = (Math.floor((time.now - MINUTE) / (5 * MINUTE)) - 1) * 5 * MINUTE + 1000;
@@ -579,9 +624,11 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   assert.deepEqual(await look(high), ["ok", ""]);
 
   // Only what its page shows, and never two units together.
-  assert.deepEqual(await look(exact), ["ok", ""]);
+  assert.match((await look(exact))[1]!, /^No numbers of queue\.size, gauge came/);
   const none = { "service.name": "" };
   await send(from([gauge(point(then, 11))], none));
+  // It isn't gone any more. What is wrong now is another trouble, told by the next look.
+  assert.deepEqual(await look(exact), ["ok", ""]);
   assert.match((await look(exact))[1]!, /^11 for the avg/);
   await send(from([{ ...gauge(point(then, 11)), unit: "ms" }]));
   assert.match((await look(exact))[1]!, /^11 for the avg/);
@@ -589,9 +636,10 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
 
   // What was counted while Hoofbeat was down comes at once.
   await send(from([sum(point(then, 500, {}, then - 1000))]));
+  const sold = await add({ name: "sold", most: 9.5, url: "orders" });
   const outage = (time: number) => store.write(() => store.meta("outage", String(time)));
   await outage(then - MINUTE);
-  assert.deepEqual(await look(sold), ["ok", ""]);
+  assert.equal((await look(sold))[0], "new");
   await outage(then - 30 * MINUTE);
   assert.match((await look(sold))[1]!, /^500 for the sum of orders/);
 
@@ -599,7 +647,22 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   const gone = await add({ name: "gone", least: 1, url: "nothing" });
   await outage(0);
   await store.write(() => store.meta("cut 1", String(Date.now())));
-  assert.match((await look(gone))[1]!, /^No value of nothing/);
+  assert.match((await look(gone))[1]!, /^No numbers of nothing/);
+
+  // Above the last boundary, nobody knows how high it is.
+  const histogram = (name: string, bounds: number[], bucketCounts: number[]) => ({
+    name,
+    histogram: {
+      aggregationTemporality: 1,
+      dataPoints: [{ ...point(then, 0), sum: 1, bucketCounts, explicitBounds: bounds }],
+    },
+  });
+  await send(from([histogram("time", [1, 10], [1, 0, 9]), histogram("plain", [], [5])]));
+  const slow = await add({ name: "slow", most: 20, url: "time" });
+  assert.match((await look(slow))[1]!, /^Over 10 for the p95 of time .* at most 20/);
+  assert.deepEqual(await look(await add({ name: "fast", least: 20, url: "time" })), ["ok", ""]);
+  const plain = await add({ name: "plain", most: 20, url: "plain" });
+  assert.match((await look(plain))[1]!, /^plain has no boundaries, so nobody knows its p95/);
 
   // A label that is left out can't be looked at.
   const many = Array.from({ length: 501 }, (_, index) => point(then, 1, { queue: `q${index}` }));

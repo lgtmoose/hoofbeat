@@ -2486,12 +2486,13 @@ export class Store {
       );
       this.run("DELETE FROM visits WHERE last < ?", before);
       this.run("DELETE FROM crashes WHERE time < ?", before);
-      // Those of a process that lived less than 2 hours go sooner, as it may run every minute. That
-      // needs a later one in the project, as after an outage they are only late.
+      // Those a day older than the last one of the project, as after an outage all are only late.
+      // Those of a process that lived less than 2 hours go sooner, as it may run every minute.
       this.run(
-        `DELETE FROM streams WHERE hour < ?1 - 24 OR (hour * 3600000 - start < 7200000
-           AND hour < (SELECT max(hour) FROM streams AS other WHERE project = streams.project) - 2)`,
-        Math.floor(now / 3_600_000),
+        `DELETE FROM streams WHERE hour < ?1
+           OR hour < (SELECT max(hour) FROM streams AS other WHERE project = streams.project)
+             - iif(hour * 3600000 - start < 7200000, 2, 24)`,
+        Math.floor(before / 3_600_000),
       );
       this.maps.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));

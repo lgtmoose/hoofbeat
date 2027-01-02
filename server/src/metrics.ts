@@ -73,22 +73,33 @@ export function merge(all: Iterable<Point>, into = none()): Point {
   return into;
 }
 
-/** The step that this share doesn't go past. The last one has no end, so that is the one before. */
-function within(steps: Point["steps"], share: number): number | null {
+const SHARES = new Map([
+  ["p95", 0.95],
+  ["p50", 0.5],
+]);
+/** The steps of a histogram, and the one that this number doesn't go past. */
+function stepOf({ steps }: Point, stat: string) {
   const all = [...steps].sort(([a], [b]) => a - b);
-  const step = stepAt(
-    all.map(([, count]) => count),
-    share,
-  );
-  return (step < 0 ? undefined : all[Math.min(step, all.length - 2)]?.[0]) ?? null;
+  const counts = all.map(([, count]) => count);
+  return { bounds: all.map(([bound]) => bound), step: stepAt(counts, SHARES.get(stat) ?? 0) };
+}
+/** The last step has no end, so that is told as the one before. */
+function within(point: Point, stat: string): number | null {
+  const { bounds, step } = stepOf(point, stat);
+  return (step < 0 ? undefined : bounds[Math.min(step, bounds.length - 2)]) ?? null;
+}
+/** Is the number higher than what is told, in the last step? */
+export function isOver(point: Point, stat: string): boolean {
+  const { bounds, step } = stepOf(point, stat);
+  return step > 0 && step === bounds.length - 1;
 }
 /** What can be said of a point, by the names in `STATS`. Null when nobody knows. */
 export function numbersOf(kind: Kind, point: Point | undefined): Record<string, number | null> {
-  const { count, sum, min, max, steps } = point ?? none();
+  const { count, sum, min, max } = point ?? none();
   const avg = count ? sum / count : null;
   if (kind === "counter") return { sum };
   if (kind === "gauge") return { avg, max: count ? max : null, min: count ? min : null };
-  return { p95: within(steps, 0.95), p50: within(steps, 0.5), avg, count };
+  return { p95: within(point ?? none(), "p95"), p50: within(point ?? none(), "p50"), avg, count };
 }
 
 type Row = Record<string, unknown>;
@@ -400,7 +411,9 @@ export class Metrics {
       kind ?? null,
       unit ?? null,
     );
-    const [, only = "", value] = /^([^=]+)=(.*)$/s.exec(label ?? "") ?? [];
+    const [, asked = "", given = ""] = /^([^=]+)=(.*)$/s.exec(label ?? "") ?? [];
+    // As it is stored.
+    const [only = "", value] = Object.entries(this.#cleaned([[asked, given]]))[0] ?? [];
     const all = new Map<string, Metric>();
     for (const row of rows) {
       const labels = labelsOf(row);
