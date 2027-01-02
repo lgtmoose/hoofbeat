@@ -526,7 +526,7 @@ An app with `import` needs `--experimental-loader=@opentelemetry/instrumentation
 - **An app without a handler for SIGTERM no longer stops on it,** as OpenTelemetry has one that only sends what is left. Add `process.on("SIGTERM", () => setTimeout(() => process.exit(), 1000))`.
 - **Fastify's routes** need its own package, `@fastify/otel`: `await app.register(new FastifyOtel().plugin())` before the first route.
 
-In Python, set the same variables and two more:
+In Python, set the same variables and three more:
 
 ```bash
 pip install opentelemetry-distro opentelemetry-exporter-otlp-json-http
@@ -534,10 +534,11 @@ opentelemetry-bootstrap -a install
 
 export OTEL_TRACES_EXPORTER=otlp_json_http
 export OTEL_LOGS_EXPORTER=otlp_json_http
+export OTEL_METRICS_EXPORTER=otlp_json_http
 opentelemetry-instrument flask run
 ```
 
-This exporter is OpenTelemetry's own, and still a beta. Without those two, Python sends another format, which Hoofbeat refuses.
+This exporter is OpenTelemetry's own, and still a beta. Without all three, Python sends another format, which Hoofbeat refuses, or nothing at all.
 
 - **If nothing arrives,** such as with a wrong key, both say nothing by themselves. `OTEL_LOG_LEVEL=error` in Node and `OTEL_PYTHON_LOG_CORRELATION=true` in Python make them print why.
 - **When Hoofbeat can't be reached,** both try again for about 10 seconds, and then these requests aren't counted.
@@ -668,7 +669,7 @@ const size = meter.createObservableGauge("queue.size");
 size.addCallback((result) => result.observe(queue.length, { queue: "mail" }));
 ```
 
-In Python, also set `OTEL_METRICS_EXPORTER=otlp_json_http`:
+In Python, set those of [traces](#traces) too:
 
 ```python
 from opentelemetry import metrics
