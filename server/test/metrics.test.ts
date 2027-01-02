@@ -305,6 +305,25 @@ test("labels with ever new names are all left out, and quickly", async (t) => {
   assert.ok(sets < 520, String(sets));
 });
 
+test("other boundaries of a histogram are no other labels", async (t) => {
+  const { send, read } = await start(t);
+  const time = (bounds: number[]) => ({
+    name: "payment.time",
+    histogram: {
+      aggregationTemporality: 1,
+      dataPoints: Array.from({ length: 300 }, (_, index) => ({
+        ...point(NOW, 0, { route: `/${index}` }),
+        sum: 1,
+        bucketCounts: [1, 0],
+        explicitBounds: bounds,
+      })),
+    },
+  });
+  for (const bounds of [[1], [2], [3]])
+    assert.deepEqual(await send(from([time(bounds)])), [200, {}]);
+  assert.deepEqual((await read())[0]!["leftOut"], []);
+});
+
 test("the API lists the largest values of a label, and says that there are more", async (t) => {
   const { send, origin } = await start(t);
   const points = Array.from({ length: 150 }, (_, index) => point(NOW, index, { id: `v${index}` }));
@@ -320,6 +339,8 @@ test("the API lists the largest values of a label, and says that there are more"
     [100, "v149", "v50", true],
   );
   assert.equal((await ask("")).cut, undefined);
+  await send(from([{ ...gauge(point(NOW, 1)), name: "another" }]));
+  assert.equal((await ask("limit=1")).cut, true);
 });
 
 test("names that objects have too are labels as any other", async (t) => {
@@ -922,9 +943,11 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   await outage(Date.now() - 25 * HOUR);
   assert.match((await look(late))[1]!, /^No numbers of late came in a week/);
   await outage(0);
-  // The sum of nothing is 0.
-  const never = await add({ name: "never", least: 0, url: "orders" });
-  assert.match((await look(never))[1]!, /^The sum of orders is never below 0/);
+  // Nothing is too little, also where the sum of it is 0.
+  const unused = "metric:?name=orders&label=plan=none";
+  await send(from([sum({ ...point(then - 2 * HOUR, 5, { plan: "none" }) })]));
+  const never = await add({ name: "never", least: 0, url: unused });
+  assert.match((await look(never))[1]!, /^No value of orders .* at least 0/);
 
   // Above the last boundary, nobody knows how high it is.
   const histogram = (name: string, bounds: number[], bucketCounts: number[]) => ({

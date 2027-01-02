@@ -406,7 +406,7 @@ export function api(
     },
     "GET /metrics": {
       summary:
-        "Lists the metrics that apps sent, by name, with their numbers of all that time together: the sum of a counter, avg, max and min of a gauge, and p95, p50, avg and count of a histogram. Null when that isn't known. p95 is the boundary that 95% didn't go past, or the highest one there is. With a name, also `points`, their numbers in each 5 minutes, or in each hour of more than 24. `leftOut` are labels with too many values, where `*` is every other one. By a label, the 100 largest values are listed, and `cut` says that there are more",
+        "Lists the metrics that apps sent, by name, with their numbers of all that time together: the sum of a counter, avg, max and min of a gauge, and p95, p50, avg and count of a histogram. Null when that isn't known. p95 is the boundary that 95% didn't go past, or the highest one there is. With a name, also `points`, their numbers in each 5 minutes, or in each hour of more than 24. `leftOut` are labels with too many values, where `*` is every other one. By a label, the 100 largest values are listed. With `cut`, there are more of them, or more metrics",
       fields: {
         env: setup.PLACE.name,
         project: setup.PLACE.project,
@@ -435,7 +435,7 @@ export function api(
         const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
         const all = store.metrics.list(first * PART, { ...only, project: owner }, now);
         const metrics = [];
-        let isCut = false;
+        let isCut = all.length > Number(limit);
         for (const { kind, sets, project, env, service, name, unit, leftOut } of all.slice(
           0,
           Number(limit),

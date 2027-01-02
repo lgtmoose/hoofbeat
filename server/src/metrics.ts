@@ -350,13 +350,16 @@ export class Metrics {
       ...own,
     );
     if (!(Number(found?.["last"]) > hour - 24)) {
-      const sql = `SELECT labels FROM series WHERE ${PLACE} AND last > ?`;
+      // Each list of boundaries has a row of its own.
+      const sql = `SELECT DISTINCT labels FROM series WHERE ${PLACE} AND last > ?`;
       const isWhole = (one: Labels) => Object.keys(one).every(isKept);
       metric.sets ??= this.#store
         .rows(sql, ...place, hour - 24)
         .map(labelsOf)
         .filter(isWhole);
-      if (metric.sets.length >= MAX_SETS) {
+      const text = JSON.stringify(labels);
+      const isThere = metric.sets.some((one) => JSON.stringify(one) === text);
+      if (!isThere && metric.sets.length >= MAX_SETS) {
         const label = widest([...metric.sets, labels]);
         if (label === undefined) return undefined;
         const isEvery = metric.leftOut.size >= MAX_LEFT_OUT;
@@ -380,7 +383,7 @@ export class Metrics {
         return undefined;
       }
       known.sets++;
-      metric.sets.push(labels);
+      if (!isThere) metric.sets.push(labels);
     }
     if (found) {
       // Never back: see setBack() in traces.ts.

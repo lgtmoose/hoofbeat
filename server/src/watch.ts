@@ -226,8 +226,10 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   if (!known) {
     // Also when its address is wrong, and what is right would never be found out.
     const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a week`;
+    // It ended then, unless it never came.
+    const broke = store.metrics.list(0, { ...where, label }, now).length ? week : start;
     // Most come at least once a day, so there is time for that after an outage.
-    return tell(job, now, start, { reason, broke: week }, outage + DAY);
+    return tell(job, now, start, { reason, broke }, outage + DAY);
   }
   const all = store.metrics.list(start, { ...where, label }, now);
   const { name, kind, unit } = all[0] ?? known;
@@ -245,16 +247,6 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   if (exact === undefined && all.length) return fail(`${name} is a ${kind}, which has no ${stat}`);
   if (value === null && point.count)
     return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
-  // It would never say anything, also when nothing comes any more.
-  if (
-    (kind === "counter" || stat === "count") &&
-    least <= 0 &&
-    most === Infinity &&
-    least > -Infinity
-  )
-    return fail(
-      `The ${stat} of ${name} is never below 0, so the lowest that is right must be more`,
-    );
   const time = `in ${duration(minutes * 60)}`;
   // Short, but on the same side of the limits.
   const sideOf = (one: number) => [one < least, one > most].join();
@@ -263,9 +255,9 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const metrics = value === null ? undefined : { [stat]: value };
   // Nobody knows how high it is then, so it is never too low.
   const over = isOver(point, stat);
-  // Nothing at all is never too high.
-  const few = value === null ? "No value" : `Only ${shown} for the ${stat}`;
-  const isFew = least > -Infinity && !over && (value ?? -Infinity) < least;
+  // Nothing at all is never too high, and always too low, also where the sum of it is 0.
+  const few = value === null || !course.size ? "No value" : `Only ${shown} for the ${stat}`;
+  const isFew = least > -Infinity && !over && (!course.size || (value ?? -Infinity) < least);
   const reason = isFew
     ? `${few} of ${name} ${time}, expected at least ${show(least)}`
     : most < Infinity &&
