@@ -251,7 +251,10 @@ export async function parseBody(
   const used = ["message", "msg"].find((name) => text(sent[name], 1));
   const isMore =
     Object.entries(sent).some(
-      ([name, value]) => !PING_FIELDS.has(name) || (isMessage(name) && name !== used && value),
+      ([name, value]) =>
+        // The trace of an error is a text that the job printed.
+        !(PING_FIELDS.has(name) || (name === "trace" && TRACE_ID.test(plain(value)))) ||
+        (isMessage(name) && name !== used && value),
     ) ||
     (has("state") && has("status")) ||
     repeated.length > 0;
@@ -351,6 +354,9 @@ export function parsePing(
   const run = text(input["run"] ?? input["series"] ?? input["rid"] ?? input["check_in_id"]);
   // Sentry's "the latest check-in" is an ID of zeros.
   if (run && !/^[0-]+$/.test(run)) ping.run = run;
+  // Sentry's SDKs say it in the same place as with an error.
+  const trace = text(input["trace"] ?? fields(fields(input["contexts"])["trace"])["trace_id"]);
+  if (trace && TRACE_ID.test(trace)) ping.trace = trace.toLowerCase();
   const message = text(input["message"], MAX_MESSAGE) ?? text(input["msg"], MAX_MESSAGE);
   if (output !== undefined) ping.output = output;
   if (message) ping.message = message;
@@ -760,7 +766,7 @@ function sentryEvent(input: Fields, now: number): Event {
       last?.["value"] ?? logged["formatted"] ?? logged["message"] ?? input["message"],
       MAX_MESSAGE,
     ),
-    trace: text(trace["trace_id"]),
+    trace: text(trace["trace_id"])?.toLowerCase(),
     span: text(trace["span_id"]),
     data: { format: "sentry", ...input },
   };
@@ -824,7 +830,7 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
           level: text(record["severityText"])?.toLowerCase(),
           type,
           message: problem ?? text(body, MAX_MESSAGE),
-          trace: text(record["traceId"]),
+          trace: text(record["traceId"])?.toLowerCase(),
           span: text(record["spanId"]),
           data: {
             format: "otlp",

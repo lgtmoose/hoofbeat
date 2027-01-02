@@ -49,6 +49,12 @@ export interface Context {
   user?: string | undefined;
   tags: Map<string, string>;
   steps: string[];
+  /** Only in one that was kept for later: the span of that time, if there was one. */
+  span?: Span | undefined;
+}
+interface Span {
+  traceId: string;
+  spanId: string;
 }
 
 export const newContext = (tags?: Map<string, string>): Context => ({
@@ -244,9 +250,27 @@ export async function flush(): Promise<void> {
   await Promise.all(sending);
 }
 
+/**
+ * The span of OpenTelemetry that this runs in, if the app uses that. Its API keeps itself under these
+ * two symbols, so that several copies of it work together. So they are the same in every 1.x.
+ */
+function currentSpan(): Span | undefined {
+  try {
+    const api = (globalThis as Record<symbol, any>)[Symbol.for("opentelemetry.js.api.1")];
+    const key = Symbol.for("OpenTelemetry Context Key SPAN");
+    return api?.context?.active().getValue(key)?.spanContext();
+  } catch {
+    return undefined;
+  }
+}
+
 /** Next.js doesn't say when a request starts, so there the program's would be everybody's. */
 export const currentContext = (): Context =>
   platform.storage?.getStore() ?? (node?.env?.["NEXT_RUNTIME"] ? newContext() : program);
+
+/** The same context, with the span of now, for an error that is reported later from elsewhere. */
+export const keepContext = (): Context =>
+  Object.assign(Object.create(currentContext()) as Context, { span: currentSpan() });
 
 /**
  * Gives `work` a context of its own, as each request and job gets one. It starts with the
@@ -288,7 +312,11 @@ async function sendPing(job: string, options: PingOptions, time?: number): Promi
   if (!ready) init();
   // A start that comes later could come after its end.
   const body = { env: settings.env, ...options, state: options.state ?? "ok" };
-  await send((key) => `/p/${key}/${encodeURIComponent(job)}`, body, body.state !== "run", time);
+  const trace = currentSpan()?.traceId;
+  // Not in the body, as older servers take a field that they don't know for what the job printed.
+  const query = trace ? `?trace=${trace}` : "";
+  const path = (key: string) => `/p/${key}/${encodeURIComponent(job)}${query}`;
+  await send(path, body, body.state !== "run", time);
 }
 
 /** Runs `work` as the job: reports its start, its end, how long it took and any error. */
@@ -374,7 +402,7 @@ export async function capture(error: unknown, attributes: Attributes = {}): Prom
 export async function report(
   error: unknown,
   attributes: Attributes,
-  { user, tags, steps }: Context,
+  context: Context,
 ): Promise<void> {
   if (!ready) init();
   if (isError(error)) reported.add(error);
@@ -384,10 +412,14 @@ export async function report(
     Object.entries(values)
       .filter(([, value]) => value !== undefined)
       .map(([key, value]) => ({ key, value: { stringValue: print(value) } }));
+  const { user, tags, steps } = context;
+  const span = "span" in context ? context.span : currentSpan();
   const record = {
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,
     severityText: "ERROR",
+    traceId: span?.traceId,
+    spanId: span?.spanId,
     // Without a `body`: the server doesn't read it, and a browser limits how much is sent.
     attributes: [
       ...pairs({
