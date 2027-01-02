@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { parseBody, parseOtlpTraces, parsePing } from "../src/ingest.ts";
+import { parseBody, parseOtlpTraces, parseOtlpLogs, parsePing } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
 import { cameBefore, change, releaseBefore, type Came, type Numbers } from "../src/traces.ts";
@@ -573,6 +573,10 @@ test("a trace, its logs and the job run in it lead to each other", async (t) => 
   const [trace, lost] = [newId(32), newId(32)];
   await send([request("/import", { ms: 90, trace })]);
   const log = { kind: "log", level: "info", data: {} } as const;
+  // An ID in capitals is the same trace, and only small letters are found by its address.
+  const record = { traceId: trace.toUpperCase(), body: { stringValue: "one" } };
+  const logs = { resourceLogs: [{ scopeLogs: [{ logRecords: [record] }] }] };
+  assert.equal(parseOtlpLogs(logs, NOW)[0]?.trace, trace);
   const { ping } = parsePing("import", { state: "ok", trace: trace.toUpperCase() });
   const isOfSentry = { status: "ok", contexts: { trace: { trace_id: trace } } };
   await store.write(() => {

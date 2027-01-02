@@ -763,7 +763,7 @@ function sentryEvent(input: Fields, now: number): Event {
       last?.["value"] ?? logged["formatted"] ?? logged["message"] ?? input["message"],
       MAX_MESSAGE,
     ),
-    trace: text(trace["trace_id"]),
+    trace: text(trace["trace_id"])?.toLowerCase(),
     span: text(trace["span_id"]),
     data: { format: "sentry", ...input },
   };
@@ -827,7 +827,7 @@ export function parseOtlpLogs(input: Fields, now: number): Event[] {
           level: text(record["severityText"])?.toLowerCase(),
           type,
           message: problem ?? text(body, MAX_MESSAGE),
-          trace: text(record["traceId"]),
+          trace: text(record["traceId"])?.toLowerCase(),
           span: text(record["spanId"]),
           data: {
             format: "otlp",
