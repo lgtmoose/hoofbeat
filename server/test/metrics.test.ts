@@ -344,7 +344,7 @@ test("the pages show a metric over time, by a label and in another place", async
   const list = await see("/metrics?env=production");
   assert.match(list, /href="\/metrics\/1\?env=production&amp;hours=24">queue\.size</);
   assert.match(list, /1\.03 kB/);
-  assert.match(list, /3 order/);
+  assert.match(list, />\s+3 <small class="sub">In all</);
   assert.match(await see("/metrics?text=ORD"), /orders/);
   assert.match(await see("/metrics?text=%3Cb%3E"), /No metric has “&lt;b&gt;”/);
   const one = await see("/metrics/1");

@@ -40,9 +40,8 @@ function say(value: number | null | undefined, unit: string): string {
     const step = Math.min(Math.floor(Math.log10(Math.abs(value) || 1) / 3), SIZES.length - 1);
     return `${short(value / 1000 ** Math.max(0, step))} ${SIZES[Math.max(0, step)]}`;
   }
-  // "1" is no unit, and the one in {orders} is only a note.
-  const words = unit === "1" ? "" : unit.replace(/^\{(.*)\}$/, "$1");
-  return [short(value), words].filter(Boolean).join(" ");
+  // "1" is no unit, and {order} is only a note.
+  return /^(1|\{.*\})?$/.test(unit) ? short(value) : `${short(value)} ${unit}`;
 }
 const wordsOf = (kind: Kind): Record<string, string> => STATS[kind];
 /** What nobody sent of these is 0. Of the others, nobody knows it. */
@@ -205,6 +204,8 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
         ? numbersOf(kind, all)[stat]
         : all?.[kind === "counter" ? "sum" : "count"]) ?? -Infinity;
     parts.sort((a, b) => sizeOf(b) - sizeOf(a));
+    // A phone has room for one.
+    const look = (one: string) => (one === stat ? "num amount" : "num amount more");
     const link = (value: string) =>
       value
         ? html`<a href="${to({ label: `${by}=${value}`, by: undefined })}">${value}</a>`
@@ -290,12 +291,15 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
         parts.length > 0 &&
         html`${table(
           `By ${by}`,
-          [by, ...Object.values(words).map((one): [string, string] => [one, "num"])],
+          [
+            by,
+            ...Object.entries(words).map(([one, title]): [string, string] => [title, look(one)]),
+          ],
           parts.slice(0, MAX_VALUES).map(({ value, all }) => {
             const numbers = numbersOf(kind, all);
             return html`<tr>
               <td>${link(value)}</td>
-              ${Object.keys(words).map((one) => html`<td class="num">${say(numbers[one], one === "count" ? "" : unit)}</td>`)}
+              ${Object.keys(words).map((one) => html`<td class="${look(one)}">${say(numbers[one], one === "count" ? "" : unit)}</td>`)}
             </tr>`;
           }),
         )}

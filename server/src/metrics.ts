@@ -8,8 +8,8 @@ export const STATS = {
   counter: { sum: "In all" },
   gauge: { avg: "Average", max: "Highest", min: "Lowest" },
   histogram: {
-    p95: "95% were at most",
-    p50: "Half were at most",
+    p95: "95% within",
+    p50: "Half within",
     avg: "Average",
     count: "How many",
   },
