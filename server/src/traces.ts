@@ -576,7 +576,11 @@ export class Traces {
       );
       this.#store.run(`UPDATE ${names} SET last = ?1 - 1 WHERE last > ?1`, next);
     }
-    this.#store.run("UPDATE streams SET hour = ?1 - 1 WHERE hour > ?1", next);
+    this.#store.run(
+      "UPDATE streams SET hour = ?1 - 1, start = min(start, ?2) WHERE hour > ?1",
+      next,
+      now,
+    );
   }
 
   /** Deletes the counts from before a time, and those of endpoints and pages that are gone. */

@@ -1259,7 +1259,8 @@ export function parseOtlpMetrics(input: Fields) {
               .map(([key, one]): [string, string] => [key, plain(one)])
               .filter(([key, one]) => key && one)
               .slice(0, MAX_LABELS),
-            ...(isTotal && !isLevel && { stream: { id: id(), sender, start } }),
+            ...((isTotal || isLevel) && { sender }),
+            ...(isTotal && !isLevel && { stream: { id: id(), start } }),
           });
         }
       }

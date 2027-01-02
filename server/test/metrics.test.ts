@@ -170,9 +170,11 @@ test("a counter that counts from a start on is stored as what came since", async
   assert.equal(await at(1, 8), 8);
   await send(from([sum(point(NOW + MINUTE / 2, 6, {}, began))]));
   assert.equal(await total(), 8);
-  // A restart that says so, and one that doesn't.
+  // A restart.
   assert.equal(await at(3, 2, NOW + 2 * MINUTE), 10);
-  assert.equal(await at(4, 1, NOW + 2 * MINUTE), 11);
+  // Two copies of an app that can't be told apart: only the one with more counts.
+  assert.equal(await at(4, 1, NOW + 2 * MINUTE), 10);
+  assert.equal(await at(4, 3, NOW + 2 * MINUTE), 11);
   // Two copies of an app count on their own.
   assert.equal(await at(5, 100, NOW, { "service.instance.id": "b" }), 111);
   assert.equal(await at(6, 101, NOW, { "service.instance.id": "b" }), 112);
@@ -230,9 +232,9 @@ test("a counter goes on when there is room for its labels again, or its clock is
   assert.equal(await at(1006), 6);
 });
 
-test("only a count that falls is a restart, and not in a message that was overtaken", async (t) => {
+test("without a known start, a count that falls is a restart, but not in an overtaken message", async (t) => {
   const { send, read, time } = await start(t);
-  const began = NOW - MINUTE;
+  const began = 0;
   const at = async (metric: object) => {
     await send(from([metric]));
     const [one] = await read(`?name=${(metric as { name: string }).name}`);
@@ -245,6 +247,7 @@ test("only a count that falls is a restart, and not in a message that was overta
       dataPoints: [{ ...point(when, 0, {}, began), sum: total, bucketCounts, explicitBounds: [0] }],
     },
   });
+  await at(change(NOW - 1000, 0, 0, 0));
   assert.deepEqual(await at(change(NOW, 10, 0, 2)), [10, 2]);
   assert.deepEqual(await at(change(NOW + 1000, -20, 1, 2)), [-20, 3]);
   assert.deepEqual(await at(change(NOW + 2000, 5, 0, 1)), [-15, 4]);
@@ -252,6 +255,7 @@ test("only a count that falls is a restart, and not in a message that was overta
   time.now += MINUTE;
   const ahead = time.now + 5000;
   const count = (when: number, value: number) => at(sum(point(when, value, {}, began)));
+  await count(ahead - 9000, 0);
   assert.deepEqual((await count(ahead, 50))[0], 50);
   assert.deepEqual((await count(ahead - 2000, 40))[0], 50);
   assert.deepEqual((await count(ahead + 1000, 51))[0], 51);
@@ -295,7 +299,7 @@ test("names that objects have too are labels as any other", async (t) => {
   assert.equal(store.metrics.list(0, { label: "constructor=v1" }, NOW)[0]!.sets.length, 1);
 });
 
-test("too many streams are told, and those of short processes are forgotten soon", async (t) => {
+test("too many streams are told, and what was refused is not new later", async (t) => {
   const { send, read, store, time } = await start(t);
   const count = () => Number(store.rows("SELECT count(*) AS n FROM streams")[0]?.["n"]);
   const fill = (hour: number, start: number) =>
@@ -316,23 +320,55 @@ test("too many streams are told, and those of short processes are forgotten soon
   assert.equal(answer.rejectedDataPoints, "1");
   const told = JSON.stringify(store.rows("SELECT title FROM issues"));
   assert.match(told, /More than 20000 counters and histograms.*such as orders of web/);
-  // After a long outage they are late too.
+  // Nobody sent anything since, so they may all be late.
   const all = count();
-  await store.write(() => store.run("UPDATE streams SET start = 0, hour = hour - 50"));
-  await store.prune(90, time.now);
-  assert.equal(count(), all);
-  await store.write(() => store.run("UPDATE streams SET start = ?, hour = hour + 50", time.now));
-  // Nobody sent anything since, so they may all be late, apart from the first one.
-  time.now += 3 * HOUR;
+  time.now += 50 * HOUR;
   await store.flush();
   await store.prune(90, time.now);
-  assert.equal(count(), 20_001);
-  await store.write(() => store.run("DELETE FROM streams WHERE id LIKE 'x1%'"));
-  await send(from([sum(point(time.now, 5000, {}, began))]));
-  // What was refused isn't new.
-  assert.equal((await read("?name=orders"))[0]!["sum"], 0);
-  await store.prune(90, time.now);
-  assert.equal(count(), 2);
+  assert.equal(count(), all);
+  await store.write(() => store.run("DELETE FROM streams WHERE id LIKE 'x%'"));
+  const total = async (value: number, start: number) => {
+    await send(from([sum(point(time.now, value, {}, start))]));
+    return (await read("?name=orders"))[0]!["sum"];
+  };
+  // What was refused isn't new once there is room, and what began later is.
+  assert.equal(await total(5000, began), 0);
+  assert.equal(await total(5, time.now - MINUTE), 5);
+});
+
+test("a total that may have been counted before isn't counted again", async (t) => {
+  const { send, read, store, time } = await start(t);
+  const at = async (name: string, value: number, start: number, resource = {}) => {
+    const metric = { ...sum(point(time.now, value, {}, start)), name };
+    await send(from([metric], resource));
+    return (await read(`?name=${name}&hours=168`))[0]?.["sum"] ?? 0;
+  };
+  const prune = async () => {
+    await store.flush();
+    await store.prune(90, time.now);
+  };
+  // A job of a few minutes, and an app that sends from the same place as another one.
+  const began = NOW - MINUTE;
+  assert.equal(await at("job", 7, began), 7);
+  for (let hours = 0; hours < 30; hours += 10) {
+    time.now += 10 * HOUR;
+    await at("other", 1, began);
+    await prune();
+  }
+  assert.equal(await at("job", 8, began), 7);
+  assert.equal(await at("job", 9, began), 8);
+  // What is known to be gone stays known, and says nothing about what began later.
+  await prune();
+  assert.equal(await at("late", 3, began), 0);
+  assert.equal(await at("late", 3, NOW + HOUR), 3);
+
+  // An app that sent only gauges until now is known too, and one that wasn't heard of isn't.
+  const app = { "service.name": "gauges" };
+  const since = time.now - MINUTE;
+  await send(from([gauge(point(time.now, 1))], app));
+  time.now += 5 * HOUR;
+  assert.equal(await at("first", 2, since, app), 2);
+  assert.equal(await at("unheard", 2, since, { "service.name": "new" }), 0);
 });
 
 test("what can't be read is refused, and the rest is stored", async (t) => {
@@ -521,6 +557,25 @@ test("a project has room for 2,000 sets of labels", async (t) => {
     JSON.stringify(warnings),
     /More than 2000 sets of labels.*most are of a\d+, where the label a has/,
   );
+});
+
+test("what replaces the sets of a label that is left out has room in a full project", async (t) => {
+  const { send, read } = await start(t);
+  const metric = (name: string, from: number, count: number) => ({
+    ...gauge(
+      ...Array.from({ length: count }, (_, n) =>
+        point(NOW, 1, { id: `${from + n}`, plan: n % 2 ? "pro" : "free" }),
+      ),
+    ),
+    name,
+  });
+  const names = ["a", "b", "c", "d"];
+  assert.deepEqual(await send(from(names.map((name) => metric(name, 0, 500)))), [200, {}]);
+  assert.deepEqual(await send(from([metric("a", 500, 10)])), [200, {}]);
+  const [one] = await read("?name=a");
+  assert.deepEqual([one!["leftOut"], one!["points"].at(-1)["avg"]], [["id"], 1]);
+  const [, answer] = await send(from([metric("new", 0, 1)]));
+  assert.equal(answer.rejectedDataPoints, "1");
 });
 
 test("secrets in labels are removed, and labels are short", async (t) => {

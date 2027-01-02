@@ -30,7 +30,9 @@ export interface Reading extends Place {
   /** The highest value of each step of a histogram, but not of the last one, which has none. */
   bounds: number[];
   /** Only when its values count from a start on: what says which ones belong together. */
-  stream?: { id: string; sender: string; start: number };
+  stream?: { id: string; start: number };
+  /** What sent it, unless it sends only what is new. */
+  sender?: string;
 }
 
 const HOUR = 3_600_000;
@@ -164,8 +166,8 @@ function widest(sets: Labels[]): string | undefined {
 /** What is known while one message is stored. */
 interface Known {
   metrics: Map<string, { leftOut: Map<string, number>; sets?: Labels[] }>;
-  /** Since when all that they count is known here. */
-  senders: Map<string, number>;
+  /** Since when everything is known that a sender counts, and with "" that the project does. */
+  since: Map<string, number>;
   /** How many sets and streams the project used in the last 24 hours. */
   sets?: number;
   streams?: number;
@@ -181,13 +183,14 @@ export class Metrics {
 
   /** Counts in `refused` what there is no room for. */
   add(project: number, readings: Reading[], refused: Map<string, number>, now: number) {
-    const known: Known = { metrics: new Map(), senders: new Map() };
+    const known: Known = { metrics: new Map(), since: new Map() };
     const current = Math.floor(now / PART);
     const found = new Map<string, { set: number; part: number; bounds: number[]; point: Point }>();
     for (const reading of readings) {
-      const { kind, bounds, time, stream } = reading;
+      const { kind, bounds, time, stream, sender } = reading;
       const set = this.#set(project, reading, known, now);
       // Also without room for its labels: what it counts now isn't new once there is some.
+      if (sender) this.#meet(project, sender, reading, known, now);
       const values = stream ? this.#added(project, reading, known, now) : reading.values;
       if (!set || !values) {
         const why = `are of more than ${MAX_ALL} sets of labels or ${MAX_STREAMS} series in a day`;
@@ -235,65 +238,72 @@ export class Metrics {
     }
   }
 
-  /** What came to a value that counts from a start on, since it was last sent. Nothing beyond the most. */
-  #added(project: number, reading: Reading, known: Known, now: number): number[] | undefined {
-    const { stream, time, values, name, service } = reading;
-    const { id, sender, start } = stream!;
-    const hour = Math.floor(now / HOUR);
-    const read = (key: string) =>
-      this.#store.rows("SELECT * FROM streams WHERE project = ? AND id = ?", project, key)[0];
-    const write = (key: string, start: number, values: number[]) =>
-      this.#store.run(
-        "INSERT OR REPLACE INTO streams VALUES (?, ?, ?, ?, ?, ?)",
-        ...([project, key, hour, start, time, JSON.stringify(values)] as const),
-      );
-    const meet = () => {
-      if (known.senders.has(sender)) return;
-      const before = read(sender);
-      const since = Math.min(Number(before?.["start"] ?? now), now);
-      known.senders.set(sender, since);
-      if (before?.["hour"] !== hour) write(sender, since, []);
-    };
-    const nothing = values.map(() => 0);
-    const before = read(id);
-    if (before) {
-      meet();
-      // The same start, so it can only have grown. The sum of a histogram can also fall. What was
-      // overtaken has less than the later one, which has all of it, and isn't counted. Any other
-      // with less began again without saying so.
-      const old = JSON.parse(String(before["value"])) as number[];
-      const from = reading.kind === "histogram" ? 1 : 0;
-      const hasLess = values.some((value, index) => index >= from && value < old[index]!);
-      if (hasLess && time <= Number(before["time"])) return nothing;
-      write(id, start, values);
-      return hasLess ? values : values.map((value, index) => value - old[index]!);
-    }
+  #stream(project: number, id: string) {
+    return this.#store.rows("SELECT * FROM streams WHERE project = ? AND id = ?", project, id)[0];
+  }
+  #keep(project: number, id: string, now: number, start: number, time = 0, values: number[] = []) {
+    this.#store.run(
+      "INSERT OR REPLACE INTO streams VALUES (?, ?, ?, ?, ?, ?)",
+      ...([project, id, Math.floor(now / HOUR), start, time, JSON.stringify(values)] as const),
+    );
+  }
+
+  /** Is there room for one more stream? Without, what began until now isn't new later either. */
+  #hasRoom(project: number, { name, service }: Reading, known: Known, now: number): boolean {
     known.streams ??= Number(
       this.#store.rows(
         "SELECT count(*) AS n FROM streams WHERE project = ? AND hour > ?",
         project,
-        hour - 24,
+        Math.floor(now / HOUR) - 24,
       )[0]?.["n"],
     );
-    if (known.streams >= MAX_STREAMS) {
-      // When there is room again, what it counted until then isn't new.
-      if (read(sender)) write(sender, now, []);
-      known.senders.set(sender, now);
-      this.#store.tellOnce(
-        project,
-        "streams",
-        `More than ${MAX_STREAMS} counters and histograms were sent in a day, where each set of labels counts again for each start of an app. So new ones are refused, such as ${name} of ${service ?? "an app without a name"}. An app that starts often can send only what is new: see OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta.`,
-        now,
-      );
-      return undefined;
+    if (known.streams++ < MAX_STREAMS) return true;
+    if (known.since.get("") === now) return false;
+    this.#keep(project, "", now, now);
+    known.since.set("", now);
+    this.#store.tellOnce(
+      project,
+      "streams",
+      `More than ${MAX_STREAMS} counters and histograms were sent in a day, where each set of labels counts again for each start of an app. So new ones are refused, such as ${name} of ${service ?? "an app without a name"}. An app that starts often can send only what is new: see OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta.`,
+      now,
+    );
+    return false;
+  }
+
+  /** Finds since when everything that a sender counts is known here. It began up to an hour before. */
+  #meet(project: number, sender: string, reading: Reading, known: Known, now: number) {
+    if (known.since.has(sender)) return;
+    const before = this.#stream(project, sender);
+    const since = Math.min(Number(before?.["start"] ?? now - HOUR), now);
+    known.since.set(sender, since);
+    const isKept = before?.["hour"] === Math.floor(now / HOUR);
+    if (!isKept && (before || this.#hasRoom(project, reading, known, now)))
+      this.#keep(project, sender, now, since);
+  }
+
+  /** What came to a value that counts from a start on, since it was last sent. Nothing beyond the most. */
+  #added(project: number, reading: Reading, known: Known, now: number): number[] | undefined {
+    const { stream, sender, time, values } = reading;
+    const { id, start } = stream!;
+    const before = this.#stream(project, id);
+    if (!before) {
+      if (!this.#hasRoom(project, reading, known, now)) return undefined;
+      this.#keep(project, id, now, start, time, values);
+      if (!known.since.has(""))
+        known.since.set("", Number(this.#stream(project, "")?.["start"] ?? 0));
+      // OpenTelemetry says "the start isn't known" with equal times.
+      const isNew =
+        start < time && start > Math.max(...[sender!, ""].map((id) => known.since.get(id)!));
+      return isNew ? values : values.map(() => 0);
     }
-    known.streams++;
-    meet();
-    write(id, start, values);
-    // All of it is new when it began about when its sender was first heard of, or later. Otherwise
-    // it may have counted for weeks. OpenTelemetry says "the start isn't known" with equal times.
-    const isNew = start < time && start > known.senders.get(sender)! - HOUR;
-    return isNew ? values : nothing;
+    // The sum of a histogram can also fall. Any other with less was overtaken, or is of another copy
+    // of the app. Only without a known start, it can have begun again.
+    const old = JSON.parse(String(before["value"])) as number[];
+    const from = reading.kind === "histogram" ? 1 : 0;
+    const hasLess = values.some((value, index) => index >= from && value < old[index]!);
+    if (hasLess && (start > 0 || time <= Number(before["time"]))) return values.map(() => 0);
+    this.#keep(project, id, now, start, time, values);
+    return hasLess ? values : values.map((value, index) => value - old[index]!);
   }
 
   /** The number of a set of labels, or nothing beyond the most. */
@@ -340,7 +350,8 @@ export class Metrics {
         return this.#set(project, reading, known, now);
       }
       known.sets ??= this.#used(project, hour);
-      if (known.sets >= MAX_ALL) {
+      // Those that replace the ones with a label that is left out have room of their own.
+      if (known.sets >= MAX_ALL + (metric.leftOut.size ? MAX_SETS : 0)) {
         if (!known.isTold) this.#tellFull(project, hour, now);
         known.isTold = true;
         return undefined;
