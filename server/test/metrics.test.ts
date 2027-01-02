@@ -9,6 +9,7 @@ import { Checker } from "../src/checks.ts";
 import { serve } from "../src/http.ts";
 import { check, save, SHAPES, type Fields } from "../src/setup.ts";
 import { Store } from "../src/store.ts";
+import { measure } from "../src/watch.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -33,6 +34,8 @@ const point = (time: number, value: number, labels = {}, start = time - MINUTE) 
   asDouble: value,
   attributes: attributes(labels),
 });
+/** What no test can write as JSON itself. */
+const DEEP = "[".repeat(20_000) + "]".repeat(20_000);
 const gauge = (...dataPoints: unknown[]) => ({ name: "queue.size", gauge: { dataPoints } });
 const sum = (...dataPoints: unknown[]) => ({
   name: "orders",
@@ -60,7 +63,7 @@ async function start(t: TestContext) {
     const response = await fetch(`${origin}/v1/metrics`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${as}` },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body).replaceAll('"DEEP"', DEEP),
     });
     const text = await response.text();
     return [response.status, response.ok ? JSON.parse(text).partialSuccess : text];
@@ -384,6 +387,71 @@ test("what can't be read is refused, and the rest is stored", async (t) => {
   assert.equal((await send(from([gauge(...many)])))[0], 413);
 });
 
+test("nothing odd in a number or a text loses the others of its message", async (t) => {
+  const { send, read, see } = await start(t);
+  const odd = [null, undefined, "", "x", "NaN", "\0", "\ud800", -5, "-5", 1e308, "1e999", true, {}];
+  odd.push({ toString: 1 }, [], [1], "DEEP");
+  const histogram = { ...point(NOW, 0), sum: 1, bucketCounts: [1, 0], explicitBounds: [1] };
+  const attribute = (value: unknown) => [{ key: "a", value: { stringValue: value } }];
+  let sent = 0;
+  const good = () => {
+    sent++;
+    const sum = { aggregationTemporality: 1, isMonotonic: true, dataPoints: [point(NOW, 1)] };
+    return { name: "good", sum };
+  };
+  const all: [object, string[], (one: object) => unknown][] = [
+    [
+      { ...point(NOW, 1) },
+      ["timeUnixNano", "startTimeUnixNano", "asDouble", "asInt", "attributes", "flags"],
+      (one) => from([sum(one), gauge(one), good()]),
+    ],
+    [
+      histogram,
+      ["startTimeUnixNano", "sum", "count", "bucketCounts", "explicitBounds"],
+      (one) =>
+        from(
+          [1, 2]
+            .map((aggregationTemporality) => ({
+              name: "time",
+              histogram: { aggregationTemporality, dataPoints: [one] },
+            }))
+            .concat(good() as never),
+        ),
+    ],
+    [sum(point(NOW, 1)), ["name", "unit", "sum"], (one) => from([one, good()])],
+    [
+      { name: "shop" },
+      ["name", "version", "attributes"],
+      (scope) => ({
+        resourceMetrics: [{ scopeMetrics: [{ scope, metrics: [sum(point(NOW, 1)), good()] }] }],
+      }),
+    ],
+  ];
+  for (const [one, names, wrap] of all)
+    for (const name of names)
+      for (const value of odd) {
+        const [status] = await send(wrap({ ...one, [name]: value }));
+        assert.equal(status, 200, `${name}: ${typeof value}`);
+      }
+  for (const value of odd) {
+    const point1 = { ...point(NOW, 1), attributes: attribute(value) };
+    const message = from([sum(point1), good()]);
+    message.resourceMetrics[0]!.resource.attributes.push(
+      ...["service.name", "deployment.environment.name"].map((key) => ({
+        key,
+        value: { stringValue: value },
+      })),
+    );
+    assert.equal((await send(message))[0], 200);
+  }
+  const counted = (await read()).filter(({ name }) => name === "good");
+  assert.equal(
+    counted.reduce((all, { sum }) => all + sum, 0),
+    sent,
+  );
+  await see("/metrics");
+});
+
 test("numbers of any size can be read again", async (t) => {
   const { send, read, see } = await start(t);
   const dataPoints = Array.from({ length: 20 }, () => ({
@@ -534,9 +602,33 @@ test("the pages are right about negative numbers, gaps and what is above the las
   assert.match(list, /over 5 <small class="sub">95% within/);
   time.now += 65 * MINUTE;
   assert.match(await see("/metrics?hours=1"), /aria-label="Nothing to show"/);
+  // What is above the last boundary of one is not above that of another.
+  const mixed = [
+    { ...at(3, 0), sum: 120, bucketCounts: [0, 10], explicitBounds: [10] },
+    { ...at(3, 0), sum: 5, bucketCounts: [5, 0], explicitBounds: [1000] },
+  ];
+  const both = { name: "mixed", histogram: { aggregationTemporality: 1, dataPoints: mixed } };
+  await send(from([both]));
+  assert.match(await see("/metrics?text=mixed"), /over 10 <small class="sub">95% within/);
   // With a label chosen, a link on another one would show other numbers.
   assert.match(await see("/metrics/1?by=b"), /label=b%3Dy">y</);
   assert.doesNotMatch(await see("/metrics/1?by=b&label=a%3Dx"), /label=b%3Dy/);
+});
+
+test("the list says the same as the page of a metric, and as the API", async (t) => {
+  const { send, read, see, time } = await start(t);
+  const sold = (value: number) => ({
+    name: "orders",
+    sum: { aggregationTemporality: 1, isMonotonic: true, dataPoints: [point(time.now, value)] },
+  });
+  // One in each hour, so that any other start of the time has another sum.
+  for (const until = NOW + 180 * HOUR; time.now < until; time.now += HOUR)
+    await send(from([sold(1)]));
+  for (const hours of [1, 24, 168]) {
+    const inAll = (await read(`?hours=${hours}`))[0]!["sum"] as number;
+    assert.match(await see(`/metrics?hours=${hours}`), new RegExp(`>\\s+${inAll} <small`));
+    assert.match(await see(`/metrics/1?hours=${hours}`), new RegExp(`>${inAll} in`));
+  }
 });
 
 test("a check alerts when a metric is too high, too low or gone", async (t) => {
@@ -640,6 +732,9 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   const outage = (time: number) => store.write(() => store.meta("outage", String(time)));
   await outage(then - MINUTE);
   assert.equal((await look(sold))[0], "new");
+  // It looks again once 10 whole minutes are over since then, and not every second until then.
+  const since = (await measure(store, store.job(sold)!)).again! - 11 * MINUTE;
+  assert.ok(since % (5 * MINUTE) === 0 && since > then);
   await outage(then - 30 * MINUTE);
   assert.match((await look(sold))[1]!, /^500 for the sum of orders/);
 

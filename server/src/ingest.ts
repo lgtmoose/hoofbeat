@@ -1167,9 +1167,19 @@ export function parseOtlpMetrics(input: Fields) {
   let [count, size] = [0, 0];
   const digest = (...all: unknown[]) =>
     createHash("sha256").update(JSON.stringify(all)).digest("base64url").slice(0, 22);
+  /** A list of values, such as the arguments of a process, is no label, but tells apart too. */
+  const valueOf = (given: unknown) => {
+    const value = plainValue(given);
+    if (isPlain(value)) return value;
+    try {
+      return [JSON.stringify(value)];
+    } catch {
+      return []; // Too deep to be written.
+    }
+  };
   /** All that says which ones belong together, in one order. */
   const labelsOf = (given: unknown) =>
-    Object.entries(attributes(given, plainValue)).sort(([a], [b]) => (a < b ? -1 : 1));
+    Object.entries(attributes(given, valueOf)).sort(([a], [b]) => (a < b ? -1 : 1));
 
   for (const group of list(input["resourceMetrics"]).map(fields)) {
     const sent = fields(group["resource"])["attributes"];
@@ -1178,7 +1188,7 @@ export function parseOtlpMetrics(input: Fields) {
     for (const scope of list(group["scopeMetrics"]).map(fields)) {
       const { name: library, version, attributes: about } = fields(scope["scope"]);
       // Once for all of its numbers, as it can be long.
-      const origin = digest(sender, library, version, labelsOf(about));
+      const origin = digest(sender, plain(library), plain(version), labelsOf(about));
       for (const metric of list(scope["metrics"]).map(fields)) {
         const type = ["gauge", "sum", "histogram"].find((one) => metric[one]);
         const data = fields(metric[type ?? "exponentialHistogram"] ?? metric["summary"]);
@@ -1233,7 +1243,8 @@ export function parseOtlpMetrics(input: Fields) {
             continue;
           }
           const labels = labelsOf(point["attributes"]);
-          const start = nanos(point["startTimeUnixNano"] ?? 0);
+          // Without one that can be read, nobody knows it, which is 0.
+          const start = nanos(number(point["startTimeUnixNano"]) ?? 0);
           const id = () => digest(origin, name, unit, kind, labels, bounds, start);
           readings.push({
             env,

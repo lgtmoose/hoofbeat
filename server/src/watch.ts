@@ -138,16 +138,26 @@ async function tally(
 const isPlanned = (config: JobConfig, from: number, to: number) =>
   (maintenanceOf(config, from)?.from ?? Infinity) < to;
 
-/** When a window that begins at `start` or later can be counted, without any planned time in it. */
-export function nextRoom(config: JobConfig, minutes: number, start: number): number | undefined {
+/**
+ * When a window that begins at `start` or later can be counted, without any planned time in it.
+ * That of a metric begins with a whole part of 5 minutes.
+ */
+export function nextRoom(
+  config: JobConfig,
+  minutes: number,
+  start: number,
+  isMetric = false,
+): number | undefined {
+  const step = isMetric ? PART : 1;
   // A moment more, as a count takes some time.
-  const length = (minutes + 1) * MINUTE + DELAY;
+  const length = minutes * MINUTE + (isMetric ? PART : MINUTE) + DELAY;
   // Each step reads every part of the setting, in 0.1 ms. Frequent work may leave only the weekend.
   const most = 4000 / (config.maintenance ?? "").split(/[;\n]/).length;
-  for (let [from, tries] = [start, 0]; tries < most; tries++) {
+  for (let [at, tries] = [start, 0]; tries < most; tries++) {
+    const from = Math.ceil(at / step) * step;
     const next = maintenanceOf(config, from);
     if (!next || next.from >= from + length) return from + minutes * MINUTE + DELAY;
-    from = next.until;
+    at = next.until;
   }
   return undefined;
 }
@@ -183,8 +193,9 @@ function tell(
   if (!isExplained && before && kindOf(before) !== kindOf(problem))
     return { ...all, isOther: true };
   if (!isExplained) return { ...all, problem, broke };
-  const { minutes = 60 } = job.site as Site;
-  return { ...all, again: nextRoom(job.config, minutes, Math.max(lost, over, start)) ?? null };
+  const { minutes = 60, kind } = job.site as Site;
+  const room = nextRoom(job.config, minutes, Math.max(lost, over, start), kind === "metric");
+  return { ...all, again: room ?? null };
 }
 
 /** Runs a check of a metric: one number of the last whole parts of 5 minutes. */

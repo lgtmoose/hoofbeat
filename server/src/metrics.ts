@@ -36,6 +36,11 @@ export interface Reading extends Place {
 const HOUR = 3_600_000;
 /** The shortest time that is told apart. */
 export const PART = HOUR / 12;
+/** The first part of so many hours until now. From a day on, it begins with a whole hour. */
+export const firstOf = (now: number, hours: number) => {
+  const size = hours < 24 ? 1 : 12;
+  return Math.floor((Math.floor(now / PART) - hours * 12) / size) * size;
+};
 /** The most sets of labels in a day, of one metric and of a project. */
 const MAX_SETS = 500;
 const MAX_ALL = 2000;
@@ -57,16 +62,21 @@ export interface Point {
   max: number;
   /** How many were at most this high, and higher than the step before. */
   steps: Map<number, number>;
+  /** The last one has no end, and begins here. With different boundaries, it is the lowest. */
+  last: number;
 }
-const none = (): Point => ({ count: 0, sum: 0, min: Infinity, max: -Infinity, steps: new Map() });
-const stepsOf = (bounds: number[], counts: number[]) =>
-  new Map(counts.map((count, index) => [bounds[index] ?? Infinity, count]));
+const none = (): Point => ({ count: 0, sum: 0, min: Infinity, max: -Infinity, ...stepsOf([], []) });
+const stepsOf = (bounds: number[], counts: number[]) => ({
+  steps: new Map(counts.map((count, index) => [bounds[index] ?? Infinity, count])),
+  last: counts.at(-1) ? (bounds.at(-1) ?? -Infinity) : Infinity,
+});
 export function merge(all: Iterable<Point>, into = none()): Point {
   for (const one of all) {
     into.count += one.count;
     into.sum += one.sum;
     into.min = Math.min(into.min, one.min);
     into.max = Math.max(into.max, one.max);
+    into.last = Math.min(into.last, one.last);
     for (const [bound, count] of one.steps)
       into.steps.set(bound, (into.steps.get(bound) ?? 0) + count);
   }
@@ -77,22 +87,21 @@ const SHARES = new Map([
   ["p95", 0.95],
   ["p50", 0.5],
 ]);
-/** The steps of a histogram, and the one that this number doesn't go past. */
-function stepOf({ steps }: Point, stat: string) {
+/** The boundary that this share of a histogram doesn't go past. */
+function boundOf({ steps }: Point, stat: string): number | undefined {
   const all = [...steps].sort(([a], [b]) => a - b);
   const counts = all.map(([, count]) => count);
-  return { bounds: all.map(([bound]) => bound), step: stepAt(counts, SHARES.get(stat) ?? 0) };
+  return all[stepAt(counts, SHARES.get(stat) ?? 0)]?.[0];
 }
-/** The last step has no end, so that is told as the one before. */
+/** In the last step, all that is known is where it begins. */
 function within(point: Point, stat: string): number | null {
-  const { bounds, step } = stepOf(point, stat);
-  return (step < 0 ? undefined : bounds[Math.min(step, bounds.length - 2)]) ?? null;
+  const bound = boundOf(point, stat);
+  const known = bound === Infinity ? point.last : bound;
+  return Number.isFinite(known) ? known! : null;
 }
 /** Is the number higher than what is told, in the last step? */
-export function isOver(point: Point, stat: string): boolean {
-  const { bounds, step } = stepOf(point, stat);
-  return step > 0 && step === bounds.length - 1;
-}
+export const isOver = (point: Point, stat: string): boolean =>
+  boundOf(point, stat) === Infinity && Number.isFinite(point.last);
 /** What can be said of a point, by the names in `STATS`. Null when nobody knows. */
 export function numbersOf(kind: Kind, point: Point | undefined): Record<string, number | null> {
   const { count, sum, min, max } = point ?? none();
@@ -196,7 +205,7 @@ export class Metrics {
         sum,
         min: isLevel ? sum : Infinity,
         max: isLevel ? sum : -Infinity,
-        steps: stepsOf(bounds, counts),
+        ...stepsOf(bounds, counts),
       };
       for (const one of [part, -1 - Math.floor(part / 12)]) {
         const key = `${set} ${one}`;
@@ -476,7 +485,7 @@ function pointOf(row: Row, bounds: number[]): Point {
     sum: Number(sum),
     min: Number(min ?? Infinity),
     max: Number(max ?? -Infinity),
-    steps: steps ? stepsOf(bounds, JSON.parse(steps as string) as number[]) : new Map(),
+    ...stepsOf(bounds, steps ? (JSON.parse(steps as string) as number[]) : []),
   };
 }
 

@@ -2,6 +2,7 @@
 import { draw } from "./charts.ts";
 import { filterOf, menu, placesOf, search, table, tabs } from "./frame.ts";
 import {
+  firstOf,
   isOver,
   labelsIn,
   merge,
@@ -65,19 +66,22 @@ export function metricPages(store: Store, clock: () => number, origin: string) {
     const text = params.get("text")?.trim().slice(0, 200).toLowerCase() ?? "";
     // About as many bars for each.
     const size = { 1: 1, 24: 12 }[hours] ?? 72;
+    const read = hours < 24 ? 1 : 12;
     const last = Math.floor(now / PART);
-    const first = Math.floor((last - hours * 12) / size) * size;
+    const first = firstOf(now, hours);
     const all = store.metrics.list(first * PART, filter, now);
+    const start = Math.floor(first / size);
     const found = all.filter(({ name, service }) =>
       `${name} ${service}`.toLowerCase().includes(text),
     );
     const places = placesOf(store, filter);
     const row = async ({ id, kind, unit, name, service, sets, ...place }: Metric) => {
-      const course = await store.metrics.course(sets, first, last, size);
+      const course = await store.metrics.course(sets, first, last, read);
+      const bars = Map.groupBy(course, ([part]) => Math.floor((part * read) / size));
       const [stat = "", words = ""] = Object.entries(STATS[kind])[0] ?? [];
-      const values = Array.from({ length: (last - first) / size + 1 }, (_, index) => {
-        const point = course.get(first / size + index);
-        return point && numbersOf(kind, point)[stat];
+      const values = Array.from({ length: Math.floor(last / size) - start + 1 }, (_, index) => {
+        const points = bars.get(start + index)?.map(([, point]) => point);
+        return points && numbersOf(kind, merge(points))[stat];
       });
       const known = values.filter((value) => typeof value === "number");
       const [low, high] = [Math.min(0, ...known), Math.max(0, ...known)];
@@ -157,7 +161,7 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
     const label = params.get("label")?.slice(0, 201) || undefined;
     const [size, each] = hours > 24 ? [12, "hour"] : [1, "5 minutes"];
     const last = Math.floor(now / PART);
-    const first = Math.floor((last - hours * 12) / size) * size;
+    const first = firstOf(now, hours);
     const found = store.metrics.one(id, first * PART, label, now);
     if (!found) return undefined;
     const { metric, places, sets } = found;

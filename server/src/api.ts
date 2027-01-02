@@ -11,7 +11,7 @@ import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
 import type { Fields, Kind, Shape, Who } from "./setup.ts";
 import { sameEnv, type IssueStatus, type Project, type Store } from "./store.ts";
-import { merge, numbersOf, PART, splitBy, labelsIn } from "./metrics.ts";
+import { firstOf, merge, numbersOf, PART, splitBy, labelsIn } from "./metrics.ts";
 import { DEVICES } from "./vitals.ts";
 import type { Page } from "./web.ts";
 
@@ -422,7 +422,7 @@ export function api(
         const now = clock();
         const size = Number(hours) > 24 ? 12 : 1;
         const last = Math.floor(now / PART);
-        const first = Math.floor((last - Number(hours) * 12) / size) * size;
+        const first = firstOf(now, Number(hours));
         const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
         const all = store.metrics.list(first * PART, { ...only, project: owner }, now);
         const metrics = [];

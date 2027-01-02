@@ -515,7 +515,11 @@ export async function save(
       throw new BadInput(
         "Count at least as often as the minutes that are counted, such as every 5 minutes. Add a maintenance for the hours when you are closed.",
       );
-    if (site && isWatched(site.kind) && !nextRoom(config, site.minutes ?? 60, who.now))
+    if (
+      site &&
+      isWatched(site.kind) &&
+      !nextRoom(config, site.minutes ?? 60, who.now, site.kind === "metric")
+    )
       throw new BadInput(
         "The maintenance leaves no time that is long enough to count. Choose fewer minutes.",
       );
