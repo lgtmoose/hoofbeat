@@ -226,7 +226,8 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   if (!known) {
     // Also when its address is wrong, and what is right would never be found out.
     const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a week`;
-    return tell(job, now, start, { reason, broke: week }, outage);
+    // Most come at least once a day, so there is time for that after an outage.
+    return tell(job, now, start, { reason, broke: week }, outage + DAY);
   }
   const all = store.metrics.list(start, { ...where, label }, now);
   const { name, kind, unit } = all[0] ?? known;
@@ -244,6 +245,16 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   if (exact === undefined && all.length) return fail(`${name} is a ${kind}, which has no ${stat}`);
   if (value === null && point.count)
     return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
+  // It would never say anything, also when nothing comes any more.
+  if (
+    (kind === "counter" || stat === "count") &&
+    least <= 0 &&
+    most === Infinity &&
+    least > -Infinity
+  )
+    return fail(
+      `The ${stat} of ${name} is never below 0, so the lowest that is right must be more`,
+    );
   const time = `in ${duration(minutes * 60)}`;
   // Short, but on the same side of the limits.
   const sideOf = (one: number) => [one < least, one > most].join();

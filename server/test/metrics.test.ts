@@ -915,6 +915,17 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
   await store.write(() => store.meta("cut 1", String(Date.now())));
   assert.match((await look(gone))[1]!, /^No numbers of nothing/);
 
+  // After a long outage, there is a day for the first number.
+  await outage(Date.now() - 20 * HOUR);
+  const late = await add({ name: "late", most: 1, url: "late" });
+  assert.equal((await look(late))[0], "new");
+  await outage(Date.now() - 25 * HOUR);
+  assert.match((await look(late))[1]!, /^No numbers of late came in a week/);
+  await outage(0);
+  // The sum of nothing is 0.
+  const never = await add({ name: "never", least: 0, url: "orders" });
+  assert.match((await look(never))[1]!, /^The sum of orders is never below 0/);
+
   // Above the last boundary, nobody knows how high it is.
   const histogram = (name: string, bounds: number[], bucketCounts: number[]) => ({
     name,
