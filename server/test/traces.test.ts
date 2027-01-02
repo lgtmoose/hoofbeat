@@ -722,8 +722,8 @@ test("counts from before their total time was kept stay when Hoofbeat is updated
   await store.close();
   const old = new DatabaseSync(join(folder, "state.db"));
   const version = Number(old.prepare("PRAGMA user_version").get()?.["user_version"]);
-  old.exec(`DROP TABLE vitals; DROP TABLE pages; ALTER TABLE requests DROP COLUMN ms;
-    ALTER TABLE deploys DROP COLUMN told; PRAGMA user_version = ${version - 3}`);
+  old.exec(`DROP TABLE vitals; DROP TABLE pages; DROP TABLE points; DROP TABLE series; DROP TABLE streams; ALTER TABLE requests DROP COLUMN ms;
+    ALTER TABLE deploys DROP COLUMN told; PRAGMA user_version = ${version - 4}`);
   old.close();
   store = await Store.open(folder);
   assert.deepEqual(await read(), [1, 108]);

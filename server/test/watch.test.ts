@@ -529,6 +529,21 @@ test("finds the weekend, whatever the day is", () => {
   assert.equal(nextRoom(config, 60, monday), monday + 5 * DAY - 5 * MINUTE + 61 * MINUTE);
 });
 
+test("a metric is looked at again when whole parts of 5 minutes are over", () => {
+  const monday = Date.parse("2026-12-28T00:00Z");
+  const again = (start: number, maintenance?: string) => {
+    const config = { ...DEFAULTS, timezone: "UTC", ...(maintenance && { maintenance }) };
+    return (nextRoom(config, 10, monday + start * MINUTE, true)! - monday) / MINUTE;
+  };
+  assert.equal(again(0), 11);
+  assert.equal(again(0.1), 16);
+  assert.equal(again(4.9), 16);
+  // It ends at 0:12. Another one that begins before it looks again is in its way too.
+  assert.equal(again(0, "5 0 * * * for 7 minutes"), 26);
+  assert.equal(again(0, "15 0 * * * for 5 minutes"), 31);
+  assert.equal(again(0, "16 0 * * * for 5 minutes"), 11);
+});
+
 test("refuses a search or limits that can't be right", async (t) => {
   const { add } = await start(t);
   const wrong = async (given: Fields, words: RegExp) =>

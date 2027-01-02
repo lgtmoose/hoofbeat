@@ -7,7 +7,7 @@ import { may, type User } from "./people.ts";
 import { clock, duration } from "./rules.ts";
 import { check, fromText, refusal, save, SHAPES, SITE, USUAL } from "./setup.ts";
 import { isIn, type Filter, type Job, type Store } from "./store.ts";
-import { isTooMuch, preview, searchOf } from "./watch.ts";
+import { isTooMuch, isWatched, preview, searchOf } from "./watch.ts";
 import { html, lately, LOOK, page, redirect, usually, type Html, type Page } from "./web.ts";
 
 const EVERY = [30, 60, 120, 300, 600, 900, 1800, 3600, 21_600, 86_400].map(
@@ -22,23 +22,30 @@ const WORDS = {
   domainDays: "Days",
   failures: "Failures in a row",
   minutes: "The minutes",
-  least: "The fewest events",
-  most: "The most events",
+  least: "The lowest that is right",
+  most: "The highest that is right",
 };
 
 /** What a check does, for the panel of its job page. */
 export const asks = ({ project, env, site }: Job): [string, Html | string][] => {
   if (!site) return [];
   const kind = KINDS[site.kind ?? "http"];
-  if (site.kind !== "events") return [[kind, [site.method, site.url].filter(Boolean).join(" ")]];
-  const query = new URLSearchParams({ ...searchOf(site.url), project: String(project), env });
-  return [[kind, html`<a href="/events?${query.toString()}">${wordsOf(site)}</a>`]];
+  if (!isWatched(site.kind)) return [[kind, [site.method, site.url].filter(Boolean).join(" ")]];
+  const place = { project: String(project), env };
+  const { name = "", ...search } = searchOf(site.url);
+  const query = new URLSearchParams({ ...(name ? { text: name } : search), ...place });
+  return [
+    [
+      kind,
+      html`<a href="/${name ? "metrics" : "events"}?${query.toString()}">${wordsOf(site)}</a>`,
+    ],
+  ];
 };
 
 /** What a check asks for, in a list. */
 const wordsOf = ({ kind, url, minutes = 60 }: Site) =>
-  kind === "events"
-    ? `${Object.values(searchOf(url)).join(", ") || "all"} in ${duration(minutes * 60)}`
+  isWatched(kind)
+    ? `${Object.values(searchOf(url)).filter(Boolean).join(", ") || "all"} in ${duration(minutes * 60)}`
     : url;
 
 export const restricted = ({ site }: Job) =>
@@ -72,6 +79,8 @@ function fields(
     html`<label>${words} <input name="${name}" value="${value(name)}" ${extra} /></label>`;
   // Not type="number": a browser can't show what is wrong with a field that is folded away.
   const whole = html`inputmode="decimal"`;
+  // The keypad for decimals on an iPhone has no minus.
+  const signed = html`inputmode="text"`;
   // A browser drops the first new line.
   const area = (name: string, words: string, hint: string) =>
     html`<label class="all"
@@ -117,7 +126,20 @@ ${value(name)}</textarea>
       ${button}
       <button name="preview" value="1" class="quiet">When would it have alerted?</button>
     </form>`;
-  const kinds = Object.entries(KINDS).filter(([kind]) => kind !== "events");
+  if (value("kind") === "metric")
+    return html`<form method="post" class="fields">
+      <input type="hidden" name="kind" value="metric" />
+      <div class="all">
+        ${input("url", "The name of a metric, or more, such as metric:?name=queue.size&label=queue=mail&stat=max", html`required maxlength="2000"`)}
+      </div>
+      ${!job && input("name", "Name (empty is that of the metric)", html`maxlength="100"`)} ${where}
+      ${env} ${input("minutes", "Minutes that count (empty is 10)", whole)}
+      ${input("least", "The lowest that is right (optional)", signed)}
+      ${input("most", "The highest that is right (optional)", signed)}
+      ${select("schedule", "How often it looks", every)}
+      ${input("failures", "Failures in a row before an alert", whole)} ${button}
+    </form>`;
+  const kinds = Object.entries(KINDS).filter(([kind]) => !isWatched(kind as Site["kind"]));
   return html`<form method="post" class="fields">
     <div class="all">
       ${input("url", "Address", html`required maxlength="2000" inputmode="url" placeholder="https://example.com/health"`)}
@@ -163,7 +185,8 @@ ${value(name)}</textarea>
         ${part(KINDS.events)}
         <small class="all">
           To hear when something stops arriving, search for it on the
-          <a href="/events">Events page</a> and choose "Tell me when these stop".
+          <a href="/events">Events page</a> and choose "Tell me when these stop". For a number that
+          your app sends, open it on the <a href="/metrics">Metrics page</a>.
         </small>
       </div>
     </details>
@@ -288,7 +311,10 @@ export async function checksPage(
       const kind = Object.hasOwn(KINDS, String(settings["kind"])) ? settings["kind"] : "http";
       const address = addressOf(kind as keyof typeof KINDS, form.get("url")?.trim());
       const { host, searchParams } = new URL(address);
-      place.name = (host || searchParams.get("text") || "events").slice(0, 200);
+      place.name = (host || searchParams.get("text") || searchParams.get("name") || "events").slice(
+        0,
+        200,
+      );
     }
     const given = check(shape, job ? [] : ["name"], { ...settings, ...(!job && place) }, WORDS);
     const target = job ? { id: job.id } : { isNew: true };

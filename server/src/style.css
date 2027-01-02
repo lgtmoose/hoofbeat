@@ -606,6 +606,10 @@ nav small {
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
+/* As wide on a phone. */
+.list .num.amount {
+  width: 132px;
+}
 .list td.num {
   color: var(--ink);
 }
@@ -1692,6 +1696,7 @@ svg g:hover {
   }
   #pages > a[href^="/endpoints"],
   #pages > a[href^="/speed"],
+  #pages > a[href^="/metrics"],
   #pages > a[href^="/releases"],
   #pages > a[href^="/events"] {
     display: none;

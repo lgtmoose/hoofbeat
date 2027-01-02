@@ -265,6 +265,7 @@ Not covered: pages that are loaded while Hoofbeat is down, crashes within the mo
 | Healthchecks pings by name | The host and key. Pings by UUID don't work yet                                                                                                                    |
 | OpenTelemetry logs         | `OTEL_EXPORTER_OTLP_ENDPOINT`, with JSON encoding and the key as a bearer token                                                                                   |
 | OpenTelemetry traces       | The same. See [Traces](#traces)                                                                                                                                   |
+| OpenTelemetry metrics      | The same. See [Metrics](#metrics)                                                                                                                                 |
 | Sentry SDKs                | The DSN. Errors, cron check-ins, the number of sessions, [traces](#traces) and [page speed](#page-speed) are kept; other data is ignored, and the answer names it |
 
 Tested with unmodified clients: Sentry's Node and Python SDKs, OpenTelemetry's [Node and Python SDKs](#traces) and its Collector. Others should work but haven't been tried. Hoofbeat is not affiliated with these projects.
@@ -517,7 +518,6 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20<project key>"
 export OTEL_SERVICE_NAME=shop
 export OTEL_RESOURCE_ATTRIBUTES=service.version=1.2.3,deployment.environment.name=production
-export OTEL_METRICS_EXPORTER=none
 node --require @opentelemetry/auto-instrumentations-node/register app.js
 ```
 
@@ -526,7 +526,7 @@ An app with `import` needs `--experimental-loader=@opentelemetry/instrumentation
 - **An app without a handler for SIGTERM no longer stops on it,** as OpenTelemetry has one that only sends what is left. Add `process.on("SIGTERM", () => setTimeout(() => process.exit(), 1000))`.
 - **Fastify's routes** need its own package, `@fastify/otel`: `await app.register(new FastifyOtel().plugin())` before the first route.
 
-In Python, set the same variables and two more:
+In Python, set the same variables and three more:
 
 ```bash
 pip install opentelemetry-distro opentelemetry-exporter-otlp-json-http
@@ -534,10 +534,11 @@ opentelemetry-bootstrap -a install
 
 export OTEL_TRACES_EXPORTER=otlp_json_http
 export OTEL_LOGS_EXPORTER=otlp_json_http
+export OTEL_METRICS_EXPORTER=otlp_json_http
 opentelemetry-instrument flask run
 ```
 
-This exporter is OpenTelemetry's own, and still a beta. Without those two, Python sends another format, which Hoofbeat refuses.
+This exporter is OpenTelemetry's own, and still a beta. Without all three, Python sends another format, which Hoofbeat refuses, or nothing at all.
 
 - **If nothing arrives,** such as with a wrong key, both say nothing by themselves. `OTEL_LOG_LEVEL=error` in Node and `OTEL_PYTHON_LOG_CORRELATION=true` in Python make them print why.
 - **When Hoofbeat can't be reached,** both try again for about 10 seconds, and then these requests aren't counted.
@@ -614,7 +615,7 @@ curl -H "$auth" "$api/traces/<trace ID>"
 
 Measured on one core of a 2.1 GHz Intel Xeon, with messages of 512 spans, 8 for each request, and 4 at once: about 38,000 spans a second were taken, and every request was counted. A million spans took 4.4 MB of disk, as 3% of the traces were kept. With 100 errors a second at the same time, all errors were stored: half were answered within 2 ms at 5,000 spans a second, as without spans, and 99% within 60 to 120 ms instead of 9. With as many spans as it can take, it was 12 and 129 ms, and the slowest took 0.9 seconds. The Endpoints page of 7 days took 0.8 seconds with 1,000 endpoints in 2 releases, which is 336,000 rows, and as many of the week before. That of 24 hours took 0.2 seconds. It reads in steps, so nothing else waited longer than 20 milliseconds, and a trace of 2,000 spans held up everything for 45. The worst traces that we could make, of up to 200,000 spans or 20 MB, held it up for up to about 130.
 
-Not covered: alerts for endpoints that get slower [without a deploy](#releases), metrics, protobuf and gRPC, which are refused, though a Collector can turn them into JSON. Calls over gRPC, jobs, queues and page loads aren't counted (for those, see [page speed](#page-speed)), and their details are kept only for 1 trace in 100 and with an error or a job run in them. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. An error that arrives after the spans of its request, such as one that our SDK had to send again, mostly has no link, as what is fast and didn't fail is gone by then. A log line alone doesn't keep its trace. A job that runs by itself, such as by a timer, has none unless your code starts one around it, as `beat()` doesn't. Our SDKs for other languages don't say the trace. The requests that count as "other endpoints" have no list of those with details. In a list of requests with details, a part of a trace in one message is one row, that of its longest request that failed, or else of its longest. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
+Not covered: alerts for endpoints that get slower [without a deploy](#releases), protobuf and gRPC, which are refused, though a Collector can turn them into JSON. Calls over gRPC, jobs, queues and page loads aren't counted (for those, see [page speed](#page-speed)), and their details are kept only for 1 trace in 100 and with an error or a job run in them. An exception on a span doesn't become an error, only its type and message are kept with the span: send errors with an SDK or as logs. The search and the Events page don't find traces. An error that arrives after the spans of its request, such as one that our SDK had to send again, mostly has no link, as what is fast and didn't fail is gone by then. A log line alone doesn't keep its trace. A job that runs by itself, such as by a timer, has none unless your code starts one around it, as `beat()` doesn't. Our SDKs for other languages don't say the trace. The requests that count as "other endpoints" have no list of those with details. In a list of requests with details, a part of a trace in one message is one row, that of its longest request that failed, or else of its longest. Details that OpenTelemetry has apart from attributes, such as links, other events of a span and most of its resource. A message that is sent twice, because its answer got lost, is counted twice.
 
 ## Page speed
 
@@ -648,13 +649,77 @@ curl -H "$auth" "$api/vitals?page=/orders/:id&by=device"
 
 You are told when a release made a page [slower](#releases). Not covered: alerts without a deploy, single loads, which element was slow, and other numbers, such as TTFB and FCP. What happens after a page was first hidden, such as in another tab, isn't counted, and neither is a page that comes back with the browser's "back" without being loaded, which Google counts as a visit of its own. In a single-page app, all of it belongs to the page that was loaded first, as in Google's own numbers, and moving to another page isn't measured. A page that was left before it showed anything isn't counted either. A phone that dies or a browser that is ended by the system can send nothing. Crawlers and tests with a real browser count as visitors. Two sites in one project share the pages with the same path: give each its own project. For the same reasons, the numbers that Sentry's SDK sends for those two are left out. Numbers of Sentry's SDKs before version 11, and of version 11 with `traceLifecycle: "static"`. If you use both SDKs, a load counts twice.
 
+## Metrics
+
+An app can send numbers that it measures itself, such as orders, the time of a payment or the size of a queue. You see each one over time, and can split it by a label and get an alert when it is too high or too low.
+
+In Node, with OpenTelemetry, set the variables of [traces](#traces), or only these for metrics alone if you add `OTEL_TRACES_EXPORTER=none`. Then count something:
+
+```js
+const { metrics } = require("@opentelemetry/api");
+const meter = metrics.getMeter("shop");
+
+const orders = meter.createCounter("orders");
+orders.add(1, { plan: "pro" });
+
+const time = meter.createHistogram("payment.time", { unit: "ms" });
+time.record(120);
+
+const size = meter.createObservableGauge("queue.size");
+size.addCallback((result) => result.observe(queue.length, { queue: "mail" }));
+```
+
+In Python, set those of [traces](#traces) too:
+
+```python
+from opentelemetry import metrics
+
+meter = metrics.get_meter("shop")
+orders = meter.create_counter("orders")
+orders.add(1, {"plan": "pro"})
+time = meter.create_histogram("payment.time", unit="s")
+time.record(0.12)
+```
+
+Both send every 60 seconds, and when the app stops. Libraries send some of their own too, such as `http.server.request.duration`. For an app that sends only these, set `OTEL_TRACES_EXPORTER=none` and `OTEL_LOGS_EXPORTER=none`.
+
+Tried with Node 24, `auto-instrumentations-node` 0.85 and `sdk-metrics` 3.2, in both ways that it can count, and with Python, `opentelemetry-distro` 0.67b2.
+
+```bash
+curl -H "$auth" "$api/metrics?env=production&hours=168"
+curl -H "$auth" "$api/metrics?name=orders&by=plan"
+
+# An alert when more than 100 mails wait, on average in 10 minutes
+curl -X PUT -H "$auth" --json '{"name": "mails", "kind": "metric", "url": "metric:?name=queue.size&label=queue=mail", "most": 100}' $api/checks
+```
+
+- **There are three kinds.** A counter says how much came in all. A gauge has an average, a highest and a lowest. What goes up and down, such as open connections, is a gauge too. A histogram has an average, a count, and the `p50` and `p95`: the value that half or 95% didn't go past.
+- **`p50` and `p95` are boundaries of the histogram,** so they are as exact as those are near each other. OpenTelemetry's own are 0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500 and 10000. For a time in seconds, set your own, as most would be "at most 5". What is above the last one is told as the last one, with "over" before the number of the whole time. For a check, it is higher than any `most`. When histograms with different boundaries come together, "over" names the lowest of their last ones that was passed.
+- **A metric is a name in one service and environment.** Where its kind or its unit differs, it is another one. Copies of an app count together.
+- **Gauges aren't added up.** Without a label, you see the average, the highest and the lowest of all labels and copies. So with 3 copies that have 10 open connections each, it says 10, not 30.
+- **Labels are what your code gives a number.** The first 10 by name are kept, with up to 100 characters each, and [secrets are removed](#secrets-and-personal-data) as from errors, also from the name of a metric. What is said about the whole app isn't kept, apart from its service and environment.
+- **A metric can have 500 sets of labels in a day.** With more, the label with the most values is left out for a week, and its numbers count together. After ten such labels, all others are left out too. An error on the Errors page names the metric and the label, such as an ID of a user. It is told once a day for a project, and the page of a metric says it always. A check of that label fails meanwhile.
+- **A project can have 2,000 sets of labels in a day.** New ones beyond that are refused, the answer says how many, and an error on the Errors page names the metric and the label with the most. Up to 500 more have room when they replace those with a label that is left out.
+- **A counter can begin again,** such as with a new version of the app. Most SDKs send how much it was since the start of the app, and Hoofbeat stores what came since the last message. A total that it hears of for the first time counts only when it is certain that all of it is new, as a number that is missing is better than one that counts twice. So nothing counts of what an app had before, when it had run for over an hour before its first message, was refused, or wasn't heard of for a day. What came while Hoofbeat was down counts in the first 5 minutes after it.
+- **A project can have 20,000 counters and histograms in a day,** where each set of labels counts again for each start of an app. New ones beyond that are refused, the answer says how many, and an error on the Errors page says so. So for a job that runs every minute, set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`. Then Node and Python send only what is new, and only an app with gauges counts here, as one for each start.
+- **Copies of an app need their own `service.instance.id`,** such as the workers of one server. Without it, two that began at the same time look like one, and only the one with the higher number counts.
+- **The time of a number** is when it was measured. One that comes more than an hour late counts in the hour before it arrived. Numbers of each 5 minutes are kept for 2 days, and those of each hour as long as events. So the chart of 7 days is by hour.
+- **An alert** is a check of the kind `metric`. Open a metric and choose **Tell me when it is too high or too low**. It compares one number of the last 10 minutes, or of any other minutes that 5 goes into and that fit into a day, with `least` and `most`. `stat` in its address says which number: `sum`, `avg`, `max`, `min`, `p50`, `p95` or `count`. Without it, that is the sum, the average or the `p95`. The link also names the service, the kind and the unit, so the check looks at what its page shows. Without a service, it takes those of all, and with several kinds or units it fails and says so. So it does for up to an hour after an app changes the unit, as the limit then means something else. It looks at whole parts of 5 minutes that ended a minute ago, so it sees a number 1 to 6 minutes after it came.
+- **When nothing came,** that is less than any `least`, but never more than `most`. So a check with only `most` says nothing while a metric is silent for some hours. But when nothing of what its address says came in a week, it fails, also when the name or a label is wrong. That can also be after a planned maintenance of a week or longer, until the first number. Like one that [counts events](#silence), it says nothing about the time of a planned maintenance or when Hoofbeat was down. Sums and counts in the 5 minutes after that aren't too high either. But when only an app couldn't reach Hoofbeat, what it counted meanwhile comes at once, and can be.
+- **A message can have 5,000 numbers.** A larger one is refused with a 413.
+- **A project key is no secret in a browser.** Whoever has it can send wrong numbers, use up the 2,000 sets of a day, or make you lose a label for a week. It never costs you errors.
+
+Measured on a 2.3 GHz Intel Xeon with 2,000 sets, 900 of them histograms, for a day: a message with all of them was answered in about 0.1 seconds, and nothing else runs in that time. That is about 20,000 numbers a second. The list took 0.15 seconds, and a histogram with 500 sets 0.4 seconds for 24 hours, or 0.7 seconds split by a label. That day took 33 MB, so 90 days would take about 350 MB, as only the hours stay. The most that anyone can make a project take is about 4 GB, outside the limit for events.
+
+Not covered: protobuf and gRPC, which are refused, though a [Collector](#traces) can turn them into JSON. Exponential histograms, summaries, and histograms without a sum, which are refused, and the answer says so. Exemplars, the lowest and highest of a histogram, the description of a metric, and which release or copy of an app sent a number. Metrics of Sentry's SDKs. Sums with other metrics, such as a share of two. Alerts that compare with the usual, or for each value of a label: add a check for each. A counter that reached its first number before the SDK first sent it, and says that it doesn't know since when, misses that first number. OpenTelemetry for Node does so for observable counters. A message with `delta` that is sent twice, because its answer got lost, is counted twice. In a project where some apps ended or began again in the last days, or that was at its limit, a label that comes for the first time in an app that runs for longer can miss its first number, when its SDK says the start of the app for it.
+
 ## The pages
 
 The side bar has all pages, and counts the jobs that fail or are late, the open errors and the open alerts. The project and the environment that you choose there stay in the address and go along with every link and form inside Hoofbeat. A new check or channel starts with them.
 
 **Keys:** `Ctrl K` or `Cmd K` jumps to a page, or to a job or an open error of the chosen project and environment. `/` goes to the search of a list, `j` and `k` to the next and previous row, `Enter` opens it, `x` chooses it, and `e` marks errors as fixed. In the timeline of a trace, the arrow keys go up and down, and open and close a span. `?` shows all of them.
 
-The lists of jobs, errors, alerts, releases, endpoints and the speed of pages update by themselves every 30 seconds, but not while you type, choose, select text or have something open. Those of endpoints and pages of 7 days don't. The list of errors doesn't while it is searched for a tag, or in a tab that you don't look at. When Hoofbeat doesn't answer, the page says since when it is old, at the bottom and in the title of its tab. The pages of one job, error or alert don't update by themselves. All of this needs JavaScript, from Hoofbeat's own address. Without it, the pages work with links and buttons, and all of these lists but the errors reload.
+The lists of jobs, errors, alerts, releases, endpoints, metrics and the speed of pages update by themselves every 30 seconds, but not while you type, choose, select text or have something open. Those of endpoints, metrics and pages of 7 days don't. The list of errors doesn't while it is searched for a tag, or in a tab that you don't look at. When Hoofbeat doesn't answer, the page says since when it is old, at the bottom and in the title of its tab. The pages of one job, error or alert don't update by themselves. All of this needs JavaScript, from Hoofbeat's own address. Without it, the pages work with links and buttons, and all of these lists but the errors reload.
 
 The list of errors shows how often each came on the last 14 days. That is left out while a search runs, or when counting takes over half a second (5 million errors took 30 milliseconds here). The page of one error shows its last 30 days, or its last 48 hours when it is less than 2 days old.
 
@@ -800,7 +865,7 @@ Before anything is stored, Hoofbeat removes passwords, tokens, cookies, private 
 
 ## Old data
 
-Runs, errors, logs, traces, page speed, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
+Runs, errors, logs, traces, page speed, metrics, closed alerts and the activity log are deleted after 90 days, or `HOOFBEAT_KEEP_DAYS`. Jobs, open alerts, open incidents and the status page's 90 days of history stay. Incidents are deleted 90 days after they were resolved, or later if you keep more days. The space is used again for new events, but the file hardly shrinks.
 
 Logs, runs, errors and traces may take a quarter of the disk, or `HOOFBEAT_MAX_GB`. Past that, Hoofbeat deletes them early: first [traces](#traces), then the oldest of the project that holds the most text (before compression). So a small project keeps all its events, also when it is a larger one that floods. (If thousands of events of version 0.3 or older hold hundreds of KB each, nothing is deleted early until they have expired, and `/health` says so.) Text that repeats itself counts in full, though it takes little of the disk. One event keeps up to 100 KB: past that, its longest texts lose their middle, and its longest lists their end. Issues with their counts, jobs, alerts and the status page's history stay. It looks every 10 seconds, so only a flood of several megabytes a second can still fill the disk, and tells you with a warning on the Errors page of the first project, once a day at most. The rest of the disk is for jobs and issues, a backup next to the data, the new one that replaces it, and the copy that an upgrade on AWS makes.
 

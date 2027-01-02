@@ -123,7 +123,7 @@ export function serve(
   ) {
     const now = clock();
     const at = isLate ? Math.max(now - KEPT_MS, made) : now;
-    const { pings, events, visits = [], traces = [], vitals = [] } = batch;
+    const { pings, events, visits = [], traces = [], vitals = [], metrics } = batch;
     const { types = [], problems = [] } = batch;
     const { errors, ignored } = await store.write(() => {
       const errors = [...problems];
@@ -142,6 +142,8 @@ export function serve(
       const names = types.filter((one) => /^(span|transaction)$/.test(one));
       if (traces.length) attempt(names, () => store.traces.add(owner, traces, now));
       if (vitals.length) attempt(names, () => store.vitals.add(owner, vitals, now));
+      if (metrics?.readings.length)
+        attempt([], () => store.metrics.add(owner, metrics.readings, metrics.refused, now));
       const faults = errors.filter((error) => !isRefusal(error));
       // What is lost costs nothing else. When there is nothing else, the sender must notice, and
       // isn't blamed for a fault of ours. What is thrown gets into the log by itself.
@@ -284,26 +286,31 @@ export function serve(
     });
   }
 
-  /** OpenTelemetry's data. `parse` also says how many spans it can't read. */
+  /** OpenTelemetry's data. `refused` is what the answer calls those that aren't stored, and `parse`
+   * also says how many they are, and why. */
   async function otlp(
     request: IncomingMessage,
-    parse: (sent: Record<string, unknown>) => Partial<ingest.Batch> & { refused?: number },
+    what: string,
+    parse: (
+      sent: Record<string, unknown>,
+    ) => Partial<ingest.Batch> & { refused?: Map<string, number> },
   ) {
     const owner = project(bearer(request) ?? String(request.headers["x-hoofbeat-key"]));
     if (!request.headers["content-type"]?.includes("json"))
       throw new BadInput(
-        "Only OTLP over HTTP with JSON is supported so far. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json, or in Python OTEL_TRACES_EXPORTER=otlp_json_http and OTEL_LOGS_EXPORTER=otlp_json_http.",
+        "Only OTLP over HTTP with JSON is supported so far. Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json, or in Python OTEL_TRACES_EXPORTER=otlp_json_http, OTEL_LOGS_EXPORTER=otlp_json_http and OTEL_METRICS_EXPORTER=otlp_json_http.",
         415,
       );
     return withBody(request, (body) =>
       once(request, owner, body, async () => {
-        const { refused, ...batch } = parse(ingest.parseJson(body));
+        const { refused = new Map(), ...batch } = parse(ingest.parseJson(body));
         const all = { pings: [], events: [], ignored: [], ...batch };
         const agent = request.headers["user-agent"];
         await record(owner, all, undefined, false, agent);
-        const errorMessage = `${refused} spans have no valid IDs or times.`;
+        const count = [...refused.values()].reduce((a, b) => a + b, 0);
+        const errorMessage = [...refused].map(([why, some]) => `${some} ${why}.`).join(" ");
         // JSON has OTLP's 64-bit numbers as text.
-        return { partialSuccess: refused ? { rejectedSpans: String(refused), errorMessage } : {} };
+        return { partialSuccess: count ? { [what]: String(count), errorMessage } : {} };
       }),
     );
   }
@@ -416,9 +423,13 @@ export function serve(
       return {};
     }
     if (method === "POST" && pathname === "/v1/logs")
-      return otlp(request, (sent) => ({ events: ingest.parseOtlpLogs(sent, clock()) }));
+      return otlp(request, "rejectedLogRecords", (sent) => ({
+        events: ingest.parseOtlpLogs(sent, clock()),
+      }));
     if (method === "POST" && pathname === "/v1/traces")
-      return otlp(request, (sent) => ingest.parseOtlpTraces(sent, clock()));
+      return otlp(request, "rejectedSpans", (sent) => ingest.parseOtlpTraces(sent, clock()));
+    if (method === "POST" && pathname === "/v1/metrics")
+      return otlp(request, "rejectedDataPoints", ingest.parseOtlpMetrics);
     if (method === "POST" && pathname === "/v1/sessions")
       return visit(request, bearer(request), (sent) => ({ visits: [ingest.parseVisit(sent)] }));
     // With a header, a browser would first ask whether it may, while its page is being left.

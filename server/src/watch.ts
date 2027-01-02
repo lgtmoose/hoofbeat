@@ -1,10 +1,14 @@
-// Checks that count events: tells when they stop, or when there are more or fewer than usual.
+// Checks that count events: tells when they stop, or when there are more or fewer than usual. Also
+// those of a metric, which tell when it is too high or too low.
 import type { Result, Site } from "./checks.ts";
+import { EVERY, isOver, numbersOf, merge, PART, STATS } from "./metrics.ts";
 import { duration, maintenanceOf, nextDue, type JobConfig } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
 
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
+/** Is it about what arrives here? Such a check asks no address. */
+export const isWatched = (kind: Site["kind"] | null) => kind === "events" || kind === "metric";
 /** What was sent now can still be on its way, and SDKs collect some before they send them. */
 const DELAY = MINUTE;
 /** How many weeks say what is usual. With the 30 days of a preview, all are within the usual 90. */
@@ -47,10 +51,14 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
   return { from, to, low: from - spread, high: to + spread };
 }
 
+/** As a person reads it, and never long enough to be taken for the number of a card. */
+const show = (value: number) =>
+  Math.abs(value) < 1e12 ? String(value) : Number(value.toPrecision(12)).toExponential();
+
 /** What a reason told about: too few, too many, or something else. */
 function kindOf(reason = "") {
   if (/^(No|Only) /.test(reason)) return "few";
-  return /^\d/.test(reason) ? "many" : "other";
+  return /^(Over )?-?\d/.test(reason) ? "many" : "other";
 }
 const isStop = (reason?: string) => kindOf(reason) === "few";
 
@@ -134,21 +142,143 @@ async function tally(
 const isPlanned = (config: JobConfig, from: number, to: number) =>
   (maintenanceOf(config, from)?.from ?? Infinity) < to;
 
-/** When a window that begins at `start` or later can be counted, without any planned time in it. */
-export function nextRoom(config: JobConfig, minutes: number, start: number): number | undefined {
+/**
+ * When a window that begins at `start` or later can be counted, without any planned time in it.
+ * That of a metric begins with a whole part of 5 minutes.
+ */
+export function nextRoom(
+  config: JobConfig,
+  minutes: number,
+  start: number,
+  isMetric = false,
+): number | undefined {
+  const step = isMetric ? PART : 1;
   // A moment more, as a count takes some time.
-  const length = (minutes + 1) * MINUTE + DELAY;
+  const length = minutes * MINUTE + (isMetric ? PART : MINUTE) + DELAY;
   // Each step reads every part of the setting, in 0.1 ms. Frequent work may leave only the weekend.
   const most = 4000 / (config.maintenance ?? "").split(/[;\n]/).length;
-  for (let [from, tries] = [start, 0]; tries < most; tries++) {
+  for (let [at, tries] = [start, 0]; tries < most; tries++) {
+    const from = Math.ceil(at / step) * step;
     const next = maintenanceOf(config, from);
     if (!next || next.from >= from + length) return from + minutes * MINUTE + DELAY;
-    from = next.until;
+    at = next.until;
   }
   return undefined;
 }
 
-/** Runs such a check. `slow` keeps since when one can't be counted, and when it was last tried. */
+/** How long the counting took says nothing, so a run without a number has none. */
+const none = { seconds: 0, certificates: [], hasSent: false, metrics: {} };
+/** What is wrong until now. */
+const reasonOf = ({ state: { status, reason } }: Job) =>
+  status === "failing" ? reason : undefined;
+
+/** When Hoofbeat was last back after it was down. */
+const outageOf = (store: Store) => Number(store.meta("outage") ?? 0);
+
+/** Says what is wrong since `start`, unless something else explains it. */
+function tell(
+  job: Job,
+  now: number,
+  start: number,
+  found: { reason: string; broke: number; metrics?: Record<string, number> },
+  /** Until when some can be missing. With `isSum`, they came later, all at once. */
+  lost: number,
+  isSum = false,
+): Result {
+  const { reason: problem, broke, metrics } = found;
+  const before = reasonOf(job);
+  const { calm = 0, quiet } = job.state;
+  const over = quiet ? Math.min(quiet, now) : calm;
+  const isExplained =
+    (lost > start && (isStop(problem) || isSum)) ||
+    over > start ||
+    isPlanned(job.config, start, now);
+  const all = { ...none, ...(metrics && { metrics }) };
+  // Too many are over when they stop. It counts again soon, and that alerts, as it is another trouble.
+  if (!isExplained && before && kindOf(before) !== kindOf(problem))
+    return { ...all, isOther: true };
+  if (!isExplained) return { ...all, problem, broke };
+  const { minutes = 60, kind } = job.site as Site;
+  const room = nextRoom(job.config, minutes, Math.max(lost, over, start), kind === "metric");
+  return { ...all, again: room ?? null };
+}
+
+/** Runs a check of a metric: one number of the last whole parts of 5 minutes. */
+export async function measure(store: Store, job: Job): Promise<Result> {
+  const { url, minutes = 60, least = -Infinity, most = Infinity } = job.site as Site;
+  const now = Date.now();
+  const last = Math.floor((now - DELAY) / PART) - 1;
+  const first = last + 1 - (minutes * MINUTE) / PART;
+  const { stat: given, label, ...only } = searchOf(url);
+  const { project, env } = job;
+  const where = { ...only, project, env };
+  const start = first * PART;
+  // Some are sent once a day, and one of those can be late or get lost.
+  const week = now - 7 * DAY;
+  const fail = (problem: string) => ({ ...none, problem });
+  const isGone = (one: string) => one === EVERY || label!.startsWith(`${one}=`);
+  if (label && store.metrics.list(week, where, now).some(({ leftOut }) => leftOut.some(isGone)))
+    return fail(
+      `The label ${label.split("=")[0]} had too many values, so it is left out for a week and can't be checked`,
+    );
+  const [known] = store.metrics.list(week, { ...where, label }, now);
+  const outage = outageOf(store);
+  if (!known) {
+    // Also when its address is wrong, and what is right would never be found out.
+    const reason = `No numbers of ${[...Object.values(only), label].filter(Boolean).join(", ")} came in a week`;
+    // It ended then, unless it never came.
+    const broke = store.metrics.list(0, { ...where, label }, now).length ? week : start;
+    // Most come at least once a day, so there is time for that after an outage.
+    return tell(job, now, start, { reason, broke }, outage + DAY);
+  }
+  const all = store.metrics.list(start, { ...where, label }, now);
+  const { name, kind, unit } = all[0] ?? known;
+  if (all.some((one) => one.kind !== kind || one.unit !== unit))
+    return fail(
+      `${name} is sent with several kinds or units, so add both to its address, such as &kind=gauge&unit=ms`,
+    );
+  const stat = given ?? (Object.keys(STATS[kind])[0] as string);
+  const sets = all.flatMap((one) => one.sets);
+  const course = await store.metrics.course(sets, first, last, 1);
+  const point = merge(course.values());
+  const exact = numbersOf(kind, point)[stat];
+  // Three times 0.1 is a little more than 0.3.
+  const value = exact ? Number(exact.toPrecision(12)) : (exact ?? null);
+  if (exact === undefined && all.length) return fail(`${name} is a ${kind}, which has no ${stat}`);
+  if (value === null && point.count)
+    return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
+  const time = `in ${duration(minutes * 60)}`;
+  // Short, but on the same side of the limits.
+  const sideOf = (one: number) => [one < least, one > most].join();
+  const short = Array.from({ length: 7 }, (_, n) => Number((value ?? 0).toPrecision(6 + n)));
+  const shown = show(short.find((one) => sideOf(one) === sideOf(value ?? 0)) ?? 0);
+  const metrics = value === null ? undefined : { [stat]: value };
+  // Nobody knows how high it is then, so it is never too low.
+  const over = isOver(point, stat);
+  // Nothing at all is never too high, and always too low, also where the sum of it is 0.
+  const few = value === null || !course.size ? "No value" : `Only ${shown} for the ${stat}`;
+  const isFew = least > -Infinity && !over && (!course.size || (value ?? -Infinity) < least);
+  const reason = isFew
+    ? `${few} of ${name} ${time}, expected at least ${show(least)}`
+    : most < Infinity &&
+      (over || (value ?? -Infinity) > most) &&
+      `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${show(most)}`;
+  if (reason) {
+    // What apps counted while Hoofbeat was down came right after it. Is it too high without that too?
+    const back = Math.floor(outage / PART);
+    const rest = [...course].filter(([part]) => part !== back && part !== back + 1);
+    const own = numbersOf(kind, merge(rest.map(([, one]) => one)))[stat] ?? 0;
+    const isSum = (stat === "sum" || stat === "count") && !(own > most);
+    const lost = outage + (isSum ? PART : 0);
+    // Too many are over when they stop, and what caused it is mostly near the end.
+    const broke = isFew ? start : (last + 1) * PART;
+    const found = { reason, broke, ...(metrics && { metrics }) };
+    return tell(job, now, start, found, lost, isSum);
+  }
+  return { ...none, ...(metrics && { metrics }) };
+}
+
+/** Runs a check of events. `slow` keeps since when one can't be counted, and when it was last tried. */
 export async function countEvents(
   store: Store,
   job: Job,
@@ -157,9 +287,7 @@ export async function countEvents(
   const site = job.site as Site;
   const now = Date.now();
   const end = now - DELAY;
-  const none = { seconds: 0, certificates: [], hasSent: false };
-  const { status, reason } = job.state;
-  const before = status === "failing" ? reason : undefined;
+  const before = reasonOf(job);
   // A backup or another query can be the reason, so only what goes on is told.
   const wait = (problem: string): Result => {
     const [first, last] = slow.get(job.id) ?? [now, now];
@@ -191,27 +319,10 @@ export async function countEvents(
     if (!found) return { ...none, metrics };
     if (!found.reason) return { ...none, again: null };
     const start = end - counted.size;
-    // Hoofbeat was down, or has deleted some to make room.
-    const { calm = 0, quiet } = job.state;
-    const over = quiet ? Math.min(quiet, now) : calm;
-    const lost = Math.max(Number(store.meta("outage") ?? 0), store.cutUntil(job.project, job.env));
-    const isExplained =
-      (lost > start && isStop(found.reason)) || over > start || isPlanned(job.config, start, now);
-    // Too many are over when they stop. It counts again soon, and that alerts, as it is another trouble.
-    if (!isExplained && before && kindOf(before) !== kindOf(found.reason))
-      return { ...none, metrics, isOther: true };
-    if (!isExplained)
-      return {
-        ...none,
-        metrics,
-        problem: found.reason,
-        broke: start + (found.part ?? 1) * counted.size,
-      };
-    return {
-      ...none,
-      metrics,
-      again: nextRoom(job.config, minutes, Math.max(lost, over, start)) ?? null,
-    };
+    const broke = start + (found.part ?? 1) * counted.size;
+    // Or some were deleted to make room.
+    const lost = Math.max(outageOf(store), store.cutUntil(job.project, job.env));
+    return tell(job, now, start, { reason: found.reason, broke, metrics }, lost);
   } catch (error) {
     if (!isTooMuch(error)) throw error;
     return wait("Counting the events took too long. Choose fewer minutes");

@@ -19,6 +19,7 @@ import { SourceMaps } from "./sourcemaps.ts";
 import type { TraceSpan } from "./timeline.ts";
 import { MAX_PARTS, Traces, type Span } from "./traces.ts";
 import { Vitals } from "./vitals.ts";
+import { Metrics } from "./metrics.ts";
 import {
   DEFAULTS,
   OUTAGE_MS,
@@ -611,6 +612,23 @@ const MIGRATIONS = [
      PRIMARY KEY (page, hour, release)) WITHOUT ROWID;`,
   // Whether it was told which endpoints (1) and pages (2) got worse with a deploy. See slower.ts.
   "ALTER TABLE deploys ADD COLUMN told INTEGER;",
+  // What apps measure themselves: each set of labels, its numbers in every 5 minutes and, with the
+  // part -1, in every hour, and the last value of those that count from a start on. See metrics.ts.
+  `CREATE TABLE series (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL REFERENCES projects,
+     env TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+     unit TEXT NOT NULL, bounds TEXT NOT NULL, labels TEXT NOT NULL, dropped TEXT NOT NULL,
+     last INTEGER NOT NULL, UNIQUE (project, env, service, name, kind, unit, bounds, labels));
+   CREATE INDEX series_last ON series (project, last);
+   CREATE TABLE points (
+     series INTEGER NOT NULL, hour INTEGER NOT NULL, part INTEGER NOT NULL,
+     count REAL NOT NULL, sum REAL NOT NULL, min REAL, max REAL, steps TEXT,
+     PRIMARY KEY (series, hour, part)) WITHOUT ROWID;
+   CREATE TABLE streams (
+     project INTEGER NOT NULL REFERENCES projects, id TEXT NOT NULL, hour INTEGER NOT NULL,
+     start REAL NOT NULL, time REAL NOT NULL, value TEXT NOT NULL,
+     PRIMARY KEY (project, id)) WITHOUT ROWID;
+   CREATE INDEX streams_hour ON streams (project, hour);`,
 ];
 
 /**
@@ -683,6 +701,7 @@ export class Store {
   readonly maps = new SourceMaps(this);
   readonly traces = new Traces(this);
   readonly vitals = new Vitals(this);
+  readonly metrics = new Metrics(this);
   /** When the results of those checks last reached the disk. */
   saved = Date.now();
   /** How long one search may take. */
@@ -935,13 +954,13 @@ export class Store {
     return found && this.owner(String(found["key"]), now);
   }
 
-  /** Those with a job, an alert, an error, a deploy, sessions, requests or visits. */
+  /** Those with a job, an alert, an error, a deploy, sessions, requests, visits or metrics. */
   environments(project: number): string[] {
     const from = ["jobs", "alerts", "issues", "deploys"].map(
       (table) => `SELECT same_env(env) AS env FROM ${table} WHERE project = ?1`,
     );
     // Anyone can make some up, so only the latest of these.
-    for (const table of ["visits", "endpoints", "pages"])
+    for (const table of ["visits", "endpoints", "pages", "series"])
       from.push(`SELECT env FROM (SELECT same_env(env) AS env FROM ${table} WHERE project = ?1
         AND env <> '' GROUP BY 1 ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`);
     return this.rows(`${from.join(" UNION ")} ORDER BY env`, project).map(({ env }) => String(env));
@@ -972,6 +991,7 @@ export class Store {
       this.#erase(id);
       this.run("DELETE FROM keys WHERE project = ?", id);
       this.run("DELETE FROM filters WHERE project = ?", id);
+      this.run("DELETE FROM streams WHERE project = ?", id);
       this.run("DELETE FROM map_files WHERE project = ?", id);
       this.run("DELETE FROM projects WHERE id = ?", id);
       this.run("DELETE FROM meta WHERE name = ?1 OR instr(name, ?1 || ' ') = 1", `cut ${id}`);
@@ -1023,6 +1043,7 @@ export class Store {
       "issues",
       "jobs",
       "pages",
+      "series",
       "visits",
     ])
       this.run(`DELETE FROM ${table} ${where}`, ...values);
@@ -2505,6 +2526,18 @@ export class Store {
       );
       this.run("DELETE FROM visits WHERE last < ?", before);
       this.run("DELETE FROM crashes WHERE time < ?", before);
+      // Those a day older than the last one of the project, as after an outage all are only late.
+      // If one comes again, it isn't new: "" keeps the last start of what is gone.
+      this.run(
+        `INSERT OR REPLACE INTO streams
+           SELECT project, '', newest, max(min(start, (hour + 1) * 3600000)), 0, '[]'
+           FROM (SELECT *, max(hour) OVER (PARTITION BY project) AS newest FROM streams)
+           WHERE hour < newest - 24 OR id = '' GROUP BY project`,
+      );
+      this.run(
+        `DELETE FROM streams WHERE
+           hour < (SELECT max(hour) FROM streams AS other WHERE project = streams.project) - 24`,
+      );
       this.maps.prune(before);
       this.meta("pruned", String(Math.max(before, Number(this.meta("pruned") ?? 0))));
       this.run("DELETE FROM activity WHERE time < ?", before);
@@ -2696,7 +2729,12 @@ export class Store {
   }
 
   /** Warns with an error of Hoofbeat's own, once a day for each project. */
-  tellOnce(project: number, what: "full" | "endpoints" | "pages", message: string, now: number) {
+  tellOnce(
+    project: number,
+    what: "full" | "endpoints" | "pages" | "labels" | "metrics" | "streams",
+    message: string,
+    now: number,
+  ) {
     const told = what === "full" ? "told full" : `told ${what} ${project}`;
     if (Math.abs(now - Number(this.meta(told) ?? 0)) < 86_400_000) return;
     // Nobody else can know it, and send an error that this one would be counted under.

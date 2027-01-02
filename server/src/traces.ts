@@ -59,10 +59,12 @@ export const nameOf = (release: string) => release.slice(0, MAX_RELEASE).toWellF
  * only one, and one for the release that was deployed last. Anyone with the public key could fill the disk otherwise.
  */
 const MAX_ROWS = 48;
-/** Each kind of counts: the table of what is counted, that of its hours, and what links the two. */
+/** Each kind of counts: the table of what is counted, that of its hours, what links the two, and
+ * which of its rows go sooner. */
 const TABLES = [
-  ["endpoints", "requests", "endpoint"],
-  ["pages", "vitals", "page"], // See vitals.ts.
+  ["endpoints", "requests", "endpoint", "FALSE"],
+  ["pages", "vitals", "page", "FALSE"], // See vitals.ts.
+  ["series", "points", "series", "part >= 0 AND hour < unixepoch() / 3600 - 48"], // See metrics.ts.
 ] as const;
 /** All others beyond the most endpoints, from any environment, so it has none. */
 const OTHERS = "other endpoints";
@@ -638,6 +640,11 @@ export class Traces {
       );
       this.#store.run(`UPDATE ${names} SET last = ?1 - 1 WHERE last > ?1`, next);
     }
+    this.#store.run(
+      "UPDATE streams SET hour = ?1 - 1, start = min(start, ?2) WHERE hour > ?1",
+      next,
+      now,
+    );
   }
 
   /** Deletes the counts from before a time, and those of endpoints and pages that are gone. */
@@ -656,7 +663,7 @@ export class Traces {
 
   /** Goes on for 5 ms, from this endpoint or page. Returns where to go on. */
   #pruneSome(
-    [names, counts, key]: (typeof TABLES)[number],
+    [names, counts, key, sooner]: (typeof TABLES)[number],
     from: number,
     hour: number,
   ): number | undefined {
@@ -667,7 +674,7 @@ export class Traces {
       if (typeof id !== "number") return undefined;
       this.#store.run(
         `DELETE FROM ${counts} WHERE ${key} = ?1
-           AND (hour < ?2 OR NOT EXISTS (SELECT 1 FROM ${names} WHERE id = ?1))`,
+           AND (hour < ?2 OR ${sooner} OR NOT EXISTS (SELECT 1 FROM ${names} WHERE id = ?1))`,
         id,
         hour,
       );

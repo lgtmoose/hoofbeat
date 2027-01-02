@@ -3,6 +3,8 @@
 import { isIP, isIPv4, isIPv6 } from "node:net";
 import type { Rule, Secrets, Site } from "./checks.ts";
 import { BadInput } from "./ingest.ts";
+import { ALL_STATS } from "./metrics.ts";
+import { isWatched } from "./watch.ts";
 
 export const KINDS = {
   http: "Web page or API",
@@ -10,6 +12,7 @@ export const KINDS = {
   tcp: "TCP port",
   dns: "DNS record",
   events: "Events that arrive here",
+  metric: "Metric that is sent here",
 } as const;
 export const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 export const RULES: Rule[] = ["equals", "contains", "exists"];
@@ -60,6 +63,22 @@ export function addressOf(kind: keyof typeof KINDS, given?: string): string {
     }
     return `events:?${new URLSearchParams([...found]).toString()}`;
   }
+  if (kind === "metric") {
+    const all = given.startsWith("metric:") ? new URLSearchParams(given.slice(7)) : { name: given };
+    const found = new URLSearchParams(all);
+    const isRight = ([name, value]: [string, string]) =>
+      name === "stat"
+        ? ALL_STATS.includes(value)
+        : (["service", "unit"].includes(name) ||
+            (["name", "label", "kind"].includes(name) && value)) &&
+          value.length <= 201;
+    const isTwice = new Set(found.keys()).size < found.size;
+    if (!found.get("name") || isTwice || ![...found].every(isRight))
+      throw new BadInput(
+        `A metric has a name, and can have service, label, kind, unit and stat, each once, such as metric:?name=queue.size&label=queue=mail&stat=max. The stat is one of ${ALL_STATS.join(", ")}.`,
+      );
+    return `metric:?${new URLSearchParams(Object.fromEntries(found)).toString()}`;
+  }
   const url = URL.canParse(given) ? new URL(given) : undefined;
   if (!url || !/^https?:$/.test(url.protocol))
     throw new BadInput("The address must start with https:// or http://.");
@@ -105,17 +124,27 @@ export function readSite(merged: Site, given: Record<string, unknown>, old?: Kno
   if (kind !== "http") drop("headerIs", "headerValue");
   const isSite = kind === "http" || kind === "mcp";
   if (site.domainDays === 14 || !isSite) drop("domainDays");
-  if (kind === "events") {
-    const { minutes = 60, expect = "some", least = 0, most = Infinity } = site;
+  if (isWatched(kind)) {
+    const isMetric = kind === "metric";
+    const { minutes = isMetric ? 10 : 60, expect = isMetric ? "limits" : "some" } = site;
+    const { least = isMetric ? -Infinity : 0, most = Infinity } = site;
     Object.assign(site, { minutes, expect });
     if (1440 % minutes)
       throw new BadInput("The minutes must fit into a day, such as 5, 20, 60 or 1440.");
+    if (isMetric && (minutes % 5 || expect !== "limits"))
+      throw new BadInput("A metric needs limits, and minutes that 5 goes into, such as 10.");
     const hasLimit = Boolean(given["least"]) || (given["most"] ?? "") !== "";
     if (expect !== "limits" && hasLimit)
       throw new BadInput("The fewest and the most events need limits as what is right.");
     if (expect !== "limits") drop("least", "most");
-    else if (least > most || (!least && most === Infinity))
-      throw new BadInput("Give the least or the most events that are right, or both.");
+    else if (
+      least > most ||
+      (!isMetric && ![least, most].every((one) => one >= 0 && !(one % 1 > 0))) ||
+      (most === Infinity && (isMetric ? least === -Infinity : !least))
+    )
+      throw new BadInput(
+        `Give the least or the most ${isMetric ? "that is" : "events that are"} right, or both.`,
+      );
   } else drop("minutes", "expect", "least", "most");
   if (!isSite) return done();
 

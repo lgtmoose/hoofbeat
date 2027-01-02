@@ -409,6 +409,7 @@ test("the description has every route, and every route that it has answers", asy
     "GET /events",
     "GET /endpoints",
     "GET /traces/{trace}",
+    "GET /metrics",
     "GET /vitals",
     "POST /backup",
     "GET /openapi.json",

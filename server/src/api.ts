@@ -11,6 +11,16 @@ import * as setup from "./setup.ts";
 import { may, type Caller, type Role } from "./people.ts";
 import type { Fields, Kind, Shape, Who } from "./setup.ts";
 import { sameEnv, type IssueStatus, type Project, type Store } from "./store.ts";
+import {
+  firstOf,
+  labelsIn,
+  MAX_VALUES,
+  merge,
+  numbersOf,
+  PART,
+  sizeOf,
+  splitBy,
+} from "./metrics.ts";
 import { DEVICES } from "./vitals.ts";
 import type { Page } from "./web.ts";
 
@@ -392,6 +402,74 @@ export function api(
           by as "page" | undefined,
           Number(limit),
         );
+      },
+    },
+    "GET /metrics": {
+      summary:
+        "Lists the metrics that apps sent, by name, with their numbers of all that time together: the sum of a counter, avg, max and min of a gauge, and p95, p50, avg and count of a histogram. Null when that isn't known. p95 is the boundary that 95% didn't go past, or the highest one there is. With a name, also `points`, their numbers in each 5 minutes, or in each hour of more than 24. `leftOut` are labels with too many values, where `*` is every other one. By a label, the 100 largest values are listed. With `cut`, there are more of them, or more metrics",
+      fields: {
+        env: setup.PLACE.name,
+        project: setup.PLACE.project,
+        service: { type: "string", maxLength: 200 },
+        name: { type: "string", maxLength: 200 },
+        label: {
+          type: "string",
+          maxLength: 201,
+          description: "Only what has this label with this value, such as queue=mail",
+        },
+        by: {
+          type: "string",
+          maxLength: 100,
+          description:
+            "A label. Gives a metric a row for each `value` of it, 100 at most, and `limit` still counts metrics",
+        },
+        hours: HOURS,
+        // Other lists wait for this one.
+        limit: { ...LIMIT, maximum: 100 },
+      },
+      run: async ({ input: { project, by, hours = 24, limit = 100, ...only } }) => {
+        const now = clock();
+        const size = Number(hours) > 24 ? 12 : 1;
+        const last = Math.floor(now / PART);
+        const first = firstOf(now, Number(hours));
+        const owner = project === undefined ? undefined : setup.projectOf(store, project).id;
+        const all = store.metrics.list(first * PART, { ...only, project: owner }, now);
+        const metrics = [];
+        let isCut = all.length > Number(limit);
+        for (const { kind, sets, project, env, service, name, unit, leftOut } of all.slice(
+          0,
+          Number(limit),
+        )) {
+          const parts = [];
+          for (const [value, some] of by ? splitBy(sets, by as string) : [["", sets] as const]) {
+            const course = await store.metrics.course(some, first, last, size);
+            parts.push({ value, course, whole: course.size ? merge(course.values()) : undefined });
+          }
+          parts.sort((a, b) => sizeOf(kind, b.whole) - sizeOf(kind, a.whole));
+          isCut ||= parts.length > MAX_VALUES;
+          for (const { value, course, whole } of parts.slice(0, MAX_VALUES)) {
+            const points = [...course]
+              .sort(([a], [b]) => a - b)
+              .map(([part, point]) => ({
+                time: new Date(part * size * PART).toISOString(),
+                ...numbersOf(kind, point),
+              }));
+            metrics.push({
+              project,
+              env,
+              service: service || null,
+              name,
+              kind,
+              unit,
+              leftOut,
+              labels: labelsIn(sets),
+              ...(by !== undefined && { value: value || null }),
+              ...numbersOf(kind, whole),
+              ...(only["name"] !== undefined && { points }),
+            });
+          }
+        }
+        return { metrics, ...(isCut && { cut: true }) };
       },
     },
     "GET /traces/{trace}": {
