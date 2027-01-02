@@ -1,0 +1,425 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { Alerts } from "../src/alerts.ts";
+import { Checker } from "../src/checks.ts";
+import { serve } from "../src/http.ts";
+import { check, save, SHAPES, type Fields } from "../src/setup.ts";
+import { Store } from "../src/store.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+/** In the middle of an hour, so that no test runs over the end of one. */
+const NOW = Math.floor(Date.now() / HOUR) * HOUR - HOUR / 2;
+
+const nanos = (time: number) => `${Math.round(time)}000000`;
+const attributes = (all: Record<string, unknown>) =>
+  Object.entries(all).map(([key, value]) => ({ key, value: { stringValue: value } }));
+/** The metrics as a message of one sender. */
+const from = (metrics: unknown, resource: Record<string, string> = {}) => ({
+  resourceMetrics: [
+    {
+      resource: { attributes: attributes({ "service.name": "web", ...resource }) },
+      scopeMetrics: [{ scope: { name: "shop" }, metrics }],
+    },
+  ],
+});
+const point = (time: number, value: number, labels = {}, start = time - MINUTE) => ({
+  timeUnixNano: nanos(time),
+  startTimeUnixNano: nanos(start),
+  asDouble: value,
+  attributes: attributes(labels),
+});
+const gauge = (...dataPoints: unknown[]) => ({ name: "queue.size", gauge: { dataPoints } });
+const sum = (...dataPoints: unknown[]) => ({
+  name: "orders",
+  sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints },
+});
+
+async function start(t: TestContext) {
+  const time = { now: NOW };
+  const folder = mkdtempSync(join(tmpdir(), "hoofbeat-"));
+  const store = await Store.open(join(folder, "default"));
+  await store.write(() => store.addProject("test"));
+  const key = store.projects()[0]!.keys[0]!.key;
+  const url = new URL("http://localhost");
+  const server = serve(store, new Alerts(store, []), "admin", url, () => time.now);
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    await store.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const send = async (body: unknown, as = key) => {
+    const response = await fetch(`${origin}/v1/metrics`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${as}` },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    return [response.status, response.ok ? JSON.parse(text).partialSuccess : text];
+  };
+  const read = async (query = "") => {
+    const response = await fetch(`${origin}/api/v1/metrics${query}`, {
+      headers: { authorization: "Bearer admin" },
+    });
+    return ((await response.json()) as Record<string, any>)["metrics"] as Record<string, any>[];
+  };
+  const login = await fetch(`${origin}/login`, {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({ token: "admin", name: "Sam" }),
+  });
+  const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+  const see = async (path: string) => {
+    const response = await fetch(`${origin}${path}`, { headers: { cookie } });
+    assert.equal(response.status, 200, path);
+    return response.text();
+  };
+  return { store, time, send, read, see };
+}
+
+test("counters, gauges and histograms are stored, and can be split by a label", async (t) => {
+  const { send, read } = await start(t);
+  const histogram = (buckets: unknown[], total: number, labels = {}) => ({
+    ...point(NOW, 0, labels),
+    sum: total,
+    // Python sends these as text.
+    bucketCounts: buckets.map(String),
+    explicitBounds: [10, 100],
+  });
+  const answer = await send(
+    from([
+      { ...gauge(point(NOW, 4, { queue: "mail" }), point(NOW, 10, { queue: "jobs" })), unit: "1" },
+      {
+        name: "orders",
+        sum: {
+          aggregationTemporality: 1,
+          isMonotonic: true,
+          dataPoints: [
+            { ...point(NOW, 0), asDouble: undefined, asInt: "3" },
+            point(NOW - 10 * MINUTE, 2),
+          ],
+        },
+      },
+      { name: "open", sum: { aggregationTemporality: 2, dataPoints: [point(NOW, -7)] } },
+      {
+        name: "time",
+        unit: "ms",
+        histogram: {
+          aggregationTemporality: 1,
+          dataPoints: [histogram([6, 3, 1], 400, { a: "x" }), histogram([0, 0, 0], 0, { a: "y" })],
+        },
+      },
+    ]),
+  );
+  assert.deepEqual(answer, [200, {}]);
+  const all = Object.fromEntries((await read()).map((one) => [one["name"], one]));
+  const { avg, max, min, kind, service, env, labels } = all["queue.size"]!;
+  assert.deepEqual([kind, service, env, labels], ["gauge", "web", "production", ["queue"]]);
+  assert.deepEqual([avg, max, min], [7, 10, 4]);
+  assert.deepEqual([all["orders"]!["kind"], all["orders"]!["sum"]], ["counter", 5]);
+  // What goes up and down is a level, not an amount.
+  assert.deepEqual([all["open"]!["kind"], all["open"]!["avg"]], ["gauge", -7]);
+  // The last step has no end, so only the one before is known.
+  const { p95, p50, count, ...time } = all["time"]!;
+  assert.deepEqual([p95, p50, time["avg"], count, time["unit"]], [100, 10, 40, 10, "ms"]);
+
+  const split = await read("?by=queue&name=queue.size");
+  assert.deepEqual(
+    split.map(({ value, avg }) => [value, avg]),
+    [
+      ["mail", 4],
+      ["jobs", 10],
+    ],
+  );
+  assert.equal(split[0]!["points"].length, 1);
+  assert.equal((await read("?label=queue%3Dmail"))[0]!["max"], 4);
+  assert.deepEqual(await read("?label=queue%3Dnone"), []);
+  const [orders] = await read("?name=orders&hours=1");
+  assert.deepEqual(
+    orders!["points"].map((one: Fields) => one["sum"]),
+    [2, 3],
+  );
+  assert.equal((await read("?env=staging")).length, 0);
+});
+
+test("a counter that counts from a start on is stored as what came since", async (t) => {
+  const { send, read, time } = await start(t);
+  const began = NOW - 5 * MINUTE;
+  const total = async () => (await read("?name=orders"))[0]?.["sum"] ?? 0;
+  const at = async (minutes: number, value: number, start = began, resource = {}) => {
+    time.now = NOW + minutes * MINUTE;
+    const sent = await send(from([sum(point(time.now, value, {}, start))], resource));
+    assert.deepEqual(sent, [200, {}]);
+    return total();
+  };
+  // It began a moment ago, so all of it is new.
+  assert.equal(await at(0, 5), 5);
+  assert.equal(await at(1, 8), 8);
+  // The same again, and one that was overtaken.
+  assert.equal(await at(1, 8), 8);
+  assert.equal(await at(0.5, 6), 8);
+  // A restart that says so, and one that doesn't.
+  assert.equal(await at(3, 2, NOW + 2 * MINUTE), 10);
+  assert.equal(await at(4, 1, NOW + 2 * MINUTE), 11);
+  // Two copies of an app count on their own.
+  assert.equal(await at(5, 100, NOW, { "service.instance.id": "b" }), 111);
+  assert.equal(await at(6, 101, NOW, { "service.instance.id": "b" }), 112);
+  // It ran for a day before it was first heard of, so nobody knows when all of it came.
+  const old = { "service.instance.id": "c" };
+  assert.equal(await at(7, 9000, NOW - 24 * HOUR, old), 112);
+  assert.equal(await at(8, 9001, NOW - 24 * HOUR, old), 113);
+});
+
+test("what can't be read is refused, and the rest is stored", async (t) => {
+  const { send, read } = await start(t);
+  const histogram = (fields: object) => ({
+    name: "time",
+    histogram: {
+      aggregationTemporality: 1,
+      dataPoints: [
+        { ...point(NOW, 0), sum: 1, bucketCounts: [1, 0], explicitBounds: [1], ...fields },
+      ],
+    },
+  });
+  const [status, answer] = await send(
+    from([
+      gauge(
+        point(NOW, 1),
+        { ...point(NOW, 1), timeUnixNano: "x" },
+        { ...point(NOW, 1), asDouble: 1e200 },
+      ),
+      // It says that there is no number. So it isn't wrong.
+      gauge({ ...point(NOW, 0), asDouble: undefined, flags: 1 }),
+      { name: "a", exponentialHistogram: { dataPoints: [{}, {}] } },
+      { name: "b", summary: { dataPoints: [{}] } },
+      { name: "c", sum: { dataPoints: [point(NOW, 1)] } },
+      histogram({ bucketCounts: [1] }),
+      histogram({ explicitBounds: [Number.MAX_VALUE * 2] }),
+      histogram({ bucketCounts: [-1, 2] }),
+      histogram({ sum: undefined }),
+      histogram({
+        explicitBounds: Array.from({ length: 31 }, (_, index) => index),
+        bucketCounts: Array.from({ length: 32 }, () => 1),
+      }),
+      null,
+      7,
+    ]),
+  );
+  assert.equal(status, 200);
+  assert.equal(answer.rejectedDataPoints, "11");
+  assert.match(answer.errorMessage, /6 have no valid time, number or boundaries\./);
+  assert.match(answer.errorMessage, /3 are of exponential histograms or summaries/);
+  assert.match(answer.errorMessage, /1 have more than 30 boundaries/);
+  assert.match(answer.errorMessage, /1 are of metrics without a name or a temporality/);
+  assert.deepEqual(
+    (await read()).map(({ name, avg }) => [name, avg]),
+    [["queue.size", 1]],
+  );
+  assert.equal((await send({}, "wrong"))[0], 401);
+  for (const odd of [{}, { resourceMetrics: 1 }, { resourceMetrics: [{ scopeMetrics: [3] }] }])
+    assert.deepEqual(await send(odd), [200, {}]);
+  const many = Array.from({ length: 5001 }, () => point(NOW, 1));
+  assert.equal((await send(from([gauge(...many)])))[0], 413);
+});
+
+test("numbers of any size can be read again", async (t) => {
+  const { send, read, see } = await start(t);
+  const dataPoints = Array.from({ length: 20 }, () => ({
+    ...point(NOW, 0),
+    sum: 1e100,
+    bucketCounts: [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+    explicitBounds: [-1e300],
+  }));
+  const histogram = { name: "a", histogram: { aggregationTemporality: 1, dataPoints } };
+  await send(from([histogram, { ...gauge(point(NOW, -1e100), point(NOW, 1e100)), unit: "s" }]));
+  assert.ok((await read())[0]!["count"] > Number.MAX_SAFE_INTEGER);
+  for (const path of ["/metrics", "/metrics/1", "/metrics/2"]) await see(path);
+});
+
+test("a label with too many values is left out, and named", async (t) => {
+  const { send, read, see, store, time } = await start(t);
+  const many = (first: number) =>
+    from([
+      gauge(
+        ...Array.from({ length: 300 }, (_, index) =>
+          point(time.now, 1, { queue: index % 2 ? "mail" : "jobs", user: `u${first + index}` }),
+        ),
+      ),
+    ]);
+  assert.deepEqual(await send(many(0)), [200, {}]);
+  assert.deepEqual((await read())[0]!["leftOut"], []);
+  assert.deepEqual(await send(many(300)), [200, {}]);
+  const sets = () => store.metrics.list(0, {}, time.now)[0]!.sets.length;
+  assert.deepEqual((await read())[0]!["leftOut"], ["user"]);
+  // Nothing is lost, and what has no such label still tells them apart.
+  const split = await read("?by=queue&name=queue.size");
+  assert.deepEqual(
+    split.map(({ value, points }) => [value, points.length]),
+    [
+      ["jobs", 1],
+      ["mail", 1],
+    ],
+  );
+  assert.equal(sets(), 502);
+  await send(many(600));
+  assert.equal(sets(), 502);
+  assert.match(await see("/metrics/1"), /user had too many values, so\s+this label is left out/);
+  const warnings = store.rows("SELECT title FROM issues");
+  assert.match(
+    JSON.stringify(warnings),
+    /The metric queue\.size had more than 500 sets.*label user/,
+  );
+  // A week later it may come again.
+  time.now += 169 * HOUR;
+  await send(many(900));
+  assert.deepEqual((await read())[0]!["leftOut"], []);
+});
+
+test("a project has room for 2,000 sets of labels", async (t) => {
+  const { send, store } = await start(t);
+  const metrics = (count: number, prefix: string) =>
+    Array.from({ length: count }, (_, index) => ({
+      ...gauge(...Array.from({ length: 100 }, (_, n) => point(NOW, 1, { [prefix]: `${n}` }))),
+      name: `${prefix}${index}`,
+    }));
+  assert.deepEqual(await send(from(metrics(20, "a"))), [200, {}]);
+  const [, answer] = await send(from([...metrics(1, "b"), ...metrics(1, "a")]));
+  assert.equal(answer.rejectedDataPoints, "100");
+  assert.match(answer.errorMessage, /^100 are of more than 2000 sets of labels/);
+  const warnings = store.rows("SELECT title FROM issues");
+  assert.match(
+    JSON.stringify(warnings),
+    /More than 2000 sets of labels.*most are of a\d+, where the label a has/,
+  );
+});
+
+test("secrets in labels are removed, and labels are short", async (t) => {
+  const { send, store } = await start(t);
+  const labels = { password: "hunter2hunter2", long: "x".repeat(300), "": "y", none: "" };
+  await send(from([gauge(point(NOW, 1, labels))]));
+  const [set] = store.metrics.list(0, {}, NOW)[0]!.sets;
+  assert.doesNotMatch(JSON.stringify(set), /hunter2/);
+  assert.equal(set!.labels["long"]!.length, 100);
+  assert.deepEqual(Object.keys(set!.labels), ["long", "password"]);
+});
+
+test("5 minutes are kept two days, and hours as long as other counts", async (t) => {
+  const { store, send, time, read } = await start(t);
+  const now = Date.now();
+  const rows = (table: string) =>
+    Number(store.rows(`SELECT count(*) AS n FROM ${table}`)[0]?.["n"]);
+  time.now = now - 72 * HOUR;
+  await send(from([gauge(point(time.now, 3)), sum(point(time.now, 3))]));
+  assert.deepEqual([rows("points"), rows("streams")], [4, 2]);
+  await store.traces.prune();
+  assert.equal(rows("points"), 2);
+  time.now = now;
+  assert.equal((await read("?hours=168&name=queue.size"))[0]!["avg"], 3);
+  assert.equal((await read("?hours=24")).length, 0);
+  await store.traces.prune(now - HOUR);
+  assert.deepEqual([rows("points"), rows("series")], [0, 0]);
+});
+
+test("the pages show a metric over time, by a label and in another place", async (t) => {
+  const { send, see } = await start(t);
+  const evil = "<img src=x>";
+  for (const env of ["production", "staging"])
+    await send(
+      from(
+        [
+          { ...gauge(point(NOW, 2048, { queue: evil }), point(NOW, 10)), unit: "By" },
+          { ...sum(point(NOW, 3, { plan: "pro" })), unit: "{order}" },
+        ],
+        { "deployment.environment.name": env },
+      ),
+    );
+  const list = await see("/metrics?env=production");
+  assert.match(list, /href="\/metrics\/1\?env=production&amp;hours=24">queue\.size</);
+  assert.match(list, /1\.03 kB/);
+  assert.match(list, /3 order/);
+  assert.match(await see("/metrics?text=ORD"), /orders/);
+  assert.match(await see("/metrics?text=%3Cb%3E"), /No metric has “&lt;b&gt;”/);
+  const one = await see("/metrics/1");
+  assert.equal(one.split('class="chart"').length - 1, 3);
+  assert.match(one, /staging · web/);
+  assert.match(one, /href="\/checks\?kind=metric&amp;url=metric%3A%3Fname%3Dqueue\.size/);
+  const split = await see("/metrics/1?by=queue&stat=max");
+  assert.match(split, /&lt;img src=x&gt;/);
+  assert.match(split, /Not said/);
+  assert.ok(!split.includes(evil));
+  assert.match(await see(`/metrics/1?label=${encodeURIComponent(`queue=${evil}`)}`), /2\.05 kB/);
+  assert.match(await see("/metrics/1?label=queue=none"), /Nothing came in this time/);
+  // What nobody knows is ignored.
+  await see("/metrics/2?by=toString&stat=constructor&hours=x");
+});
+
+test("a check alerts when a metric is too high, too low or gone", async (t) => {
+  const { store, send, time } = await start(t);
+  const checker = new Checker(store);
+  const add = async (given: Fields) => {
+    const all = check(SHAPES.check, ["name"], { kind: "metric", url: "queue.size", ...given });
+    return (await save(store, "check", all, { by: "Sam", now: Date.now() })).job.id;
+  };
+  const look = async (id: number) => {
+    const before = store.job(id)!;
+    await store.write(() =>
+      store.update(before, before.config, { ...before.state, due: Date.now() - 1 }, Date.now()),
+    );
+    for (let tries = 0; (store.job(id)?.state.due ?? 0) <= Date.now(); tries++) {
+      if (tries > 1000) assert.fail("It never ran.");
+      await checker.run(Date.now());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const { status, reason } = store.job(id)!.state;
+    return [status, status === "ok" ? "" : reason.replace(/\.( Last good run.*)?$/, "")];
+  };
+  for (const [wrong, why] of [
+    [{}, /Give the least or the most that is right/],
+    [{ most: 5, minutes: 6 }, /5 goes into/],
+    [{ most: 5, expect: "usual" }, /needs limits/],
+    [{ most: 5, url: "metric:?name=a&stat=p99" }, /The stat is one of/],
+    [{ most: 5, url: "metric:?label=a" }, /A metric has a name/],
+    [{ most: 1, least: 2 }, /Give the least/],
+  ] as const)
+    await assert.rejects(add({ name: "wrong", ...wrong }), why);
+
+  const high = await add({ name: "high", most: 9.5 });
+  const mail = await add({
+    name: "mail",
+    most: 9.5,
+    url: "metric:?name=queue.size&label=queue=mail",
+  });
+  const low = await add({ name: "low", least: -2.5, url: "metric:?name=queue.size&stat=min" });
+  const odd = await add({ name: "odd", most: 1, url: "metric:?name=queue.size&stat=sum" });
+  // Nothing is never too high, and always too low.
+  assert.deepEqual(await look(high), ["ok", ""]);
+  assert.deepEqual(await look(low), [
+    "failing",
+    "No value of queue.size in 10 minutes, expected at least -2.5",
+  ]);
+  time.now = Date.now();
+  // The last whole 5 minutes that are over for a minute.
+  const then = (Math.floor((time.now - MINUTE) / (5 * MINUTE)) - 1) * 5 * MINUTE + 1000;
+  await send(from([gauge(point(then, 20, { queue: "jobs" }), point(then, 1, { queue: "mail" }))]));
+  assert.deepEqual(await look(high), [
+    "failing",
+    "10.5 for the avg of queue.size in 10 minutes, expected at most 9.5",
+  ]);
+  assert.deepEqual(await look(mail), ["ok", ""]);
+  assert.deepEqual(await look(low), ["ok", ""]);
+  assert.match((await look(odd))[1]!, /queue\.size is a gauge, which has no sum/);
+  await send(from([gauge(point(then, -3))]));
+  assert.deepEqual(await look(low), [
+    "failing",
+    "Only -3 for the min of queue.size in 10 minutes, expected at least -2.5",
+  ]);
+  assert.deepEqual(await look(high), ["ok", ""]);
+});

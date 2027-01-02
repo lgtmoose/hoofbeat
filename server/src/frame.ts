@@ -9,6 +9,7 @@ const ICONS = {
   errors: "M8 1.8 14.6 13.4H1.4zM8 6.3v3.2M8 11.4v.2",
   endpoints: "M1.8 3.5h7M4.8 8h6.5M8.2 12.5h6",
   speed: "M2.6 12.6a6.3 6.3 0 1 1 10.8 0M8 9.5l2.8-3.6",
+  metrics: "M1.8 13.5h12.4M2.5 10l3.2-4 3 2.4L13.5 2.5",
   checks:
     "M8 1.7a6.3 6.3 0 1 0 0 12.6A6.3 6.3 0 0 0 8 1.7M1.8 8h12.4M8 1.7c-4 4-4 8.6 0 12.6 4-4 4-8.6 0-12.6",
   alerts:
@@ -162,14 +163,14 @@ export const search = (params: URLSearchParams, hint: string, more?: Html) =>
     }
   </form>`;
 
-/** The most environments that only endpoints have, or only pages. Anyone with a public key can make
+/** The most environments that only endpoints have, or only pages or metrics. Anyone with a public key can make
  * some up. */
 const MAX_ENVS = 20;
-/** Every environment once, as checks spell it, or else errors. Deploys, endpoints and pages have
- * it in lower case. */
+/** Every environment once, as checks spell it, or else errors. Deploys, endpoints, pages and metrics
+ * have it in lower case. */
 function envsOf(store: Store) {
-  // Those of the last two are the latest of the last 7 days, as the pages don't go further back.
-  const latest = ["endpoints", "pages"].map(
+  // Those of the last three are the latest of the last 7 days, as the pages don't go further back.
+  const latest = ["endpoints", "pages", "series"].map(
     (table) => `SELECT env, 1 FROM (SELECT env FROM ${table}
        WHERE project IN (SELECT id FROM projects) AND last >= ?1 AND env <> ''
        GROUP BY env ORDER BY max(last) DESC LIMIT ${MAX_ENVS})`,
@@ -276,7 +277,7 @@ const choiceIn = (params: URLSearchParams) =>
   );
 
 const OWN =
-  /^(\/(?:(?:jobs|errors|endpoints|speed|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?|traces\/\w+)?)(?:\?([^#]*))?(#\w+)?$/;
+  /^(\/(?:(?:jobs|errors|endpoints|speed|metrics|checks|alerts|releases|events|incidents|status|projects|channels|people|activity|account)(?:\/\d+)?|traces\/\w+)?)(?:\?([^#]*))?(#\w+)?$/;
 /** An address inside Hoofbeat with the project and environment that are chosen in `params`, unless
  * it names one itself. */
 export function keep(to: string, params: URLSearchParams): string {
@@ -306,7 +307,7 @@ export function sideBar(store: Store, user: User, at: string, url: URL): Html {
       }</a
     >`;
   const endpoints = html`${link("/endpoints", "endpoints", "Endpoints")}
-  ${link("/speed", "speed", "Page speed")}`;
+  ${link("/speed", "speed", "Page speed")} ${link("/metrics", "metrics", "Metrics")}`;
   const later = html`${link("/releases", "releases", "Releases")}
   ${link("/events", "events", "Events")}`;
   return html`<header class="side">

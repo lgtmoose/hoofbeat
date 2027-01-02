@@ -21,15 +21,15 @@ import type { Init } from "./channels.ts";
 import { VERSION } from "./health.ts";
 import { duration, isQuiet, nextDue } from "./rules.ts";
 import type { Event, Job, Store } from "./store.ts";
-import { countEvents } from "./watch.ts";
+import { countEvents, measure } from "./watch.ts";
 
 export type Rule = "equals" | "contains" | "exists";
 /** What a check asks for and expects. How often it runs is its job's schedule. The fields are
  * checked in setup.ts and check-fields.ts. Everybody in the team sees them. */
 export interface Site {
   /** Without it, "http", which is a web page or an API. */
-  kind?: "http" | "mcp" | "tcp" | "dns" | "events";
-  /** Also tcp://host:port, dns://name and events:?text=checkout */
+  kind?: "http" | "mcp" | "tcp" | "dns" | "events" | "metric";
+  /** Also tcp://host:port, dns://name, events:?text=checkout and metric:?name=queue.size */
   url: string;
   /** Without it, GET. */
   method?: string;
@@ -58,7 +58,7 @@ export interface Site {
   /** For DNS: the type of the record, and what one of them must be. */
   record?: string;
   recordValue?: string;
-  /** For events: how many minutes are counted, and what is right. Without it, "some". */
+  /** For events and metrics: how many minutes count, and what is right. Without it, "some". */
   minutes?: number;
   expect?: "some" | "usual" | "limits";
   least?: number;
@@ -635,7 +635,7 @@ export async function attempt(
   const kinds = { http: load, mcp: listTools, tcp: () => open(new URL(site.url)), dns: resolve };
   const { kind = "http" } = site;
   async function run(): Promise<Pick<Result, "problem" | "output">> {
-    if (kind !== "events") await kinds[kind]();
+    if (kind !== "events" && kind !== "metric") await kinds[kind]();
     const seconds = (performance.now() - started) / 1000;
     if (site.slowest && seconds > site.slowest)
       return { problem: `Answered in ${seconds.toFixed(1)} s, slower than ${site.slowest} s` };
@@ -732,6 +732,7 @@ export class Checker {
       const secrets = this.#store.secrets(job.id);
       let began = Date.now();
       const ask = () => {
+        if (site.kind === "metric") return measure(this.#store, job);
         if (site.kind !== "events") return attempt(site, this.#options, secrets);
         this.#isCounting = true;
         return countEvents(this.#store, job, this.#interrupted).finally(

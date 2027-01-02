@@ -6,6 +6,7 @@ import {
   zstdDecompressSync,
   type InputType,
 } from "node:zlib";
+import { createHash } from "node:crypto";
 import {
   duration,
   intervalSeconds,
@@ -19,6 +20,7 @@ import {
 } from "./rules.ts";
 import type { DeployInput, Event, Ping, Visits } from "./store.ts";
 import type { Place, Span, TracePart } from "./traces.ts";
+import type { Kind, Reading } from "./metrics.ts";
 import { DEVICES, VITALS, type Device, type Load, type Vital } from "./vitals.ts";
 
 export const MAX_BODY = 20 * 1024 * 1024;
@@ -631,6 +633,7 @@ export interface Batch {
   visits?: Visits[];
   traces?: TracePart[];
   vitals?: Load[];
+  metrics?: { readings: Reading[]; refused: Map<string, number> };
   /** Why some of it couldn't be read. */
   problems?: Error[];
   /** Item types that Hoofbeat does not store yet, or couldn't read. */
@@ -1138,7 +1141,118 @@ export function parseOtlpTraces(input: Fields, now: number) {
           };
         });
     });
-  return partsOf(sent, now);
+  const { traces, refused } = partsOf(sent, now);
+  return {
+    traces,
+    refused: new Map(refused ? [["spans have no valid IDs or times", refused]] : []),
+  };
+}
+
+/** The most numbers in a message. Each takes as long as many spans, and a project has fewer sets. */
+const MAX_POINTS = 5000;
+/** The most boundaries of a histogram, labels of a number, and characters of each. */
+const MAX_BOUNDS = 30;
+const MAX_LABELS = 10;
+const MAX_LABEL = 100;
+/** The highest number that is taken. Any more and a sum of them wouldn't be one. */
+const MAX_NUMBER = 1e100;
+const nanos = (value: unknown) => numberOf(value) / 1e6;
+
+/** OpenTelemetry metrics (OTLP/HTTP JSON). `refused` also gets what the store has no room for. */
+export function parseOtlpMetrics(input: Fields) {
+  const refused = new Map<string, number>();
+  const refuse = (count: number, why: string) => {
+    if (count) refused.set(why, (refused.get(why) ?? 0) + count);
+  };
+  const readings: Reading[] = [];
+  let [count, size] = [0, 0];
+  const digest = (...all: unknown[]) =>
+    createHash("sha256").update(JSON.stringify(all)).digest("base64url").slice(0, 22);
+  /** All that says which ones belong together, in one order. */
+  const labelsOf = (given: unknown) =>
+    Object.entries(attributes(given, plainValue)).sort(([a], [b]) => (a < b ? -1 : 1));
+
+  for (const group of list(input["resourceMetrics"]).map(fields)) {
+    const sent = fields(group["resource"])["attributes"];
+    const { env, service } = placeOf(attributes(sent, plainValue));
+    const sender = digest(labelsOf(sent));
+    for (const scope of list(group["scopeMetrics"]).map(fields))
+      for (const metric of list(scope["metrics"]).map(fields)) {
+        const type = ["gauge", "sum", "histogram"].find((one) => metric[one]);
+        const data = fields(metric[type ?? "exponentialHistogram"] ?? metric["summary"]);
+        const points = list(data["dataPoints"]).map(fields);
+        count += points.length;
+        const [name, unit = ""] = [text(metric["name"]), text(metric["unit"], MAX_LABEL)];
+        // Each number keeps its own copy of these.
+        size += points.length * ((name?.length ?? 0) + unit.length);
+        if (count > MAX_POINTS || size > MAX_BODY) throw tooMany();
+        const temporality = numberOf(data["aggregationTemporality"]);
+        const isTotal = type !== "gauge" && temporality === 2;
+        // What goes up and down is a level, such as how many connections are open.
+        const isLevel = type === "gauge" || (type === "sum" && !data["isMonotonic"] && isTotal);
+        const grows: Kind = type === "sum" ? "counter" : "histogram";
+        const kind = isLevel ? "gauge" : grows;
+        if (!type) {
+          refuse(
+            points.length,
+            "are of exponential histograms or summaries, which aren't supported",
+          );
+          continue;
+        }
+        if (!name || (!isLevel && temporality !== 1 && temporality !== 2)) {
+          refuse(points.length, "are of metrics without a name or a temporality");
+          continue;
+        }
+        for (const point of points) {
+          // It only says that there is no number.
+          if (numberOf(point["flags"] ?? 0) & 1) continue;
+          const isMany = kind === "histogram";
+          const all = list(point["bucketCounts"]);
+          const counts = isMany ? (all.length ? all : [point["count"]]).map(numberOf) : [];
+          const bounds = isMany ? list(point["explicitBounds"]).map(numberOf) : [];
+          // One without any values can lack its sum.
+          const sum = point["sum"] ?? (counts.some(Boolean) ? undefined : 0);
+          const value = number(isMany ? sum : (point["asInt"] ?? point["asDouble"])) ?? NaN;
+          const time = nanos(point["timeUnixNano"]);
+          const isRight =
+            time > 0 &&
+            time < 8.64e15 &&
+            Math.abs(value) <= MAX_NUMBER &&
+            counts.length === (isMany ? bounds.length + 1 : 0) &&
+            counts.every((one) => one >= 0 && one <= Number.MAX_SAFE_INTEGER) &&
+            bounds.every((one, index) => Number.isFinite(one) && !(one <= bounds[index - 1]!));
+          if (!isRight || bounds.length > MAX_BOUNDS) {
+            refuse(
+              1,
+              isRight
+                ? `have more than ${MAX_BOUNDS} boundaries`
+                : "have no valid time, number or boundaries",
+            );
+            continue;
+          }
+          const labels = labelsOf(point["attributes"]);
+          const start = nanos(point["startTimeUnixNano"] ?? 0);
+          const id = () =>
+            digest(sender, fields(scope["scope"])["name"], name, unit, kind, labels, bounds, start);
+          readings.push({
+            env,
+            service,
+            name,
+            unit,
+            kind,
+            time,
+            bounds,
+            values: [value, ...counts],
+            labels: labels
+              .map(([key, one]) => [text(key, MAX_LABEL) ?? "", text(plain(one), MAX_LABEL) ?? ""])
+              .filter((one): one is [string, string] => Boolean(one[0] && one[1]))
+              .slice(0, MAX_LABELS),
+            ...(isTotal && !isLevel && { stream: { id: id(), sender, start } }),
+          });
+        }
+      }
+  }
+  return { metrics: { readings, refused }, refused };
 }
 
 /** Sentry's names for what is the fault of a caller. Any other, also a text of the app's, is a failure. */

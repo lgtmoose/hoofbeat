@@ -24,7 +24,7 @@ import {
   type JobConfig,
 } from "./rules.ts";
 import { type Run, sameEnv, StoreError, type Job, type Project, type Store } from "./store.ts";
-import { nextRoom } from "./watch.ts";
+import { isWatched, nextRoom } from "./watch.ts";
 
 export type Fields = Record<string, unknown>;
 export interface Field {
@@ -78,6 +78,8 @@ const whole = (minimum: number, maximum: number, description: string, usual?: nu
     ...(usual !== undefined && { default: usual }),
   });
 
+const limit = (description: string) =>
+  setting("number", { minimum: -1e15, maximum: 1e15, description });
 const choice = (all: string[], description: string) =>
   setting("string", { enum: all, description });
 
@@ -123,11 +125,11 @@ export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
     type: "string",
     maxLength: 2000,
     description:
-      "Needed for a new check. A TCP port is host:port, a DNS record a name, and events a text or events:?text=checkout&kind=log&service=web&level=info",
+      "Needed for a new check. A TCP port is host:port, a DNS record a name, events a text or events:?text=checkout&kind=log&service=web&level=info, and a metric its name or metric:?name=queue.size&service=web&label=queue=mail&stat=max",
   },
   kind: choice(
     Object.keys(fields.KINDS),
-    "http, the default, is a web page or an API. mcp lists the tools of an MCP server. events counts the errors and logs that arrive here",
+    "http, the default, is a web page or an API. mcp lists the tools of an MCP server. events counts the errors and logs that arrive here. metric compares a number that an app sends with limits",
   ),
   method: choice(fields.METHODS, "GET is the default"),
   headers: setting("object", {
@@ -162,13 +164,17 @@ export const SITE: Record<Exclude<keyof Site, "publicOnly">, Field> = {
   headerValue: text(200, "What it is compared with"),
   record: choice(fields.RECORDS, "The type of the DNS record. A is the default"),
   recordValue: text(1000, "What one of the DNS records must be"),
-  minutes: whole(5, 1440, "Of events, how many minutes are counted. 60 is the default"),
+  minutes: whole(
+    5,
+    1440,
+    "Of events and metrics, how many minutes are counted. 60 is the default, and 10 for a metric",
+  ),
   expect: choice(
     Object.keys(fields.EXPECTED),
-    "How many events are right. some, the default, is at least one. usual compares with the same time in the last 4 weeks. limits is from least to most",
+    "How many events are right. some, the default, is at least one. usual compares with the same time in the last 4 weeks. limits is from least to most, which a metric needs",
   ),
-  least: whole(0, 1e9, "The fewest events that are right"),
-  most: whole(0, 1e9, "The most events that are right"),
+  least: limit("The fewest events, or the lowest number of a metric, that are right"),
+  most: limit("The most events, or the highest number of a metric, that are right"),
 };
 
 export const SHAPES: Record<Kind, Shape> = {
@@ -341,7 +347,7 @@ export const USUAL = {
 
 /** An address for agents: any value of a query can be a secret, whatever its name is. */
 export function withoutQuery(address: string): string {
-  if (address.startsWith("events:")) return address;
+  if (/^(events|metric):/.test(address)) return address;
   const [start = "", ...query] = address.split("?");
   if (!query.length) return address;
   const hidden = query.join("?").replace(/(^|&)([^=&]*=)?[^&]+/g, "$1$2[value removed]");
@@ -479,7 +485,7 @@ export async function save(
         who.allowPrivate &&
         known &&
         !known.site.publicOnly &&
-        known.site.kind !== "events";
+        !isWatched(known.site.kind);
       const same = isOpen && fields.readSite(merge<Site>(SITE, known.site, {}), {}, known);
       if (same && !isDeepStrictEqual({ site, secrets }, same))
         throw new BadInput(
@@ -488,10 +494,13 @@ export async function save(
         );
       const isNew = site.url !== old?.site?.url;
       // An address can have a secret in it, and what is searched for is shown to everybody.
-      const isOther = old?.site && (old.site.kind === "events") !== (site.kind === "events");
+      const isOther =
+        old?.site &&
+        old.site.kind !== site.kind &&
+        (isWatched(old.site.kind) || isWatched(site.kind));
       if (isOther && settings["url"] === undefined)
         throw new BadInput("Another kind of check needs its url too.");
-      if (site.kind !== "events" && (isNew ? who.isAgent : old.site?.publicOnly))
+      if (!isWatched(site.kind) && (isNew ? who.isAgent : old.site?.publicOnly))
         site.publicOnly = true;
     }
     const { warning } = parseConfig({ ...config }, isCheck ? SHORTEST : undefined);
@@ -502,11 +511,11 @@ export async function save(
       throw new BadInput((error as Error).message);
     }
     const every = intervalSeconds(config.schedule ?? "") ?? Infinity;
-    if (site?.kind === "events" && every > (site.minutes ?? 60) * 60)
+    if (site && isWatched(site.kind) && every > (site.minutes ?? 60) * 60)
       throw new BadInput(
         "Count at least as often as the minutes that are counted, such as every 5 minutes. Add a maintenance for the hours when you are closed.",
       );
-    if (site?.kind === "events" && !nextRoom(config, site.minutes ?? 60, who.now))
+    if (site && isWatched(site.kind) && !nextRoom(config, site.minutes ?? 60, who.now))
       throw new BadInput(
         "The maintenance leaves no time that is long enough to count. Choose fewer minutes.",
       );
@@ -543,7 +552,7 @@ export async function save(
       const kept = Object.entries(old.state.seen ?? {}).filter(([one]) => !learns.includes(one));
       const state = { ...old.state, due, seen: Object.fromEntries(kept) };
       // What stopped was another search. See `isStop`.
-      if (site?.kind === "events" && old.site?.url !== site.url && state.status === "failing")
+      if (site && isWatched(site.kind) && old.site?.url !== site.url && state.status === "failing")
         state.reason = `Before a change: ${state.reason.replace("Before a change: ", "")}`;
       store.update(old, config, state, now);
     }
