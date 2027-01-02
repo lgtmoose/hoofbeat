@@ -1113,6 +1113,8 @@ export class Store {
       }
       // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
       if (counts.isOwn) event.data = sent.data;
+      if (event.trace && (event.kind === "error" || event.kind === "ping"))
+        this.traces.name(event.trace);
       const issue =
         event.kind === "error"
           ? this.#issue(

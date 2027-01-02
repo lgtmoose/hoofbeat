@@ -179,6 +179,65 @@ test("the details of slow, failed and a few other requests are kept", async (t) 
   assert.equal((await read("/endpoints"))["endpoints"][0].requests, 352, "all are counted");
 });
 
+test("a trace with an error or a job run in it is kept, up to a limit", async (t) => {
+  const { store, send, read, traces } = await start(t);
+  await send([request("/a"), request("/a"), request("/a")]);
+  const [error, run, log, late, failed] = Array.from({ length: 5 }, () => newTrace());
+  const event = { time: NOW, message: "x", data: {} } as const;
+  const tell = (kind: "error" | "log", ids: string[]) =>
+    store.write(() =>
+      store.addEvents(
+        1,
+        ids.map((trace) => ({ ...event, kind, trace })),
+      ),
+    );
+  await tell("error", [error!.toUpperCase(), failed!]);
+  await tell("log", [log!]);
+  const ping = { job: "import", env: "production", state: "run", trace: run! } as const;
+  await store.write(() => store.ping(1, ping, NOW));
+  await send([error, run, log, late].map((trace) => request("/a", { trace })));
+  await tell("error", [late!]);
+  assert.equal(await traces(), 0, "nothing is written yet");
+  const isKept = async (trace?: string) => !(await read(`/traces/${trace}`))["error"];
+  assert.deepEqual(await Promise.all([error, run, log, late].map(isKept)), [
+    true,
+    true,
+    false,
+    false,
+  ]);
+
+  // A failed one is kept anyway, so it takes nobody's place: 498 are left.
+  await send([request("/a", { trace: failed, status: 500 })]);
+  const loop = Array.from({ length: 510 }, () => newTrace());
+  await tell("error", loop);
+  await send(loop.slice(0, 300).map((trace) => request("/a", { trace })));
+  await send(loop.slice(300).map((trace) => request("/a", { trace })));
+  await read("/endpoints");
+  assert.equal(await traces(), 3 + 1 + 500);
+  // The rest of one that was kept still comes, and the slow and failed ones have limits of their own.
+  const rest = { ...request("/a", { trace: loop[0] }), name: "rest", kind: 1, attributes: [] };
+  await send([rest, request("/a", { status: 500 })]);
+  const { spans } = await read(`/traces/${loop[0]}`);
+  assert.equal(spans.length, 2);
+  assert.equal(await traces(), 3 + 2 + 500);
+  const [{ requests, failed: count }] = (await read("/endpoints"))["endpoints"];
+  assert.deepEqual([requests, count], [3 + 4 + 1 + 510 + 1, 2]);
+});
+
+test("the traces of the latest 10,000 errors are remembered", async (t) => {
+  const { store, send, traces } = await start(t);
+  await send([request("/a"), request("/a"), request("/a")]);
+  const [first, second, last] = [newTrace(), newTrace(), newTrace()];
+  store.traces.name(first);
+  store.traces.name(second);
+  for (let n = 0; n < 9_998; n++) store.traces.name(newTrace());
+  store.traces.name(last);
+  store.traces.name("x".repeat(200));
+  await send([first, second, last].map((trace) => request("/a", { trace })));
+  await store.flush();
+  assert.equal(await traces(), 3 + 2);
+});
+
 test("the transactions and the spans of Sentry's SDKs count too", async (t) => {
   const { envelope, read } = await start(t);
   const [first, second] = [newTrace(), newTrace()];

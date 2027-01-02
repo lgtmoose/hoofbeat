@@ -73,6 +73,10 @@ const FIRST = 3;
 const FAILED = 100;
 /** One trace in so many is kept as well, by its ID, so every service keeps the same ones. */
 const SHARE = 100;
+/** In an hour, this many more of a project are kept because an error or a job run was in them. */
+const NAMED = 500;
+/** The most traces of errors and job runs that are remembered, until their spans come. */
+const MAX_NAMED = 10_000;
 
 /**
  * Durations are counted in 33 steps, each √2 times the one before: up to 1 ms, 1.4 ms, 2 ms and so
@@ -259,8 +263,34 @@ interface Today {
 export class Traces {
   #store: Store;
   #turn: Promise<unknown> = Promise.resolve();
+  /** The traces of the latest errors and job runs, and whether each was kept for that. */
+  #named = new Map<string, boolean>();
+  /** How many were, for each project in its latest hour. */
+  #kept = new Map<number, { hour: number; count: number }>();
   constructor(store: Store) {
     this.#store = store;
+  }
+
+  /** An error or a job run was in this trace, so what comes of it from now on is worth keeping. */
+  name(trace: string) {
+    const id = trace.toLowerCase();
+    if (id.length !== 32 || this.#named.has(id)) return;
+    this.#named.set(id, false);
+    const [oldest = ""] = this.#named.keys();
+    if (this.#named.size > MAX_NAMED) this.#named.delete(oldest);
+  }
+
+  /** Once a trace is kept for its error or job run, the rest of it is too, and counts no more. */
+  #isNamed(project: number, trace: string, now: number): boolean {
+    const isKept = this.#named.get(trace);
+    if (isKept !== false) return Boolean(isKept);
+    const hour = Math.floor(now / HOUR);
+    const found = this.#kept.get(project);
+    const count = found?.hour === hour ? found.count : 0;
+    if (count >= NAMED) return false;
+    this.#kept.set(project, { hour, count: count + 1 });
+    this.#named.set(trace, true);
+    return true;
   }
 
   add(project: number, parts: TracePart[], now: number) {
@@ -303,7 +333,8 @@ export class Traces {
         found.requests++;
         if (hasFailed) for (const one of [added, found]) one.failed++;
       }
-      if (!isKept) continue;
+      // Last, so that one that is kept anyway leaves room for others.
+      if (!isKept && !this.#isNamed(project, trace, now)) continue;
       // One request says in which list of kept ones it is, and where: the longest that failed, or else
       // the longest. Its time is a number, so there is no secret in it.
       const [main] = requests.toSorted(
