@@ -251,7 +251,7 @@ await test("the secret of a private link stays out of errors", async (page) => {
   ]);
   await page.goto("about:blank");
   await wait(300);
-  assert.equal(speeds[0].path, "/reset/:token");
+  assert.deepEqual(speeds.map((one) => one.path).sort(), ["/reset/:token", "/shop"]);
   assert.doesNotMatch(JSON.stringify([got, speeds]), /hidden-/);
 });
 
