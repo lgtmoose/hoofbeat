@@ -69,8 +69,8 @@ const html = `<!doctype html>
 <a href="#" data-testid="more"><b>hidden-text</b></a> <p id="root"></p>
 <script type="module">
   import * as hoofbeat from "/dist/browser.js";
-  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
-  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
+  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3", page: window.nameOf });
+  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3", page: window.nameOf });
   window.hoofbeat = hoofbeat;
   window.hoofbeatDsn = "http://key@localhost:${sendPort}/1";
 </script>
@@ -213,6 +213,37 @@ await test("an uncaught error arrives with the steps before it, and nothing type
   assert.doesNotMatch(JSON.stringify(got), /hidden|jane/);
   assert.match(got[0].body, /1\.2\.3/);
   assert.deepEqual(seen, ["TypeError: no price"], "the page still sees it");
+});
+
+await test("the secret of a private link stays out of errors", async (page) => {
+  await page.addInitScript(() => {
+    window.nameOf = (path) => {
+      if (path === "/odd/hidden-odd") throw new Error("odd");
+      return path.replace(/^\/(reset|fail)\/.+/, "/$1/:token");
+    };
+  });
+  await page.goto(`${base}/reset/hidden-first`);
+  await page.waitForFunction(() => window.hoofbeat);
+  await page.evaluate(async () => {
+    await fetch("/fail/hidden-fetch");
+    await fetch("http://localhost:1/reset/hidden-host").catch(() => {});
+    await hoofbeat.capture(new Error("named"));
+    history.pushState({}, "", "/odd/hidden-odd");
+    await hoofbeat.capture(new Error("unnamed"));
+  });
+  await wait(300);
+  const found = errors();
+  assert.deepEqual(
+    found.map((error) => error["url.path"]),
+    ["/reset/:token", "/(no name)"],
+  );
+  assert.deepEqual(steps(found[1]), [
+    "page /reset/:token",
+    "fetch GET /fail/:token 503",
+    "fetch GET localhost:1/reset/:token failed",
+    "page /(no name)",
+  ]);
+  assert.doesNotMatch(JSON.stringify(got), /hidden/);
 });
 
 await test("a promise that nothing catches arrives, also from fetch", async (page, seen) => {

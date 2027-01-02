@@ -60,10 +60,13 @@ function report(error: unknown): void {
   void capture(error, { "hoofbeat.uncaught": true });
 }
 
+/** What the app calls a path, so that the secret of a private link stays out of errors. */
+let nameOf = (path: string) => path;
+
 /** An address without its query, and without the host if it is the page's own. */
 function place(address: string): string {
   const { origin, host, pathname } = new URL(address, location.href);
-  return origin === location.origin ? pathname : host + pathname;
+  return (origin === location.origin ? "" : host) + nameOf(pathname);
 }
 
 /** `button#pay`. Never its text or value, which can be personal. */
@@ -77,7 +80,7 @@ const click = quietly((event: Event) => {
 
 let page = "";
 const visit = quietly(() => {
-  if (page !== location.pathname) addStep(`page ${location.pathname}`);
+  if (page !== location.pathname) addStep(`page ${nameOf(location.pathname)}`);
   page = location.pathname;
 });
 
@@ -120,7 +123,10 @@ function watchFetch(): void {
 export interface BrowserOptions extends Omit<Options, "uncaught"> {
   /** The share of page loads whose speed is measured, from 0 to 1. All of them by default. */
   vitals?: number;
-  /** Names the page for that, from its path. By default, IDs in the path become `:id`. */
+  /**
+   * Names a page from its path, for its speed and in errors. By default, IDs in the path become
+   * `:id` for its speed, and errors say the path as it is.
+   */
   page?: (path: string) => string | undefined;
 }
 
@@ -132,8 +138,15 @@ export function init(options: BrowserOptions): void {
   start({ ...rest, uncaught: false });
   if (started) return;
   started = true;
+  nameOf = (path) => {
+    try {
+      return named?.(path) || path;
+    } catch {
+      return "/(no name)"; // The path can have the secret that the name leaves out.
+    }
+  };
   // The step that says it can be gone by then. As long as that is at most.
-  const path = () => location.pathname.slice(0, 200);
+  const path = () => nameOf(location.pathname).slice(0, 200);
   Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });
   session = countSession();
   addEventListener("error", (event) => {
