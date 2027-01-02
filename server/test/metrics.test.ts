@@ -622,7 +622,7 @@ test("5 minutes are kept two days, and hours as long as other counts", async (t)
 });
 
 test("the pages show a metric over time, by a label and in another place", async (t) => {
-  const { send, see } = await start(t);
+  const { send, see, time } = await start(t);
   const evil = "<img src=x>";
   for (const env of ["production", "staging"])
     await send(
@@ -653,6 +653,15 @@ test("the pages show a metric over time, by a label and in another place", async
   const link = /href="(\/checks\?kind=metric[^"#]*)/.exec(one)![1]!.replaceAll("&amp;", "&");
   const address = new URLSearchParams(link.split("?")[1]).get("url");
   assert.equal(address, "metric:?name=queue.size&service=web&kind=gauge&unit=By&stat=avg");
+  // A counter that stands still is sent too, and somebody can want to hear when it moves.
+  time.now += 26 * HOUR;
+  await send(
+    from([{ ...sum(point(time.now, 3, { plan: "pro" }, NOW - MINUTE)), unit: "{order}" }]),
+  );
+  const still = await see("/metrics/3");
+  assert.match(still, /: 0/);
+  assert.doesNotMatch(still, /not sent|Nothing came/);
+  assert.match(still, /Tell me when it is too high/);
   // What nobody knows is ignored.
   await see("/metrics/2?by=toString&stat=constructor&hours=x");
 });
@@ -786,6 +795,18 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
     "Only -3 for the min of queue.size in 10 minutes, expected at least -2.5",
   ]);
   assert.deepEqual(await look(high), ["ok", ""]);
+
+  // Three times 0.1 is a little more than 0.3, and a large number isn't that of a card.
+  const named = (name: string, ...values: number[]) => ({
+    ...gauge(...values.map((value, at) => point(then, value, { at: String(at) }))),
+    name,
+  });
+  const disk = [4_111_111_111_111_111, 4_111_111_111_111_111];
+  await send(from([named("ratio", 0.1, 0.1, 0.1), named("disk", ...disk)]));
+  assert.deepEqual(await look(await add({ name: "ratio", most: 0.1, url: "ratio" })), ["ok", ""]);
+  const full = await add({ name: "disk", most: 3e12, url: "disk" });
+  const tooFull = "4.11111e+15 for the avg of disk in 10 minutes, expected at most 3e+12";
+  for (let run = 0; run < 2; run++) assert.deepEqual(await look(full), ["failing", tooFull]);
 
   // Only what its page shows, and never two units together.
   assert.match((await look(exact))[1]!, /^No numbers of queue\.size, gauge came/);

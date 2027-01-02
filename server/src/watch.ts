@@ -51,6 +51,10 @@ function usual({ countAt, gone, isClosed }: Counted, minutes: number) {
   return { from, to, low: from - spread, high: to + spread };
 }
 
+/** As a person reads it, and never long enough to be taken for the number of a card. */
+const show = (value: number) =>
+  Math.abs(value) < 1e12 ? String(value) : Number(value.toPrecision(6)).toExponential();
+
 /** What a reason told about: too few, too many, or something else. */
 function kindOf(reason = "") {
   if (/^(No|Only) /.test(reason)) return "few";
@@ -232,12 +236,14 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const sets = all.flatMap((one) => one.sets);
   const course = await store.metrics.course(sets, first, last, 1);
   const point = merge(course.values());
-  const value = numbersOf(kind, point)[stat];
+  const exact = numbersOf(kind, point)[stat];
+  // Three times 0.1 is a little more than 0.3.
+  const value = exact && Number(exact.toPrecision(12));
   if (value === undefined) return fail(`${name} is a ${kind}, which has no ${stat}`);
   if (value === null && point.count)
     return fail(`${name} has no boundaries, so nobody knows its ${stat}`);
   const time = `in ${duration(minutes * 60)}`;
-  const shown = Number((value ?? 0).toPrecision(6));
+  const shown = show(Number.isInteger(value) ? value! : Number((value ?? 0).toPrecision(6)));
   const metrics = value === null ? undefined : { [stat]: value };
   // Nobody knows how high it is then, so it is never too low.
   const over = isOver(point, stat);
@@ -245,10 +251,10 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const few = value === null ? "No value" : `Only ${shown} for the ${stat}`;
   const isFew = least > -Infinity && !over && (value ?? -Infinity) < least;
   const reason = isFew
-    ? `${few} of ${name} ${time}, expected at least ${least}`
+    ? `${few} of ${name} ${time}, expected at least ${show(least)}`
     : most < Infinity &&
       (over || (value ?? -Infinity) > most) &&
-      `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
+      `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${show(most)}`;
   if (reason) {
     const isSum = stat === "sum" || stat === "count";
     const lost = outage + (isSum ? PART : 0);

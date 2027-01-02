@@ -181,13 +181,13 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
 
     const courseOf = (some: LabelSet[]) => store.metrics.course(some, first, last, size);
     const chart = (title: Html | string, course: Map<number, Point>, stat: string) => {
-      const began = Math.min(...course.keys());
       const inTime = Object.hasOwn(TIMES, unit) && stat !== "count" ? TIMES[unit]! / 1000 : 0;
       const shown = stat === "count" ? "" : unit;
       const runs = Array.from({ length: (last - first) / size + 1 }, (_, index) => {
         const part = Math.floor(last / size) - index;
         const value = numbersOf(kind, course.get(part))[stat];
-        const isKnown = course.has(part) || (part > began && isCount(kind, stat));
+        // Counts are stored only when something came.
+        const isKnown = course.has(part) || isCount(kind, stat);
         return { time: part * size * PART, level: "ok", value: isKnown ? value : undefined };
       });
       return html`<section>
@@ -283,7 +283,7 @@ export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production</pre>
         }
       </div>
       ${
-        whole?.size || parts.some(({ course }) => course.size)
+        sets.length > 0
           ? html`<div class="plots">
                 ${whole && Object.entries(words).map(([one, title]) => chart(title, whole, one))}
                 ${parts.slice(0, MAX_CHARTS).map(({ value, course }) => chart(html`${link(value)}`, course, stat))}
