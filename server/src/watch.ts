@@ -243,16 +243,18 @@ export async function measure(store: Store, job: Job): Promise<Result> {
   const over = isOver(point, stat);
   // Nothing at all is never too high.
   const few = value === null ? "No value" : `Only ${shown} for the ${stat}`;
-  const reason =
-    least > -Infinity && !over && (value ?? -Infinity) < least
-      ? `${few} of ${name} ${time}, expected at least ${least}`
-      : most < Infinity &&
-        (over || (value ?? -Infinity) > most) &&
-        `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
+  const isFew = least > -Infinity && !over && (value ?? -Infinity) < least;
+  const reason = isFew
+    ? `${few} of ${name} ${time}, expected at least ${least}`
+    : most < Infinity &&
+      (over || (value ?? -Infinity) > most) &&
+      `${over ? "Over " : ""}${shown} for the ${stat} of ${name} ${time}, expected at most ${most}`;
   if (reason) {
     const isSum = stat === "sum" || stat === "count";
     const lost = outage + (isSum ? PART : 0);
-    const found = { reason, broke: start, ...(metrics && { metrics }) };
+    // Too many are over when they stop, and what caused it is mostly near the end.
+    const broke = isFew ? start : (last + 1) * PART;
+    const found = { reason, broke, ...(metrics && { metrics }) };
     return tell(job, now, start, found, lost, isSum);
   }
   return { ...none, ...(metrics && { metrics }) };

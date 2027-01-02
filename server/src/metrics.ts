@@ -186,7 +186,14 @@ export class Metrics {
     const known: Known = { metrics: new Map(), since: new Map() };
     const current = Math.floor(now / PART);
     const found = new Map<string, { set: number; part: number; bounds: number[]; point: Point }>();
-    for (const reading of readings) {
+    const names = new Map<string, string>();
+    const cleaned = (name: string) => {
+      const clean = names.get(name) ?? this.#store.redactData(name);
+      names.set(name, clean);
+      return clean;
+    };
+    for (const sent of readings) {
+      const reading = { ...sent, name: cleaned(sent.name), unit: cleaned(sent.unit) };
       const { kind, bounds, time, stream, sender } = reading;
       const set = this.#set(project, reading, known, now);
       // Also without room for its labels: what it counts now isn't new once there is some.

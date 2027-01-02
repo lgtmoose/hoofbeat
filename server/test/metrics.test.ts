@@ -587,6 +587,8 @@ test("secrets in labels are removed, and labels are short", async (t) => {
   assert.doesNotMatch(JSON.stringify(set), /hunter2/);
   assert.equal(set!.labels["long"]!.length, 100);
   assert.deepEqual(Object.keys(set!.labels), ["address", "long", "password"]);
+  await send(from([{ ...gauge(point(NOW, 1)), name: "login.jane@shop.example.count" }]));
+  assert.doesNotMatch(JSON.stringify(store.metrics.list(0, {}, NOW)), /jane/);
 });
 
 test("5 minutes are kept two days, and hours as long as other counts", async (t) => {
@@ -760,6 +762,8 @@ test("a check alerts when a metric is too high, too low or gone", async (t) => {
     "failing",
     "10.5 for the avg of queue.size in 10 minutes, expected at most 9.5",
   ]);
+  // From the end of these minutes, as what caused it is mostly near.
+  assert.ok(Number(store.job(high)?.state.broke) > then);
   assert.deepEqual(await look(mail), ["ok", ""]);
   assert.deepEqual(await look(low), ["ok", ""]);
   assert.match((await look(odd))[1]!, /queue\.size is a gauge, which has no sum/);
