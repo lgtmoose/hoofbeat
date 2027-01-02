@@ -60,10 +60,15 @@ function report(error: unknown): void {
   void capture(error, { "hoofbeat.uncaught": true });
 }
 
+/** What is sent of a path. See the option `path`. */
+let clean = (path: string) => path;
+
 /** An address without its query, and without the host if it is the page's own. */
-function place(address: string): string {
-  const { origin, host, pathname } = new URL(address, location.href);
-  return origin === location.origin ? pathname : host + pathname;
+function place(address: string, base: string): string {
+  const { origin, host, pathname, protocol } = new URL(address, base);
+  // The path is the whole content there, or another address.
+  if (/^(data|blob):/.test(protocol)) return protocol;
+  return (origin === location.origin ? "" : host) + clean(pathname);
 }
 
 /** `button#pay`. Never its text or value, which can be personal. */
@@ -77,7 +82,7 @@ const click = quietly((event: Event) => {
 
 let page = "";
 const visit = quietly(() => {
-  if (page !== location.pathname) addStep(`page ${location.pathname}`);
+  if (page !== location.pathname) addStep(`page ${clean(location.pathname)}`);
   page = location.pathname;
 });
 
@@ -95,22 +100,24 @@ function watchPages(): void {
 
 function watchFetch(): void {
   const original = window.fetch;
-  platform.fetch = (url, options) => original(url, options);
-  const failed = quietly((input: RequestInfo | URL, method: string | undefined, how: string) => {
-    const [address, own] = input instanceof Request ? [input.url, input.method] : [String(input)];
-    addStep(`fetch ${(method ?? own ?? "GET").toUpperCase()} ${place(address)} ${how}`);
-  });
+  const failed = quietly(
+    (input: RequestInfo | URL, base: string, method: string | undefined, how: string) => {
+      const [address, own] = input instanceof Request ? [input.url, input.method] : [String(input)];
+      addStep(`fetch ${(method ?? own ?? "GET").toUpperCase()} ${place(address, base)} ${how}`);
+    },
+  );
   window.fetch = function (this: unknown, ...input) {
     const [address, options] = input;
+    const base = document.baseURI;
     // The page gets this promise and not the first one, or an error it forgot would go unseen.
     return original.apply(this as Window, input).then(
       (response) => {
-        if (response.status >= 400) failed(address, options?.method, String(response.status));
+        if (response.status >= 400) failed(address, base, options?.method, String(response.status));
         return response;
       },
       (error: unknown) => {
         if ((error as Error | undefined)?.name !== "AbortError")
-          failed(address, options?.method, "failed");
+          failed(address, base, options?.method, "failed");
         throw error;
       },
     );
@@ -122,18 +129,30 @@ export interface BrowserOptions extends Omit<Options, "uncaught"> {
   vitals?: number;
   /** Names the page for that, from its path. By default, IDs in the path become `:id`. */
   page?: (path: string) => string | undefined;
+  /** Changes each path before anything is sent, to leave out the secret of a private link. */
+  path?: (path: string) => string;
 }
 
 /** Call it once, before the rest of the page starts. */
 export function init(options: BrowserOptions): void {
   // A server that renders the page may load this too, and has settings of its own.
   if (typeof window === "undefined") return;
-  const { vitals = 1, page: named, ...rest } = options ?? {};
+  const { vitals = 1, page: named, path: change, ...rest } = options ?? {};
   start({ ...rest, uncaught: false });
+  if (change)
+    clean = (path) => {
+      let changed: unknown;
+      // Without an answer, the path as it is can have the secret in it.
+      quietly(() => (changed = change(path)))();
+      return typeof changed === "string" ? changed : "/(hidden)";
+    };
   if (started) return;
   started = true;
   // The step that says it can be gone by then. As long as that is at most.
-  const path = () => location.pathname.slice(0, 200);
+  const path = () => clean(location.pathname).slice(0, 200);
+  const send = window.fetch;
+  // Or the browser may send the address of the page along.
+  platform.fetch = (url, options) => send(url, { referrerPolicy: "origin", ...options });
   Object.assign(platform, { keepalive: true, stack: shorten, allows, page: path });
   session = countSession();
   addEventListener("error", (event) => {
@@ -149,7 +168,7 @@ export function init(options: BrowserOptions): void {
   document.addEventListener("click", click, { capture: true, passive: true });
   quietly(watchPages)();
   quietly(watchFetch)();
-  if (Math.random() < vitals) quietly(measure)(named);
+  if (Math.random() < vitals) quietly(measure)(named, clean(location.pathname));
 }
 
 /**

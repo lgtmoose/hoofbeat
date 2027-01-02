@@ -23,10 +23,13 @@ const browser = await chromium.launch();
 const got = [];
 /** The sessions that were counted. */
 const sessions = [];
+/** The addresses that the browser sent along. */
+const referers = new Set();
 /** How fast the pages were. */
 const speeds = [];
 const [hoofbeat, sendPort] = await listen((request, response) => {
   response.setHeader("access-control-allow-origin", "*");
+  if (request.headers.referer) referers.add(request.headers.referer);
   response.setHeader("access-control-allow-headers", "*, authorization");
   let body = "";
   request.on("data", (chunk) => (body += chunk));
@@ -69,8 +72,8 @@ const html = `<!doctype html>
 <a href="#" data-testid="more"><b>hidden-text</b></a> <p id="root"></p>
 <script type="module">
   import * as hoofbeat from "/dist/browser.js";
-  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
-  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3" });
+  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3", path: window.clean });
+  hoofbeat.init({ dsn: "http://key@localhost:${sendPort}/1", env: "test", release: "1.2.3", path: window.clean });
   window.hoofbeat = hoofbeat;
   window.hoofbeatDsn = "http://key@localhost:${sendPort}/1";
 </script>
@@ -104,6 +107,7 @@ const [site, port] = await listen((request, response) => {
     return response.end(slowPage);
   }
   if (folder === "fail") return response.writeHead(503).end();
+  if (folder === "reset") response.setHeader("referrer-policy", "unsafe-url");
   response.setHeader("content-type", "text/html");
   response.end(html);
 });
@@ -213,6 +217,48 @@ await test("an uncaught error arrives with the steps before it, and nothing type
   assert.doesNotMatch(JSON.stringify(got), /hidden|jane/);
   assert.match(got[0].body, /1\.2\.3/);
   assert.deepEqual(seen, ["TypeError: no price"], "the page still sees it");
+});
+
+await test("the secret of a private link stays out of errors", async (page) => {
+  await page.addInitScript(() => {
+    window.clean = (path) => {
+      if (path === "/odd/hidden-odd") throw new Error("odd");
+      if (path === "/none/hidden-none") return Promise.resolve(path);
+      return path.replace(/^\/(reset|fail)\/.+/, "/$1/:token");
+    };
+  });
+  await page.goto(`${base}/reset/hidden-first`);
+  await page.waitForFunction(() => window.hoofbeat);
+  await page.evaluate(async () => {
+    document.head.append(Object.assign(document.createElement("base"), { href: "/" }));
+    await fetch("fail/hidden-fetch");
+    await fetch("http://localhost:1/reset/hidden-host").catch(() => {});
+    await hoofbeat.capture(new Error("named"));
+    history.pushState({}, "", "/odd/hidden-odd");
+    await hoofbeat.capture(new Error("odd"));
+    history.pushState({}, "", "/none/hidden-none");
+    await fetch("data:hidden-data").catch(() => {});
+    await hoofbeat.capture(new Error("none"));
+  });
+  await wait(300);
+  const found = errors();
+  assert.deepEqual(
+    found.map((error) => error["url.path"]),
+    ["/reset/:token", "/(hidden)", "/(hidden)"],
+  );
+  assert.deepEqual(steps(found[2]), [
+    "page /reset/:token",
+    "fetch GET /fail/:token 503",
+    "fetch GET localhost:1/reset/:token failed",
+    "page /(hidden)",
+    "page /(hidden)",
+    "fetch GET data: failed",
+  ]);
+  await page.goto("about:blank");
+  await wait(300);
+  assert.deepEqual(new Set(speeds.map((one) => one.path)), new Set(["/shop", "/reset/:token"]));
+  assert.ok(referers.size > 0);
+  assert.doesNotMatch(JSON.stringify([got, speeds, ...referers]), /hidden-/);
 });
 
 await test("a promise that nothing catches arrives, also from fetch", async (page, seen) => {
