@@ -602,7 +602,7 @@ function findings(all: Timeline, length: number): Html {
 function missing({ lost, shorter }: Timeline, isCut: boolean): Html | false {
   const all = [
     isCut &&
-      "This trace has more spans than Hoofbeat reads at once. What is said here is only about those that it read.",
+      "This trace has more spans than Hoofbeat keeps or reads at once. What is said here is only about those that are here.",
     lost > 0 &&
       `${many(lost, "span is", "spans are")} inside of something that didn't arrive or wasn't kept, so what is around ${lost === 1 ? "it" : "them"} is missing.`,
     shorter > 0 && `The ${many(shorter, "shortest span isn't", "shortest spans aren't")} shown.`,

@@ -410,7 +410,7 @@ test("a release is compared with the latest that surely came before it", async (
   assert.equal(rows.filter((row) => /(?:slower|faster) than/.test(row)).length, 1);
 });
 
-test("of a huge trace, the first 10,000 spans are read, and the page says so", async (t) => {
+test("of a huge trace, the last 10,000 spans are read, and the page says so", async (t) => {
   const { store, see, send } = await start(t);
   // Its number is a multiple of 100, so all of it is kept.
   const trace = "a".repeat(24) + "00000064";
@@ -434,7 +434,7 @@ test("of a huge trace, the first 10,000 spans are read, and the page says so", a
 
   await add(1);
   assert.deepEqual(await read(), [10_000, true]);
-  assert.match(await see(`/traces/${trace}`), /more spans than Hoofbeat reads at once/);
+  assert.match(await see(`/traces/${trace}`), /more spans than Hoofbeat keeps or reads at once/);
 });
 
 test("a trace with several requests failed when one of them did", async (t) => {

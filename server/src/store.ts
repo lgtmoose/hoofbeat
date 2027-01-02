@@ -1113,8 +1113,9 @@ export class Store {
       }
       // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
       if (counts.isOwn) event.data = sent.data;
-      if (event.trace && (event.kind === "error" || event.kind === "ping"))
-        this.traces.name(project, event.trace);
+      const isError = event.kind === "error" || (event.kind === "ping" && event.level === "fail");
+      if (event.trace && (isError || event.kind === "ping"))
+        this.traces.name(project, event.trace, isError);
       const issue =
         event.kind === "error"
           ? this.#issue(
@@ -1650,11 +1651,12 @@ export class Store {
     };
   }
 
-  /** The spans of a trace that were kept, by time. `cut` says that some of them are left out. */
+  /** The spans of a trace that were kept, by time. `cut` says that some are left out. The last to come
+   * are read, as what began a trace comes at its end. */
   async trace(id: string): Promise<{ spans: TraceSpan[]; cut?: true }> {
     const parts = await this.#read(
       `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
-       WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT ${MAX_PARTS + 1}`,
+       WHERE kind = 'trace' AND trace = $1 ORDER BY seq DESC LIMIT ${MAX_PARTS + 1}`,
       [id],
     );
     let isCut = parts.length > MAX_PARTS;
@@ -1665,7 +1667,8 @@ export class Store {
         break;
       }
       // One that was too large says in between how many were cut.
-      for (const span of (JSON.parse(String(data)) as { spans: (Span | string)[] }).spans) {
+      const some = (JSON.parse(String(data)) as { spans: (Span | string)[] }).spans;
+      for (const span of some.toReversed()) {
         isCut ||= typeof span === "string" || spans.length >= MAX_SPANS;
         if (typeof span === "string") continue;
         if (spans.length >= MAX_SPANS) break;
@@ -1674,7 +1677,8 @@ export class Store {
         spans.push({ id: own, parent: parent || null, ...place, time: time + at, ...rest });
       }
     }
-    const all = (spans as TraceSpan[]).sort((a, b) => a.time - b.time);
+    // Those of the same time stay in the order in which they came.
+    const all = (spans as TraceSpan[]).reverse().sort((a, b) => a.time - b.time);
     return { spans: all, ...(isCut && { cut: true }) };
   }
 
