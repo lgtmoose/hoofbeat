@@ -206,34 +206,37 @@ test("a trace with an error or a job run in it is kept, up to a limit", async (t
     false,
   ]);
 
-  // A failed one is kept anyway, so it takes nobody's place: 498 are left.
+  // A failed one is kept anyway, so it takes nobody's place. Of one that goes on for hours, 200
+  // parts are kept: that leaves 298 for the others.
   await send([request("/a", { trace: failed, status: 500 })]);
-  const loop = Array.from({ length: 510 }, () => newTrace());
+  const rest = { ...request("/a", { trace: run }), kind: 1, attributes: [] };
+  for (let n = 0; n < 210; n++) await send([rest]);
+  const parts = async () =>
+    (await store.query("SELECT trace FROM events WHERE kind = 'trace'")).map((row) => row["trace"]);
+  await store.flush();
+  assert.equal((await parts()).filter((trace) => trace === run).length, 200);
+  const loop = Array.from({ length: 310 }, () => newTrace());
   await tell("error", loop);
-  await send(loop.slice(0, 300).map((trace) => request("/a", { trace })));
-  await send(loop.slice(300).map((trace) => request("/a", { trace })));
-  await read("/endpoints");
-  assert.equal(await traces(), 3 + 1 + 500);
-  // The rest of one that was kept still comes, and the slow and failed ones have limits of their own.
-  const rest = { ...request("/a", { trace: loop[0] }), name: "rest", kind: 1, attributes: [] };
-  await send([rest, request("/a", { status: 500 })]);
-  const { spans } = await read(`/traces/${loop[0]}`);
-  assert.equal(spans.length, 2);
-  assert.equal(await traces(), 3 + 2 + 500);
+  await send(loop.slice(0, 200).map((trace) => request("/a", { trace })));
+  await send(loop.slice(200).map((trace) => request("/a", { trace })));
+  // The failed ones have a limit of their own.
+  await send([request("/a", { status: 500 })]);
   const [{ requests, failed: count }] = (await read("/endpoints"))["endpoints"];
-  assert.deepEqual([requests, count], [3 + 4 + 1 + 510 + 1, 2]);
+  assert.equal((await parts()).length, 3 + 2 + 500);
+  assert.deepEqual([requests, count], [3 + 4 + 1 + 310 + 1, 2]);
 });
 
-test("the traces of the latest 10,000 errors are remembered", async (t) => {
+test("the traces of the latest 10,000 errors of a project are remembered", async (t) => {
   const { store, send, traces } = await start(t);
   await send([request("/a"), request("/a"), request("/a")]);
-  const [first, second, last] = [newTrace(), newTrace(), newTrace()];
-  store.traces.name(first);
-  store.traces.name(second);
-  for (let n = 0; n < 9_998; n++) store.traces.name(newTrace());
-  store.traces.name(last);
-  store.traces.name("x".repeat(200));
-  await send([first, second, last].map((trace) => request("/a", { trace })));
+  const [again, old, last] = [newTrace(), newTrace(), newTrace()];
+  for (const trace of [again, old]) store.traces.name(1, trace);
+  for (let n = 0; n < 9_998; n++) store.traces.name(1, newTrace());
+  for (const trace of [again, last, "x".repeat(200)]) store.traces.name(1, trace);
+  const other = newTrace();
+  for (const trace of [other, ...Array.from({ length: 10_001 }, () => newTrace())])
+    store.traces.name(2, trace);
+  await send([again, old, last, other].map((trace) => request("/a", { trace })));
   await store.flush();
   assert.equal(await traces(), 3 + 2);
 });

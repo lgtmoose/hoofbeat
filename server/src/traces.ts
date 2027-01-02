@@ -73,9 +73,11 @@ const FIRST = 3;
 const FAILED = 100;
 /** One trace in so many is kept as well, by its ID, so every service keeps the same ones. */
 const SHARE = 100;
-/** In an hour, this many more of a project are kept because an error or a job run was in them. */
+/** The most parts of a trace that are read. */
+export const MAX_PARTS = 200;
+/** In an hour, this many more parts are kept in a project because an error or a job run was in their trace. */
 const NAMED = 500;
-/** The most traces of errors and job runs that are remembered, until their spans come. */
+/** The most traces of errors and job runs that a project's spans are waited for. */
 const MAX_NAMED = 10_000;
 
 /**
@@ -260,37 +262,48 @@ interface Today {
   used?: number;
 }
 
+/** The traces of a project's latest errors and job runs. */
+interface Named {
+  /** How many parts of each were kept for that. */
+  traces: Map<string, number>;
+  /** How many of all were, in this hour. */
+  hour: number;
+  parts: number;
+}
+
 export class Traces {
   #store: Store;
   #turn: Promise<unknown> = Promise.resolve();
-  /** The traces of the latest errors and job runs, and whether each was kept for that. */
-  #named = new Map<string, boolean>();
-  /** How many were, for each project in its latest hour. */
-  #kept = new Map<number, { hour: number; count: number }>();
+  #named = new Map<number, Named>();
   constructor(store: Store) {
     this.#store = store;
   }
 
   /** An error or a job run was in this trace, so what comes of it from now on is worth keeping. */
-  name(trace: string) {
+  name(project: number, trace: string) {
     const id = trace.toLowerCase();
-    if (id.length !== 32 || this.#named.has(id)) return;
-    this.#named.set(id, false);
-    const [oldest = ""] = this.#named.keys();
-    if (this.#named.size > MAX_NAMED) this.#named.delete(oldest);
+    if (id.length !== 32) return;
+    const named = this.#named.get(project) ?? {
+      traces: new Map<string, number>(),
+      hour: 0,
+      parts: 0,
+    };
+    this.#named.set(project, named);
+    const { traces } = named;
+    const parts = traces.get(id) ?? 0;
+    traces.delete(id); // It is the latest again.
+    traces.set(id, parts);
+    const [oldest = ""] = traces.keys();
+    if (traces.size > MAX_NAMED) traces.delete(oldest);
   }
 
-  /** Once a trace is kept for its error or job run, the rest of it is too, and counts no more. */
-  #isNamed(project: number, trace: string, now: number): boolean {
-    const isKept = this.#named.get(trace);
-    if (isKept !== false) return Boolean(isKept);
+  /** What was named in a project, if this trace was and there is room for another part of it. */
+  #roomFor(project: number, trace: string, now: number): Named | undefined {
+    const named = this.#named.get(project);
+    if (!named || (named.traces.get(trace) ?? MAX_PARTS) >= MAX_PARTS) return undefined;
     const hour = Math.floor(now / HOUR);
-    const found = this.#kept.get(project);
-    const count = found?.hour === hour ? found.count : 0;
-    if (count >= NAMED) return false;
-    this.#kept.set(project, { hour, count: count + 1 });
-    this.#named.set(trace, true);
-    return true;
+    if (named.hour !== hour) Object.assign(named, { hour, parts: 0 });
+    return named.parts < NAMED ? named : undefined;
   }
 
   add(project: number, parts: TracePart[], now: number) {
@@ -334,7 +347,8 @@ export class Traces {
         if (hasFailed) for (const one of [added, found]) one.failed++;
       }
       // Last, so that one that is kept anyway leaves room for others.
-      if (!isKept && !this.#isNamed(project, trace, now)) continue;
+      const named = isKept ? undefined : this.#roomFor(project, trace, now);
+      if (!isKept && !named) continue;
       // One request says in which list of kept ones it is, and where: the longest that failed, or else
       // the longest. Its time is a number, so there is no secret in it.
       const [main] = requests.toSorted(
@@ -355,6 +369,10 @@ export class Traces {
         if (size > room) {
           [some, room] = [[], MAX_DATA - 100];
           events.push({ ...place, ...says, kind: "trace", data: { format: "trace", spans: some } });
+          if (named) {
+            named.parts++;
+            named.traces.set(trace, (named.traces.get(trace) ?? 0) + 1);
+          }
           // Only the first of several, or it would be listed twice.
           says = undefined;
         }

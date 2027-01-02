@@ -49,6 +49,12 @@ export interface Context {
   user?: string | undefined;
   tags: Map<string, string>;
   steps: string[];
+  /** Only in one that was kept for later: the span of that time, if there was one. */
+  span?: Span | undefined;
+}
+interface Span {
+  traceId: string;
+  spanId: string;
 }
 
 export const newContext = (tags?: Map<string, string>): Context => ({
@@ -248,7 +254,7 @@ export async function flush(): Promise<void> {
  * The span of OpenTelemetry that this runs in, if the app uses that. Its API keeps itself under these
  * two symbols, so that several copies of it work together. So they are the same in every 1.x.
  */
-function currentSpan(): { traceId: string; spanId: string } | undefined {
+function currentSpan(): Span | undefined {
   try {
     const api = (globalThis as Record<symbol, any>)[Symbol.for("opentelemetry.js.api.1")];
     const key = Symbol.for("OpenTelemetry Context Key SPAN");
@@ -261,6 +267,10 @@ function currentSpan(): { traceId: string; spanId: string } | undefined {
 /** Next.js doesn't say when a request starts, so there the program's would be everybody's. */
 export const currentContext = (): Context =>
   platform.storage?.getStore() ?? (node?.env?.["NEXT_RUNTIME"] ? newContext() : program);
+
+/** The same context, with the span of now, for an error that is reported later from elsewhere. */
+export const keepContext = (): Context =>
+  Object.assign(Object.create(currentContext()) as Context, { span: currentSpan() });
 
 /**
  * Gives `work` a context of its own, as each request and job gets one. It starts with the
@@ -392,7 +402,7 @@ export async function capture(error: unknown, attributes: Attributes = {}): Prom
 export async function report(
   error: unknown,
   attributes: Attributes,
-  { user, tags, steps }: Context,
+  context: Context,
 ): Promise<void> {
   if (!ready) init();
   if (isError(error)) reported.add(error);
@@ -402,7 +412,8 @@ export async function report(
     Object.entries(values)
       .filter(([, value]) => value !== undefined)
       .map(([key, value]) => ({ key, value: { stringValue: print(value) } }));
-  const span = currentSpan();
+  const { user, tags, steps } = context;
+  const span = "span" in context ? context.span : currentSpan();
   const record = {
     timeUnixNano: `${Date.now()}000000`,
     severityNumber: 17,

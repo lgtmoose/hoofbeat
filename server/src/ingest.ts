@@ -249,7 +249,10 @@ export async function parseBody(
   const used = ["message", "msg"].find((name) => text(sent[name], 1));
   const isMore =
     Object.entries(sent).some(
-      ([name, value]) => !PING_FIELDS.has(name) || (isMessage(name) && name !== used && value),
+      ([name, value]) =>
+        // The trace of an error is a text that the job printed.
+        !(PING_FIELDS.has(name) || (name === "trace" && TRACE_ID.test(plain(value)))) ||
+        (isMessage(name) && name !== used && value),
     ) ||
     (has("state") && has("status")) ||
     repeated.length > 0;

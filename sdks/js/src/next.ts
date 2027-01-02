@@ -1,4 +1,4 @@
-import { currentContext, newContext, origins, withContext } from "./core.ts";
+import { keepContext, newContext, origins, withContext } from "./core.ts";
 import { isAgain, reportFailure } from "./http.ts";
 import "./index.ts";
 
@@ -29,7 +29,7 @@ export const watch =
       try {
         return await handler(...input);
       } catch (error) {
-        if (isObject(error)) origins.set(error, currentContext());
+        if (isObject(error)) origins.set(error, keepContext());
         throw error;
       }
     });

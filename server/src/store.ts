@@ -17,7 +17,7 @@ import { BUILT_IN, dropping, type Filter as Dropped } from "./noise.ts";
 import { redactor, SHARED, type RedactOptions } from "./redact.ts";
 import { SourceMaps } from "./sourcemaps.ts";
 import type { TraceSpan } from "./timeline.ts";
-import { Traces, type Span } from "./traces.ts";
+import { MAX_PARTS, Traces, type Span } from "./traces.ts";
 import { Vitals } from "./vitals.ts";
 import {
   DEFAULTS,
@@ -1114,7 +1114,7 @@ export class Store {
       // Its own fingerprint has nothing to hide, and a setting can remove those of apps.
       if (counts.isOwn) event.data = sent.data;
       if (event.trace && (event.kind === "error" || event.kind === "ping"))
-        this.traces.name(event.trace);
+        this.traces.name(project, event.trace);
       const issue =
         event.kind === "error"
           ? this.#issue(
@@ -1654,12 +1654,12 @@ export class Store {
   async trace(id: string): Promise<{ spans: TraceSpan[]; cut?: true }> {
     const parts = await this.#read(
       `SELECT project, env, service, release, epoch_ms(time)::DOUBLE AS time, data FROM events
-       WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT 201`,
+       WHERE kind = 'trace' AND trace = $1 ORDER BY seq LIMIT ${MAX_PARTS + 1}`,
       [id],
     );
-    let isCut = parts.length > 200;
+    let isCut = parts.length > MAX_PARTS;
     const spans: object[] = [];
-    for (const { time, data, ...place } of parts.slice(0, 200)) {
+    for (const { time, data, ...place } of parts.slice(0, MAX_PARTS)) {
       if (spans.length >= MAX_SPANS) {
         isCut = true;
         break;

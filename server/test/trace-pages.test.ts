@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts } from "../src/alerts.ts";
 import { serve } from "../src/http.ts";
-import { parseOtlpTraces, parsePing } from "../src/ingest.ts";
+import { parseBody, parseOtlpTraces, parsePing } from "../src/ingest.ts";
 import { Store, StoreError } from "../src/store.ts";
 import { timelineOf, type Row, type TraceSpan } from "../src/timeline.ts";
 import { cameBefore, change, releaseBefore, type Came, type Numbers } from "../src/traces.ts";
@@ -606,6 +606,20 @@ test("a trace, its logs and the job run in it lead to each other", async (t) => 
   const [run] = await store.runs(store.find(1, "import", "production")!, 1);
   assert.equal(run?.trace, trace);
   assert.ok((await see(`/events/${run?.seq}`)).includes(`href="/traces/${trace}"`));
+});
+
+test("the trace of a ping isn't what the job printed, but a stack trace is", async () => {
+  const read = (body: string, type: string) => parseBody(Buffer.from(body), type, "state", false);
+  const sent = { state: "fail", trace: "a".repeat(32), message: "no" };
+  const form = new URLSearchParams(sent).toString();
+  for (const [body, type] of [
+    [JSON.stringify(sent), "application/json"],
+    [form, "application/x-www-form-urlencoded"],
+  ] as const)
+    assert.deepEqual(await read(body, type), { sent });
+  const printed = { state: "fail", trace: "Error: no\n  at pay (pay.js:4:2)" };
+  const { output } = await read(JSON.stringify(printed), "application/json");
+  assert.deepEqual(output, printed);
 });
 
 test("a trace says when it has more errors than are listed, also with merged ones", async (t) => {
